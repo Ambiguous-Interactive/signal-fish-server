@@ -233,9 +233,7 @@ async fn closed_stdout_fails_held_handshake() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[serial_test::serial(native_output_process)]
-async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
+async fn spawned_stdout_reader_ownership_control(hold_window: Duration) {
     use std::os::fd::{AsFd, AsRawFd};
 
     const CHILD_MODE: &str = "SIGNAL_FISH_STDOUT_READER_CHILD";
@@ -403,6 +401,7 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
             .await
             .unwrap();
             release_auth.send(()).unwrap();
+            let mut held_for = None;
             if retain_reader {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while let Some(line) = sibling_output.next_line().await.unwrap() {
@@ -414,16 +413,23 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
                 })
                 .await
                 .unwrap();
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), child.wait())
+                let hold_started = std::time::Instant::now();
+                if let Ok(status) = tokio::time::timeout(hold_window, child.wait()).await {
+                    let diagnostics = tokio::time::timeout(Duration::from_secs(5), diagnostics)
                         .await
-                        .is_err(),
-                    "{runtime}: the sibling reader must mask the closed original reader"
-                );
+                        .expect("diagnostic drain finishes")
+                        .expect("diagnostic reader completes");
+                    panic!(
+                        "{runtime}: the sibling reader must mask the closed original reader for {hold_window:?}; status: {status:?}; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}"
+                    );
+                }
+                held_for = Some(hold_started.elapsed());
                 sibling.kill().await.unwrap();
             }
+            let teardown_started = std::time::Instant::now();
             release_info.send(()).unwrap();
             let status = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
+            let teardown_elapsed = teardown_started.elapsed();
             if status.is_err() {
                 child.kill().await.unwrap();
             }
@@ -444,9 +450,29 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
                 .unwrap();
             assert!(status.is_ok(), "{runtime}, retained={retain_reader}: closed stdout must finish within eight seconds; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
             assert_eq!(status.unwrap().unwrap().code(), Some(3), "{runtime}, retained={retain_reader}: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
-            eprintln!("{runtime}, retained={retain_reader}: code=3; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
+            assert!(
+                teardown_elapsed < Duration::from_secs(1),
+                "{runtime}, retained={retain_reader}: teardown after the next write took {teardown_elapsed:?}; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}"
+            );
+            eprintln!("{runtime}, retained={retain_reader}: hold={held_for:?} teardown={teardown_elapsed:?}; code=3; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(native_output_process)]
+async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
+    spawned_stdout_reader_ownership_control(Duration::from_millis(100)).await;
+}
+
+/// Hold the only extra reader through the exact historical exit window.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "eight-second transient-reader qualification in both runtimes"]
+#[serial_test::serial(native_output_process)]
+async fn transient_stdout_reader_masks_the_original_exit_window() {
+    spawned_stdout_reader_ownership_control(Duration::from_secs(8)).await;
 }
 
 /// Check writer failure with an explicit retained-reader observation window.
