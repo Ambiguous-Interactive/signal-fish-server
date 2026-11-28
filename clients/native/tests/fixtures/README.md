@@ -138,10 +138,56 @@ and a fresh room and physical generation. Snapshot bodies retain the original
 This fixture qualifies two-seat local sessions. It refuses `--service-rejoin`:
 reference-host departure changes host selection and needs a separate role-history
 control. Remote networks, larger meshes, stable Godot lifetime behavior, and
-the historical Godot 4.3 missing prefix remain open in server #1240/#1244 and
+the historical Godot 4.3 missing prefix remain tracked in server #1244 and
 [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355).
 The general driver and host-departure follow-up is
 [Godot #444](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/444).
+
+## Negotiated profile acceptance
+
+The explicit Godot-compatible channel profile meets the server-owned part of
+server #1240. The pinned contract is the three reserved negotiated channels with
+SCTP IDs 1/2/3, reliable and ordered delivery where documented, and the intended
+one-millisecond lifetime on `ordered` and `unreliable`. Stable Godot 4.3, 4.4.1,
+and 4.7.2 ignore their own lifetime option because of the upstream spelling
+error. The separate [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433)
+defect covers effective lifetime compatibility on those engines; it is not part
+of this server-owned acceptance.
+
+Current source `ccb6c397` passes all 22 `engine::profile_tests` controls and all
+five `godot_profile` service histories. The exact-contract control fails if a
+requested ID, order flag, or lifetime changes. Separate connected-profile
+controls check the created channels' actual IDs and properties. The service
+histories cover a real server, mixed Godot-profile and reference seats, mixed
+gameplay, late join, host election, and relay fallback.
+
+The runtime histories below cover Godot 4.3 native and Godot 4.7.2 native/Web,
+both offer roles, two physical generations, every required channel closed by
+either seat, queued and selected packet retirement, fresh-link recovery, service
+rejoin, observed UDP loss, and reordering. They use driver
+`f3d3f8611e2c85290f222074da6d40807099e4ec`. The channel-contract implementation
+is unchanged since [PR #1242](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1242);
+the current-source test above pins it. Runtime evidence is in
+[#1253](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1253),
+[#1255](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1255),
+[#1256](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1256),
+[#1257](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1257),
+and [#1258](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1258).
+Service evidence is in
+[#1624](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1624),
+[#1627](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1627),
+[#1629](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1629),
+[#1632](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1632),
+and [#1634](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1634).
+
+Godot-offer host departure/rejoin, larger meshes, corrected upstream Godot packet
+lifetimes, remote networks, and the historical Godot 4.3 missing prefix are
+outside this acceptance. They remain tracked in
+[server #1244](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1244)
+and [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355),
+[#433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433),
+and [#444](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/444).
+Remote-network qualification is not claimed.
 
 ## Observed UDP loss
 
@@ -229,7 +275,7 @@ pass. Disabling reordering or suppressing its fallback error makes them fail.
 These results qualify the observed local encrypted-datagram fault boundary.
 They do not identify reliable SCTP DATA inside the encrypted records, explain the
 historical 4.3 missing prefix, or qualify remote networks or corrected Godot
-lifetimes. Keep server #1240/#1244 and Godot #355/#433 open.
+lifetimes. Keep server #1244 and Godot #355/#433 open.
 
 ## Sender expiry evidence
 
