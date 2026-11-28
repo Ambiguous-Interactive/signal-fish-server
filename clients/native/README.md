@@ -56,25 +56,33 @@ continues to relay opaque signaling payloads.
 
 ## Godot channel profile (experimental)
 
-Select `--channel-profile godot` or set `EngineSettings.channel_profile` to
-`ChannelProfile::Godot` before creating the engine. Both peers must select the
-same channel contract. Existing `EngineSettings` struct literals must add
+Select `--channel-profile godot` or `--channel-profile godot-stable`, or set
+`EngineSettings.channel_profile` to `ChannelProfile::Godot` or
+`ChannelProfile::GodotStable` before creating the engine. Both peers must select
+the same channel contract. Existing `EngineSettings` struct literals must add
 `channel_profile: ChannelProfile::Reference` to keep their prior behavior.
-The profile matches the reserved channels in
-[Godot 4.3 `WebRTCMultiplayerPeer.add_peer`](https://github.com/godotengine/godot/blob/4.3/modules/webrtc/webrtc_multiplayer_peer.cpp).
-It implements the intended `unreliable_lifetime=1` (milliseconds).
-Godot 4.3, 4.4.1, and 4.7.2 ignore their lifetime option because of an upstream
-spelling error. Their actual channels have no finite lifetime. This profile
-does not copy that error. Lifetime compatibility with existing and repaired
-engines remains open in [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433).
-This profile is a channel-layout implementation with local Godot runtime
-qualification, not a claim of full Godot application support.
+Exhaustive `ChannelProfile` matches must handle `GodotStable`.
 
-| Label | Negotiated SCTP ID | Ordered | Packet lifetime | Retry limit |
-| --- | --- | --- | --- | --- |
-| `reliable` | 1 | yes | none | none |
-| `ordered` | 2 | yes | 1 ms | none |
-| `unreliable` | 3 | no | 1 ms | none |
+Both profiles match the reserved channels in
+[Godot 4.3 `WebRTCMultiplayerPeer.add_peer`](https://github.com/godotengine/godot/blob/4.3/modules/webrtc/webrtc_multiplayer_peer.cpp).
+Use `godot-stable` with stable Godot 4.3, 4.4.1, and 4.7.2. Those engines ignore
+their lifetime option because of an upstream spelling error, so their effective
+channels have no finite lifetime. Use `godot` with a repaired engine; it
+implements the intended one-millisecond lifetime.
+
+| Profile | Label | Negotiated SCTP ID | Ordered | Packet lifetime | Retry limit |
+| --- | --- | --- | --- | --- | --- |
+| `godot` | `reliable` | 1 | yes | none | none |
+| `godot` | `ordered` | 2 | yes | 1 ms | none |
+| `godot` | `unreliable` | 3 | no | 1 ms | none |
+| `godot-stable` | `reliable` | 1 | yes | none | none |
+| `godot-stable` | `ordered` | 2 | yes | none | none |
+| `godot-stable` | `unreliable` | 3 | no | none | none |
+
+The profiles are channel-layout implementations with local Godot runtime
+qualification, not a claim of full Godot application support. Repaired-engine
+lifetime behavior remains tracked in
+[Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433).
 
 Both offerer and answerer create and poll all three channels before SDP negotiation.
 All three must open before the engine reports a connected pair. Closure of any
@@ -113,8 +121,11 @@ with the native Engine offering. Native and Web Godot 4.7.2 also pass two-seat
 service sessions with Godot offering, exact mixed gameplay, and fresh rooms.
 The [pinned service control](tests/fixtures/README.md) and its
 [acceptance record](tests/fixtures/README.md#negotiated-profile-acceptance)
-include the source patch and evidence. Godot-offer host departure/rejoin,
-larger meshes, corrected Godot packet lifetimes, remote networks, and the
+include the source patch and evidence. The `godot-stable` profile matches the
+observed Godot 4.3 native and Godot 4.7.2 native/Web channel IDs, ordering, and
+absent lifetime. Exact snapshots, both labels, required-channel retirement, and
+fresh-link closure pass in those runs. Godot-offer host departure/rejoin, larger
+meshes, repaired-engine lifetime runtime qualification, remote networks, and the
 historical Godot 4.3 loss remain tracked in
 [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355),
 [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433),

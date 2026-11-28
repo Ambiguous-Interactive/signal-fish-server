@@ -221,9 +221,13 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
+    let channel_profile = match std::env::var("SIGNAL_FISH_GODOT_PROFILE").as_deref() {
+        Ok("stable") => ChannelProfile::GodotStable,
+        _ => ChannelProfile::Godot,
+    };
     let mut engine = Engine::new(
         EngineSettings {
-            channel_profile: ChannelProfile::Godot,
+            channel_profile,
             ..EngineSettings::default()
         },
         events_tx,

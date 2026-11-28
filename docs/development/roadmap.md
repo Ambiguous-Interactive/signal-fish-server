@@ -576,19 +576,23 @@ claims no runtime defect or new theorem.
 ## Negotiated Godot profile closure
 
 Existing [#1240][i1240] closes with the completed explicit Godot-compatible
-channel profile. Current source `ccb6c397` passes all 22 `engine::profile_tests`
-controls and all five `godot_profile` service histories. The exact-contract
-control pins the reserved SCTP IDs, ordering, and one-millisecond lifetime. The
-runtime histories cover Godot 4.3 native and Godot 4.7.2 native/Web, both offer
-roles, two physical generations, required-channel closure, queued and selected
-packet retirement, fresh-link recovery, service rejoin, observed UDP loss, and
-reordering at driver `f3d3f861`.
+profiles. `godot-stable` matches stable Godot's IDs, ordering, and absent
+lifetime; `godot` keeps the intended one-millisecond lifetime for repaired
+engines. Current source passes all 24 `engine::profile_tests` controls and all
+five `godot_profile` service histories. The exact-contract and matched-gameplay
+controls fail if a stable channel gets a finite lifetime, a different ID, or
+misses exact binary receipts.
+Stable-profile runtime evidence at driver `f3d3f861` covers Godot 4.3 native,
+Godot 4.7.2 native, and Godot 4.7.2 Web. Both phases report IDs 1/2/3, the
+documented ordering, no finite lifetime, all 128 reliable snapshots, both
+labels, required-channel retirement, and remote closure.
 See [the native fixture acceptance record](../../clients/native/tests/fixtures/README.md#negotiated-profile-acceptance).
-Godot-offer host departure/rejoin, larger meshes, stable-engine lifetime
-compatibility and corrected upstream Godot lifetimes, remote networks, and the
-historical #1244/#1264 losses remain tracked in
+Godot-offer host departure/rejoin, larger meshes, repaired-engine lifetime
+runtime qualification, remote networks, and the historical #1244/#1264 losses
+remain tracked in
 [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355),
 [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433),
 [Godot #444](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/444),
-and existing [#1244][i1244]. Remote networks are not qualified. No production
-behavior, wire format, or client API changes.
+and existing [#1244][i1244]. Remote networks are not qualified. No server
+production behavior, wire format, or server API changes. The native reference
+client's public `ChannelProfile` gains a variant.
