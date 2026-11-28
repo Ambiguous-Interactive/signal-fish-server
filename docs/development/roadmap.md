@@ -578,14 +578,17 @@ claims no runtime defect or new theorem.
 Existing [#1240][i1240] closes with the completed explicit Godot-compatible
 profiles. `godot-stable` matches stable Godot's IDs, ordering, and absent
 lifetime; `godot` keeps the intended one-millisecond lifetime for repaired
-engines. Current source passes all 24 `engine::profile_tests` controls and all
-five `godot_profile` service histories. The exact-contract and matched-gameplay
-controls fail if a stable channel gets a finite lifetime, a different ID, or
-misses exact binary receipts.
+engines. Current source passes all 24 `engine::profile_tests` controls. All five
+`godot_profile` service histories run both profiles, so ten sessions cover the
+real service paths. The exact-contract and matched-gameplay controls fail if a
+stable channel gets a finite lifetime, a different ID, or misses exact binary
+receipts.
 Stable-profile runtime evidence at driver `f3d3f861` covers Godot 4.3 native,
-Godot 4.7.2 native, and Godot 4.7.2 Web. Both phases report IDs 1/2/3, the
-documented ordering, no finite lifetime, all 128 reliable snapshots, both
-labels, required-channel retirement, and remote closure.
+Godot 4.7.2 native, and Godot 4.7.2 Web in both offer roles. Both phases report
+IDs 1/2/3, the documented ordering, no finite lifetime, all 128 reliable
+snapshots, both labels, required-channel retirement, and remote closure. The
+independent assessment verifier passes all six runs and rejects a finite stable
+lifetime, a wrong ID, a missing receipt, an unretired channel, or an open link.
 See [the native fixture acceptance record](../../clients/native/tests/fixtures/README.md#negotiated-profile-acceptance).
 Godot-offer host departure/rejoin, larger meshes, repaired-engine lifetime
 runtime qualification, remote networks, and the historical #1244/#1264 losses

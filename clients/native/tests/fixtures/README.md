@@ -156,42 +156,48 @@ profile keeps the intended one-millisecond lifetime for repaired engines. See
 [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433)
 for that separate upstream repair.
 
-Current source passes all 24 `engine::profile_tests` controls and all five
-`godot_profile` service histories. The stable-contract control fails if a stable
-channel receives a finite lifetime or a different ID. A matched gameplay control
-uses the actual created channels and asserts eight exact binary receipts for
-each label in both offer roles. The service histories cover a real server, mixed
-Godot-profile and reference seats, mixed gameplay, late join, host election, and
-relay fallback.
+Current source passes all 24 `engine::profile_tests` controls. All five
+`godot_profile` service histories run both profiles, so ten service sessions
+cover a real server, mixed Godot-profile and reference seats, mixed gameplay,
+late join, host election, and relay fallback. The stable-contract control fails
+if a stable channel receives a finite lifetime or a different ID. A matched
+gameplay control uses the actual created channels and asserts eight exact binary
+receipts for each label in both offer roles.
 
 Stable-profile runtime evidence at driver `f3d3f861` and probe SHA-256
-`5f0d2fce44432479c4094349ae029ab5ac8dd27d7c08b4ca9d6445e6bbf48637`:
+`6eb01dc9a986980a6bed0a9dd16c06ed2b4dbfea4ffdf097bd01c4f813d7a184`.
+Each run has two phases, exact 128 reliable snapshots per phase, both labels,
+all three required channels retired, and remote closure. The independent
+verifier checks the assessment and native JSONL channel settings:
 
-- Godot 4.3 native: both phases report SCTP IDs 1/2/3, ordered true/true/false,
-  and no finite lifetime. All 128 reliable snapshots per phase arrived and were
-  acknowledged. Both labels were received. All three required channels retired
-  and the remote link closed. Assessment SHA-256
-  `1fa0bf84b5d4b0570352ac2a221fa949487f57df9590eb564e41ec4fdd8b60f8`;
-  native JSONL SHA-256
-  `a2314a149a9b834e6f70f6f1b19be3f2057f6dc83446d3be6ab2e930c0979b4c`.
-- Godot 4.7.2 native: the same two-phase contract, receipts, retirement, and
-  closure pass. Native channel properties report no lifetime and no retransmit
-  limit on `ordered` and `unreliable`. Assessment SHA-256
-  `477a02283cc6250b3b42e183f324621ed489ee5b2e5809d8566ec366c05a4afd`;
-  native JSONL SHA-256
-  `014e5158e919587f740b3fd390c63ff1c296b18827e42fce43b89aaee307b348`.
-- Godot 4.7.2 Web: both phases report the same IDs and ordering with an
-  unspecified lifetime. All 128 reliable snapshots per phase and both labels
-  pass, with all three channels retired and the remote link closed. Assessment
-  SHA-256
-  `e9ac30d889656a543c8ac800f7f9f5ed4345b84691e550e3ae0f535b584dc6b8`;
-  native JSONL SHA-256
-  `e8140017fd73108b321f70d4b5b3f35a813e9dbd7873ee56243eff4f43045e73`.
+```bash
+python3 clients/native/tests/fixtures/verify_godot_profile.py \
+  --assessment <run>/assessment.json \
+  --native-jsonl <run>/native-reference.jsonl --profile stable
+```
+
+| Godot | Offerer | Assessment SHA-256 | Native JSONL SHA-256 |
+| --- | --- | --- | --- |
+| 4.3 native | Godot | `c426905f73c587c5d7d344e74e08f99c8bc3f848ed0f354272e17c2edba74bf3` | `ffcee3992809074c3a823429ae8df471d893cbacafdb02fccdae24e0cca4d8f2` |
+| 4.3 native | reference | `966adde9aadf41b9eb2ef2e0a4652517299b38d513cc7c28adff60bd208a761f` | `59e534ec1551117d9f649078e2605be81791cba8bd9dc76fe6fff115d7572f17` |
+| 4.7.2 native | Godot | `f6208961880ce1dcd76c17d4f2d80b00f669f985afaa1db06c03ec36313ef5d5` | `d61ab2346afb81c2b6643677b25bb1a1e67c60af7639cdf198a33f56dd1e4974` |
+| 4.7.2 native | reference | `7483186804fee3b6d73cfee1f1b5557aa5b81d77107cfdea2f2c3e27b0c96514` | `b7f134ffe7000e07af6da1bd3114d5de1d7435e0014a2cd8cfcb079f7415222f` |
+| 4.7.2 Web | Godot | `d91688f5b69b7082f66f3e6c7f41c5b2474173a1d702a6ad228b62f84adcf074` | `37072d01e5cc7db8cd633b37a9461fe2858658b57931e66ba0de6ac857767710` |
+| 4.7.2 Web | reference | `b90a72ff7a8ea1c0cbf98ae51c4138995c737eec81e3e3349b8defe11cdda84d` | `6a44e937c4cf31fc6215d6b711c5083e4d0f9b84acf1db45896d574a51493dc8` |
+
+All six runs pass the verifier. The verifier rejects a finite stable lifetime,
+a wrong SCTP ID, a missing label, a missing snapshot receipt, an unretired
+required channel, or an open remote link. Its regression tests pass with:
+
+```bash
+python3 -m unittest discover -s clients/native/tests/fixtures \
+  -p 'test_verify_godot_profile.py'
+```
 
 The driver terminates the Godot and probe processes after gameplay, so its
-`assessment_complete` flag is false with `process_returncode=-15`. Every
-gameplay, channel-contract, retirement, and evidence gate in those assessments
-passes. Raw files and all attempts remain in #1240.
+`assessment_complete` flag is false with `process_returncode=-15`. The
+independent verifier is the completion check for these runs; it checks the same
+channel and gameplay gates directly. Raw files and all attempts remain in #1240.
 
 The earlier runtime histories below cover the intended profile's Godot 4.3
 native and Godot 4.7.2 native/Web, both offer roles, two physical generations,
