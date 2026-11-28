@@ -65,9 +65,10 @@ The profile matches the reserved channels in
 It implements the intended `unreliable_lifetime=1` (milliseconds).
 Godot 4.3, 4.4.1, and 4.7.2 ignore their lifetime option because of an upstream
 spelling error. Their actual channels have no finite lifetime. This profile
-does not copy that error. Qualification against existing and repaired engines
-remains open in [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433).
-This profile is a channel-layout implementation, not a supported Godot pairing.
+does not copy that error. Lifetime compatibility with existing and repaired
+engines remains open in [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433).
+This profile is a channel-layout implementation with local Godot runtime
+qualification, not a claim of full Godot application support.
 
 | Label | Negotiated SCTP ID | Ordered | Packet lifetime | Retry limit |
 | --- | --- | --- | --- | --- |
@@ -110,11 +111,15 @@ A two-seat native Godot 4.7.2 service session also passes room leave and rejoin,
 exact mixed gameplay, selected-packet retirement, and a fresh peer generation
 with the native Engine offering. Native and Web Godot 4.7.2 also pass two-seat
 service sessions with Godot offering, exact mixed gameplay, and fresh rooms.
-The [pinned service control](tests/fixtures/README.md) includes its source patch.
-Godot-offer host departure/rejoin, larger meshes, corrected Godot packet lifetimes,
-remote networks, and the historical Godot 4.3 loss remain open in
-[server #1240](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1240)
-and [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355).
+The [pinned service control](tests/fixtures/README.md) and its
+[acceptance record](tests/fixtures/README.md#negotiated-profile-acceptance)
+include the source patch and evidence. Godot-offer host departure/rejoin,
+larger meshes, corrected Godot packet lifetimes, remote networks, and the
+historical Godot 4.3 loss remain tracked in
+[Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355),
+[Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433),
+[Godot #444](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/444),
+and [server #1244](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1244).
 
 The CLI runs pending pair creation and SDP work outside its session loop.
 Each peer has one ordered setup operation. Signals wait behind it under the
