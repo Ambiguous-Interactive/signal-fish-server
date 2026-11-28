@@ -74,7 +74,9 @@ cargo nextest run --locked --manifest-path clients/native/Cargo.toml \
 Use `--startup-burst --safe-receive --mixed-traffic --credit-transport webrtc`
 with the pinned driver to require exact startup packets and reliable snapshots
 in both physical generations. Add `--service-url` and `--service-rejoin` for
-same-room service recovery. Keep isolated and loaded attempts separate.
+same-room service recovery. Set `SIGNAL_FISH_GODOT_PROFILE=stable` for stable
+Godot engines; leave it unset for the intended one-millisecond profile. Keep
+isolated and loaded attempts separate.
 These controls do not explain the historical #1244 prefix loss or #1264 event.
 
 Check blocked stdout separately from a Godot runtime:
@@ -145,29 +147,59 @@ The general driver and host-departure follow-up is
 
 ## Negotiated profile acceptance
 
-The explicit Godot-compatible channel profile meets the server-owned part of
-server #1240. The pinned contract is the three reserved negotiated channels with
-SCTP IDs 1/2/3, reliable and ordered delivery where documented, and the intended
-one-millisecond lifetime on `ordered` and `unreliable`. Stable Godot 4.3, 4.4.1,
-and 4.7.2 ignore their own lifetime option because of the upstream spelling
-error. The separate [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433)
-defect covers effective lifetime compatibility on those engines; it is not part
-of this server-owned acceptance.
+The stable compatibility profile meets server #1240's delivery-settings
+criterion. It creates the three reserved negotiated channels with SCTP IDs 1/2/3,
+reliable and ordered delivery as documented, and no finite lifetime. Stable Godot
+4.3, 4.4.1, and 4.7.2 ignore their own lifetime option because of the upstream
+spelling error, so their observed channels have no finite lifetime. The `godot`
+profile keeps the intended one-millisecond lifetime for repaired engines. See
+[Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433)
+for that separate upstream repair.
 
-Current source `ccb6c397` passes all 22 `engine::profile_tests` controls and all
-five `godot_profile` service histories. The exact-contract control fails if a
-requested ID, order flag, or lifetime changes. Separate connected-profile
-controls check the created channels' actual IDs and properties. The service
-histories cover a real server, mixed Godot-profile and reference seats, mixed
-gameplay, late join, host election, and relay fallback.
+Current source passes all 24 `engine::profile_tests` controls and all five
+`godot_profile` service histories. The stable-contract control fails if a stable
+channel receives a finite lifetime or a different ID. A matched gameplay control
+uses the actual created channels and asserts eight exact binary receipts for
+each label in both offer roles. The service histories cover a real server, mixed
+Godot-profile and reference seats, mixed gameplay, late join, host election, and
+relay fallback.
 
-The runtime histories below cover Godot 4.3 native and Godot 4.7.2 native/Web,
-both offer roles, two physical generations, every required channel closed by
-either seat, queued and selected packet retirement, fresh-link recovery, service
-rejoin, observed UDP loss, and reordering. They use driver
-`f3d3f8611e2c85290f222074da6d40807099e4ec`. The channel-contract implementation
-is unchanged since [PR #1242](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1242);
-the current-source test above pins it. Runtime evidence is in
+Stable-profile runtime evidence at driver `f3d3f861` and probe SHA-256
+`5f0d2fce44432479c4094349ae029ab5ac8dd27d7c08b4ca9d6445e6bbf48637`:
+
+- Godot 4.3 native: both phases report SCTP IDs 1/2/3, ordered true/true/false,
+  and no finite lifetime. All 128 reliable snapshots per phase arrived and were
+  acknowledged. Both labels were received. All three required channels retired
+  and the remote link closed. Assessment SHA-256
+  `1fa0bf84b5d4b0570352ac2a221fa949487f57df9590eb564e41ec4fdd8b60f8`;
+  native JSONL SHA-256
+  `a2314a149a9b834e6f70f6f1b19be3f2057f6dc83446d3be6ab2e930c0979b4c`.
+- Godot 4.7.2 native: the same two-phase contract, receipts, retirement, and
+  closure pass. Native channel properties report no lifetime and no retransmit
+  limit on `ordered` and `unreliable`. Assessment SHA-256
+  `477a02283cc6250b3b42e183f324621ed489ee5b2e5809d8566ec366c05a4afd`;
+  native JSONL SHA-256
+  `014e5158e919587f740b3fd390c63ff1c296b18827e42fce43b89aaee307b348`.
+- Godot 4.7.2 Web: both phases report the same IDs and ordering with an
+  unspecified lifetime. All 128 reliable snapshots per phase and both labels
+  pass, with all three channels retired and the remote link closed. Assessment
+  SHA-256
+  `e9ac30d889656a543c8ac800f7f9f5ed4345b84691e550e3ae0f535b584dc6b8`;
+  native JSONL SHA-256
+  `e8140017fd73108b321f70d4b5b3f35a813e9dbd7873ee56243eff4f43045e73`.
+
+The driver terminates the Godot and probe processes after gameplay, so its
+`assessment_complete` flag is false with `process_returncode=-15`. Every
+gameplay, channel-contract, retirement, and evidence gate in those assessments
+passes. Raw files and all attempts remain in #1240.
+
+The earlier runtime histories below cover the intended profile's Godot 4.3
+native and Godot 4.7.2 native/Web, both offer roles, two physical generations,
+every required channel closed by either seat, queued and selected packet
+retirement, fresh-link recovery, service rejoin, observed UDP loss, and
+reordering at driver `f3d3f861`. The channel-contract implementation is unchanged
+since [PR #1242](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1242).
+Runtime evidence is in
 [#1253](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1253),
 [#1255](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1255),
 [#1256](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1256),
@@ -180,9 +212,9 @@ Service evidence is in
 [#1632](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1632),
 and [#1634](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1634).
 
-Godot-offer host departure/rejoin, larger meshes, corrected upstream Godot packet
-lifetimes, remote networks, and the historical Godot 4.3 missing prefix are
-outside this acceptance. They remain tracked in
+Godot-offer host departure/rejoin, larger meshes, repaired-engine lifetime
+runtime qualification, remote networks, and the historical Godot 4.3 missing
+prefix remain outside this acceptance. They stay tracked in
 [server #1244](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1244)
 and [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355),
 [#433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433),

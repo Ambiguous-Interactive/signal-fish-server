@@ -145,7 +145,8 @@ pub struct Cli {
     #[arg(long)]
     pub disable_mdns: bool,
 
-    /// Peer channel contract. The Godot profile uses the intended 1 ms lifetime.
+    /// Peer channel contract. `godot` uses the intended 1 ms lifetime; `godot-stable`
+    /// matches stable Godot engines that ignore their lifetime option.
     #[arg(long, value_enum, default_value = "reference")]
     pub channel_profile: ChannelProfile,
 
@@ -819,6 +820,18 @@ mod tests {
         assert_eq!(
             godot.engine_settings().channel_profile,
             ChannelProfile::Godot
+        );
+        let godot_stable = Cli::parse_from([
+            "reference",
+            "--server-url",
+            "ws://localhost/v3/ws",
+            "--create-room",
+            "--channel-profile",
+            "godot-stable",
+        ]);
+        assert_eq!(
+            godot_stable.engine_settings().channel_profile,
+            ChannelProfile::GodotStable
         );
         assert!(Cli::try_parse_from([
             "reference",

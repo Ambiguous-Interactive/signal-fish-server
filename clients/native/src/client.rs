@@ -64,7 +64,7 @@ use crate::accountability::{DeliveryAccountability, GameDataDisposition};
 use crate::cli::Cli;
 use crate::deadline::Deadline;
 use crate::engine::{
-    CandidateApplyResult, ChannelProfile, Engine, EngineEvent, Negotiation, NegotiationCompletion,
+    CandidateApplyResult, Engine, EngineEvent, Negotiation, NegotiationCompletion,
     NegotiationReply, SelectedPairProbeResult, RELIABLE_LABEL, UNRELIABLE_LABEL,
 };
 use crate::events::{emit, Event, PlanPeer, SignalKind};
@@ -2502,7 +2502,7 @@ impl Orchestrator<'_> {
                 );
                 let deadline = self.exchange_send_deadline(peer).await?;
                 let expiry_retry = (self.cli.interop_resend_expired_probe
-                    && self.cli.channel_profile == ChannelProfile::Godot
+                    && self.cli.channel_profile.is_godot()
                     && label == UNRELIABLE_LABEL)
                     .then(|| self.engine.exchange_peer_connection(peer))
                     .flatten();

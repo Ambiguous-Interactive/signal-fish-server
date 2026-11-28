@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Clarify the experimental Godot channel profile's local runtime qualification,
-  separate stable-engine packet-lifetime boundary, and remaining remote-network trackers (#1240).
+- **Breaking:** Add the `godot-stable` native channel profile for stable Godot
+  engines; exhaustive `ChannelProfile` matches must handle it. It matches their
+  IDs, ordering, and absent lifetime (#1240).
 
 ## [0.13.0] - 2026-11-27
 

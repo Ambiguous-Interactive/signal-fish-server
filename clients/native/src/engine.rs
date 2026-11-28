@@ -1,8 +1,9 @@
 //! WebRTC engine: one `RTCPeerConnection` per remote peer, required data channels
 //! per pair, trickle ICE relayed through the server's opaque `Signal` envelope.
 //!
-//! The opt-in [`ChannelProfile::Godot`] creates all three negotiated channels
-//! before offering or answering. The default reference profile uses the steps below.
+//! The opt-in [`ChannelProfile::Godot`] and [`ChannelProfile::GodotStable`]
+//! profiles create all three negotiated channels before offering or answering.
+//! The default reference profile uses the steps below.
 //!
 //! # Protocol steps implemented here (`docs/protocol.md`, ADR-0002)
 //!
@@ -67,13 +68,25 @@ pub enum ChannelProfile {
     Reference,
     /// Godot's reserved negotiated channels, with the intended 1 ms lifetime.
     Godot,
+    /// Godot's reserved negotiated channels without a finite lifetime.
+    ///
+    /// Stable Godot 4.3/4.4.1/4.7.2 ignore their lifetime option because of an
+    /// upstream spelling error. Their effective channels have no lifetime. Use
+    /// this profile when pairing with those engines; use [`Self::Godot`] for a
+    /// repaired engine.
+    GodotStable,
 }
 
 impl ChannelProfile {
+    /// Whether this profile uses Godot's three negotiated channel IDs.
+    pub(crate) const fn is_godot(self) -> bool {
+        matches!(self, Self::Godot | Self::GodotStable)
+    }
+
     fn labels(self) -> &'static [&'static str] {
         match self {
             Self::Reference => &[RELIABLE_LABEL, UNRELIABLE_LABEL],
-            Self::Godot => &[RELIABLE_LABEL, ORDERED_LABEL, UNRELIABLE_LABEL],
+            Self::Godot | Self::GodotStable => &[RELIABLE_LABEL, ORDERED_LABEL, UNRELIABLE_LABEL],
         }
     }
 
@@ -82,7 +95,7 @@ impl ChannelProfile {
             ordered: label != UNRELIABLE_LABEL,
             max_retransmits: (self == Self::Reference && label == UNRELIABLE_LABEL).then_some(0),
             max_packet_life_time: (self == Self::Godot && label != RELIABLE_LABEL).then_some(1),
-            negotiated: if self == Self::Godot {
+            negotiated: if self.is_godot() {
                 Some(match label {
                     RELIABLE_LABEL => 1,
                     ORDERED_LABEL => 2,
@@ -1306,7 +1319,7 @@ impl Engine {
         }
         let channel_admission = Arc::new(Mutex::new(RequiredChannelAdmission::default()));
         let receive_admission = Arc::new(ChannelReceiveAdmission {
-            preserve_binary_messages: self.settings.channel_profile == ChannelProfile::Godot,
+            preserve_binary_messages: self.settings.channel_profile.is_godot(),
             #[cfg(test)]
             message_observed: std::sync::Mutex::new(None),
             receipts: Default::default(),
@@ -1373,7 +1386,7 @@ impl Engine {
             .or_insert((generation, generation));
         let result = async {
             let profile = self.settings.channel_profile;
-            if initiate || profile == ChannelProfile::Godot {
+            if initiate || profile.is_godot() {
                 for &label in profile.labels() {
                     if label == RELIABLE_LABEL {
                         negotiation_checkpoint!(negotiation_hold, "reliable");

@@ -25,6 +25,26 @@ async fn negotiated_pair() -> LivePair {
     pair
 }
 
+async fn stable_negotiated_pair() -> LivePair {
+    let (sender_tx, sender_events) = mpsc::unbounded_channel();
+    let (receiver_tx, receiver_events) = mpsc::unbounded_channel();
+    let settings = EngineSettings {
+        disable_mdns: true,
+        channel_profile: ChannelProfile::GodotStable,
+        ..EngineSettings::default()
+    };
+    let mut pair = LivePair {
+        sender: Engine::new(settings, sender_tx).unwrap(),
+        receiver: Engine::new(settings, receiver_tx).unwrap(),
+        sender_events,
+        receiver_events,
+        sender_id: PlayerId::from_u128(0x1240_0005),
+        receiver_id: PlayerId::from_u128(0x1240_0006),
+    };
+    pair.negotiate().await;
+    pair
+}
+
 #[tokio::test]
 async fn godot_profile_registers_exact_reserved_contract_before_both_roles_negotiate() {
     for initiate in [false, true] {
@@ -63,6 +83,72 @@ async fn godot_profile_registers_exact_reserved_contract_before_both_roles_negot
         EngineSettings::default().channel_profile,
         ChannelProfile::Reference
     );
+}
+
+#[tokio::test]
+async fn godot_stable_profile_matches_stable_engine_delivery_settings() {
+    for initiate in [false, true] {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::new(
+            EngineSettings {
+                crippled: true,
+                channel_profile: ChannelProfile::GodotStable,
+                ..EngineSettings::default()
+            },
+            tx,
+        )
+        .unwrap();
+        let peer = PlayerId::from_u128(0x1240_0005);
+        engine.pair_with(peer, initiate, &[]).await.unwrap();
+        assert_eq!(engine.peers[&peer].channels.len(), 3);
+        assert_eq!(engine.peers[&peer].channel_tasks.len(), 3);
+        for (label, id, ordered) in [
+            ("reliable", 1, true),
+            ("ordered", 2, true),
+            ("unreliable", 3, false),
+        ] {
+            let init = ChannelProfile::GodotStable.channel_init(label);
+            assert_eq!(init.negotiated, Some(id));
+            assert_eq!(init.ordered, ordered);
+            assert_eq!(init.max_packet_life_time, None);
+            assert_eq!(init.max_retransmits, None);
+            let channel = engine.channel(peer, label).unwrap();
+            assert!(channel.negotiated().await.unwrap());
+            assert_eq!(channel.ordered().await.unwrap(), ordered);
+            assert_eq!(channel.max_packet_life_time().await.unwrap(), None);
+            assert_eq!(channel.max_retransmits().await.unwrap(), None);
+        }
+        engine.remove_peer(peer).await.unwrap();
+    }
+    for label in ["ordered", "unreliable"] {
+        assert_eq!(
+            ChannelProfile::Godot
+                .channel_init(label)
+                .max_packet_life_time,
+            Some(1)
+        );
+        assert_eq!(
+            ChannelProfile::GodotStable
+                .channel_init(label)
+                .max_packet_life_time,
+            None
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn godot_stable_profile_exchanges_exact_gameplay_in_both_roles() {
+    let mut pair = stable_negotiated_pair().await;
+    let receipts = exchange(&mut pair).await;
+    for label in ["reliable", "ordered", "unreliable"] {
+        for sender_offers in [true, false] {
+            assert_eq!(
+                receipts[&(sender_offers, label)],
+                8,
+                "stable profile must deliver every {label} payload in both roles"
+            );
+        }
+    }
 }
 
 async fn exchange(pair: &mut LivePair) -> HashMap<(bool, &'static str), usize> {
