@@ -286,6 +286,7 @@ async fn spawned_stdout_reader_ownership_control(hold_window: Duration) {
             let addr = listener.local_addr().unwrap();
             let (release_auth, auth_ready) = tokio::sync::oneshot::channel();
             let (release_info, info_ready) = tokio::sync::oneshot::channel();
+            let (info_sent, info_sent_ready) = tokio::sync::oneshot::channel();
             let stub = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -302,11 +303,12 @@ async fn spawned_stdout_reader_ownership_control(hold_window: Duration) {
                     .unwrap();
                 info_ready.await.unwrap();
                 let info = json!({"type":"ProtocolInfo","data":{"protocol_version":3,"sdk_version":"test","capabilities":[],"game_data_formats":["json"]}});
-                if ws
+                let sent = ws
                     .send(Message::Text(info.to_string().into()))
                     .await
-                    .is_ok()
-                {
+                    .is_ok();
+                let _ = info_sent.send(());
+                if sent {
                     while let Some(frame) = ws.next().await {
                         if matches!(frame, Err(_) | Ok(Message::Close(_))) {
                             break;
@@ -426,10 +428,14 @@ async fn spawned_stdout_reader_ownership_control(hold_window: Duration) {
                 held_for = Some(hold_started.elapsed());
                 sibling.kill().await.unwrap();
             }
-            let teardown_started = std::time::Instant::now();
             release_info.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), info_sent_ready)
+                .await
+                .expect("stub sends the forced reply within five seconds")
+                .expect("stub signals the forced reply");
+            let exit_started = std::time::Instant::now();
             let status = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
-            let teardown_elapsed = teardown_started.elapsed();
+            let exit_after_reply_elapsed = exit_started.elapsed();
             if status.is_err() {
                 child.kill().await.unwrap();
             }
@@ -451,10 +457,10 @@ async fn spawned_stdout_reader_ownership_control(hold_window: Duration) {
             assert!(status.is_ok(), "{runtime}, retained={retain_reader}: closed stdout must finish within eight seconds; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
             assert_eq!(status.unwrap().unwrap().code(), Some(3), "{runtime}, retained={retain_reader}: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
             assert!(
-                teardown_elapsed < Duration::from_secs(1),
-                "{runtime}, retained={retain_reader}: teardown after the next write took {teardown_elapsed:?}; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}"
+                exit_after_reply_elapsed < Duration::from_secs(1),
+                "{runtime}, retained={retain_reader}: exit after the completed forced reply took {exit_after_reply_elapsed:?}; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}"
             );
-            eprintln!("{runtime}, retained={retain_reader}: hold={held_for:?} teardown={teardown_elapsed:?}; code=3; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
+            eprintln!("{runtime}, retained={retain_reader}: hold={held_for:?} exit_after_reply={exit_after_reply_elapsed:?}; code=3; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
         }
     }
 }

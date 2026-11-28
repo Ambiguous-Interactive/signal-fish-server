@@ -12234,24 +12234,27 @@ relaxed.
 
 #### Transient reader closure (2026-11-28)
 
-The 2026-11-28 session extended the sibling-reader control to the exact
-eight-second window at `4a65a4fb`. It holds a cloned stdout reader in a sibling
-process, checks that the sibling owns the pipe descriptor, and keeps the client
-alive. The client stays alive for 8.001 s in both the current-thread and
-multi-thread runtimes. After the holder closes, `ProtocolInfo` forces another
-output write. The client exits with code 3 in 1.4 ms and 2.7 ms.
+The 2026-11-28 session added the control in PR #1838 at base `4a65a4fb`. It
+holds a cloned stdout reader in a sibling process, checks that the sibling owns
+the pipe descriptor, and keeps the client alive. The client stays alive for
+8.001 s in both the current-thread and multi-thread runtimes. After the holder
+closes, `ProtocolInfo` forces another output write. The client exits with code 3
+in 1.2 ms and 2.9 ms after the forced reply completes.
+
+The exit timer starts after the stub's forced reply send completes. Stub
+resumption is outside the one-second exit bound.
 
 A red control injected one retained parent reader into the unchanged
 `closed_stdout_fails_held_handshake`. It fails after 8.038 s at the existing
 "must not strand the process" assertion. The restored source passes the same
-test in 0.019 s with no extra reader.
+test in 0.015 s with no extra reader.
 
 These controls establish transient extra readers as a sufficient cause of the
 reported non-exit. They exclude writer-notification loss and a teardown stall
-for the exercised path: the failure is write-driven, and process exit completes
-within the asserted one-second teardown bound. The observed teardown times are
-1.4 ms and 2.7 ms. The exact hosted descriptor provenance stays unrecoverable
-because the original fixture discarded stderr.
+for the exercised path: the failure is write-driven, and process exit after the
+completed forced reply stays within the asserted one-second bound. The observed
+times are 1.2 ms and 2.9 ms. The exact hosted descriptor provenance stays
+unrecoverable because the original fixture discarded stderr.
 The existing test-level ownership repair serializes the process controls and
 closes the reader before releasing Authenticated. No production code, output
 deadline, exit code, or client behavior changed.
@@ -12264,10 +12267,10 @@ cargo nextest run --manifest-path clients/native/Cargo.toml --test output_e2e \
   -E 'test(transient_stdout_reader_masks_the_original_exit_window)' --run-ignored all
 ```
 
-The full suite passes 19 tests in Nextest `6a779149-1c7b-43ad-8117-20eb3b18563e`.
-The routine control passes in `dd81ffaa-ad35-49d0-871d-2e49d8eec255`. The
-ignored window passes in `2db859e2-6362-4c55-94c9-4711e9e98d24`, and both
-ignored window tests pass in `52a7e373-2a7e-49e6-9317-1927dfb2dcf9`. The red
+The full suite passes 19 tests in Nextest `13df39eb-88bc-4246-969f-c988cde63817`.
+The routine control passes in `7ab1234b-4124-4bf8-b032-edab8e88e864`. The
+ignored window passes in `1b06c893-58ee-486a-a151-5e6eb57891f1`, and both
+ignored window tests pass in `1ca2bdca-52c3-4355-b0fd-4cb59aeeef0d`. The red
 injection fails in `9a1c1d55-6c07-48fe-93cb-405b6ee455b1`. Raw logs stay under
 ignored `progress/session-1290/`.
 
