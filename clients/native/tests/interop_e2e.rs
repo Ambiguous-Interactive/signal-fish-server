@@ -457,7 +457,7 @@ async fn run_three_client_scenario(default_topology: &str, game_name: &str) -> S
 /// one pair and exchange on both data channels. Keeping this independent of the
 /// three-client matrix gives non-Linux CI a fast live-transport proof without
 /// weakening the full Linux suite.
-async fn run_two_peer_mesh(game_name: &str, extra_args: &'static [&'static str]) -> ScenarioRun {
+async fn run_two_peer_mesh(game_name: &str, extra_args: &[&str]) -> ScenarioRun {
     let mut server = spawn_server("mesh").await;
     let workdir = tempfile::tempdir().expect("create client workdir");
     let url = server.v3_ws_url();
@@ -1038,7 +1038,9 @@ async fn mesh_n3_partial_ice_cripple_relay_fallback() {
 #[tokio::test(flavor = "multi_thread")]
 async fn godot_profile_partial_ice_failure_preserves_gameplay_and_relay() {
     let _serial = acquire_serial().await;
-    qualify_partial_ice_fallback("godot").await;
+    for profile in ["godot", "godot-stable"] {
+        qualify_partial_ice_fallback(profile).await;
+    }
 }
 
 async fn qualify_partial_ice_fallback(profile: &str) {
@@ -1135,7 +1137,7 @@ async fn qualify_partial_ice_fallback(profile: &str) {
         let who = CLIENT_NAMES[index];
         let other_only: BTreeSet<&str> = BTreeSet::from([run.ids[other].as_str()]);
         assert_pair_connected_exactly(run.window(index), who, &other_only);
-        let labels: &[&str] = if profile == "godot" {
+        let labels: &[&str] = if profile.starts_with("godot") {
             &["reliable", "ordered", "unreliable"]
         } else {
             &["reliable", "unreliable"]
@@ -1263,7 +1265,10 @@ async fn late_join_authoritative_replan_real_webrtc_n3() {
 #[tokio::test(flavor = "multi_thread")]
 async fn godot_profile_late_join_rebuilds_live_three_player_mesh() {
     let _serial = acquire_serial().await;
-    qualify_late_join_authoritative_replan("godot", &["reliable", "ordered", "unreliable"]).await;
+    for profile in ["godot", "godot-stable"] {
+        qualify_late_join_authoritative_replan(profile, &["reliable", "ordered", "unreliable"])
+            .await;
+    }
 }
 
 async fn await_incumbent_pre_join(incumbent: &mut ClientProcess) {
@@ -2719,62 +2724,67 @@ async fn two_peer_mesh_exchanges_over_live_webrtc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn godot_profile_three_player_mesh_and_host_exchange() {
     let _serial = acquire_serial().await;
-    for topology in ["mesh", "host"] {
-        let configs = std::array::from_fn(|_| ClientConfig {
-            extra_args: &["--channel-profile", "godot"],
-            ..ClientConfig::full()
-        });
-        let run = run_three_clients(topology, "interop-godot-three", &configs).await;
-        let mut generation = None;
-        for (index, who) in CLIENT_NAMES.iter().enumerate() {
-            let peers = if topology == "mesh" || index == 0 {
-                run.other_ids(index)
-            } else {
-                BTreeSet::from([run.ids[0].as_str()])
-            };
-            let window = run.window(index);
-            let plan = session_plan(window, who, topology, peers.len());
-            if let Some(expected) = generation {
-                assert_eq!(plan["generation"], expected);
+    for profile in ["godot", "godot-stable"] {
+        for topology in ["mesh", "host"] {
+            let args = ["--channel-profile", profile];
+            let configs = std::array::from_fn(|_| ClientConfig {
+                extra_args: &args,
+                ..ClientConfig::full()
+            });
+            let run = run_three_clients(topology, "interop-godot-three", &configs).await;
+            let mut generation = None;
+            for (index, who) in CLIENT_NAMES.iter().enumerate() {
+                let peers = if topology == "mesh" || index == 0 {
+                    run.other_ids(index)
+                } else {
+                    BTreeSet::from([run.ids[0].as_str()])
+                };
+                let window = run.window(index);
+                let plan = session_plan(window, who, topology, peers.len());
+                if let Some(expected) = generation {
+                    assert_eq!(plan["generation"], expected);
+                }
+                generation = Some(plan["generation"].clone());
+                let expected_plan: BTreeSet<_> = peers
+                    .iter()
+                    .map(|peer| {
+                        (
+                            (*peer).to_string(),
+                            if topology == "mesh" {
+                                run.ids[index].as_str() < *peer
+                            } else {
+                                index != 0
+                            },
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    plan_peers(plan, who).into_iter().collect::<BTreeSet<_>>(),
+                    expected_plan
+                );
+                if topology == "host" {
+                    assert_eq!(plan["host"], run.ids[0]);
+                } else {
+                    assert!(plan["host"].is_null());
+                }
+                assert_pair_connected_exactly(window, who, &peers);
+                let opened: BTreeSet<_> = events_named(window, "channel_open")
+                    .iter()
+                    .map(|event| (str_field(event, "peer"), str_field(event, "label")))
+                    .collect();
+                let expected_opened: BTreeSet<_> = peers
+                    .iter()
+                    .flat_map(|peer| {
+                        ["reliable", "ordered", "unreliable"].map(|label| (*peer, label))
+                    })
+                    .collect();
+                assert_eq!(opened, expected_opened);
+                assert_eq!(events_named(window, "channel_open").len(), peers.len() * 3);
+                assert_exchange_received_from(&run.logs[index], who, &peers);
+                assert_exchange_sent_to(&run.logs[index], who, &peers);
+                assert_transport_status_true(&run.logs[index], who);
+                assert_live_relay_floor(&run, index);
             }
-            generation = Some(plan["generation"].clone());
-            let expected_plan: BTreeSet<_> = peers
-                .iter()
-                .map(|peer| {
-                    (
-                        (*peer).to_string(),
-                        if topology == "mesh" {
-                            run.ids[index].as_str() < *peer
-                        } else {
-                            index != 0
-                        },
-                    )
-                })
-                .collect();
-            assert_eq!(
-                plan_peers(plan, who).into_iter().collect::<BTreeSet<_>>(),
-                expected_plan
-            );
-            if topology == "host" {
-                assert_eq!(plan["host"], run.ids[0]);
-            } else {
-                assert!(plan["host"].is_null());
-            }
-            assert_pair_connected_exactly(window, who, &peers);
-            let opened: BTreeSet<_> = events_named(window, "channel_open")
-                .iter()
-                .map(|event| (str_field(event, "peer"), str_field(event, "label")))
-                .collect();
-            let expected_opened: BTreeSet<_> = peers
-                .iter()
-                .flat_map(|peer| ["reliable", "ordered", "unreliable"].map(|label| (*peer, label)))
-                .collect();
-            assert_eq!(opened, expected_opened);
-            assert_eq!(events_named(window, "channel_open").len(), peers.len() * 3);
-            assert_exchange_received_from(&run.logs[index], who, &peers);
-            assert_exchange_sent_to(&run.logs[index], who, &peers);
-            assert_transport_status_true(&run.logs[index], who);
-            assert_live_relay_floor(&run, index);
         }
     }
 }
@@ -2783,26 +2793,28 @@ async fn godot_profile_three_player_mesh_and_host_exchange() {
 #[tokio::test(flavor = "multi_thread")]
 async fn godot_profile_completes_server_brokered_peer_exchange() {
     let _serial = acquire_serial().await;
-    let run = run_two_peer_mesh("interop-godot-profile", &["--channel-profile", "godot"]).await;
-    for (index, who) in TWO_CLIENT_NAMES.iter().enumerate() {
-        let peer_id = run.ids[1 - index].as_str();
-        let peers = BTreeSet::from([peer_id]);
-        let window = run.window(index);
-        session_plan(window, who, "mesh", 1);
-        assert_pair_connected_exactly(window, who, &peers);
-        let labels: BTreeSet<_> = window
-            .iter()
-            .filter(|event| event["event"] == "channel_open" && event["peer"] == peer_id)
-            .map(|event| str_field(event, "label"))
-            .collect();
-        assert_eq!(
-            labels,
-            BTreeSet::from(["reliable", "ordered", "unreliable"]),
-            "{who}: every negotiated channel must be open"
-        );
-        assert_exchange_sent_to(&run.logs[index], who, &peers);
-        assert_exchange_received_from(&run.logs[index], who, &peers);
-        assert_transport_status_true(&run.logs[index], who);
+    for profile in ["godot", "godot-stable"] {
+        let run = run_two_peer_mesh("interop-godot-profile", &["--channel-profile", profile]).await;
+        for (index, who) in TWO_CLIENT_NAMES.iter().enumerate() {
+            let peer_id = run.ids[1 - index].as_str();
+            let peers = BTreeSet::from([peer_id]);
+            let window = run.window(index);
+            session_plan(window, who, "mesh", 1);
+            assert_pair_connected_exactly(window, who, &peers);
+            let labels: BTreeSet<_> = window
+                .iter()
+                .filter(|event| event["event"] == "channel_open" && event["peer"] == peer_id)
+                .map(|event| str_field(event, "label"))
+                .collect();
+            assert_eq!(
+                labels,
+                BTreeSet::from(["reliable", "ordered", "unreliable"]),
+                "{who}: every negotiated channel must be open"
+            );
+            assert_exchange_sent_to(&run.logs[index], who, &peers);
+            assert_exchange_received_from(&run.logs[index], who, &peers);
+            assert_transport_status_true(&run.logs[index], who);
+        }
     }
 }
 
@@ -3825,7 +3837,9 @@ async fn active_room_restore_rebuilds_live_webrtc_before_exact_exchange() {
 #[tokio::test]
 async fn godot_profile_restores_live_service_after_host_election() {
     let _serial = acquire_serial().await;
-    qualify_active_room_restore("godot", "host", 3).await;
+    for profile in ["godot", "godot-stable"] {
+        qualify_active_room_restore(profile, "host", 3).await;
+    }
 }
 
 async fn qualify_active_room_restore(profile: &str, topology: &str, channels: usize) {
