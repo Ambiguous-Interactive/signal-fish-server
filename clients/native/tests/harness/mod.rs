@@ -558,12 +558,12 @@ pub fn spawn_client(spec: &ClientSpec<'_>, workdir: &Path) -> ClientProcess {
 /// Most scenarios use [`spawn_client`]'s generous CI ceilings. Failure-path
 /// regressions use shorter windows so a deliberately unmet criterion remains
 /// deterministic without adding tens of seconds to every interop run.
-pub fn spawn_client_with_windows(
+pub fn native_client_command(
     spec: &ClientSpec<'_>,
     workdir: &Path,
     run_for_secs: u64,
     max_runtime_secs: u64,
-) -> ClientProcess {
+) -> (Command, PathBuf) {
     let stderr_path = workdir.join(format!("client-{}-stderr.log", spec.name));
     let stderr_file = std::fs::File::create(&stderr_path).expect("create client stderr capture");
 
@@ -608,7 +608,17 @@ pub fn spawn_client_with_windows(
         .stderr(Stdio::from(stderr_file))
         .env("RUST_LOG", "info")
         .kill_on_drop(true);
+    (command, stderr_path)
+}
 
+pub fn spawn_client_with_windows(
+    spec: &ClientSpec<'_>,
+    workdir: &Path,
+    run_for_secs: u64,
+    max_runtime_secs: u64,
+) -> ClientProcess {
+    let (mut command, stderr_path) =
+        native_client_command(spec, workdir, run_for_secs, max_runtime_secs);
     let mut child = command.spawn().expect("spawn the reference client binary");
     let stdout = child.stdout.take().expect("client stdout is piped");
     ClientProcess {

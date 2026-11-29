@@ -137,9 +137,8 @@ use uuid::Uuid;
 /// late-join and exchange scenario.
 #[test]
 fn godot_exchange_enables_expired_probe_replacement() {
-    use tokio::process::Command;
-
-    fn args(command: &Command) -> Vec<String> {
+    fn args(spec: &ClientSpec<'_>, workdir: &std::path::Path) -> Vec<String> {
+        let (command, _) = harness::native_client_command(spec, workdir, 1, 1);
         command
             .as_std()
             .get_args()
@@ -147,9 +146,19 @@ fn godot_exchange_enables_expired_probe_replacement() {
             .collect()
     }
 
-    let mut godot = Command::new("client");
-    harness::configure_exchange_args(&mut godot, true, &["--channel-profile", "godot"]);
-    let godot = args(&godot);
+    let workdir = tempfile::tempdir().expect("create client workdir");
+    let spec = |exchange, extra_args| ClientSpec {
+        name: "client",
+        server_url: "ws://127.0.0.1:1",
+        game_name: "test",
+        join_code: None,
+        peers: 1,
+        exchange,
+        relay_payload: None,
+        extra_args,
+    };
+
+    let godot = args(&spec(true, &["--channel-profile", "godot"]), workdir.path());
     assert!(godot.iter().any(|arg| arg == "--exchange"));
     assert!(
         godot
@@ -158,9 +167,10 @@ fn godot_exchange_enables_expired_probe_replacement() {
         "a Godot exchange must pass the replacement flag: {godot:?}"
     );
 
-    let mut reference = Command::new("client");
-    harness::configure_exchange_args(&mut reference, true, &["--channel-profile", "reference"]);
-    let reference = args(&reference);
+    let reference = args(
+        &spec(true, &["--channel-profile", "reference"]),
+        workdir.path(),
+    );
     assert!(reference.iter().any(|arg| arg == "--exchange"));
     assert!(
         !reference
@@ -169,13 +179,14 @@ fn godot_exchange_enables_expired_probe_replacement() {
         "a reference exchange must not pass the Godot flag: {reference:?}"
     );
 
-    let mut without_exchange = Command::new("client");
-    harness::configure_exchange_args(
-        &mut without_exchange,
-        false,
-        &["--channel-profile", "godot"],
+    let without_exchange = args(
+        &spec(false, &["--channel-profile", "godot"]),
+        workdir.path(),
     );
-    assert!(args(&without_exchange).is_empty());
+    assert!(!without_exchange.iter().any(|arg| arg == "--exchange"));
+    assert!(!without_exchange
+        .iter()
+        .any(|arg| arg == "--interop-resend-expired-probe"));
 }
 
 /// Serializes the multi-process scenarios (see module docs).
