@@ -2141,6 +2141,175 @@ async fn godot_active_consumer_classifies_saturated_recovery_without_silent_pref
     }
 }
 
+/// #1264: the final saturation fixture resumes the production event loop while
+/// the application consumer is held. The unchanged message budget must stop
+/// admission with a typed rejection, retain the exact reliable prefix, and
+/// recover on a fresh link. A transport closure is not a receive-limit verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn godot_held_engine_resume_pins_budget_refusal_and_exact_prefix() {
+    const PACKETS: u32 = 2048;
+    const PACKET_BYTES: usize = 4096;
+    for receiver_offers in [false, true] {
+        let mut pair = unconnected_negotiated_pair();
+        let mut previous_generation = None;
+        for payload_generation in 0u8..2 {
+            pair.negotiate().await;
+            if receiver_offers {
+                std::mem::swap(&mut pair.sender, &mut pair.receiver);
+                std::mem::swap(&mut pair.sender_id, &mut pair.receiver_id);
+                std::mem::swap(&mut pair.sender_events, &mut pair.receiver_events);
+            }
+            let peer = pair.sender_id;
+            let generation = pair.receiver.peers[&peer].generation;
+            assert_ne!(previous_generation, Some(generation));
+            previous_generation = Some(generation);
+            let (channel, held) =
+                saturate_held_reliable_callbacks(&mut pair, PACKET_BYTES, payload_generation).await;
+            // The sender-side backpressure sample follows the receiver sample,
+            // so re-read the held receiver state before trusting the prefix.
+            let settled = pair.receiver.transport_diagnostic_snapshot(peer).await;
+            let buffered = settled["transport_channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["label"] == RELIABLE_LABEL)
+                .unwrap()["messages_received"]
+                .as_u64()
+                .unwrap();
+            assert!(
+                buffered > 0 && buffered < u64::from(PACKETS),
+                "the held path needs a complete prefix and a tail upstream: held={held} settled={settled}"
+            );
+            assert_eq!(settled["channels"][RELIABLE_LABEL]["receipts"]["raw"], 0);
+            println!("GODOT_HELD_RESUME_ATTEMPT receiver_offers={receiver_offers} generation={generation} payload_generation={payload_generation} peer={peer} buffered={buffered}");
+            resume_reliable_callbacks(&mut pair);
+            // Leave the application consumer held. The event loop must fill the
+            // unchanged 256-message budget instead of dropping or closing.
+            let verdict = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let snapshot = pair.receiver.diagnostic_snapshot(peer);
+                    if snapshot["receive_rejection"] == "pending_messages" {
+                        break;
+                    }
+                    assert!(
+                        snapshot["connection_terminal"].is_null(),
+                        "a terminal connection cannot replace the budget verdict: {snapshot}"
+                    );
+                    assert!(
+                        snapshot["channel_closure"].is_null(),
+                        "closure cannot replace the budget verdict: {snapshot}"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            if verdict.is_err() {
+                let final_snapshot = pair.receiver.transport_diagnostic_snapshot(peer).await;
+                panic!("held engine resume did not reach the unchanged message budget: {final_snapshot}");
+            }
+            let snapshot = pair.receiver.transport_diagnostic_snapshot(peer).await;
+            assert_eq!(
+                snapshot["receive_budget"]["pending_messages"], 256,
+                "{snapshot}"
+            );
+            assert_eq!(snapshot["receive_budget"]["pending_bytes"], 1024 * 1024);
+            assert_eq!(
+                snapshot["receive_failure"],
+                serde_json::json!({
+                    "reason": "pending_messages",
+                    "message_bytes": PACKET_BYTES,
+                    "pending_messages": 256,
+                    "pending_bytes": 1024 * 1024,
+                }),
+                "the refusal identifies the message budget, not a closure"
+            );
+            assert_eq!(
+                snapshot["channels"][RELIABLE_LABEL]["receipts"],
+                serde_json::json!({
+                    "raw": 257, "admitted": 256, "rejected": 1, "discarded": 0,
+                })
+            );
+            let mut retained = Vec::new();
+            let mut expected = vec![0xff; PACKET_BYTES];
+            expected[4] = payload_generation;
+            let failure = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = pair.receiver_events.recv().await.unwrap();
+                    if !pair.receiver.is_current_event(&event) {
+                        continue;
+                    }
+                    match event {
+                        event @ EngineEvent::ChannelBinaryMessage { .. } => {
+                            let EngineEvent::ChannelBinaryMessage { label, data, .. } = &event
+                            else {
+                                unreachable!()
+                            };
+                            expected[..4].copy_from_slice(
+                                &u32::try_from(retained.len()).unwrap().to_be_bytes(),
+                            );
+                            assert_eq!(label, RELIABLE_LABEL);
+                            assert_eq!(
+                                data, &expected,
+                                "the held resume must retain the exact reliable prefix"
+                            );
+                            retained.push(event);
+                        }
+                        EngineEvent::ChannelReceiveRejected { label, failure, .. } => {
+                            assert_eq!(label, RELIABLE_LABEL);
+                            assert_eq!(retained.len(), 256);
+                            assert_eq!(
+                                serde_json::to_value(failure).unwrap(),
+                                snapshot["receive_failure"]
+                            );
+                            break failure;
+                        }
+                        EngineEvent::ChannelClosed { label, .. } => {
+                            panic!(
+                                "closure cannot replace the budget verdict: {label}; {snapshot}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            for label in [RELIABLE_LABEL, ORDERED_LABEL, UNRELIABLE_LABEL] {
+                assert!(pair.receiver.send_channel(peer, label).await.is_none());
+            }
+            let sender_debt = match channel.outstanding_bytes().await {
+                Ok(bytes) => bytes.to_string(),
+                Err(error) => format!("unavailable: {error:?}"),
+            };
+            println!("GODOT_HELD_RESUME receiver_offers={receiver_offers} generation={generation} buffered={buffered} retained={} failure={} sender_debt={sender_debt} snapshot={snapshot}", retained.len(), serde_json::to_value(failure).unwrap());
+            pair.sender.remove_peer(pair.receiver_id).await.unwrap();
+            drop(retained.pop());
+            let drained = pair.receiver.diagnostic_snapshot(peer);
+            assert_eq!(drained["receive_failure"], snapshot["receive_failure"]);
+            assert_eq!(drained["receive_budget"]["pending_messages"], 255);
+            assert_eq!(
+                drained["receive_budget"]["pending_bytes"],
+                1024 * 1024 - PACKET_BYTES
+            );
+            pair.receiver.remove_peer(peer).await.unwrap();
+            assert!(pair.receiver.diagnostic_snapshot(peer).is_null());
+            assert_eq!(
+                serde_json::to_value(failure).unwrap(),
+                snapshot["receive_failure"],
+                "the typed refusal survives peer removal"
+            );
+            if receiver_offers {
+                std::mem::swap(&mut pair.sender, &mut pair.receiver);
+                std::mem::swap(&mut pair.sender_id, &mut pair.receiver_id);
+                std::mem::swap(&mut pair.sender_events, &mut pair.receiver_events);
+            }
+        }
+        pair.negotiate().await;
+        exchange(&mut pair).await;
+        pair.cleanup().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn channel_pending_application_counts_retained_empty_binary_and_projected_text() {
     for godot in [false, true] {
