@@ -5,7 +5,7 @@
     {
       "path": "clients/native/src/client.rs",
       "before": "e52bfad965963cf4e4b83033da554552e06e15f8",
-      "after": "2a6e509341d1801c2e7e73f1b56d7565c5146756"
+      "after": "c8baae8fdf757adc0fe2a507ec3555cf45965d11"
     }
   ]
 }

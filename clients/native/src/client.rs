@@ -374,7 +374,7 @@ where
     for _ in 1..GODOT_PROBE_MAX_ATTEMPTS {
         let before = stats().await;
         send().await?;
-        sends += 1;
+        sends = sends.saturating_add(1);
         let Some(before) = before else {
             return Ok(sends);
         };
@@ -388,7 +388,7 @@ where
         tracing::info!("Replace a Godot interop probe expired before transmission");
     }
     send().await?;
-    Ok(sends + 1)
+    Ok(sends.saturating_add(1))
 }
 
 /// Run only for the interop probe. The enclosing physical-link send owns the
