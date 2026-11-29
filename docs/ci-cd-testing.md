@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: 1692a7c6c3bf4a479dc224644c7d37ced80694d7)
 # CI/CD Testing and Preventative Measures
 
 This document describes the comprehensive testing and automation infrastructure designed to prevent CI/CD issues from recurring.
@@ -1002,6 +1003,26 @@ lockfile update. Reassess after both caller constraints and the toolchain
 support the replacement; then rerun the same test with strict provenance.
 Existing [#1111](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1111)
 tracks this dependency watch. This records an analyzer limit, not a demonstrated runtime defect.
+
+### ASAN Capacity Test Isolation
+
+The two-player lossy capacity cell is sensitive to a 500 ms generator wake
+bound. Under AddressSanitizer, the full `cargo test` target runs four tests at
+once. One sort-and-serialize unit test takes about nine seconds under ASAN.
+When that test runs with the capacity cell, the generator task can wake more
+than 500 ms late even though every owed delivery is exact.
+
+The retained failing job (40805116912/123222146507) records 960 ms of runqueue
+wait and a 500 ms late wake. A matched run on an unloaded host passes the
+unchanged cell. Eight CPU-bound processes on one CPU reproduce the same
+`generator_saturated` verdict with 846-1272 ms of runqueue wait. No server or
+generator defect is present.
+
+Keep the workload, 500 ms bound, and delivery assertions unchanged. The heavy
+sort test shares `serial_test`'s lock with the live capacity cells so
+`cargo test` cannot overlap them. Do not treat a starved-host failure as a
+product regression. Re-run the cell on an unloaded host and retain the
+runqueue evidence.
 
 ### Viewing Results
 

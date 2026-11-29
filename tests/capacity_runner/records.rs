@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: b6153237a43870f6d422dbbaec6890a5191af548)
 //! Raw run events — the artifact-level truth a run replays from.
 //!
 //! Everything the oracle consumes is recorded as append-only event lists
@@ -1456,7 +1457,11 @@ mod tests {
         );
     }
 
+    // The ASAN build spends about nine seconds in this sort and serialization
+    // loop. Share the live-cell lock so it cannot starve a wall-clock capacity
+    // generator in the same `cargo test` process (#1307).
     #[test]
+    #[serial_test::serial]
     fn compact_send_sort_matches_stable_sort_with_duplicate_keys() {
         let context = crate::unit_context();
         let base = crate::complete_records(&context.plans).sent[0].clone();
