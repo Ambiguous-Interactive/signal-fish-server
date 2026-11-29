@@ -599,3 +599,21 @@ remain tracked in
 and existing [#1244][i1244]. Remote networks are not qualified. No server
 production behavior, wire format, or server API changes. The native reference
 client's public `ChannelProfile` gains a variant.
+
+## Closed stdout ownership closure
+
+Existing [#1290][i1290] closes with a full-window transient-reader control
+added in PR #1838 at base `4a65a4fb`. A sibling process holds the only extra
+stdout reader for the original eight-second window. The client stays alive in
+both runtimes, then exits with code 3 within the asserted one-second bound
+after the forced reply completes; observed 2.9 ms. The exit timer starts after
+the stub's send completes, so stub resumption is outside the bound. A red
+control with one retained parent reader fails the unchanged closed-stdout test
+after 8.038 s. These controls establish transient extra readers as a sufficient
+cause of the reported non-exit. They exclude writer notification loss and a
+teardown stall for the exercised path.
+The exact hosted descriptor provenance stays unrecoverable because the original
+fixture discarded stderr. The test-level serialization and reader close stay in
+place. No production code, output deadline, exit code, or client behavior
+changed. See
+[the audit record](production-correctness-audit.md#transient-reader-closure-2026-11-28).

@@ -233,9 +233,7 @@ async fn closed_stdout_fails_held_handshake() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[serial_test::serial(native_output_process)]
-async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
+async fn spawned_stdout_reader_ownership_control(hold_window: Duration) {
     use std::os::fd::{AsFd, AsRawFd};
 
     const CHILD_MODE: &str = "SIGNAL_FISH_STDOUT_READER_CHILD";
@@ -288,6 +286,7 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
             let addr = listener.local_addr().unwrap();
             let (release_auth, auth_ready) = tokio::sync::oneshot::channel();
             let (release_info, info_ready) = tokio::sync::oneshot::channel();
+            let (info_sent, info_sent_ready) = tokio::sync::oneshot::channel();
             let stub = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -304,11 +303,12 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
                     .unwrap();
                 info_ready.await.unwrap();
                 let info = json!({"type":"ProtocolInfo","data":{"protocol_version":3,"sdk_version":"test","capabilities":[],"game_data_formats":["json"]}});
-                if ws
+                let sent = ws
                     .send(Message::Text(info.to_string().into()))
                     .await
-                    .is_ok()
-                {
+                    .is_ok();
+                let _ = info_sent.send(());
+                if sent {
                     while let Some(frame) = ws.next().await {
                         if matches!(frame, Err(_) | Ok(Message::Close(_))) {
                             break;
@@ -403,6 +403,7 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
             .await
             .unwrap();
             release_auth.send(()).unwrap();
+            let mut held_for = None;
             if retain_reader {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while let Some(line) = sibling_output.next_line().await.unwrap() {
@@ -414,16 +415,27 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
                 })
                 .await
                 .unwrap();
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), child.wait())
+                let hold_started = std::time::Instant::now();
+                if let Ok(status) = tokio::time::timeout(hold_window, child.wait()).await {
+                    let diagnostics = tokio::time::timeout(Duration::from_secs(5), diagnostics)
                         .await
-                        .is_err(),
-                    "{runtime}: the sibling reader must mask the closed original reader"
-                );
+                        .expect("diagnostic drain finishes")
+                        .expect("diagnostic reader completes");
+                    panic!(
+                        "{runtime}: the sibling reader must mask the closed original reader for {hold_window:?}; status: {status:?}; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}"
+                    );
+                }
+                held_for = Some(hold_started.elapsed());
                 sibling.kill().await.unwrap();
             }
             release_info.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), info_sent_ready)
+                .await
+                .expect("stub sends the forced reply within five seconds")
+                .expect("stub signals the forced reply");
+            let exit_started = std::time::Instant::now();
             let status = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
+            let exit_after_reply_elapsed = exit_started.elapsed();
             if status.is_err() {
                 child.kill().await.unwrap();
             }
@@ -444,9 +456,29 @@ async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
                 .unwrap();
             assert!(status.is_ok(), "{runtime}, retained={retain_reader}: closed stdout must finish within eight seconds; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
             assert_eq!(status.unwrap().unwrap().code(), Some(3), "{runtime}, retained={retain_reader}: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
-            eprintln!("{runtime}, retained={retain_reader}: code=3; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
+            assert!(
+                exit_after_reply_elapsed < Duration::from_secs(1),
+                "{runtime}, retained={retain_reader}: exit after the completed forced reply took {exit_after_reply_elapsed:?}; diagnostics: {diagnostics}; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}"
+            );
+            eprintln!("{runtime}, retained={retain_reader}: hold={held_for:?} exit_after_reply={exit_after_reply_elapsed:?}; code=3; sibling descriptors: {sibling_pipe_descriptors:?}; {descriptor_info}");
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(native_output_process)]
+async fn spawned_stdout_reader_ownership_controls_handshake_failure() {
+    spawned_stdout_reader_ownership_control(Duration::from_millis(100)).await;
+}
+
+/// Hold the only extra reader through the exact historical exit window.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "eight-second transient-reader qualification in both runtimes"]
+#[serial_test::serial(native_output_process)]
+async fn transient_stdout_reader_masks_the_original_exit_window() {
+    spawned_stdout_reader_ownership_control(Duration::from_secs(8)).await;
 }
 
 /// Check writer failure with an explicit retained-reader observation window.
