@@ -1,4 +1,3 @@
-successfully downloaded text file (SHA: b6153237a43870f6d422dbbaec6890a5191af548)
 //! Raw run events — the artifact-level truth a run replays from.
 //!
 //! Everything the oracle consumes is recorded as append-only event lists
