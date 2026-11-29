@@ -688,7 +688,17 @@ async fn game_name_validation_accept_reject_matrix() {
         JoinOutcome::Joined(_) => panic!("an empty game name must be rejected"),
     }
 
-    // (b) Too-long game name (33 bytes, max is 32) -> rejected.
+    // (b) Whitespace-only game name -> rejected, INVALID_GAME_NAME.
+    match attempt(addr, "   ").await {
+        JoinOutcome::Failed { error_code, .. } => assert_eq!(
+            error_code,
+            Some(ErrorCode::InvalidGameName),
+            "a whitespace-only game name must be rejected with INVALID_GAME_NAME"
+        ),
+        JoinOutcome::Joined(_) => panic!("a whitespace-only game name must be rejected"),
+    }
+
+    // (c) Too-long game name (33 bytes, max is 32) -> rejected.
     let too_long = "g".repeat(33);
     match attempt(addr, &too_long).await {
         JoinOutcome::Failed { error_code, .. } => assert_eq!(
@@ -699,7 +709,7 @@ async fn game_name_validation_accept_reject_matrix() {
         JoinOutcome::Joined(_) => panic!("a 33-byte game name must be rejected"),
     }
 
-    // (c) Invalid character (a '!' is not alphanumeric / '-' / '_' / space) ->
+    // (d) Invalid character (a '!' is not alphanumeric / '-' / '_' / space) ->
     // rejected.
     match attempt(addr, "bad!name").await {
         JoinOutcome::Failed { error_code, .. } => assert_eq!(
@@ -710,7 +720,7 @@ async fn game_name_validation_accept_reject_matrix() {
         JoinOutcome::Joined(_) => panic!("a game name with '!' must be rejected"),
     }
 
-    // (d) A 32-byte name with only allowed chars (letters, digits, '-', '_',
+    // (e) A 32-byte name with only allowed chars (letters, digits, '-', '_',
     // space) IS accepted — the boundary length and the full allowed-char set.
     let ok = format!("{}-_ 1", "g".repeat(27)); // 27 + 4 ("-_ 1") = exactly 31 bytes
     assert!(ok.len() <= 32);
