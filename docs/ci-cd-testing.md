@@ -1016,7 +1016,8 @@ wait and a 500 ms late wake. A matched run on an unloaded host passes the
 unchanged cell. Eight CPU-bound processes on one CPU reproduce the same
 `generator_saturated` verdict with 846-1272 ms of runqueue wait. No server or
 generator defect was observed in any matched control. The exact hosted
-scheduler state is not recoverable, so host starvation is the supported
+scheduler state is not recoverable. The physical cause remains unproven, and a
+server or generator defect is not ruled out. Host starvation is the supported
 explanation, not a proved single-event cause.
 
 Keep the workload, 500 ms bound, and delivery assertions unchanged. The heavy
