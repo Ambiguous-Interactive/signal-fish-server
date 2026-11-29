@@ -753,7 +753,7 @@ async fn godot_reliable_prefix_survives_saturated_callback_queues_and_fresh_pair
             let wait_started = std::time::Instant::now();
             let held = match tokio::time::timeout(
                 Duration::from_secs(15),
-                wait_for_held_sctp_refusal(
+                wait_for_held_sctp_saturation(
                     || pair.receiver.transport_diagnostic_snapshot(peer),
                     || pair.sender.transport_diagnostic_snapshot(pair.receiver_id),
                     &mut last_snapshot,
@@ -783,9 +783,12 @@ async fn godot_reliable_prefix_survives_saturated_callback_queues_and_fresh_pair
                 .unwrap()["messages_received"]
                 .as_u64()
                 .unwrap();
+            // A full SCTP receive buffer can hold a complete prefix and a tail
+            // before the Engine message budget fills (#1319). The sender is
+            // blocked at a zero peer window; exact recovery follows the resume.
             assert!(
-                (256..u64::from(PACKETS)).contains(&received),
-                "the reliable callback queue is full while a tail stays upstream: {held}"
+                received > 0 && received < u64::from(PACKETS),
+                "the receive path holds a complete prefix while a tail stays upstream: {held}"
             );
             assert!(channel.outstanding_bytes().await.unwrap() > 0);
             assert_eq!(held["channels"][RELIABLE_LABEL]["receipts"]["raw"], 0);
@@ -1282,10 +1285,40 @@ fn held_refusal_progress_retains_bounded_partial_and_late_observations() {
         .all(|point| point.observed_after_us == 20_000_000));
 }
 
+/// A full receive buffer can hold the sender at a zero peer window without
+/// incrementing the SCTP refusal counter: the receiver deliberately accepts
+/// the next in-sequence chunk so a full buffer cannot deadlock reassembly
+/// (`third_party/rtc-sctp/src/association/mod.rs`, `unblocks_reassembly`).
+/// That zero-window plateau after accepted data is valid credit backpressure,
+/// not a refusal, and must end the setup wait so the traffic can resume.
+fn held_sctp_credit_backpressure(receiver: &serde_json::Value, sender: &serde_json::Value) -> bool {
+    let flow = &sender["sctp"]["flow_control"];
+    receiver["transport_snapshot_error"].is_null()
+        && receiver["sctp_error"].is_null()
+        && sender["transport_snapshot_error"].is_null()
+        && sender["sctp_error"].is_null()
+        && flow["peer_receive_window"].as_u64() == Some(0)
+        && flow["pending_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
+        && sender["sctp"]["data_chunks_emitted"]
+            .as_u64()
+            .is_some_and(|chunks| chunks > 0)
+        && receiver["sctp"]["data_chunks_accepted"]
+            .as_u64()
+            .is_some_and(|chunks| chunks > 0)
+        // Require a complete sender flow sample, not a partial query, before
+        // trusting the zero window.
+        && flow["receive_buffer_limit"]
+            .as_u64()
+            .is_some_and(|limit| limit > 0)
+}
+
 /// Sample held transport state without repeatedly taking its driver's shared core lock.
 /// The caller owns the deadline and retains the last failed sample.
 /// Failed observations add at most eight sender queries within that same deadline.
-async fn wait_for_held_sctp_refusal<Sample, Snapshot, SampleSender, SenderSnapshot>(
+/// The wait ends on a typed refusal or on observed zero-window credit
+/// backpressure; an empty sender, an open window, or a failed sender sample is
+/// not saturation and keeps waiting.
+async fn wait_for_held_sctp_saturation<Sample, Snapshot, SampleSender, SenderSnapshot>(
     mut sample: Sample,
     mut sample_sender: SampleSender,
     last_snapshot: &mut serde_json::Value,
@@ -1310,15 +1343,19 @@ where
         {
             return snapshot;
         }
-        *last_snapshot = snapshot;
         if progress.sender_checkpoint_due(receiver_elapsed) {
+            *last_snapshot = snapshot.clone();
             progress.sender_query_started_after_us =
                 Some(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
             progress.sender_query_pending = true;
             let sender = sample_sender().await;
             progress.sender_query_pending = false;
             progress.observe_sender(receiver_elapsed, started.elapsed(), &sender);
+            if held_sctp_credit_backpressure(&snapshot, &sender) {
+                return snapshot;
+            }
         }
+        *last_snapshot = snapshot;
         tokio::time::sleep(TRANSPORT_OBSERVATION_POLL_INTERVAL).await;
     }
 }
@@ -1331,7 +1368,7 @@ async fn held_refusal_observation_allows_transport_progress_between_failed_snaps
     let mut last_snapshot = serde_json::Value::Null;
     let mut polls = 0;
     let mut progress = HeldRefusalProgress::default();
-    let waiting = wait_for_held_sctp_refusal(
+    let waiting = wait_for_held_sctp_saturation(
         || async {
             let refused = *core.lock().await;
             samples.set(samples.get() + 1);
@@ -1388,7 +1425,7 @@ async fn held_refusal_observation_preserves_incomplete_evidence_until_positive_c
         let mut progress = HeldRefusalProgress::default();
         let positive = serde_json::json!({"sctp": {"data_chunks_refused": u64::MAX}});
         let observed = {
-            let waiting = wait_for_held_sctp_refusal(
+            let waiting = wait_for_held_sctp_saturation(
                 || {
                     let snapshot = if samples.replace(samples.get() + 1) == 0 {
                         initial.clone()
@@ -1417,7 +1454,122 @@ async fn held_refusal_observation_preserves_incomplete_evidence_until_positive_c
     }
 }
 
-/// #1319: a receive plateau alone cannot identify sender admission, flow, or observation waits.
+/// #1319: a full receive buffer can hold the sender at a zero peer window while
+/// the SCTP escape admits the next in-sequence chunk instead of refusing it.
+/// The setup must treat that credit backpressure as saturation, not wait for a
+/// refusal counter that may never move.
+#[tokio::test(start_paused = true)]
+async fn held_saturation_returns_on_zero_window_credit_backpressure() {
+    let receiver = serde_json::json!({"sctp":{"data_chunks_refused":0,
+        "data_chunks_accepted":3112,
+        "flow_control":{"receive_window":28672}},
+        "transport_channels":[{"label":"reliable","messages_received":527}]});
+    let sender = serde_json::json!({"sctp":{"flow_control":{
+        "pending_bytes":5000000,"inflight_bytes":1024,"peer_receive_window":0,
+        "receive_buffer_limit":1048576,"congestion_window":4380,"earliest_outstanding_tsn":u32::MAX},
+        "data_chunks_emitted":3451,"data_chunks_retransmitted":323,"retransmission_timeouts":1},
+        "send_channels":{"reliable":{"outstanding_bytes":5001024}}});
+    let mut last_snapshot = serde_json::Value::Null;
+    let mut polls = 0;
+    let mut progress = HeldRefusalProgress::default();
+    let sender_queries = std::cell::Cell::new(0);
+    let observed = tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_held_sctp_saturation(
+            || std::future::ready(receiver.clone()),
+            || {
+                sender_queries.set(sender_queries.get() + 1);
+                std::future::ready(sender.clone())
+            },
+            &mut last_snapshot,
+            &mut polls,
+            &mut progress,
+        ),
+    )
+    .await
+    .expect("zero-window credit backpressure must end the setup wait");
+    assert_eq!(observed, receiver);
+    assert_eq!(sender_queries.get(), 1);
+    assert_eq!(progress.sender_checkpoints.len(), 1);
+    assert_eq!(polls, 1);
+}
+
+/// #1319: only observed data plus a zero peer window is saturation. An empty
+/// sender, an open window, or a failed sender sample must keep waiting.
+#[tokio::test(start_paused = true)]
+async fn held_saturation_rejects_incomplete_zero_window_evidence() {
+    let receiver = serde_json::json!({"sctp":{"data_chunks_refused":0,
+        "data_chunks_accepted":3112,
+        "flow_control":{"receive_window":28672}},
+        "transport_channels":[{"label":"reliable","messages_received":527}]});
+    let backpressure = serde_json::json!({"sctp":{"flow_control":{
+        "pending_bytes":5000000,"inflight_bytes":1024,"peer_receive_window":0,
+        "receive_buffer_limit":1048576,"congestion_window":4380,"earliest_outstanding_tsn":u32::MAX},
+        "data_chunks_emitted":3451,"data_chunks_retransmitted":323,"retransmission_timeouts":1},
+        "send_channels":{"reliable":{"outstanding_bytes":5001024}}});
+    let mut failed_sender = backpressure.clone();
+    failed_sender["transport_snapshot_error"] = serde_json::json!("deadline_elapsed");
+    let mut failed_receiver = receiver.clone();
+    failed_receiver["transport_snapshot_error"] = serde_json::json!("deadline_elapsed");
+    let cases = [
+        (
+            "no_accepted_data",
+            serde_json::json!({"sctp":{"data_chunks_refused":0,"data_chunks_accepted":0}}),
+            backpressure.clone(),
+        ),
+        (
+            "failed_sender_sample_with_flow",
+            receiver.clone(),
+            failed_sender,
+        ),
+        (
+            "failed_receiver_sample_with_flow",
+            failed_receiver,
+            backpressure.clone(),
+        ),
+        (
+            "not_sent",
+            receiver.clone(),
+            serde_json::json!({"sctp":{"flow_control":{
+                "pending_bytes":0,"inflight_bytes":0,"peer_receive_window":0},
+                "data_chunks_emitted":0}}),
+        ),
+        (
+            "open_window",
+            receiver.clone(),
+            serde_json::json!({"sctp":{"flow_control":{
+                "pending_bytes":5000000,"inflight_bytes":1024,"peer_receive_window":65536},
+                "data_chunks_emitted":3451}}),
+        ),
+        (
+            "failed_sender_sample",
+            receiver.clone(),
+            serde_json::json!({"transport_snapshot_error":"deadline_elapsed"}),
+        ),
+    ];
+    for (name, receiver, sender) in cases {
+        let mut last_snapshot = serde_json::Value::Null;
+        let mut polls = 0;
+        let mut progress = HeldRefusalProgress::default();
+        let waiting = wait_for_held_sctp_saturation(
+            || std::future::ready(receiver.clone()),
+            || std::future::ready(sender.clone()),
+            &mut last_snapshot,
+            &mut polls,
+            &mut progress,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .is_err(),
+            "{name}: incomplete evidence must not end the setup wait"
+        );
+    }
+}
+
+/// #1319: a bare plateau or sender query cannot identify saturation. Accepted
+/// data plus a zero peer window can; open windows, empty senders, and failed
+/// sender samples keep the bounded wait alive.
 #[tokio::test(start_paused = true)]
 async fn held_refusal_checkpoints_match_bounded_sender_flow_without_hiding_missing_samples() {
     let cases = [
@@ -1425,23 +1577,15 @@ async fn held_refusal_checkpoints_match_bounded_sender_flow_without_hiding_missi
             "not_sent",
             serde_json::json!({"sctp":{"flow_control":{
             "pending_bytes":0,"inflight_bytes":0,"peer_receive_window":65536,
-            "congestion_window":4380,"earliest_outstanding_tsn":null},
+            "receive_buffer_limit":1048576,"congestion_window":4380,"earliest_outstanding_tsn":null},
             "data_chunks_emitted":0,"data_chunks_retransmitted":0,"retransmission_timeouts":0},
             "send_channels":{"reliable":{"outstanding_bytes":0}}}),
-        ),
-        (
-            "backpressure",
-            serde_json::json!({"sctp":{"flow_control":{
-            "pending_bytes":5000000,"inflight_bytes":1024,"peer_receive_window":0,
-            "congestion_window":4380,"earliest_outstanding_tsn":u32::MAX},
-            "data_chunks_emitted":3451,"data_chunks_retransmitted":323,"retransmission_timeouts":1},
-            "send_channels":{"reliable":{"outstanding_bytes":5001024}}}),
         ),
         (
             "open_window_stall",
             serde_json::json!({"sctp":{"flow_control":{
             "pending_bytes":5000000,"inflight_bytes":1024,"peer_receive_window":65536,
-            "congestion_window":4380,"earliest_outstanding_tsn":u32::MAX},
+            "receive_buffer_limit":1048576,"congestion_window":4380,"earliest_outstanding_tsn":u32::MAX},
             "data_chunks_emitted":3451,"data_chunks_retransmitted":323,"retransmission_timeouts":1},
             "send_channels":{"reliable":{"outstanding_bytes":5001024}}}),
         ),
@@ -1459,7 +1603,7 @@ async fn held_refusal_checkpoints_match_bounded_sender_flow_without_hiding_missi
         let mut polls = 0;
         let mut progress = HeldRefusalProgress::default();
         let sender_queries = std::cell::Cell::new(0);
-        let waiting = wait_for_held_sctp_refusal(
+        let waiting = wait_for_held_sctp_saturation(
             || std::future::ready(receiver.clone()),
             || {
                 sender_queries.set(sender_queries.get() + 1);
@@ -1532,6 +1676,44 @@ async fn held_refusal_checkpoints_match_bounded_sender_flow_without_hiding_missi
             );
         }
     }
+
+    // #1319: a zero peer window after accepted data is valid credit
+    // backpressure. The setup must return so traffic can resume and the real
+    // delivery or Engine refusal can be classified.
+    let receiver = serde_json::json!({"sctp":{"data_chunks_refused":0,
+        "data_chunks_accepted":3112,
+        "flow_control":{"receive_window":28672}},
+        "transport_channels":[{"label":"reliable","messages_received":527}]});
+    let sender = serde_json::json!({"sctp":{"flow_control":{
+        "pending_bytes":5000000,"inflight_bytes":1024,"peer_receive_window":0,
+        "receive_buffer_limit":1048576,"congestion_window":4380,"earliest_outstanding_tsn":u32::MAX},
+        "data_chunks_emitted":3451,"data_chunks_retransmitted":323,"retransmission_timeouts":1},
+        "send_channels":{"reliable":{"outstanding_bytes":5001024}}});
+    let mut last_snapshot = serde_json::Value::Null;
+    let mut polls = 0;
+    let mut progress = HeldRefusalProgress::default();
+    let sender_queries = std::cell::Cell::new(0);
+    let observed = tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_held_sctp_saturation(
+            || std::future::ready(receiver.clone()),
+            || {
+                sender_queries.set(sender_queries.get() + 1);
+                std::future::ready(sender.clone())
+            },
+            &mut last_snapshot,
+            &mut polls,
+            &mut progress,
+        ),
+    )
+    .await
+    .expect("zero-window credit backpressure ends the setup wait");
+    assert_eq!(observed, receiver);
+    assert_eq!(last_snapshot, receiver);
+    assert_eq!(sender_queries.get(), 1);
+    assert_eq!(progress.sender_checkpoints.len(), 1);
+    assert_eq!(polls, 1);
+
     // One delayed observation fills crossed slots with its actual time, not invented earlier samples.
     let mut delayed = HeldRefusalProgress::default();
     delayed.observe_sender(
@@ -1553,7 +1735,7 @@ async fn held_refusal_checkpoints_match_bounded_sender_flow_without_hiding_missi
     let receiver = serde_json::json!({"sctp":{"data_chunks_refused":0}});
     let mut last_snapshot = serde_json::Value::Null;
     let mut polls = 0;
-    let waiting = wait_for_held_sctp_refusal(
+    let waiting = wait_for_held_sctp_saturation(
         || std::future::ready(receiver.clone()),
         std::future::pending::<serde_json::Value>,
         &mut last_snapshot,
@@ -1603,7 +1785,7 @@ async fn saturate_held_reliable_callbacks(
             channel.send(payload.as_slice().into()).await.unwrap();
             sent += 1;
         }
-        let snapshot = wait_for_held_sctp_refusal(
+        let snapshot = wait_for_held_sctp_saturation(
             || pair.receiver.transport_diagnostic_snapshot(peer),
             || pair.sender.transport_diagnostic_snapshot(pair.receiver_id),
             &mut last_snapshot,
