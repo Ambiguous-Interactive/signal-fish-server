@@ -1293,7 +1293,11 @@ fn held_refusal_progress_retains_bounded_partial_and_late_observations() {
 /// not a refusal, and must end the setup wait so the traffic can resume.
 fn held_sctp_credit_backpressure(receiver: &serde_json::Value, sender: &serde_json::Value) -> bool {
     let flow = &sender["sctp"]["flow_control"];
-    flow["peer_receive_window"].as_u64() == Some(0)
+    receiver["transport_snapshot_error"].is_null()
+        && receiver["sctp_error"].is_null()
+        && sender["transport_snapshot_error"].is_null()
+        && sender["sctp_error"].is_null()
+        && flow["peer_receive_window"].as_u64() == Some(0)
         && flow["pending_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
         && sender["sctp"]["data_chunks_emitted"]
             .as_u64()
@@ -1503,10 +1507,24 @@ async fn held_saturation_rejects_incomplete_zero_window_evidence() {
         "receive_buffer_limit":1048576,"congestion_window":4380,"earliest_outstanding_tsn":u32::MAX},
         "data_chunks_emitted":3451,"data_chunks_retransmitted":323,"retransmission_timeouts":1},
         "send_channels":{"reliable":{"outstanding_bytes":5001024}}});
+    let mut failed_sender = backpressure.clone();
+    failed_sender["transport_snapshot_error"] = serde_json::json!("deadline_elapsed");
+    let mut failed_receiver = receiver.clone();
+    failed_receiver["transport_snapshot_error"] = serde_json::json!("deadline_elapsed");
     let cases = [
         (
             "no_accepted_data",
             serde_json::json!({"sctp":{"data_chunks_refused":0,"data_chunks_accepted":0}}),
+            backpressure.clone(),
+        ),
+        (
+            "failed_sender_sample_with_flow",
+            receiver.clone(),
+            failed_sender,
+        ),
+        (
+            "failed_receiver_sample_with_flow",
+            failed_receiver,
             backpressure.clone(),
         ),
         (
