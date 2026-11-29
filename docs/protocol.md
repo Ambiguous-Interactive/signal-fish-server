@@ -126,7 +126,7 @@ allowlist enforcement plus the optional `connect_token` credential
 
 Required fields:
 
-- `game_name` - Name of the game
+- `game_name` - Name of the game (must not be blank)
 - `player_name` - Name for the player
 
 Optional fields:
@@ -460,7 +460,7 @@ Join a room as a spectator (read-only observer).
 
 Required fields:
 
-- `game_name` - Name of the game
+- `game_name` - Name of the game (must not be blank)
 - `room_code` - Code of the room to spectate (validated and matched case-insensitively)
 - `spectator_name` - Name for the spectator
 

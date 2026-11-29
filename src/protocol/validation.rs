@@ -106,6 +106,9 @@ pub fn validate_game_name_with_config(name: &str, config: &ProtocolConfig) -> Re
             config.max_game_name_length
         ));
     }
+    if name.trim().is_empty() {
+        return Err("Game name cannot be blank".to_string());
+    }
     if !name
         .chars()
         .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == ' ')
@@ -406,6 +409,22 @@ mod tests {
             assert!(validate_player_name_uniqueness("Unrelated-雪", &players).is_err());
             assert!(validate_player_name_uniqueness("AnotherPlayer", &players).is_ok());
         }
+    }
+
+    // -- Game name content boundaries -----------------------------------------
+
+    #[test]
+    fn whitespace_only_game_name_is_rejected() {
+        let config = ProtocolConfig::default();
+        for blank in [" ", "   ", "\u{00a0}", "\t"] {
+            assert!(
+                validate_game_name_with_config(blank, &config).is_err(),
+                "blank game name {blank:?} must be rejected"
+            );
+        }
+        // Internal spaces remain legal for ordinary game names.
+        assert!(validate_game_name_with_config("My Game", &config).is_ok());
+        assert!(validate_game_name_with_config("  My Game  ", &config).is_ok());
     }
 
     // -- Game name length boundary (validation.rs:10, `>` boundary) -----------
