@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** Add the `godot-stable` native channel profile for stable Godot
   engines; exhaustive `ChannelProfile` matches must handle it. It matches their
   IDs, ordering, and absent lifetime (#1240).
+- Name unsupported TURN events in native transport diagnostics (#1565).
 
 ## [0.13.0] - 2026-11-27
 

@@ -788,7 +788,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                             }
                         }
                         TurnEvent::BindingResponse(_, _) | TurnEvent::BindingError(_, _) => {}
-                        _ => warn!("Ignoring unsupported TURN event"),
+                        other => warn!("Ignoring unsupported TURN event: {other:?}"),
                     }
                 }
             }
@@ -999,6 +999,113 @@ mod tests {
                     "no retry after terminal rejection"
                 );
             }
+        });
+    }
+
+    fn relay(local_addr: SocketAddr, turn_addr: SocketAddr) -> RTCTurnRelayer {
+        RTCTurnRelayer::new(
+            vec![local_addr],
+            vec![RTCIceServer {
+                urls: vec![format!("turn:{turn_addr}?transport=udp")],
+                username: "user".to_owned(),
+                credential: "pass".to_owned(),
+            }],
+            RTCIceTransportPolicy::Relay,
+            None,
+            crate::runtime::default_runtime().expect("runtime"),
+            rtc::crypto::default_provider().expect("built-in crypto provider"),
+        )
+    }
+
+    fn allocate_request_id(relayer: &mut RTCTurnRelayer) -> TransactionId {
+        let request = relayer.poll_write().expect("Allocate request");
+        let mut message = StunMessage::new();
+        message.raw = request.message.to_vec();
+        message.decode().expect("decode Allocate request");
+        message.transaction_id
+    }
+
+    fn allocation_stage(
+        relayer: &RTCTurnRelayer,
+        transaction_id: TransactionId,
+    ) -> Option<&'static str> {
+        relayer
+            .clients
+            .values()
+            .next()
+            .expect("managed TURN client")
+            .allocation_stage(transaction_id)
+    }
+
+    fn terminal_rejection(transaction_id: TransactionId) -> StunMessage {
+        let mut message = StunMessage::new();
+        message
+            .build(&[
+                Box::new(transaction_id),
+                Box::new(MessageType::new(
+                    rtc::stun::message::METHOD_ALLOCATE,
+                    CLASS_ERROR_RESPONSE,
+                )),
+                Box::new(CODE_UNAUTHORIZED),
+            ])
+            .expect("build terminal rejection");
+        message
+    }
+
+    /// The old wrapper matched only the challenge-retry ID, so an
+    /// initial-request `AllocateError` fell through the catch-all and
+    /// gathering never finished (#1565). Exercise both handler paths and pin
+    /// the stage names and an unrelated ID.
+    #[test]
+    fn allocation_failure_is_reported_at_initial_and_retry_stages() {
+        futures::executor::block_on(async {
+            let local_addr = SocketAddr::from(([127, 0, 0, 1], 50000));
+            let turn_addr = SocketAddr::from(([127, 0, 0, 1], 3478));
+
+            let mut initial = relay(local_addr, turn_addr);
+            initial.gather().await.expect("start TURN gathering");
+            let initial_id = allocate_request_id(&mut initial);
+            assert_eq!(
+                allocation_stage(&initial, initial_id),
+                Some("initial request")
+            );
+            let rejection = terminal_rejection(initial_id);
+            initial
+                .handle_read(tagged(local_addr, turn_addr, &rejection.raw))
+                .expect("process initial Allocate rejection");
+            assert!(matches!(
+                initial.poll_event(),
+                Some(RTCTurnRelayEventOut::TurnGatheringComplete)
+            ));
+            assert!(initial.poll_event().is_none(), "completion occurs once");
+
+            let mut retry = relay(local_addr, turn_addr);
+            retry.gather().await.expect("start TURN gathering");
+            let initial_id = allocate_request_id(&mut retry);
+            let challenge = build_turn_allocate_unauthorized(initial_id);
+            retry
+                .handle_read(tagged(local_addr, turn_addr, &challenge.raw))
+                .expect("process TURN challenge");
+            let retry_id = allocate_request_id(&mut retry);
+            assert_ne!(retry_id, initial_id);
+            assert_eq!(
+                allocation_stage(&retry, initial_id),
+                Some("initial request")
+            );
+            assert_eq!(allocation_stage(&retry, retry_id), Some("challenge retry"));
+            let mut unrelated_id = initial_id;
+            let byte = unrelated_id.0.last().copied().expect("transaction ID byte");
+            *unrelated_id.0.last_mut().expect("transaction ID byte") = byte.wrapping_add(2);
+            assert_eq!(allocation_stage(&retry, unrelated_id), None);
+            let rejection = terminal_rejection(retry_id);
+            retry
+                .handle_read(tagged(local_addr, turn_addr, &rejection.raw))
+                .expect("process retry Allocate rejection");
+            assert!(matches!(
+                retry.poll_event(),
+                Some(RTCTurnRelayEventOut::TurnGatheringComplete)
+            ));
+            assert!(retry.poll_event().is_none(), "completion occurs once");
         });
     }
 

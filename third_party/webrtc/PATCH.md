@@ -5,6 +5,9 @@ timeout. The RTC client reports those events with the original request ID and
 returns the challenge retry ID from `allocate`. The wrapper accepts the two
 related IDs for terminal failures and records the request stage and ID.
 See [#1575](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1575).
+Unsupported TURN variants now include their event value in the warning, and a
+direct regression pins the initial and challenge-retry transaction stages.
+See [#1565](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1565).
 Replacement qualification in #912 must retain this behavior.
 
 `SctpTransport::association_stats` exposes the RTC association observations
