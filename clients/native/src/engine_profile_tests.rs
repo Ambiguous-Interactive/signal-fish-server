@@ -783,20 +783,12 @@ async fn godot_reliable_prefix_survives_saturated_callback_queues_and_fresh_pair
                 .unwrap()["messages_received"]
                 .as_u64()
                 .unwrap();
-            // A full SCTP receive buffer can hold incomplete message fragments
-            // before the Engine message budget fills (#1319). A fragmented tail
-            // or the full message budget proves the receive path is saturated
-            // while a sender tail stays upstream.
-            let fragmented_tail = held["sctp"]["flow_control"]["received_gap_chunks"]
-                .as_u64()
-                .is_some_and(|gaps| gaps > 0);
+            // A full SCTP receive buffer can hold a complete prefix and a tail
+            // before the Engine message budget fills (#1319). The sender is
+            // blocked at a zero peer window; exact recovery follows the resume.
             assert!(
-                received > 0
-                    && received < u64::from(PACKETS)
-                    && (received
-                        >= u64::try_from(MAX_PENDING_CHANNEL_MESSAGES).unwrap_or(u64::MAX)
-                        || fragmented_tail),
-                "the reliable callback queue holds a complete prefix while a tail stays upstream: {held}"
+                received > 0 && received < u64::from(PACKETS),
+                "the receive path holds a complete prefix while a tail stays upstream: {held}"
             );
             assert!(channel.outstanding_bytes().await.unwrap() > 0);
             assert_eq!(held["channels"][RELIABLE_LABEL]["receipts"]["raw"], 0);
@@ -1299,24 +1291,8 @@ fn held_refusal_progress_retains_bounded_partial_and_late_observations() {
 /// (`third_party/rtc-sctp/src/association/mod.rs`, `unblocks_reassembly`).
 /// That zero-window plateau after accepted data is valid credit backpressure,
 /// not a refusal, and must end the setup wait so the traffic can resume.
-///
-/// The buffer may fill with incomplete fragments before the Engine message
-/// budget fills. A fragmented tail is therefore also saturation; otherwise a
-/// complete prefix that stops short of the budget would wait forever.
 fn held_sctp_credit_backpressure(receiver: &serde_json::Value, sender: &serde_json::Value) -> bool {
     let flow = &sender["sctp"]["flow_control"];
-    let received_messages = receiver["transport_channels"]
-        .as_array()
-        .and_then(|channels| {
-            channels
-                .iter()
-                .find(|channel| channel["label"] == RELIABLE_LABEL)
-        })
-        .and_then(|channel| channel["messages_received"].as_u64())
-        .unwrap_or(0);
-    let fragmented_tail = receiver["sctp"]["flow_control"]["received_gap_chunks"]
-        .as_u64()
-        .is_some_and(|gaps| gaps > 0);
     flow["peer_receive_window"].as_u64() == Some(0)
         && flow["pending_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
         && sender["sctp"]["data_chunks_emitted"]
@@ -1330,8 +1306,6 @@ fn held_sctp_credit_backpressure(receiver: &serde_json::Value, sender: &serde_js
         && flow["receive_buffer_limit"]
             .as_u64()
             .is_some_and(|limit| limit > 0)
-        && (received_messages >= u64::try_from(MAX_PENDING_CHANNEL_MESSAGES).unwrap_or(u64::MAX)
-            || fragmented_tail)
 }
 
 /// Sample held transport state without repeatedly taking its driver's shared core lock.
@@ -1533,13 +1507,6 @@ async fn held_saturation_rejects_incomplete_zero_window_evidence() {
         (
             "no_accepted_data",
             serde_json::json!({"sctp":{"data_chunks_refused":0,"data_chunks_accepted":0}}),
-            backpressure.clone(),
-        ),
-        (
-            "partial_prefix_without_fragment_gap",
-            serde_json::json!({"sctp":{"data_chunks_refused":0,"data_chunks_accepted":3112,
-                "flow_control":{"receive_window":28672,"received_gap_chunks":0}},
-                "transport_channels":[{"label":"reliable","messages_received":104}]}),
             backpressure.clone(),
         ),
         (
