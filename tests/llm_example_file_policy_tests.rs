@@ -7,12 +7,13 @@ use std::fs;
 
 fn run_checker_with_fixture(files: &[(&str, &str)], args: &[&str]) -> (i32, String) {
     let temp_root = unique_temp_dir("llm-example-policy");
-    let script_src = repo_root().join("scripts/check-llm-example-files.sh");
-    let script_dst = temp_root.path().join("scripts/check-llm-example-files.sh");
-
-    let script = fs::read_to_string(&script_src)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", script_src.display()));
-    write_file(&script_dst, &script);
+    for name in ["check-llm-example-files.sh", "check_llm_example_files.py"] {
+        let source = repo_root().join("scripts").join(name);
+        let destination = temp_root.path().join("scripts").join(name);
+        let script = fs::read_to_string(&source)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", source.display()));
+        write_file(&destination, &script);
+    }
 
     for (relative_path, content) in files {
         write_file(&temp_root.path().join(relative_path), content);
@@ -109,6 +110,129 @@ fn test_llm_example_policy_checker_data_driven_cases() {
             args: vec![],
             expected_exit: 0,
             must_contain: vec!["[INFO] Checked 0 skill file(s)"],
+        },
+        ScriptCase {
+            name: "passes_when_example_heading_is_inside_backtick_fence",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# CI Guide\n\n```markdown\n## Example\n```\n\n## Overview\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec![
+                "[INFO] Checked 1 skill file(s)",
+                "[OK] No inline example sections found in checked skill files.",
+            ],
+        },
+        ScriptCase {
+            name: "passes_when_example_heading_is_inside_tilde_fence",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# CI Guide\n\n~~~markdown\n### Examples\n~~~\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "passes_when_example_heading_is_inside_indented_code",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# CI Guide\n\n    ## Example\n\n## Overview\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "passes_when_indented_code_follows_a_heading",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# CI Guide\n    ## Example\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "passes_when_indented_heading_follows_a_paragraph",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# CI Guide\n\nParagraph text.\n    ## Example\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "passes_when_example_heading_is_inside_a_list_item_fence",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "- ```markdown\n  ## Example\n  ```\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "passes_when_list_item_fence_content_is_indented",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "-   ```markdown\n    ## Example\n    ```\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "passes_when_mixed_space_and_tab_indent_code",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# Guide\n\n \t## Example\n",
+            )],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "passes_when_example_heading_is_inside_a_tab_indented_code_block",
+            files: vec![(".llm/skills/ci-guide/SKILL.md", "# Guide\n\n\t## Example\n")],
+            args: vec![],
+            expected_exit: 0,
+            must_contain: vec!["[OK] No inline example sections found in checked skill files."],
+        },
+        ScriptCase {
+            name: "files_mode_ignores_fenced_example_heading",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# CI Guide\n\n```markdown\n## Example\n```\n",
+            )],
+            args: vec!["--files", ".llm/skills/ci-guide/SKILL.md"],
+            expected_exit: 0,
+            must_contain: vec!["[INFO] Checked 1 explicitly provided file(s)"],
+        },
+        ScriptCase {
+            name: "fails_when_example_heading_follows_a_closed_fence",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "# CI Guide\n\n```text\n## Example\n```\n\n## Real-World Example\n",
+            )],
+            args: vec![],
+            expected_exit: 1,
+            must_contain: vec![
+                "SKILL.md:7: inline example heading is disallowed -> ## Real-World Example",
+                "Move each example into the skill's references/ directory",
+            ],
+        },
+        ScriptCase {
+            name: "fails_when_heading_follows_a_list_item_fence_without_a_closer",
+            files: vec![(
+                ".llm/skills/ci-guide/SKILL.md",
+                "- ```text\n  code\n## Example\n",
+            )],
+            args: vec![],
+            expected_exit: 1,
+            must_contain: vec!["SKILL.md:3: inline example heading is disallowed -> ## Example"],
         },
         ScriptCase {
             name: "files_mode_requires_arguments",
