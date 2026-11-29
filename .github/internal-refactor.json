@@ -1,21 +1,11 @@
 {
-  "base": "eed6020717fd9bf2a30d13364d3a4692483cc7e9",
-  "reason": "Warm the exact close watch only in the allocation-tracking fixture. Exclude its dev-only helper from the library mutation inventory. The shipped runtime, public protocol, and client behavior are unchanged.",
+  "base": "1653d7c4c79c46498f96fdcf190bb1f5352398b2",
+  "reason": "Extract the Godot exchange-probe replacement loop into a closure-driven helper so a focused regression can drive the confirmed-expiry and no-expiry paths. The send sequence, retry delay, abandonment predicate, logging, and final fallback are unchanged, so the client runtime behavior is identical.",
   "files": [
     {
-      "path": ".cargo/mutants.toml",
-      "before": "0ce40f1bf44369ed96f9a1dfb6e1c1ee833c614b",
-      "after": "7526f6448cb34c774850058811037b85168dbfd0"
-    },
-    {
-      "path": "src/coordination/mod.rs",
-      "before": "ec45374237d5b9a363009c9f57b9a10ad22a885c",
-      "after": "e1c164dcde29d37dd5659376e7468bdeea777890"
-    },
-    {
-      "path": "src/server.rs",
-      "before": "007773c5eda08d3d0acaa72a2f90166fe19d0b67",
-      "after": "dd89a91100e1feee2c2ba30f72056619d569f8ce"
+      "path": "clients/native/src/client.rs",
+      "before": "e52bfad965963cf4e4b83033da554552e06e15f8",
+      "after": "2a6e509341d1801c2e7e73f1b56d7565c5146756"
     }
   ]
 }

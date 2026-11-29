@@ -352,6 +352,45 @@ fn expired_untransmitted_probe(
     })
 }
 
+type ProbeFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+const GODOT_PROBE_MAX_ATTEMPTS: usize = 8;
+const GODOT_PROBE_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Send a Godot exchange probe. A probe confirmed abandoned before
+/// transmission is replaced; any other outcome keeps the ordinary one-shot
+/// send. The closure form lets the focused regression drive the exact
+/// before/after sequence without a live SCTP stack.
+async fn replace_expired_godot_probe<'a, Send, Stats>(
+    mut send: Send,
+    mut stats: Stats,
+    retry_delay: Duration,
+) -> webrtc::error::Result<usize>
+where
+    Send: FnMut() -> ProbeFuture<'a, webrtc::error::Result<()>>,
+    Stats: FnMut() -> ProbeFuture<'a, Option<RTCSctpAssociationStats>>,
+{
+    let mut sends = 0usize;
+    for _ in 1..GODOT_PROBE_MAX_ATTEMPTS {
+        let before = stats().await;
+        send().await?;
+        sends += 1;
+        let Some(before) = before else {
+            return Ok(sends);
+        };
+        // Sample after the one-millisecond lifetime. The transport must
+        // record the abandonment itself before a replacement is permitted.
+        tokio::time::sleep(retry_delay).await;
+        let after = stats().await;
+        if !after.is_some_and(|after| expired_untransmitted_probe(&before, &after)) {
+            return Ok(sends);
+        }
+        tracing::info!("Replace a Godot interop probe expired before transmission");
+    }
+    send().await?;
+    Ok(sends + 1)
+}
+
 /// Run only for the interop probe. The enclosing physical-link send owns the
 /// original deadline and aborts on retirement. A sample with uncertain
 /// provenance leaves the ordinary one-shot outcome in force.
@@ -360,26 +399,18 @@ async fn send_godot_interop_probe(
     channel: &dyn DataChannel,
     text: &str,
 ) -> webrtc::error::Result<()> {
-    const MAX_ATTEMPTS: usize = 8;
     let Some(sctp) = pc.sctp().await else {
         return channel.send_text(text).await;
     };
-    for _ in 1..MAX_ATTEMPTS {
-        let before = sctp.association_stats().await.ok().flatten();
-        channel.send_text(text).await?;
-        let Some(before) = before else {
-            return Ok(());
-        };
-        // Sample after the one-millisecond lifetime. The transport must
-        // record the abandonment itself before a replacement is permitted.
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let after = sctp.association_stats().await.ok().flatten();
-        if !after.is_some_and(|after| expired_untransmitted_probe(&before, &after)) {
-            return Ok(());
-        }
-        tracing::info!("Replace a Godot interop probe expired before transmission");
-    }
-    channel.send_text(text).await
+    let send = || -> ProbeFuture<'_, webrtc::error::Result<()>> {
+        Box::pin(async move { channel.send_text(text).await })
+    };
+    let stats = || -> ProbeFuture<'_, Option<RTCSctpAssociationStats>> {
+        let sctp = sctp.clone();
+        Box::pin(async move { sctp.association_stats().await.ok().flatten() })
+    };
+    replace_expired_godot_probe(send, stats, GODOT_PROBE_RETRY_DELAY).await?;
+    Ok(())
 }
 
 /// Logical exchange obligations survive transport and membership teardown.
@@ -4582,6 +4613,94 @@ mod tests {
             &intervening_send
         ));
         assert!(!super::expired_untransmitted_probe(&before, &before));
+    }
+
+    #[tokio::test]
+    async fn godot_probe_loop_replaces_only_a_confirmed_pre_transmission_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let probe = RTCSctpOutboundMessageInfo {
+            message_id: 2,
+            stream_id: 3,
+            stream_generation: 8,
+            sequence_number: 0,
+            unordered: true,
+            reliability: "lifetime",
+            transmission_selected: false,
+        };
+        let before = RTCSctpAssociationStats {
+            flow_control: None,
+            data_chunks_received: 0,
+            data_chunks_emitted: 1,
+            data_chunks_retransmitted: 0,
+            messages_abandoned: 1,
+            last_enqueued_message: Some(RTCSctpOutboundMessageInfo {
+                message_id: 1,
+                ..probe
+            }),
+            first_abandoned_message: None,
+            last_abandoned_message: None,
+            data_chunks_accepted: 0,
+            data_chunks_refused: 0,
+            data_chunks_redundant: 0,
+            sack_chunks_received: 0,
+            retransmission_timeouts: 0,
+            acknowledgement_timeouts: 0,
+            fast_retransmissions: 0,
+        };
+        let expired = RTCSctpAssociationStats {
+            messages_abandoned: 2,
+            last_enqueued_message: Some(probe),
+            last_abandoned_message: Some(probe),
+            ..before
+        };
+
+        let sends = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Mutex::new(VecDeque::from([
+            before, expired, expired, expired,
+        ])));
+        let send = {
+            let sends = sends.clone();
+            move || -> super::ProbeFuture<'static, webrtc::error::Result<()>> {
+                sends.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        };
+        let stats = {
+            let queue = queue.clone();
+            move || -> super::ProbeFuture<'static, Option<RTCSctpAssociationStats>> {
+                let next = queue.lock().unwrap().pop_front();
+                Box::pin(async move { next })
+            }
+        };
+        let count = super::replace_expired_godot_probe(send, stats, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(count, 2, "one confirmed expiry requires one replacement");
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
+
+        let sends = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Mutex::new(VecDeque::from([before, before])));
+        let send = {
+            let sends = sends.clone();
+            move || -> super::ProbeFuture<'static, webrtc::error::Result<()>> {
+                sends.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        };
+        let stats = {
+            let queue = queue.clone();
+            move || -> super::ProbeFuture<'static, Option<RTCSctpAssociationStats>> {
+                let next = queue.lock().unwrap().pop_front();
+                Box::pin(async move { next })
+            }
+        };
+        let count = super::replace_expired_godot_probe(send, stats, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "no confirmed expiry keeps the one-shot send");
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 
     use super::{
