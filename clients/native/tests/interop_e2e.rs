@@ -137,15 +137,45 @@ use uuid::Uuid;
 /// late-join and exchange scenario.
 #[test]
 fn godot_exchange_enables_expired_probe_replacement() {
-    assert!(harness::godot_exchange_resends_expired_probe(&[
-        "--channel-profile",
-        "godot"
-    ]));
-    assert!(!harness::godot_exchange_resends_expired_probe(&[
-        "--channel-profile",
-        "reference"
-    ]));
-    assert!(!harness::godot_exchange_resends_expired_probe(&[]));
+    use tokio::process::Command;
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    let mut godot = Command::new("client");
+    harness::configure_exchange_args(&mut godot, true, &["--channel-profile", "godot"]);
+    let godot = args(&godot);
+    assert!(godot.iter().any(|arg| arg == "--exchange"));
+    assert!(
+        godot
+            .iter()
+            .any(|arg| arg == "--interop-resend-expired-probe"),
+        "a Godot exchange must pass the replacement flag: {godot:?}"
+    );
+
+    let mut reference = Command::new("client");
+    harness::configure_exchange_args(&mut reference, true, &["--channel-profile", "reference"]);
+    let reference = args(&reference);
+    assert!(reference.iter().any(|arg| arg == "--exchange"));
+    assert!(
+        !reference
+            .iter()
+            .any(|arg| arg == "--interop-resend-expired-probe"),
+        "a reference exchange must not pass the Godot flag: {reference:?}"
+    );
+
+    let mut without_exchange = Command::new("client");
+    harness::configure_exchange_args(
+        &mut without_exchange,
+        false,
+        &["--channel-profile", "godot"],
+    );
+    assert!(args(&without_exchange).is_empty());
 }
 
 /// Serializes the multi-process scenarios (see module docs).

@@ -535,6 +535,18 @@ pub fn godot_exchange_resends_expired_probe(extra_args: &[&str]) -> bool {
         .any(|args| args == ["--channel-profile", "godot"])
 }
 
+/// Add the exchange flags to a native client command. Kept separate from the
+/// spawn path so a test can inspect the exact arguments (#1639).
+pub fn configure_exchange_args(command: &mut Command, exchange: bool, extra_args: &[&str]) {
+    if !exchange {
+        return;
+    }
+    command.arg("--exchange");
+    if godot_exchange_resends_expired_probe(extra_args) {
+        command.arg("--interop-resend-expired-probe");
+    }
+}
+
 /// Spawn one reference-client binary; its stderr goes to a file under
 /// `workdir`, stdout is piped for JSONL event reading.
 pub fn spawn_client(spec: &ClientSpec<'_>, workdir: &Path) -> ClientProcess {
@@ -585,12 +597,7 @@ pub fn spawn_client_with_windows(
             command.arg("--create-room");
         }
     }
-    if spec.exchange {
-        command.arg("--exchange");
-        if godot_exchange_resends_expired_probe(spec.extra_args) {
-            command.arg("--interop-resend-expired-probe");
-        }
-    }
+    configure_exchange_args(&mut command, spec.exchange, spec.extra_args);
     if let Some(payload) = spec.relay_payload {
         command.arg("--relay-payload").arg(payload);
     }
