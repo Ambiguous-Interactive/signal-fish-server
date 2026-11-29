@@ -2,7 +2,7 @@
 # Explicit ownership keeps repository checks out of the server build graph.
 autotests = false
 name = "signal-fish-server"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 authors = ["Ambiguous Interactive <eli@theambiguous.co>"]
