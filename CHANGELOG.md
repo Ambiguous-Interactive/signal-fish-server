@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   engines; exhaustive `ChannelProfile` matches must handle it. It matches their
   IDs, ordering, and absent lifetime (#1240).
 
+### Fixed
+
+- Replace a native Godot exchange probe abandoned before transmission instead of
+  reporting a missing unreliable receipt (#1639).
+
 ## [0.13.0] - 2026-11-27
 
 ### Added

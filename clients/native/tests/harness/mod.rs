@@ -525,6 +525,16 @@ pub struct ClientSpec<'a> {
     pub extra_args: &'a [&'a str],
 }
 
+/// #1639: the Godot profile's one-millisecond lifetime can abandon an
+/// exchange probe before transmission. Every Godot exchange must enable the
+/// confirmed-expiry replacement; other profiles keep the ordinary one-shot
+/// send.
+pub fn godot_exchange_resends_expired_probe(extra_args: &[&str]) -> bool {
+    extra_args
+        .windows(2)
+        .any(|args| args == ["--channel-profile", "godot"])
+}
+
 /// Spawn one reference-client binary; its stderr goes to a file under
 /// `workdir`, stdout is piped for JSONL event reading.
 pub fn spawn_client(spec: &ClientSpec<'_>, workdir: &Path) -> ClientProcess {
@@ -577,11 +587,7 @@ pub fn spawn_client_with_windows(
     }
     if spec.exchange {
         command.arg("--exchange");
-        if spec
-            .extra_args
-            .windows(2)
-            .any(|args| args == ["--channel-profile", "godot"])
-        {
+        if godot_exchange_resends_expired_probe(spec.extra_args) {
             command.arg("--interop-resend-expired-probe");
         }
     }

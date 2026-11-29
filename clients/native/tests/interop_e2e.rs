@@ -131,6 +131,23 @@ use serde_json::{json, Value};
 use signal_fish_reference_native::engine::{local_udp_addrs, EngineSettings, IpFamily};
 use uuid::Uuid;
 
+/// #1639: only the Godot profile's one-millisecond lifetime can abandon a
+/// probe before transmission, so only it enables the confirmed-expiry
+/// replacement. A regression here would silently drop the repair from every
+/// late-join and exchange scenario.
+#[test]
+fn godot_exchange_enables_expired_probe_replacement() {
+    assert!(harness::godot_exchange_resends_expired_probe(&[
+        "--channel-profile",
+        "godot"
+    ]));
+    assert!(!harness::godot_exchange_resends_expired_probe(&[
+        "--channel-profile",
+        "reference"
+    ]));
+    assert!(!harness::godot_exchange_resends_expired_probe(&[]));
+}
+
 /// Serializes the multi-process scenarios (see module docs).
 static SCENARIO_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Fully degraded ceiling for a TWO-client-wave scenario (4 and 9): the

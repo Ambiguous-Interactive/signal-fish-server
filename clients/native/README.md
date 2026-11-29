@@ -84,6 +84,14 @@ qualification, not a claim of full Godot application support. Repaired-engine
 lifetime behavior remains tracked in
 [Godot #433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433).
 
+The one-millisecond lifetime can abandon an exchange probe before transmission
+under scheduling pressure. The interop harness enables
+`--interop-resend-expired-probe` for every Godot exchange scenario. The client
+replaces a probe only after association statistics confirm that the exact new
+message was abandoned before transmission. It does not retry a transmitted
+loss. Reliable receipts and all receipt requirements stay unchanged. Issue #1639
+records the controlled reproduction.
+
 Both offerer and answerer create and poll all three channels before SDP negotiation.
 All three must open before the engine reports a connected pair. Closure of any
 required channel stops new send selection and input admission until a fresh pair.
