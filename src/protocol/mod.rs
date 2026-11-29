@@ -748,6 +748,7 @@ mod tests {
     fn expected_game_name_ok(name: &str, config: &ProtocolConfig) -> bool {
         !name.is_empty()
             && name.len() <= config.max_game_name_length
+            && !name.trim().is_empty()
             && name
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == ' ')

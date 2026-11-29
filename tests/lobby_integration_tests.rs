@@ -1285,3 +1285,77 @@ async fn spectator_live_lifecycle_relay_and_room_switch_stay_read_only() {
         "old room cannot leak into the new observer session",
     );
 }
+
+/// A blank game name cannot open a namespace. The validator rejects it before
+/// any room row exists, exactly as it already rejects `""`. A name with an
+/// internal space remains a normal join.
+#[tokio::test]
+async fn blank_game_name_is_refused_without_creating_a_room() {
+    let server = create_test_server().await;
+    let host_id = Uuid::new_v4();
+    let (host_tx, mut host_rx) = mpsc::channel(64);
+    server.connect_client(host_id, host_tx).await;
+
+    server
+        .handle_join_room(
+            &host_id,
+            "   ".to_string(),
+            Some("BLANK1".to_string()),
+            "Host".to_string(),
+            Some(4),
+            Some(true),
+            None,
+            None,
+            None,
+        )
+        .await;
+    match recv_now(&mut host_rx, "blank game-name refusal").as_ref() {
+        ServerMessage::RoomJoinFailed { error_code, .. } => {
+            assert_eq!(*error_code, Some(ErrorCode::InvalidGameName));
+        }
+        other => panic!("expected RoomJoinFailed, got {other:?}"),
+    }
+    assert_no_pending_message(&mut host_rx, "blank game-name refusal is terminal");
+    server
+        .handle_join_as_spectator(
+            &host_id,
+            "   ".to_string(),
+            "BLANK1".to_string(),
+            "Viewer".to_string(),
+            None,
+        )
+        .await;
+    match recv_now(&mut host_rx, "blank spectator game-name refusal").as_ref() {
+        ServerMessage::SpectatorJoinFailed { error_code, .. } => {
+            assert_eq!(*error_code, Some(ErrorCode::InvalidGameName));
+        }
+        other => panic!("expected SpectatorJoinFailed, got {other:?}"),
+    }
+    assert!(
+        server
+            .database()
+            .get_room("   ", "BLANK1")
+            .await
+            .expect("room lookup succeeds")
+            .is_none(),
+        "a blank game-name request must not create a room"
+    );
+
+    let valid_id = Uuid::new_v4();
+    let (valid_tx, mut valid_rx) = mpsc::channel(64);
+    server.connect_client(valid_id, valid_tx).await;
+    server
+        .handle_join_room(
+            &valid_id,
+            "My Game".to_string(),
+            Some("BLANK2".to_string()),
+            "Host".to_string(),
+            Some(4),
+            Some(true),
+            None,
+            None,
+            None,
+        )
+        .await;
+    expect_room_joined(&mut valid_rx, "internal-space game name still joins");
+}
