@@ -131,6 +131,64 @@ use serde_json::{json, Value};
 use signal_fish_reference_native::engine::{local_udp_addrs, EngineSettings, IpFamily};
 use uuid::Uuid;
 
+/// #1639: only the Godot profile's one-millisecond lifetime can abandon a
+/// probe before transmission, so only it enables the confirmed-expiry
+/// replacement. A regression here would silently drop the repair from every
+/// late-join and exchange scenario.
+#[test]
+fn godot_exchange_enables_expired_probe_replacement() {
+    fn args(spec: &ClientSpec<'_>, workdir: &std::path::Path) -> Vec<String> {
+        let (command, _) = harness::native_client_command(spec, workdir, 1, 1);
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    let workdir = tempfile::tempdir().expect("create client workdir");
+    let spec = |exchange, extra_args| ClientSpec {
+        name: "client",
+        server_url: "ws://127.0.0.1:1",
+        game_name: "test",
+        join_code: None,
+        peers: 1,
+        exchange,
+        relay_payload: None,
+        extra_args,
+    };
+
+    let godot = args(&spec(true, &["--channel-profile", "godot"]), workdir.path());
+    assert!(godot.iter().any(|arg| arg == "--exchange"));
+    assert!(
+        godot
+            .iter()
+            .any(|arg| arg == "--interop-resend-expired-probe"),
+        "a Godot exchange must pass the replacement flag: {godot:?}"
+    );
+
+    let reference = args(
+        &spec(true, &["--channel-profile", "reference"]),
+        workdir.path(),
+    );
+    assert!(reference.iter().any(|arg| arg == "--exchange"));
+    assert!(
+        !reference
+            .iter()
+            .any(|arg| arg == "--interop-resend-expired-probe"),
+        "a reference exchange must not pass the Godot flag: {reference:?}"
+    );
+
+    let without_exchange = args(
+        &spec(false, &["--channel-profile", "godot"]),
+        workdir.path(),
+    );
+    assert!(!without_exchange.iter().any(|arg| arg == "--exchange"));
+    assert!(!without_exchange
+        .iter()
+        .any(|arg| arg == "--interop-resend-expired-probe"));
+}
+
 /// Serializes the multi-process scenarios (see module docs).
 static SCENARIO_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Fully degraded ceiling for a TWO-client-wave scenario (4 and 9): the

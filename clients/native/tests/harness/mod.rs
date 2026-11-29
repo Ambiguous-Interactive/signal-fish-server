@@ -525,6 +525,28 @@ pub struct ClientSpec<'a> {
     pub extra_args: &'a [&'a str],
 }
 
+/// #1639: the Godot profile's one-millisecond lifetime can abandon an
+/// exchange probe before transmission. Every Godot exchange must enable the
+/// confirmed-expiry replacement; other profiles keep the ordinary one-shot
+/// send.
+pub fn godot_exchange_resends_expired_probe(extra_args: &[&str]) -> bool {
+    extra_args
+        .windows(2)
+        .any(|args| args == ["--channel-profile", "godot"])
+}
+
+/// Add the exchange flags to a native client command. Kept separate from the
+/// spawn path so a test can inspect the exact arguments (#1639).
+pub fn configure_exchange_args(command: &mut Command, exchange: bool, extra_args: &[&str]) {
+    if !exchange {
+        return;
+    }
+    command.arg("--exchange");
+    if godot_exchange_resends_expired_probe(extra_args) {
+        command.arg("--interop-resend-expired-probe");
+    }
+}
+
 /// Spawn one reference-client binary; its stderr goes to a file under
 /// `workdir`, stdout is piped for JSONL event reading.
 pub fn spawn_client(spec: &ClientSpec<'_>, workdir: &Path) -> ClientProcess {
@@ -536,12 +558,12 @@ pub fn spawn_client(spec: &ClientSpec<'_>, workdir: &Path) -> ClientProcess {
 /// Most scenarios use [`spawn_client`]'s generous CI ceilings. Failure-path
 /// regressions use shorter windows so a deliberately unmet criterion remains
 /// deterministic without adding tens of seconds to every interop run.
-pub fn spawn_client_with_windows(
+pub fn native_client_command(
     spec: &ClientSpec<'_>,
     workdir: &Path,
     run_for_secs: u64,
     max_runtime_secs: u64,
-) -> ClientProcess {
+) -> (Command, PathBuf) {
     let stderr_path = workdir.join(format!("client-{}-stderr.log", spec.name));
     let stderr_file = std::fs::File::create(&stderr_path).expect("create client stderr capture");
 
@@ -575,16 +597,7 @@ pub fn spawn_client_with_windows(
             command.arg("--create-room");
         }
     }
-    if spec.exchange {
-        command.arg("--exchange");
-        if spec
-            .extra_args
-            .windows(2)
-            .any(|args| args == ["--channel-profile", "godot"])
-        {
-            command.arg("--interop-resend-expired-probe");
-        }
-    }
+    configure_exchange_args(&mut command, spec.exchange, spec.extra_args);
     if let Some(payload) = spec.relay_payload {
         command.arg("--relay-payload").arg(payload);
     }
@@ -595,7 +608,17 @@ pub fn spawn_client_with_windows(
         .stderr(Stdio::from(stderr_file))
         .env("RUST_LOG", "info")
         .kill_on_drop(true);
+    (command, stderr_path)
+}
 
+pub fn spawn_client_with_windows(
+    spec: &ClientSpec<'_>,
+    workdir: &Path,
+    run_for_secs: u64,
+    max_runtime_secs: u64,
+) -> ClientProcess {
+    let (mut command, stderr_path) =
+        native_client_command(spec, workdir, run_for_secs, max_runtime_secs);
     let mut child = command.spawn().expect("spawn the reference client binary");
     let stdout = child.stdout.take().expect("client stdout is piped");
     ClientProcess {
