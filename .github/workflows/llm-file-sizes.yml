@@ -16,6 +16,7 @@ on:
       - ".llm/**"
       - "scripts/check-llm-file-sizes.sh"
       - "scripts/check-llm-example-files.sh"
+      - "scripts/check_llm_example_files.py"
       - ".github/workflows/llm-file-sizes.yml"
 
 concurrency:
