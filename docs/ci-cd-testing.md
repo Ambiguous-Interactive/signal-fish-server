@@ -1003,6 +1003,30 @@ support the replacement; then rerun the same test with strict provenance.
 Existing [#1111](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1111)
 tracks this dependency watch. This records an analyzer limit, not a demonstrated runtime defect.
 
+### ASAN Capacity Test Isolation
+
+The two-player lossy capacity cell is sensitive to a 500 ms generator wake
+bound. Under AddressSanitizer, the full `cargo test` target runs four tests at
+once. One sort-and-serialize unit test takes about nine seconds under ASAN.
+When that test runs with the capacity cell, the generator task can wake more
+than 500 ms late even though every owed delivery is exact.
+
+The retained failing job (40805116912/123222146507) records 960 ms of runqueue
+wait and a 500 ms late wake. A matched run on an unloaded host passes the
+unchanged cell. Eight CPU-bound processes on one CPU reproduce the same
+`generator_saturated` verdict with 846-1272 ms of runqueue wait. No server or
+generator defect was observed in any matched control. The exact hosted
+scheduler state is not recoverable. The physical cause remains unproven, and a
+server or generator defect is not ruled out. Host starvation is the supported
+explanation, not a proved single-event cause.
+
+Keep the workload, 500 ms bound, and delivery assertions unchanged. The heavy
+sort test shares `serial_test`'s lock with the live capacity cells so
+`cargo test` cannot overlap them. Do not treat a starved-host failure as a
+product regression. Re-run the cell on an unloaded host and retain the
+runqueue evidence. This removes the known in-process overlap; external host
+starvation can still invalidate a run.
+
 ### Viewing Results
 
 Output artifacts are uploaded even when either gating analyzer reports a
