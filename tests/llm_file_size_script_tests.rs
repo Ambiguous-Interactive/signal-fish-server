@@ -28,11 +28,16 @@ fn run_checker_with_fixture_and_env(
 ) -> (i32, String) {
     let temp_root = unique_temp_dir("llm-size-check");
     let script_src = repo_root().join("scripts/check-llm-file-sizes.sh");
+    let module_src = repo_root().join("scripts/check_llm_file_sizes.py");
     let script_dst = temp_root.path().join("scripts/check-llm-file-sizes.sh");
+    let module_dst = temp_root.path().join("scripts/check_llm_file_sizes.py");
 
     let script = fs::read_to_string(&script_src)
         .unwrap_or_else(|e| panic!("Failed to read {}: {e}", script_src.display()));
+    let module = fs::read_to_string(&module_src)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", module_src.display()));
     write_file(&script_dst, &script);
+    write_file(&module_dst, &module);
 
     for (relative_path, content) in files {
         write_file(&temp_root.path().join(relative_path), content);
@@ -289,6 +294,67 @@ fn test_warning_threshold_matches_documented_policy() {
                 "line count {line_count} is below the documented warning zone and should not warn.\nOutput:\n{output}"
             );
         }
+    }
+}
+
+#[test]
+fn test_checker_ignores_cdpath_during_script_directory_resolution() {
+    let files = vec![fixture_file(".llm/skills/ok.md", make_lines(5))];
+    let (exit_code, output) = run_checker_with_fixture_and_env(&files, &[], &[("CDPATH", ".")]);
+
+    assert_eq!(
+        exit_code, 0,
+        "CDPATH must not add output to the script directory lookup.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("[OK] All 1 LLM file(s) are within the 300-line limit."),
+        "the checker should still run normally with CDPATH set.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_checker_emits_utf8_under_a_narrow_stdout_encoding() {
+    let files = vec![fixture_file(".llm/skills/too-long.md", make_lines(301))];
+    let (exit_code, output) =
+        run_checker_with_fixture_and_env(&files, &[], &[("PYTHONIOENCODING", "cp1252")]);
+
+    assert_eq!(
+        exit_code, 1,
+        "the checker must report the violation under a narrow stdout encoding.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("[ERROR] .llm/skills/too-long.md: 301 lines (max: 300 — exceeds by 1)")
+            && output.contains("Split into focused sub-files of ≤300 lines."),
+        "UTF-8 text must survive a CP1252 stdout preference.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Traceback"),
+        "the checker must not crash while printing remediation.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_line_count_streams_large_files_across_chunk_boundaries() {
+    let files = vec![
+        fixture_file(".llm/skills/large.md", make_lines(70_000)),
+        fixture_file(
+            ".llm/skills/large-no-newline.md",
+            make_lines(70_000).trim_end_matches('\n').to_owned(),
+        ),
+    ];
+    let (exit_code, output) = run_checker_with_fixture(&files, &[]);
+
+    assert_eq!(
+        exit_code, 1,
+        "large files must still report the 300-line violation.\nOutput:\n{output}"
+    );
+    for path in [".llm/skills/large.md", ".llm/skills/large-no-newline.md"] {
+        assert!(
+            output.contains(&format!(
+                "[ERROR] {path}: 70000 lines (max: 300 — exceeds by 69700)"
+            )),
+            "streaming line count must match awk for {path}.\nOutput:\n{output}"
+        );
     }
 }
 
