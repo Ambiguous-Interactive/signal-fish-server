@@ -72,9 +72,17 @@ The deterministic native time-sync tests require zero waits with symmetric
 delivery and equal simulation cadence. They also require the released Fortress
 dependency to recommend a three-frame wait under directional delivery delay
 or a peer simulation pause. These cases retain exact message delivery and
-confirmed checksum agreement. The controls reproduce the faulty assumption
-behind the former live zero-wait gate. They do not identify the original
-hosted scheduling trigger (#1616). The native Fortress gate retains its stricter zero-stall boundary.
+confirmed checksum agreement. The retained #1616 reports show the same shape:
+the waiting peer advanced more simulation frames than its remote (1,957 versus
+1,229 in the initial released phase; 2,405 versus 730 after the same-port
+restart), both peers delivered every application message, and all compared
+checksums matched. The former live zero-wait gate rejected that documented
+correction. The live gate now requires complete, immediate consumption and
+verifies each requested skip. The retained reports do not contain per-callback
+delivery timestamps, so they cannot choose between directional delivery delay
+and a simulation pause. Both are allowed Fortress timing, both produce the same
+three-frame correction, and neither is a first-party transport or server
+defect. The native Fortress gate retains its stricter zero-stall boundary.
 
 The runner then executes a one-admission-per-callback negative control and
 requires the same healthy validator to classify that run as the expected
