@@ -58,10 +58,15 @@ use crate::websocket_test_helpers::WsStream;
 /// ceiling, same rationale as the shared harness `CONNECT_TIMEOUT`).
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Backstop after the delivery drain and one bounded reconnect step. A
+/// Backstop after the delivery drain and one bounded reconnect. A
 /// room-replacement rejoin must not be aborted by the drain deadline while
-/// its documented dial, upgrade, authentication, or join step is still live.
+/// its documented dial, upgrade, authentication, or join steps are still live.
 const HARD_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
+
+/// A reconnect can perform the dial, upgrade, authentication, and join steps in
+/// sequence, each with its own `STEP_TIMEOUT`. The hard deadline must admit the
+/// whole sequence, not one step.
+const RECONNECT_STEP_BUDGET: Duration = STEP_TIMEOUT.saturating_mul(4);
 
 /// Leave room to publish the pending reconnect stage before the hard backstop
 /// aborts the peer task.
@@ -831,7 +836,11 @@ pub(super) async fn run_with_capture(
     // drain after that send — never one at the expense of the other.
     let quiescence_us =
         max_intended_us + micros(config.generator_lag_bound) + micros(config.drain_grace);
-    let hard_deadline_us = peer_deadline_us(quiescence_us, hook_extra_us);
+    let reconnect_budget_us = match config.churn {
+        ChurnSchedule::None => 0,
+        _ => micros(RECONNECT_STEP_BUDGET),
+    };
+    let hard_deadline_us = peer_deadline_us(quiescence_us, hook_extra_us, reconnect_budget_us);
     let (mut start_tx, start_rx) = tokio::sync::watch::channel(None);
     let mut readiness = Vec::new();
 
@@ -2281,9 +2290,9 @@ struct PeerChurnCycle {
 }
 
 /// The hard peer deadline covers the delivery drain, every declared hook, and
-/// one bounded reconnect step.
-fn peer_deadline_us(quiescence_us: u64, hook_extra_us: u64) -> u64 {
-    quiescence_us + hook_extra_us + micros(STEP_TIMEOUT) + micros(HARD_DEADLINE_MARGIN)
+/// the full bounded reconnect sequence.
+fn peer_deadline_us(quiescence_us: u64, hook_extra_us: u64, reconnect_budget_us: u64) -> u64 {
+    quiescence_us + hook_extra_us + reconnect_budget_us + micros(HARD_DEADLINE_MARGIN)
 }
 
 /// Describe a reconnect that exhausted its bounded deadline without hiding the
@@ -4464,7 +4473,8 @@ mod session_poll_tests {
         assert!(failure.contains("websocket_upgrade"), "{failure}");
         let started = Instant::now();
         let (_sink, _rx, _player, _tails) = reconnect_and_join(
-            Instant::now() + Duration::from_micros(peer_deadline_us(0, 0)),
+            Instant::now()
+                + Duration::from_micros(peer_deadline_us(0, 0, micros(RECONNECT_STEP_BUDGET))),
             &url,
             Encoding::V2Json,
             "STAGE1".into(),
@@ -4479,18 +4489,19 @@ mod session_poll_tests {
         abort_and_join(vec![server]).await.unwrap();
     }
 
-    /// #1352: the hard peer deadline admits the full documented reconnect step
-    /// before its own backstop fires.
+    /// #1352: the hard peer deadline admits the full reconnect sequence before
+    /// its own backstop fires.
     #[tokio::test(start_paused = true)]
-    async fn hard_peer_deadline_admits_one_bounded_reconnect_step() {
+    async fn hard_peer_deadline_admits_the_full_reconnect_sequence() {
         assert_eq!(
-            peer_deadline_us(4_169_299, 0),
-            4_169_299 + micros(STEP_TIMEOUT) + micros(HARD_DEADLINE_MARGIN),
-            "the drain deadline alone must not abort a live reconnect step"
+            peer_deadline_us(4_169_299, 0, micros(RECONNECT_STEP_BUDGET)),
+            4_169_299 + micros(RECONNECT_STEP_BUDGET) + micros(HARD_DEADLINE_MARGIN),
+            "the drain deadline alone must not abort a live reconnect sequence"
         );
         let (url, server) = stalled_upgrade_fixture().await;
         let plan = crate::unit_context().plans.remove(0);
-        let deadline = Instant::now() + Duration::from_micros(peer_deadline_us(0, 0));
+        let deadline = Instant::now()
+            + Duration::from_micros(peer_deadline_us(0, 0, micros(RECONNECT_STEP_BUDGET)));
         let started = Instant::now();
         let failure = reconnect_and_join(
             deadline,
@@ -4970,7 +4981,7 @@ mod session_poll_tests {
             (sink, reader, PlayerId::nil(), Default::default()),
             Arc::clone(&log),
             1_000_000,
-            peer_deadline_us(1_000_000, 0),
+            peer_deadline_us(1_000_000, 0, micros(RECONNECT_STEP_BUDGET)),
             None,
             false,
         ));
@@ -6004,7 +6015,7 @@ mod session_poll_tests {
                 (sink, reader, PlayerId::new_v4(), Default::default()),
                 Arc::clone(&log),
                 4_000_000,
-                peer_deadline_us(4_000_000, 0),
+                peer_deadline_us(4_000_000, 0, micros(RECONNECT_STEP_BUDGET)),
                 Some(Duration::from_secs(2)),
                 false,
             ));
