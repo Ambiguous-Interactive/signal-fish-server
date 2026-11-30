@@ -1312,6 +1312,13 @@ function runOriginalWaitReportSelfTests() {
     ["stalled callback", (report) => { report.callback_intervals.max_us = 500_000; }],
     ["long relay hold", (report) => { report.peak_oldest_queue_age_us = 500_000; }],
     ["mismatched frame lead", (report) => { report.wait_generation_observations.events[0].frames_ahead = 4; }],
+    ["missing advance", (report) => { delete report.wait_generation_observations.events[0].advance_us; }],
+    ["missing callback interval", (report) => { delete report.wait_generation_observations.events[0].callback_interval_us; }],
+    ["missing remote poll", (report) => { delete report.wait_generation_observations.events[0].remote_poll_us; }],
+    ["missing callback maximum", (report) => { delete report.callback_intervals.max_us; }],
+    ["missing queue age", (report) => { delete report.peak_oldest_queue_age_us; }],
+    ["missing frame lead", (report) => { delete report.wait_generation_observations.events[0].frames_ahead; }],
+    ["missing skip count", (report) => { delete report.wait_generation_observations.events[0].skip_frames; }],
   ]) {
     const report = structuredClone(reports[0].report);
     mutate(report);
@@ -1335,23 +1342,47 @@ function retainedTimingViolations(name, report) {
     oldest_queue_age_us: 17_500,
   };
   const generation = report.wait_generation_observations.events[0];
+  const maxCallback = report.callback_intervals?.max_us;
   const violations = [];
-  if (generation.advance_us > limits.generating_advance_us) {
+  const requireFinite = (label, value) => {
+    if (Number.isFinite(value)) return true;
+    violations.push(`${name}: missing ${label}`);
+    return false;
+  };
+  if (
+    requireFinite("generating advance", generation.advance_us) &&
+    generation.advance_us > limits.generating_advance_us
+  ) {
     violations.push(`${name}: generating advance ${generation.advance_us} us`);
   }
-  if (generation.callback_interval_us > limits.callback_interval_us) {
+  if (
+    requireFinite("generating callback interval", generation.callback_interval_us) &&
+    generation.callback_interval_us > limits.callback_interval_us
+  ) {
     violations.push(`${name}: generating callback interval ${generation.callback_interval_us} us`);
   }
-  if (generation.remote_poll_us > limits.remote_poll_us) {
+  if (
+    requireFinite("generating remote poll", generation.remote_poll_us) &&
+    generation.remote_poll_us > limits.remote_poll_us
+  ) {
     violations.push(`${name}: generating remote poll ${generation.remote_poll_us} us`);
   }
-  if (report.callback_intervals.max_us > limits.observed_callback_interval_us) {
-    violations.push(`${name}: maximum callback interval ${report.callback_intervals.max_us} us`);
+  if (
+    requireFinite("maximum callback interval", maxCallback) &&
+    maxCallback > limits.observed_callback_interval_us
+  ) {
+    violations.push(`${name}: maximum callback interval ${maxCallback} us`);
   }
-  if (report.peak_oldest_queue_age_us > limits.oldest_queue_age_us) {
+  if (
+    requireFinite("oldest relay queue age", report.peak_oldest_queue_age_us) &&
+    report.peak_oldest_queue_age_us > limits.oldest_queue_age_us
+  ) {
     violations.push(`${name}: oldest relay queue age ${report.peak_oldest_queue_age_us} us`);
   }
-  if (generation.frames_ahead !== generation.skip_frames) {
+  const leadPresent =
+    requireFinite("frames ahead", generation.frames_ahead) &&
+    requireFinite("skip frames", generation.skip_frames);
+  if (leadPresent && generation.frames_ahead !== generation.skip_frames) {
     violations.push(
       `${name}: frames_ahead ${generation.frames_ahead} != skip_frames ${generation.skip_frames}`,
     );
