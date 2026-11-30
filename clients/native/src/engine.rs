@@ -898,6 +898,11 @@ impl Engine {
                 .is_some_and(|pending| pending.generation == generation)
     }
 
+    /// Generation of the current physical link toward `peer`, if one exists.
+    pub fn generation_of(&self, peer: PlayerId) -> Option<u64> {
+        self.peers.get(&peer).map(|link| link.generation)
+    }
+
     pub fn is_current_event(&self, event: &EngineEvent) -> bool {
         let (peer, generation) = event.peer_generation();
         self.is_current_generation(peer, generation)

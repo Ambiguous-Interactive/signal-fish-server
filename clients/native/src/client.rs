@@ -2782,12 +2782,18 @@ impl Orchestrator<'_> {
         }
         self.exchange_ledger.note_sent(peer, label);
         if label == UNRELIABLE_LABEL {
-            self.unreliable_exchange_retries.insert(peer, 0);
-            self.unreliable_exchange_retry_peers.insert(peer);
-            self.unreliable_exchange_retry_at = Some(checked_deadline(
-                Instant::now(),
-                UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
-            ));
+            let acked = self
+                .engine
+                .generation_of(peer)
+                .is_some_and(|generation| self.acked_exchange_probes.contains(&(peer, generation)));
+            if !acked {
+                self.unreliable_exchange_retries.insert(peer, 0);
+                self.unreliable_exchange_retry_peers.insert(peer);
+                self.unreliable_exchange_retry_at = Some(checked_deadline(
+                    Instant::now(),
+                    UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
+                ));
+            }
         }
         if ExchangeLedger::missing_labels(self.exchange_ledger.sent_on_current_link.get(&peer))
             .is_empty()
@@ -5813,6 +5819,29 @@ mod tests {
             state.deferred_exchange.is_empty(),
             "an inactive queued retry is dropped at dispatch"
         );
+
+        // An ack that races ahead of the first send completion still stops
+        // retries; the completion must not re-arm them.
+        state.acked_exchange_probes.insert((peer, 1));
+        state.unreliable_exchange_retries.clear();
+        state.unreliable_exchange_retry_peers.clear();
+        state.unreliable_exchange_retry_at = None;
+        state
+            .complete_exchange_send(
+                peer,
+                UNRELIABLE_LABEL,
+                "late-completion".to_string(),
+                Ok(()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !state.unreliable_exchange_retry_peers.contains(&peer),
+            "an early ack prevents retry re-arming"
+        );
+        assert!(state.unreliable_exchange_retry_at.is_none());
+        state.acked_exchange_probes.remove(&(peer, 1));
 
         state
             .unreliable_exchange_retries
