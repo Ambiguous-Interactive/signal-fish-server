@@ -72,9 +72,29 @@ The deterministic native time-sync tests require zero waits with symmetric
 delivery and equal simulation cadence. They also require the released Fortress
 dependency to recommend a three-frame wait under directional delivery delay
 or a peer simulation pause. These cases retain exact message delivery and
-confirmed checksum agreement. The controls reproduce the faulty assumption
-behind the former live zero-wait gate. They do not identify the original
-hosted scheduling trigger (#1616). The native Fortress gate retains its stricter zero-stall boundary.
+confirmed checksum agreement.
+
+The retained #1616 reports show the same shape. The waiting peer advanced more
+simulation frames than its remote (1,957 versus 1,229 in the initial released
+phase; 2,405 versus 730 after the same-port restart), both peers delivered every
+application message, and all compared checksums matched. The generating advance
+took 0 us and 100 us. The callback interval was 17.7 ms and 17.4 ms, the remote
+poll took 0 us, and the deepest relay queue age was 17.5 ms and 17.4 ms. No peer
+stalled. The former live zero-wait gate rejected this documented Fortress
+correction. The live gate now requires complete, immediate consumption and
+verifies each requested skip.
+
+The retained reports do not contain per-callback delivery timestamps. They
+cannot choose directional delivery delay from a peer simulation pause. Released
+Fortress 0.13.0 recommends a wait only when its 30-frame rolling average frame
+advantage reaches three (`MIN_RECOMMENDATION`). A one-frame delivery hold stays
+below that threshold; the matched one-frame and two-frame native controls
+produce zero waits, while the six-frame control produces the same three-frame
+correction. A one-frame server or relay hold alone cannot produce the retained
+recommendation. The exact timing class remains unrecorded; both allowed classes
+produce the same correction, and the reports do not establish a first-party
+transport or server cause. The zero-wait gate was the defect. The native
+Fortress gate retains its stricter zero-stall boundary.
 
 The runner then executes a one-admission-per-callback negative control and
 requires the same healthy validator to classify that run as the expected

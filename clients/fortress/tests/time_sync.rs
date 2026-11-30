@@ -181,6 +181,11 @@ fn time_sync_case(delays: [u64; 2], paused_peer: Option<usize>, expected_waits: 
 #[test]
 fn matched_rtt_separates_symmetric_delivery_from_legitimate_waits() {
     time_sync_case([4, 4], None, [0, 0]);
+    // Fortress 0.13.0 requires a rolling-window advantage of at least three
+    // before it recommends a wait. A one-frame or two-frame delivery lead
+    // stays below that threshold.
+    time_sync_case([2, 1], None, [0, 0]);
+    time_sync_case([3, 1], None, [0, 0]);
     time_sync_case([7, 1], None, [0, 1]);
     time_sync_case([1, 7], None, [1, 0]);
 }
