@@ -767,7 +767,8 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
         unreliable_exchange_retry_peers: BTreeSet::new(),
         retry_exchange_sends_in_flight: BTreeSet::new(),
         reported_exchange_receipts: BTreeSet::new(),
-        acked_exchange_probes: BTreeSet::new(),
+        received_exchange_acks: BTreeSet::new(),
+        sent_exchange_acks: BTreeSet::new(),
         #[cfg(test)]
         exchange_send_hook: None,
         exchange_released: cli.exchange_release_file.is_none(),
@@ -1571,7 +1572,10 @@ struct Orchestrator<'a> {
     /// does not emit a second logical message.
     reported_exchange_receipts: BTreeSet<(PlayerId, u64, String)>,
     /// Physical unreliable probes the peer acknowledged on the reliable path.
-    acked_exchange_probes: BTreeSet<(PlayerId, u64)>,
+    /// Inbound reliable-channel acknowledgments for our outbound probe.
+    received_exchange_acks: BTreeSet<(PlayerId, u64)>,
+    /// Outbound acknowledgments we sent for a peer's unreliable probe.
+    sent_exchange_acks: BTreeSet<(PlayerId, u64)>,
     #[cfg(test)]
     exchange_send_hook: Option<std::sync::Arc<std::sync::Mutex<ExchangeSendHook>>>,
     /// Whether an optional harness gate has released the application exchange.
@@ -2590,7 +2594,9 @@ impl Orchestrator<'_> {
             .retain(|(pending_peer, _)| *pending_peer != peer);
         self.reported_exchange_receipts
             .retain(|(receipt_peer, _, _)| *receipt_peer != peer);
-        self.acked_exchange_probes
+        self.received_exchange_acks
+            .retain(|(acked_peer, _)| *acked_peer != peer);
+        self.sent_exchange_acks
             .retain(|(acked_peer, _)| *acked_peer != peer);
     }
 
@@ -2782,10 +2788,9 @@ impl Orchestrator<'_> {
         }
         self.exchange_ledger.note_sent(peer, label);
         if label == UNRELIABLE_LABEL {
-            let acked = self
-                .engine
-                .generation_of(peer)
-                .is_some_and(|generation| self.acked_exchange_probes.contains(&(peer, generation)));
+            let acked = self.engine.generation_of(peer).is_some_and(|generation| {
+                self.received_exchange_acks.contains(&(peer, generation))
+            });
             if !acked {
                 self.unreliable_exchange_retries.insert(peer, 0);
                 self.unreliable_exchange_retry_peers.insert(peer);
@@ -3468,6 +3473,7 @@ impl Orchestrator<'_> {
                     // A queued ack from a retired link must not stop the
                     // replacement link's retries.
                     if self.engine.is_current_generation(peer, generation) {
+                        self.received_exchange_acks.insert((peer, generation));
                         self.clear_unreliable_exchange_retry(peer);
                     }
                     return Ok(());
@@ -3483,7 +3489,7 @@ impl Orchestrator<'_> {
                         self.exchange_ledger.note_received(peer, label.clone());
                     }
                     if label == UNRELIABLE_LABEL
-                        && !self.acked_exchange_probes.contains(&(peer, generation))
+                        && !self.sent_exchange_acks.contains(&(peer, generation))
                     {
                         // A duplicate probe still needs an acknowledgment
                         // attempt: the first reliable send may have failed.
@@ -3494,7 +3500,7 @@ impl Orchestrator<'_> {
                             )
                             .await;
                             if ack.is_ok_and(|result| result.is_ok()) {
-                                self.acked_exchange_probes.insert((peer, generation));
+                                self.sent_exchange_acks.insert((peer, generation));
                             }
                         }
                     }
@@ -5560,7 +5566,8 @@ mod tests {
             unreliable_exchange_retry_peers: BTreeSet::new(),
             retry_exchange_sends_in_flight: BTreeSet::new(),
             reported_exchange_receipts: BTreeSet::new(),
-            acked_exchange_probes: BTreeSet::new(),
+            received_exchange_acks: BTreeSet::new(),
+            sent_exchange_acks: BTreeSet::new(),
             #[cfg(test)]
             exchange_send_hook: None,
             exchange_released: cli.exchange_release_file.is_none(),
@@ -5789,6 +5796,10 @@ mod tests {
             !state.unreliable_exchange_retry_peers.contains(&peer),
             "the reliable ack stops retries"
         );
+        assert!(
+            state.received_exchange_acks.contains(&(peer, 1)),
+            "the inbound ack is recorded for the current generation"
+        );
 
         // An acknowledgment removes a retry that was queued before it.
         state.unreliable_exchange_retries.insert(peer, 0);
@@ -5822,7 +5833,7 @@ mod tests {
 
         // An ack that races ahead of the first send completion still stops
         // retries; the completion must not re-arm them.
-        state.acked_exchange_probes.insert((peer, 1));
+        state.received_exchange_acks.insert((peer, 1));
         state.unreliable_exchange_retries.clear();
         state.unreliable_exchange_retry_peers.clear();
         state.unreliable_exchange_retry_at = None;
@@ -5841,7 +5852,7 @@ mod tests {
             "an early ack prevents retry re-arming"
         );
         assert!(state.unreliable_exchange_retry_at.is_none());
-        state.acked_exchange_probes.remove(&(peer, 1));
+        state.received_exchange_acks.remove(&(peer, 1));
 
         state
             .unreliable_exchange_retries
