@@ -836,11 +836,16 @@ pub(super) async fn run_with_capture(
     // drain after that send — never one at the expense of the other.
     let quiescence_us =
         max_intended_us + micros(config.generator_lag_bound) + micros(config.drain_grace);
-    let reconnect_budget_us = match config.churn {
-        ChurnSchedule::None => 0,
-        _ => micros(RECONNECT_STEP_BUDGET),
-    };
-    let hard_deadline_us = peer_deadline_us(quiescence_us, hook_extra_us, reconnect_budget_us);
+    let max_reconnects = plans
+        .iter()
+        .map(|plan| plan.sends.churn_instants().count())
+        .max()
+        .unwrap_or(0);
+    let hard_deadline_us = peer_deadline_us(
+        quiescence_us,
+        hook_extra_us,
+        reconnect_budget_us(max_reconnects),
+    );
     let (mut start_tx, start_rx) = tokio::sync::watch::channel(None);
     let mut readiness = Vec::new();
 
@@ -2289,8 +2294,15 @@ struct PeerChurnCycle {
     rejoin_room_code: String,
 }
 
+/// Every reconnect a peer can schedule needs its full bounded sequence.
+fn reconnect_budget_us(reconnects: usize) -> u64 {
+    u64::try_from(reconnects)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(micros(RECONNECT_STEP_BUDGET))
+}
+
 /// The hard peer deadline covers the delivery drain, every declared hook, and
-/// the full bounded reconnect sequence.
+/// every bounded reconnect sequence.
 fn peer_deadline_us(quiescence_us: u64, hook_extra_us: u64, reconnect_budget_us: u64) -> u64 {
     quiescence_us + hook_extra_us + reconnect_budget_us + micros(HARD_DEADLINE_MARGIN)
 }
@@ -4492,8 +4504,7 @@ mod session_poll_tests {
         assert!(failure.contains("websocket_upgrade"), "{failure}");
         let started = Instant::now();
         let reconnect = reconnect_and_join(
-            Instant::now()
-                + Duration::from_micros(peer_deadline_us(0, 0, micros(RECONNECT_STEP_BUDGET))),
+            Instant::now() + Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1))),
             &url,
             Encoding::V2Json,
             "STAGE1".into(),
@@ -4522,15 +4533,21 @@ mod session_poll_tests {
     /// its own backstop fires.
     #[tokio::test(start_paused = true)]
     async fn hard_peer_deadline_admits_the_full_reconnect_sequence() {
+        assert_eq!(reconnect_budget_us(0), 0);
         assert_eq!(
-            peer_deadline_us(4_169_299, 0, micros(RECONNECT_STEP_BUDGET)),
-            4_169_299 + micros(RECONNECT_STEP_BUDGET) + micros(HARD_DEADLINE_MARGIN),
+            reconnect_budget_us(2),
+            2 * micros(RECONNECT_STEP_BUDGET),
+            "every scheduled reconnect needs its own bounded sequence"
+        );
+        assert_eq!(
+            peer_deadline_us(4_169_299, 0, reconnect_budget_us(1)),
+            4_169_299 + reconnect_budget_us(1) + micros(HARD_DEADLINE_MARGIN),
             "the drain deadline alone must not abort a live reconnect sequence"
         );
         let (url, server) = stalled_upgrade_fixture().await;
         let plan = crate::unit_context().plans.remove(0);
-        let deadline = Instant::now()
-            + Duration::from_micros(peer_deadline_us(0, 0, micros(RECONNECT_STEP_BUDGET)));
+        let deadline =
+            Instant::now() + Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1)));
         let progress = PeerProgress::new();
         progress.start(Instant::now());
         progress.enter("reconnecting", 2);
@@ -5020,7 +5037,7 @@ mod session_poll_tests {
             (sink, reader, PlayerId::nil(), Default::default()),
             Arc::clone(&log),
             1_000_000,
-            peer_deadline_us(1_000_000, 0, micros(RECONNECT_STEP_BUDGET)),
+            peer_deadline_us(1_000_000, 0, reconnect_budget_us(1)),
             None,
             false,
         ));
@@ -6077,7 +6094,7 @@ mod session_poll_tests {
                 (sink, reader, PlayerId::new_v4(), Default::default()),
                 Arc::clone(&log),
                 4_000_000,
-                peer_deadline_us(4_000_000, 0, micros(RECONNECT_STEP_BUDGET)),
+                peer_deadline_us(4_000_000, 0, reconnect_budget_us(1)),
                 Some(Duration::from_secs(2)),
                 false,
             ));
