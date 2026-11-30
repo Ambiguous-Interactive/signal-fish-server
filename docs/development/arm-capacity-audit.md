@@ -8244,7 +8244,7 @@ ARM64 and retains the attempt reports and logs.
 
 ## Planned-record budget qualification (#775)
 
-#775 allows either streamed/bounded generator state or an explicit safe
+Issue #775 allows either streamed/bounded generator state or an explicit safe
 workload budget before allocation. The planned-record budget implements the
 second path.
 
