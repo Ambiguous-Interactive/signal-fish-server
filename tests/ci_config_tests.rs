@@ -25370,9 +25370,13 @@ fn test_nextest_config_exists_and_is_valid() {
             entry
                 .get("filter")
                 .and_then(toml::Value::as_str)
-                .is_some_and(|filter| filter.contains("binary(sixteen_player_matrix_e2e)"))
+                .is_some_and(|filter| {
+                    filter
+                        .split(" or ")
+                        .any(|term| term.trim() == "binary(sixteen_player_matrix_e2e)")
+                })
         })
-        .expect("the clean relay matrix must have its own nextest override");
+        .expect("the clean relay matrix must be a positive term in an owning nextest override");
     assert_eq!(
         relay.get("test-group").and_then(toml::Value::as_str),
         Some("process-spawning"),
