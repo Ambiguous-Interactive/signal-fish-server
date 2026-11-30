@@ -1,11 +1,11 @@
 {
-  "base": "1653d7c4c79c46498f96fdcf190bb1f5352398b2",
-  "reason": "Extract the Godot exchange-probe replacement loop into a closure-driven helper so a focused regression can drive the confirmed-expiry and no-expiry paths. The send sequence, retry delay, abandonment predicate, logging, and final fallback are unchanged, so the client runtime behavior is identical.",
+  "base": "54fecc27636681936bab0cc84310e9cbabe84e14",
+  "reason": "Add a test-only dev-dependency for the #1426 current-span regression probe. The new direct edge is dev-only; production code, runtime behavior, and the published artifact are unchanged.",
   "files": [
     {
-      "path": "clients/native/src/client.rs",
-      "before": "e52bfad965963cf4e4b83033da554552e06e15f8",
-      "after": "c8baae8fdf757adc0fe2a507ec3555cf45965d11"
+      "path": "Cargo.toml",
+      "before": "3c354e31b65406ad1632a9f17cb3f0559266edf1",
+      "after": "0b0177b7fc438e75ddee5f84f273c4e5aed9173d"
     }
   ]
 }

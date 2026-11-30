@@ -2658,6 +2658,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-appender",
+ "tracing-core",
  "tracing-subscriber",
  "trybuild",
  "unicode-normalization",
