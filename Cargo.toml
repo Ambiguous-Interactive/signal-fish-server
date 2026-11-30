@@ -202,6 +202,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
 tower = { version = "0.5.3", optional = true }
 
 [dev-dependencies]
+# Test-only access to the current-span type used by the #1426 regression.
+tracing-core = "0.1.36"
 # Test-only tokio feature additions (feature-unified with the main dependency
 # for test builds only): `process` drives the spawned server binary in
 # tests/v3_multiprocess_e2e.rs; `test-util` enables the paused-clock runtime

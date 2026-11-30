@@ -15161,8 +15161,8 @@ found no other raw entered-span guard across an await.
 Windows job 126327787655 in full CI 41754426614 reports missing current-span
 data in tracing-subscriber before a connection completes its handshake. Its
 full decoded log is retained with the source and runner identity. The trace
-leak is confirmed independently, but the Windows panic remains unattributed
-in #1426. A passing qualification must not close that investigation by itself.
+leak is confirmed independently. F426 attributes the Windows panic to that
+leak and records the pre-fix red control; #1426 closes there.
 
 ### F275–F277 — Accepted P2P control delivery after cancellation
 
@@ -20403,3 +20403,41 @@ tracks the refresh in
 The .NET and Godot clients use hand-written parsers that treat a null
 fingerprint as absent and need no change. The wider A01–A22 audit and
 historical failures remain open. Issue #826 stays open.
+
+### F426 — Windows missing-current-span panic attributed to the room-leave guard
+
+Issue: #1426. Base: `54fecc27636681936bab0cc84310e9cbabe84e14`;
+Linux ARM64, Rust 1.94.0. The retained Windows failure is job 126327787655
+in full CI 41754426614. It panicked at
+`tracing-subscriber-0.3.23/src/layer/context.rs:264` with
+`the subscriber should have data for the current span (Id(824633720833))`.
+The failing head `4a6a0b5a` contains the raw guard. The fix head
+`c76a0149` replaces it with `tracing::instrument`. The next Windows
+qualification passed on the repaired source.
+
+The pre-fix room-leave operation created a span and held a raw `Span::enter`
+guard across `get_client_room(...).await`. A future polled on one worker and
+dropped on another exits the guard there, while the first worker keeps the
+span at the top of its current-span stack. If the span data closes before a
+contextual log lookup on that worker, `Context::lookup_current` reaches its
+debug assertion with the ID but no stored data.
+
+The new `instrumented_room_leave_does_not_panic_the_origin_worker` control
+fails on pre-fix `be57808a` with `left: Some(1)`, `right: None` after one
+pending poll, and passes on the repaired source. The repaired code uses
+`tracing::instrument`; each poll enters and exits the span on the same
+worker. The source sweep finds no other raw entered-span guard across an
+await. A legacy-history control reproduces the exact assertion message and
+location by closing the retained current span between the registry's
+current-span and span-data lookups.
+
+The sibling legacy listener reported port 50738 already in use. That bind
+error is independent: the failed connection used the main HTTPS listener on
+50737, and the panic occurs in the log subscriber. The existing mTLS
+workload, receive deadline, and assertions are unchanged. A Windows
+qualification pass remains recorded separately.
+
+The retained log has no backtrace. The reproduction forces the close window
+with a test-only subscriber; it proves the panic mechanism, not the original
+Windows schedule. The causal link is the leaked current span, the only raw
+guard found in the source sweep. #1426 closes with this evidence.
