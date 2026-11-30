@@ -2975,6 +2975,11 @@ class Orchestrator {
         continue;
       }
       this.exchangeSentChannels.add(channel);
+      if (retryUnreliable) {
+        // A retry on a replacement channel must not emit a second logical
+        // send event. The first send already recorded the label.
+        continue;
+      }
       this.exchangeLedger.noteSent(peer, label);
       this.emit({ event: 'channel_message_sent', peer, label, text });
       if (label === UNRELIABLE_LABEL) {
