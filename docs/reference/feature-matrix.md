@@ -1,13 +1,11 @@
 # Feature Availability Matrix
 
-Which protocol version each feature needs, the exact server config key(s) that gate it, and what the client must
-send or handle. Every config key below exists in the server's configuration — see the
-[Configuration Reference](../configuration.md) for defaults and environment-variable overrides, and
-[Protocol v2 vs v3](../concepts/protocol-versions.md) for the version model.
+Which protocol version each feature needs, the exact server config key(s) that gate it, and what the client must send or handle. Every config key below exists in the server's
+configuration — see the [Configuration Reference](../configuration.md) for defaults and environment-variable overrides, and [Protocol v2 vs v3](../concepts/protocol-versions.md)
+for the version model.
 
-"Both" in the protocol column means the feature works on a v2 (relay-only) and a v3 connection alike. Only
-room-wide P2P upgrades require the all-members-v3 invariant; recipient-gated v3 features such as delivery classes
-do not (see [the two invariants](../concepts/protocol-versions.md#the-two-invariants)).
+"Both" in the protocol column means the feature works on a v2 (relay-only) and a v3 connection alike. Only room-wide P2P upgrades require the all-members-v3 invariant;
+recipient-gated v3 features such as delivery classes do not (see [the two invariants](../concepts/protocol-versions.md#the-two-invariants)).
 
 | Feature | Protocol version | Server config required | Client support required |
 | --- | --- | --- | --- |
@@ -32,20 +30,15 @@ do not (see [the two invariants](../concepts/protocol-versions.md#the-two-invari
 
 ## Notes
 
-- **Topology vs transport.** Topology (`relay` / `host` / `mesh`) and transport (`relay` / `direct` / `webrtc`)
-  are independent axes; only four pairs are legal — `mesh + webrtc`, `host + webrtc`, `host + direct`, and the
-  `relay` floor. A WebRTC plan always advertises STUN; the `direct` transport carries no ICE.
-- **`desired` topology is a ceiling.** `session.default_topology` (default `mesh`; per-game
-  `session.game_topology_mappings` override) sets the richest plan a game may select. The server still falls back
-  down the ladder, and ultimately to the relay floor, whenever a richer rung is disabled or not supported by every
-  member.
-- **All-members-v3 gate.** Every room-wide topology/transport upgrade row above requires that _every_ room member
-  negotiated v3 and supports the chosen topology and transport; otherwise the room stays on the relay floor and
-  sends each v3 member an explicit no-peer `relay`/`relay` `SessionPlan`. V2
-  members receive no plan. Classified delivery is independently selected for each recipient.
-- **TURN is self-hosted only.** `turn.static_auth_secret` is the coturn `--static-auth-secret`; it is
-  server-only and never sent to clients — only short-lived per-player username/credential pairs derived from it
-  reach a client.
+- **Topology vs transport.** Topology (`relay` / `host` / `mesh`) and transport (`relay` / `direct` / `webrtc`) are independent axes; only four pairs are legal — `mesh + webrtc`,
+  `host + webrtc`, `host + direct`, and the `relay` floor. A WebRTC plan always advertises STUN; the `direct` transport carries no ICE.
+- **`desired` topology is a ceiling.** `session.default_topology` (default `mesh`; per-game `session.game_topology_mappings` override) sets the richest plan a game may select. The
+  server still falls back down the ladder, and ultimately to the relay floor, whenever a richer rung is disabled or not supported by every member.
+- **All-members-v3 gate.** Every room-wide topology/transport upgrade row above requires that _every_ room member negotiated v3 and supports the chosen topology and transport;
+  otherwise the room stays on the relay floor and sends each v3 member an explicit no-peer `relay`/`relay` `SessionPlan`. V2 members receive no plan. Classified delivery is
+  independently selected for each recipient.
+- **TURN is self-hosted only.** `turn.static_auth_secret` is the coturn `--static-auth-secret`; it is server-only and never sent to clients — only short-lived per-player
+  username/credential pairs derived from it reach a client.
 
 ## See also
 

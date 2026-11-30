@@ -1,23 +1,18 @@
 # Worked Protocol Scenarios
 
-This section walks through complete, turn-by-turn protocol sessions. Each page is a numbered narrative: a
-plain-English intent, the exact JSON message a client sends, the exact JSON response(s) the server returns, and
-what each side does next.
+This section walks through complete, turn-by-turn protocol sessions. Each page is a numbered narrative: a plain-English intent, the exact JSON message a client sends, the exact
+JSON response(s) the server returns, and what each side does next.
 
-These scenarios complement the [Protocol Reference](../protocol.md) (which documents every message shape in
-isolation) and the canonical wire samples in
-[`.llm/code-samples/protocol/`](https://github.com/Ambiguous-Interactive/signal-fish-server/tree/main/.llm/code-samples/protocol).
-The reference tells you what a `SessionPlan` looks like; these pages show you when one arrives and what to do with
-it.
+These scenarios complement the [Protocol Reference](../protocol.md) (which documents every message shape in isolation) and the canonical wire samples in
+[`.llm/code-samples/protocol/`](https://github.com/Ambiguous-Interactive/signal-fish-server/tree/main/.llm/code-samples/protocol). The reference tells you what a `SessionPlan`
+looks like; these pages show you when one arrives and what to do with it.
 
 ## How to read these pages
 
-- All identifiers are realistic but obvious placeholders. Player and room UUIDs use the
-  `00000000-0000-0000-0000-00000000000a` form; room codes are short strings such as `ABC123`.
-- Wire shapes are byte-accurate to the real protocol. The outer envelope is always
-  `{"type": "...", "data": {...}}` (a message with no payload, such as `PlayerReady`, omits `data` entirely).
-- TURN `username` / `credential` values shown in WebRTC plans are illustrative placeholders, not real HMAC
-  credentials.
+- All identifiers are realistic but obvious placeholders. Player and room UUIDs use the `00000000-0000-0000-0000-00000000000a` form; room codes are short strings such as `ABC123`.
+- Wire shapes are byte-accurate to the real protocol. The outer envelope is always `{"type": "...", "data": {...}}` (a message with no payload, such as `PlayerReady`, omits `data`
+  entirely).
+- TURN `username` / `credential` values shown in WebRTC plans are illustrative placeholders, not real HMAC credentials.
 - Every WebSocket frame is JSON text unless a scenario explicitly notes a MessagePack binary frame.
 
 ## Scenario catalog
@@ -34,8 +29,6 @@ it.
 
 ## Which version do I need?
 
-Protocol v3 is a purely additive layer over v2. If your client only needs server-relayed `GameData`, the
-[v2 two-player relay](v2-two-player-relay.md) flow is everything you need and works unchanged on both the `/v2/ws`
-and `/v3/ws` endpoints. Reach for the v3 scenarios only when you want peer-to-peer transports (WebRTC mesh or a
-host star). A single v2 (or relay-only) member always forces the whole room to the relay floor, so the v2 flow is
-the universal baseline.
+Protocol v3 is a purely additive layer over v2. If your client only needs server-relayed `GameData`, the [v2 two-player relay](v2-two-player-relay.md) flow is everything you need
+and works unchanged on both the `/v2/ws` and `/v3/ws` endpoints. Reach for the v3 scenarios only when you want peer-to-peer transports (WebRTC mesh or a host star). A single v2 (or
+relay-only) member always forces the whole room to the relay floor, so the v2 flow is the universal baseline.

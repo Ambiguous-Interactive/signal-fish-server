@@ -51,6 +51,7 @@ description: >-
 - [ ] Wording is concise, specific, and externally meaningful
 - [ ] Entry is ONE sentence (two maximum): change plus externally visible
       effect; no implementation mechanics, no counter/seam inventories
+- [ ] Lines fit the 180-column limit
 - [ ] Duplicate bullets for same unreleased feature were consolidated
 
 ---

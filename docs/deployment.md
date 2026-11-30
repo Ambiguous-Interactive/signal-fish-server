@@ -46,10 +46,8 @@ docker run -d \
 
 ```
 
-`security.require_metrics_auth` defaults to `true`, so any deployment running
-the secure defaults must also set `SIGNAL_FISH__SECURITY__METRICS_AUTH_TOKEN`
-(or disable metrics auth explicitly for a trusted network) — the server
-otherwise exits at startup with the missing-credentials validation error.
+`security.require_metrics_auth` defaults to `true`, so any deployment running the secure defaults must also set `SIGNAL_FISH__SECURITY__METRICS_AUTH_TOKEN` (or disable metrics auth
+explicitly for a trusted network) — the server otherwise exits at startup with the missing-credentials validation error.
 
 ## Docker Compose
 
@@ -89,10 +87,8 @@ services:
 
 ```
 
-The image health check supports both the default HTTP listener and built-in
-HTTPS. When `client_auth` is `require`, mount a curl config readable by the
-container user and set `SF_HEALTHCHECK_CURL_CONFIG` to its path. The
-config must name the health probe's client certificate and key, for example:
+The image health check supports both the default HTTP listener and built-in HTTPS. When `client_auth` is `require`, mount a curl config readable by the container user and set
+`SF_HEALTHCHECK_CURL_CONFIG` to its path. The config must name the health probe's client certificate and key, for example:
 
 ```text
 cert = "/run/secrets/health-client.pem"
@@ -101,18 +97,15 @@ key = "/run/secrets/health-client-key.pem"
 
 ### TURN Relay Profile
 
-For WebRTC sessions (Protocol v3), the repository's `docker-compose.yml` includes
-an optional coturn service behind the `turn` compose profile:
+For WebRTC sessions (Protocol v3), the repository's `docker-compose.yml` includes an optional coturn service behind the `turn` compose profile:
 
 ```bash
 export TURN_STATIC_AUTH_SECRET="$(openssl rand -hex 32)"
 docker compose --profile turn up -d
 ```
 
-A plain `docker compose up` is unchanged. See the
-[TURN deployment guide](deployment-turn.md) for the matching server `[turn]`
-configuration, the ephemeral credential scheme, secret rotation, and why TURN is
-self-hosted only.
+A plain `docker compose up` is unchanged. See the [TURN deployment guide](deployment-turn.md) for the matching server `[turn]` configuration, the ephemeral credential scheme,
+secret rotation, and why TURN is self-hosted only.
 
 ## Production Configuration
 
@@ -162,20 +155,16 @@ self-hosted only.
 
 ```
 
-Expose `/v2/client-config` and `/v3/client-config` through the same proxy and
-CORS policy as their WebSocket endpoints. Clients read the configured outbound
-receive ceiling there before opening a socket.
+Expose `/v2/client-config` and `/v3/client-config` through the same proxy and CORS policy as their WebSocket endpoints. Clients read the configured outbound receive ceiling there
+before opening a socket.
 
 ## Reverse Proxy Setup
 
 ### nginx
 
-Define a structured access log in nginx's `http` context so one failed client
-attempt can be joined to both proxy and Signal Fish logs. The client-generated
-probe attempt ID remains available even when no application response arrives.
-The two `$upstream_http_*` values come from the application's upgrade response;
-empty values mean nginx did not observe those diagnostics, which may indicate
-an earlier failure, framework rejection, or response-header stripping.
+Define a structured access log in nginx's `http` context so one failed client attempt can be joined to both proxy and Signal Fish logs. The client-generated probe attempt ID
+remains available even when no application response arrives. The two `$upstream_http_*` values come from the application's upgrade response; empty values mean nginx did not observe
+those diagnostics, which may indicate an earlier failure, framework rejection, or response-header stripping.
 
 ```nginx
 
@@ -251,28 +240,19 @@ signal.yourgame.com {
 
 ### Idle Connections and HTTP/2
 
-The signaling routes accept HTTP/1.1 WebSocket upgrades with GET and HTTP/2
-WebSocket upgrades with extended CONNECT (RFC 8441). A reverse proxy must
-support extended CONNECT to carry an HTTP/2 WebSocket connection upstream.
-TLS clients can negotiate HTTP/2 through ALPN.
-Token-binding v2 also supports both transports. HTTP/1.1 clients use their
-`Sec-WebSocket-Key`; HTTP/2 clients send the
-`x-signalfish-token-binding-key` application header. Proxies must preserve this
-header on extended CONNECT. Required binding rejects an upgrade without the
-subprotocol or client key. See the [client contract](configuration-recipes.md#v2-wire-contract).
+The signaling routes accept HTTP/1.1 WebSocket upgrades with GET and HTTP/2 WebSocket upgrades with extended CONNECT (RFC 8441). A reverse proxy must support extended CONNECT to
+carry an HTTP/2 WebSocket connection upstream. TLS clients can negotiate HTTP/2 through ALPN. Token-binding v2 also supports both transports. HTTP/1.1 clients use their
+`Sec-WebSocket-Key`; HTTP/2 clients send the `x-signalfish-token-binding-key` application header. Proxies must preserve this header on extended CONNECT. Required binding rejects an
+upgrade without the subprotocol or client key. See the [client contract](configuration-recipes.md#v2-wire-contract).
 
 The server reaps parked pre-upgrade connections by itself:
 
-- HTTP/1.1: a header-read deadline (`websocket.http_header_read_timeout_secs`)
-  closes clients that open a request and never finish the headers.
-- HTTP/2: hyper applies no header deadline, so the server arms a keep-alive
-  PING cycle instead. A client that completes the h2 preface and then sends
-  nothing is closed when it misses the PING acknowledgement.
+- HTTP/1.1: a header-read deadline (`websocket.http_header_read_timeout_secs`) closes clients that open a request and never finish the headers.
+- HTTP/2: hyper applies no header deadline, so the server arms a keep-alive PING cycle instead. A client that completes the h2 preface and then sends nothing is closed when it
+  misses the PING acknowledgement.
 
-A client that answers the PINGs but never sends a request still holds its
-connection. Put an h2-capable reverse proxy with its own idle timeout in front
-of the server for that case. The proxy then also absorbs slowloris-style
-connection exhaustion before it reaches the server.
+A client that answers the PINGs but never sends a request still holds its connection. Put an h2-capable reverse proxy with its own idle timeout in front of the server for that
+case. The proxy then also absorbs slowloris-style connection exhaustion before it reaches the server.
 
 ## Cloud Providers
 
@@ -428,9 +408,8 @@ curl http://localhost:3536/v2/health
 
 Returns `200 OK` when healthy.
 
-That HTTP route proves ordinary request forwarding only; it does not exercise a
-TLS terminator's WebSocket admission or nginx's upgrade path. Probe the complete
-public route separately with repeated simultaneous clients:
+That HTTP route proves ordinary request forwarding only; it does not exercise a TLS terminator's WebSocket admission or nginx's upgrade path. Probe the complete public route
+separately with repeated simultaneous clients:
 
 ```bash
 
@@ -439,58 +418,30 @@ bash scripts/probe-websocket-upgrades.sh \
 
 ```
 
-The probe requires `curl` and OpenSSL. It ignores default curl configuration
-files so proxy, redirect, header, trace, TLS, and output settings cannot change
-the request or retained evidence. It generates a fresh
-random `Sec-WebSocket-Key` for every peer and verifies the complete RFC 6455 response:
-HTTP 101, `Upgrade`, `Connection`, and the key-derived
-`Sec-WebSocket-Accept`. Each request also sends and prints a non-secret random
-`X-Signal-Fish-Probe-Attempt-Id`; the nginx log field above joins a client-side
-failure to the proxy request even when application response headers are absent.
-When a proxy CONNECT or interim response precedes the origin response, only the
-final response header block is validated and reported. Failure output is
-limited to the HTTP status line and non-sensitive RFC 6455 or
-Signal Fish correlation/outcome fields. The probe does not replay cookies,
-authorization or vendor response headers, or raw `curl` stderr into scheduled
-logs and retained artifacts. Each request allows five seconds to connect within
-a ten-second total request budget, so DNS/TCP/TLS setup cannot consume the
-entire window before the server has a chance to return HTTP 101.
+The probe requires `curl` and OpenSSL. It ignores default curl configuration files so proxy, redirect, header, trace, TLS, and output settings cannot change the request or retained
+evidence. It generates a fresh random `Sec-WebSocket-Key` for every peer and verifies the complete RFC 6455 response: HTTP 101, `Upgrade`, `Connection`, and the key-derived
+`Sec-WebSocket-Accept`. Each request also sends and prints a non-secret random `X-Signal-Fish-Probe-Attempt-Id`; the nginx log field above joins a client-side failure to the proxy
+request even when application response headers are absent. When a proxy CONNECT or interim response precedes the origin response, only the final response header block is validated
+and reported. Failure output is limited to the HTTP status line and non-sensitive RFC 6455 or Signal Fish correlation/outcome fields. The probe does not replay cookies,
+authorization or vendor response headers, or raw `curl` stderr into scheduled logs and retained artifacts. Each request allows five seconds to connect within a ten-second total
+request budget, so DNS/TCP/TLS setup cannot consume the entire window before the server has a chance to return HTTP 101.
 
-Every application-handled response carries a unique
-`x-signal-fish-request-id` and a machine-readable
-`x-signal-fish-upgrade-outcome`. Accepted upgrades use `accepted`; deliberate
-HTTP rejections identify `rejected_origin`, `rejected_draining`,
-`rejected_token_binding_offer`, `rejected_token_binding_negotiation` (a
-client-fault 4xx), or `rejected_server_fault` (a server-fault 5xx — an invalid
-token-binding configuration that bypassed process validation, or a CSPRNG
-failure — kept out of the client-fault lane so a server regression cannot
-masquerade as a client attack). An accepted upgrade whose socket handover fails
-after the 101 response (the transport died mid-handover) additionally logs a
-warning with the same request ID and counts
-`signal_fish_websocket_upgrades_failed_after_accept_total` (reported beside
-the outcome lanes, not part of them: the attempts/outcomes conservation sum
-is unaffected). The server logs the
-same fields with the transport peer IP and status. Behind a reverse proxy,
-`peer_ip` is normally the proxy's address; Signal Fish does not infer an
-end-client address from untrusted forwarding headers. Missing headers mean the
-probe cannot confirm that the handler completed; possible causes include DNS,
-TLS, listener or reverse-proxy failure, framework rejection, and an
-intermediary stripping response headers. Correlate the printed probe attempt ID
-and nginx request ID before assigning the boundary.
+Every application-handled response carries a unique `x-signal-fish-request-id` and a machine-readable `x-signal-fish-upgrade-outcome`. Accepted upgrades use `accepted`; deliberate
+HTTP rejections identify `rejected_origin`, `rejected_draining`, `rejected_token_binding_offer`, `rejected_token_binding_negotiation` (a client-fault 4xx), or
+`rejected_server_fault` (a server-fault 5xx — an invalid token-binding configuration that bypassed process validation, or a CSPRNG failure — kept out of the client-fault lane so a
+server regression cannot masquerade as a client attack). An accepted upgrade whose socket handover fails after the 101 response (the transport died mid-handover) additionally logs
+a warning with the same request ID and counts `signal_fish_websocket_upgrades_failed_after_accept_total` (reported beside the outcome lanes, not part of them: the attempts/outcomes
+conservation sum is unaffected). The server logs the same fields with the transport peer IP and status. Behind a reverse proxy, `peer_ip` is normally the proxy's address; Signal
+Fish does not infer an end-client address from untrusted forwarding headers. Missing headers mean the probe cannot confirm that the handler completed; possible causes include DNS,
+TLS, listener or reverse-proxy failure, framework rejection, and an intermediary stripping response headers. Correlate the printed probe attempt ID and nginx request ID before
+assigning the boundary.
 
-The JSON snapshot exposes the same conservation boundary at
-`metricsSnapshot.connections.websocket_upgrades`. Prometheus exports
-`signal_fish_websocket_upgrade_attempts_total` and
-`signal_fish_websocket_upgrade_outcomes_total{outcome=...}`; after in-flight
-handlers settle, attempts equal the sum of all outcomes. The repository's
-scheduled Public WebSocket Upgrade Probe runs this check against the configured
-public endpoint four times daily and retains its per-request evidence for 30
-days. If runs for the same endpoint overlap, the newer scheduled or manual run
-cancels the stale one so the retained result describes the latest probe window.
-Set the repository variable `SIGNAL_FISH_PUBLIC_WS_URL` to the operated
-`ws://` or `wss://` endpoint before relying on scheduled monitoring. A manual
-dispatch can override it with `endpoint_url`; if neither value is configured,
-the workflow fails before attempting a network request.
+The JSON snapshot exposes the same conservation boundary at `metricsSnapshot.connections.websocket_upgrades`. Prometheus exports `signal_fish_websocket_upgrade_attempts_total` and
+`signal_fish_websocket_upgrade_outcomes_total{outcome=...}`; after in-flight handlers settle, attempts equal the sum of all outcomes. The repository's scheduled Public WebSocket
+Upgrade Probe runs this check against the configured public endpoint four times daily and retains its per-request evidence for 30 days. If runs for the same endpoint overlap, the
+newer scheduled or manual run cancels the stale one so the retained result describes the latest probe window. Set the repository variable `SIGNAL_FISH_PUBLIC_WS_URL` to the
+operated `ws://` or `wss://` endpoint before relying on scheduled monitoring. A manual dispatch can override it with `endpoint_url`; if neither value is configured, the workflow
+fails before attempting a network request.
 
 ### Metrics
 
@@ -510,33 +461,20 @@ curl http://localhost:3536/metrics/prom
 
 ```
 
-Protocol-v3 delivery outcomes are exported as
-`signal_fish_websocket_delivery_class_outcomes_total{class,outcome}`. The
-corresponding raw JSON snapshot is available with
-`/metrics?includeSnapshot=true` at
-`metricsSnapshot.connections.delivery_by_class`. At quiescence, each class's
-`attempted` count equals the sum of its terminal outcomes; sustained
-`abandoned`, `dropped_full`, or `unsupported_format` values deserve operator
-attention, while `superseded` and `dropped` may be intentional class policy.
+Protocol-v3 delivery outcomes are exported as `signal_fish_websocket_delivery_class_outcomes_total{class,outcome}`. The corresponding raw JSON snapshot is available with
+`/metrics?includeSnapshot=true` at `metricsSnapshot.connections.delivery_by_class`. At quiescence, each class's `attempted` count equals the sum of its terminal outcomes; sustained
+`abandoned`, `dropped_full`, or `unsupported_format` values deserve operator attention, while `superseded` and `dropped` may be intentional class policy.
 
 ### Rate-Limit Rejection Forensics
 
-The global rejection counters say that the server rejects. The server log says
-who. Each limiter writes two info lines per affected player or room per window:
+The global rejection counters say that the server rejects. The server log says who. Each limiter writes two info lines per affected player or room per window:
 
-- The first rejection of a budget in a window logs `Player exceeded a rate
-  budget` with `player_id`, `budget` (`signal`, `relay_bandwidth`,
-  `join_attempt`, `room_creation`, or `signal_error`), and
-  `window_reset_in_secs`. The room aggregate ceiling logs the same shape with
-  `room_id`.
-- The next enforcement call after the window rolls over logs the
-  `... rejections in the elapsed window` summary with the per-budget counts.
+- The first rejection of a budget in a window logs `Player exceeded a rate budget` with `player_id`, `budget` (`signal`, `relay_bandwidth`, `join_attempt`, `room_creation`, or
+  `signal_error`), and `window_reset_in_secs`. The room aggregate ceiling logs the same shape with `room_id`.
+- The next enforcement call after the window rolls over logs the `... rejections in the elapsed window` summary with the per-budget counts.
 
-This bound holds regardless of rejection volume: a flooding player costs at
-most one first-rejection line per exceeded budget plus one summary line per
-window. Rejections also stay visible per player through
-the library stats API (`RoomRateLimiter::get_player_stats`), which reports the
-current window's per-budget rejection counts.
+This bound holds regardless of rejection volume: a flooding player costs at most one first-rejection line per exceeded budget plus one summary line per window. Rejections also stay
+visible per player through the library stats API (`RoomRateLimiter::get_player_stats`), which reports the current window's per-budget rejection counts.
 
 ### Prometheus Configuration
 
@@ -557,23 +495,14 @@ scrape_configs:
 
 ## Scaling Considerations
 
-Signal Fish Server's supported topology is one active, in-memory process per
-routing domain. A room, its WebSocket routes, reconnect records, and relay
-counters all live on that process; losing it loses the room. Generic load-
-balancer stickiness is not enough because the room code arrives after the
-WebSocket upgrade.
+Signal Fish Server's supported topology is one active, in-memory process per routing domain. A room, its WebSocket routes, reconnect records, and relay counters all live on that
+process; losing it loses the room. Generic load- balancer stickiness is not enough because the room code arrives after the WebSocket upgrade.
 
-Scale the process vertically, or place an application-owned room directory in
-front of separate deployments so it selects the room home **before** clients
-connect. Do not put interchangeable active processes behind a round-robin or
-cookie-sticky load balancer: a misrouted join can silently create a second room
-with the same public code.
+Scale the process vertically, or place an application-owned room directory in front of separate deployments so it selects the room home **before** clients connect. Do not put
+interchangeable active processes behind a round-robin or cookie-sticky load balancer: a misrouted join can silently create a second room with the same public code.
 
-See the
-[single-instance deployment contract](architecture/single-instance-deployment.md)
-for the proven two-process failure catalog and drain procedure, and the
-[scaling architecture notes](architecture/scaling.md) for capacity drivers and
-future extension seams.
+See the [single-instance deployment contract](architecture/single-instance-deployment.md) for the proven two-process failure catalog and drain procedure, and the [scaling
+architecture notes](architecture/scaling.md) for capacity drivers and future extension seams.
 
 ## Resource Requirements
 
@@ -638,5 +567,4 @@ Enable file logging:
 - [Configuration](configuration.md) - Full configuration reference
 - [Application identification](authentication.md) - Public app-ID trust boundary
 - [TURN Deployment](deployment-turn.md) - TURN relay for WebRTC sessions
-- [Scaling Architecture](architecture/scaling.md) - Single-process capacity and
-  externally routed isolated deployments
+- [Scaling Architecture](architecture/scaling.md) - Single-process capacity and externally routed isolated deployments

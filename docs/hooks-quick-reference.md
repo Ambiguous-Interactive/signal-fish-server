@@ -9,11 +9,8 @@ pwsh -NoLogo -NoProfile -NonInteractive -File scripts/check-hook-readiness.ps1
 
 ## Hook Contract
 
-Git hooks are last-resort checks and target sub-second execution. They do not run
-`cargo fmt`, `cargo clippy`, `cargo test`, `cargo doc`, `npm install`, `npm ci`,
-or `npx`. Hook runners use PowerShell 7, force UTF-8 native process output, and
-batch staged Git index reads with an aggregate byte cap when a check needs
-multiple file contents.
+Git hooks are last-resort checks and target sub-second execution. They do not run `cargo fmt`, `cargo clippy`, `cargo test`, `cargo doc`, `npm install`, `npm ci`, or `npx`. Hook
+runners use PowerShell 7, force UTF-8 native process output, and batch staged Git index reads with an aggregate byte cap when a check needs multiple file contents.
 
 | Hook | Fast Checks |
 |------|-------------|
@@ -33,8 +30,7 @@ pwsh -NoLogo -NoProfile -NonInteractive -File scripts/hooks/pre-push.ps1 -Worktr
 ./scripts/run-local-ci.sh
 ```
 
-`pre-commit.ps1 -Worktree` includes staged policy paths as well as worktree
-changes and fails closed when staged policy content differs from the worktree.
+`pre-commit.ps1 -Worktree` includes staged policy paths as well as worktree changes and fails closed when staged policy content differs from the worktree.
 
 ## Hook Readiness
 
@@ -43,9 +39,7 @@ pwsh -NoLogo -NoProfile -NonInteractive -File scripts/check-hook-readiness.ps1
 pwsh -NoLogo -NoProfile -NonInteractive -File scripts/check-hook-readiness.ps1 -Repair
 ```
 
-The default readiness check verifies `core.hooksPath`, executable bits, and
-required tools (`git`, `pwsh`). Add `-WorkflowTools` to inventory optional
-local-CI tools.
+The default readiness check verifies `core.hooksPath`, executable bits, and required tools (`git`, `pwsh`). Add `-WorkflowTools` to inventory optional local-CI tools.
 
 ## Markdown checks
 
@@ -63,5 +57,4 @@ git commit --no-verify
 git push --no-verify
 ```
 
-Use bypass only for hook false positives or emergency work; run local CI before
-handoff.
+Use bypass only for hook false positives or emergency work; run local CI before handoff.

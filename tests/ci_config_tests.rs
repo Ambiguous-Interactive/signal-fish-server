@@ -4924,6 +4924,51 @@ fn test_markdown_config_exists() {
 }
 
 #[test]
+fn test_text_line_length_policy_is_180() {
+    let root = repo_root();
+    let markdown = read_live_file(&root.join(".rumdl.toml"));
+    let md013 = markdown
+        .split_once("[MD013]")
+        .map(|(_, section)| section)
+        .expect(".rumdl.toml must configure MD013");
+    for key in [
+        "heading-line-length",
+        "code-block-line-length",
+        "line-length",
+    ] {
+        let expected = format!("{key} = 180");
+        assert!(
+            md013.lines().any(|line| line.trim() == expected),
+            "MD013 {key} must be 180 columns so CHANGELOG entries can stay on one line.\n\
+             Section:\n{md013}"
+        );
+    }
+    assert!(
+        markdown.contains("line_length = 180"),
+        ".rumdl.toml must set the global line length to 180 columns.\n{markdown}"
+    );
+
+    let yaml = read_live_file(&root.join(".yamllint.yml"));
+    let line_length = yaml
+        .split_once("line-length:")
+        .map(|(_, section)| section)
+        .expect(".yamllint.yml must configure line-length");
+    assert!(
+        line_length
+            .lines()
+            .take(3)
+            .any(|line| line.trim() == "max: 180"),
+        ".yamllint.yml line-length max must be 180 columns.\n{line_length}"
+    );
+
+    let guidance = read_live_file(&root.join("docs/development.md"));
+    assert!(
+        guidance.contains("Lines should not exceed 180 characters"),
+        "docs/development.md must state the 180-column Markdown limit.\n{guidance}"
+    );
+}
+
+#[test]
 fn test_readme_shields_badges_use_for_the_badge_style() {
     let root = repo_root();
     let readme = root.join("README.md");

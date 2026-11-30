@@ -1,14 +1,10 @@
 # ADR: CI/CD Preventative Measures
 
-**Status:** Accepted
-**Date:** 2026-02-16
-**Author:** Claude Sonnet 4.5 (Anthropic)
-**Deciders:** Ambiguous Interactive Engineering Team
+**Status:** Accepted **Date:** 2026-02-16 **Author:** Claude Sonnet 4.5 (Anthropic) **Deciders:** Ambiguous Interactive Engineering Team
 
 ## Context
 
-After fixing multiple CI/CD issues in the Signal Fish Server repository,
-we identified the need for systematic preventative measures to catch similar problems early:
+After fixing multiple CI/CD issues in the Signal Fish Server repository, we identified the need for systematic preventative measures to catch similar problems early:
 
 ### Issues Fixed
 
@@ -396,9 +392,7 @@ ls -la scripts/*.sh
 
 ## Review and Maintenance
 
-**Review Schedule:** Quarterly
-**Owner:** CI/CD Infrastructure Team
-**Next Review:** 2026-05-16
+**Review Schedule:** Quarterly **Owner:** CI/CD Infrastructure Team **Next Review:** 2026-05-16
 
 **Review Checklist:**
 
