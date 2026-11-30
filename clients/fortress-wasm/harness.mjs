@@ -1134,7 +1134,9 @@ function runWaitObservationSelfTests() {
  * delivered, and every compared checksum matched. Fortress recommends its
  * documented three-frame wait; the former live zero-wait gate rejected the
  * correct report. Pin both shapes so a return to that gate, a late
- * consumption, or a misapplied skip fails this self-test.
+ * consumption, or a misapplied skip fails this self-test. The retained report
+ * stays a failing wait control; the other health gates must pass with the wait
+ * count cleared.
  */
 function runOriginalWaitReportSelfTests() {
   const thresholds = {
@@ -1279,8 +1281,11 @@ function runOriginalWaitReportSelfTests() {
     );
     const timing = retainedTimingViolations(name, report);
     assert(timing.length === 0, `${name}: retained timing evidence failed: ${timing}`);
-    const live = healthViolations(name, report, true);
-    assert(live.length === 0, `${name}: retained healthy report failed the live gate: ${live}`);
+    // Keep the attempt as a failing wait control. The other health gates must
+    // pass when the wait count is cleared; this test does not change the
+    // zero-wait acceptance policy.
+    const gates = healthViolations(name, { ...report, wait_recommendations: 0 }, false);
+    assert(gates.length === 0, `${name}: retained health gates failed: ${gates}`);
     const former = healthViolations(name, report, false);
     assert(
       former.length === 1 && former[0] === `${name}: wait_recommendations=1`,
