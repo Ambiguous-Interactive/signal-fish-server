@@ -2889,6 +2889,11 @@ class Orchestrator {
    * an otherwise healthy pair. Reliable receipts remain one-shot.
    */
   private retryDueUnreliableExchanges(now: number): void {
+    if (!this.exchangeWindowOpen(now)) {
+      this.unreliableExchangeRetryAt.clear();
+      this.unreliableExchangeRetries.clear();
+      return;
+    }
     for (const [peer, at] of Array.from(this.unreliableExchangeRetryAt)) {
       if (now < at) {
         continue;

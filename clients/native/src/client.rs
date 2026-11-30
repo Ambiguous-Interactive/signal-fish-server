@@ -2124,7 +2124,8 @@ impl Orchestrator<'_> {
         self.process_p2p_rebuild_gate(now).await?;
         self.process_exchange_gate(now).await?;
         self.process_unreliable_exchange_gate(now).await?;
-        self.process_unreliable_exchange_retry(now);
+        let exchange_open = self.exchange_window_open_at(now).await?;
+        self.process_unreliable_exchange_retry(now, exchange_open);
         self.process_selected_pair_evidence(now);
         let ready_probes = take_ready_selected_pair_probes(&mut self.selected_pair_rx);
         let run_deadline = self.run_deadline;
@@ -2496,7 +2497,13 @@ impl Orchestrator<'_> {
     /// Re-send the zero-retransmit unreliable probe while its bounded retry
     /// budget remains. An inbound probe is not an acknowledgment of ours, so
     /// a receipt never cancels local retries. Reliable receipts stay one-shot.
-    fn process_unreliable_exchange_retry(&mut self, now: Instant) {
+    fn process_unreliable_exchange_retry(&mut self, now: Instant, exchange_open: bool) {
+        if !exchange_open {
+            self.unreliable_exchange_retries.clear();
+            self.unreliable_exchange_retry_peers.clear();
+            self.unreliable_exchange_retry_at = None;
+            return;
+        }
         if self.unreliable_exchange_retry_at.is_none_or(|at| now < at) {
             return;
         }
@@ -5640,7 +5647,7 @@ mod tests {
         state.unreliable_exchange_retry_at = Some(now);
         state.unreliable_exchange_retries.insert(peer, 0);
         state.unreliable_exchange_retry_peers.insert(peer);
-        state.process_unreliable_exchange_retry(now);
+        state.process_unreliable_exchange_retry(now, true);
         let retry = state
             .deferred_exchange
             .pop_front()
@@ -5658,10 +5665,10 @@ mod tests {
             now,
             super::UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
         ));
-        state.process_unreliable_exchange_retry(checked_deadline(
-            now,
-            super::UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
-        ));
+        state.process_unreliable_exchange_retry(
+            checked_deadline(now, super::UNRELIABLE_EXCHANGE_RETRY_INTERVAL),
+            true,
+        );
         assert!(
             state.deferred_exchange.pop_front().is_some(),
             "an inbound receipt does not cancel our retries"
@@ -5672,7 +5679,7 @@ mod tests {
             .insert(peer, super::MAX_UNRELIABLE_EXCHANGE_RETRIES);
         state.unreliable_exchange_retry_peers.insert(peer);
         state.unreliable_exchange_retry_at = Some(now);
-        state.process_unreliable_exchange_retry(now);
+        state.process_unreliable_exchange_retry(now, true);
         assert!(
             state.deferred_exchange.is_empty(),
             "the retry budget is finite"
