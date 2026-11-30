@@ -4377,8 +4377,7 @@ mod session_poll_tests {
         progress.enter("reconnecting", 2);
         let plan = crate::unit_context().plans.remove(0);
         let deadline = Instant::now() + Duration::from_millis(250);
-        let started = Instant::now();
-        let failure = reconnect_and_join(
+        let reconnect = reconnect_and_join(
             deadline,
             &url,
             Encoding::V2Json,
@@ -4387,9 +4386,17 @@ mod session_poll_tests {
             &plan,
             None,
             Some(&progress),
-        )
-        .await
-        .unwrap_err();
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must not complete"
+        );
+        let started = Instant::now();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let failure = reconnect.await.unwrap_err();
         assert_eq!(started.elapsed(), Duration::from_millis(250));
         assert!(failure.contains("websocket_upgrade"), "{failure}");
         let snapshot = progress.snapshot();
@@ -4407,13 +4414,17 @@ mod session_poll_tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server_accepted = std::sync::Arc::clone(&accepted);
         let server = tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else {
                     return;
                 };
+                let delay = tokio::time::sleep(Duration::from_secs(6));
+                server_accepted.notify_one();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    delay.await;
                     let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
                         return;
                     };
@@ -4458,7 +4469,7 @@ mod session_poll_tests {
         progress.start(Instant::now());
         progress.enter("reconnecting", 2);
         let old_deadline = Instant::now() + HARD_DEADLINE_MARGIN;
-        let failure = reconnect_and_join(
+        let reconnect = reconnect_and_join(
             old_deadline,
             &url,
             Encoding::V2Json,
@@ -4467,12 +4478,20 @@ mod session_poll_tests {
             &plan,
             None,
             Some(&progress),
-        )
-        .await
-        .unwrap_err();
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must not complete"
+        );
+        accepted.notified().await;
+        tokio::time::advance(HARD_DEADLINE_MARGIN).await;
+        let failure = reconnect.await.unwrap_err();
         assert!(failure.contains("websocket_upgrade"), "{failure}");
         let started = Instant::now();
-        let (_sink, _rx, _player, _tails) = reconnect_and_join(
+        let reconnect = reconnect_and_join(
             Instant::now()
                 + Duration::from_micros(peer_deadline_us(0, 0, micros(RECONNECT_STEP_BUDGET))),
             &url,
@@ -4482,9 +4501,19 @@ mod session_poll_tests {
             &plan,
             None,
             Some(&progress),
-        )
-        .await
-        .expect("the hard deadline admits the full reconnect step");
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the delayed upgrade must still be pending"
+        );
+        accepted.notified().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let (_sink, _rx, _player, _tails) = reconnect
+            .await
+            .expect("the hard deadline admits the full reconnect sequence");
         assert_eq!(started.elapsed(), Duration::from_secs(6));
         abort_and_join(vec![server]).await.unwrap();
     }
@@ -4502,8 +4531,10 @@ mod session_poll_tests {
         let plan = crate::unit_context().plans.remove(0);
         let deadline = Instant::now()
             + Duration::from_micros(peer_deadline_us(0, 0, micros(RECONNECT_STEP_BUDGET)));
-        let started = Instant::now();
-        let failure = reconnect_and_join(
+        let progress = PeerProgress::new();
+        progress.start(Instant::now());
+        progress.enter("reconnecting", 2);
+        let reconnect = reconnect_and_join(
             deadline,
             &url,
             Encoding::V2Json,
@@ -4511,10 +4542,18 @@ mod session_poll_tests {
             4,
             &plan,
             None,
-            None,
-        )
-        .await
-        .unwrap_err();
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must still be pending"
+        );
+        let started = Instant::now();
+        tokio::time::advance(STEP_TIMEOUT).await;
+        let failure = reconnect.await.unwrap_err();
         assert_eq!(
             started.elapsed(),
             STEP_TIMEOUT,
@@ -5920,6 +5959,29 @@ mod session_poll_tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "socket I/O did not progress"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Poll a reconnect future without letting paused time advance. Return its
+    /// output if it completes, or `None` once `stage` is observed.
+    async fn poll_until_stage<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+        progress: &PeerProgress,
+        stage: &str,
+    ) -> Option<F::Output> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let std::task::Poll::Ready(output) = futures_util::poll!(future.as_mut()) {
+                return Some(output);
+            }
+            if progress.snapshot().stage == stage {
+                return None;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "socket I/O did not reach {stage}"
             );
             tokio::task::yield_now().await;
         }
