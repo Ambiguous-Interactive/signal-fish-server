@@ -1,4 +1,6 @@
 [global]
+# Long prose, especially CHANGELOG entries, may use the full 180-column width.
+line_length = 180
 # Keep the existing Markdownlint rule set on upgrades.
 enable = [
   "MD001", "MD003", "MD004", "MD005", "MD007", "MD009", "MD010", "MD011",
@@ -30,11 +32,11 @@ spaces-per-tab = 2
 maximum = 1
 
 [MD013]
-heading-line-length = 120
-code-block-line-length = 120
+heading-line-length = 180
+code-block-line-length = 180
 code-blocks = true
 headings = true
-line-length = 120
+line-length = 180
 strict = false
 tables = false
 

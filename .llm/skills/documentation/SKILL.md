@@ -204,7 +204,7 @@ Validate locally with:
 | Rule  | Issue                                    | Fix                                              |
 |-------|------------------------------------------|--------------------------------------------------|
 | MD040 | Code block missing language identifier   | Add language after opening backticks             |
-| MD013 | Line too long                            | Break long lines (or disable for technical docs) |
+| MD013 | Line too long                            | Break lines above 180 (or disable for technical docs) |
 | MD031 | Missing blank lines around code blocks   | Add blank line before and after code blocks      |
 
 ---
