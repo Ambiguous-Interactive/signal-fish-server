@@ -2577,6 +2577,8 @@ impl Orchestrator<'_> {
     fn clear_unreliable_exchange_retry(&mut self, peer: PlayerId) {
         self.unreliable_exchange_retries.remove(&peer);
         self.unreliable_exchange_retry_peers.remove(&peer);
+        self.deferred_exchange
+            .retain(|send| send.peer != peer || !send.retry);
         if self.unreliable_exchange_retry_peers.is_empty() {
             self.unreliable_exchange_retry_at = None;
         }
@@ -2658,6 +2660,11 @@ impl Orchestrator<'_> {
                 return Ok(());
             }
             if retry {
+                if !self.unreliable_exchange_retry_peers.contains(&peer) {
+                    // The acknowledgment or exhaustion already retired this
+                    // queued transport retry.
+                    return Ok(());
+                }
                 if !self.exchange_window_open_at(Instant::now()).await? {
                     return Ok(());
                 }
@@ -3452,7 +3459,11 @@ impl Orchestrator<'_> {
             } => {
                 if label == RELIABLE_LABEL && is_exchange_ack(&text) {
                     // The reliable path proves the peer received our probe.
-                    self.clear_unreliable_exchange_retry(peer);
+                    // A queued ack from a retired link must not stop the
+                    // replacement link's retries.
+                    if self.engine.is_current_generation(peer, generation) {
+                        self.clear_unreliable_exchange_retry(peer);
+                    }
                     return Ok(());
                 }
                 if self.cli.exchange
@@ -5771,6 +5782,36 @@ mod tests {
         assert!(
             !state.unreliable_exchange_retry_peers.contains(&peer),
             "the reliable ack stops retries"
+        );
+
+        // An acknowledgment removes a retry that was queued before it.
+        state.unreliable_exchange_retries.insert(peer, 0);
+        state.unreliable_exchange_retry_peers.insert(peer);
+        state.queue_unreliable_exchange_retry(peer);
+        assert!(state.deferred_exchange.iter().any(|send| send.retry));
+        state
+            .handle_engine_event(EngineEvent::ChannelMessage {
+                peer,
+                generation: 1,
+                label: RELIABLE_LABEL.to_string(),
+                text: super::UNRELIABLE_PROBE_ACK.to_string(),
+                queue_permit: crate::engine::MessageQueuePermit::for_test(),
+                received_at: Instant::now(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            state.deferred_exchange.is_empty(),
+            "the reliable ack removes a queued retry"
+        );
+        assert!(!state.unreliable_exchange_retry_peers.contains(&peer));
+
+        // A queued retry without active state cannot dispatch later.
+        state.queue_unreliable_exchange_retry(peer);
+        state.process_deferred_exchange().await.unwrap();
+        assert!(
+            state.deferred_exchange.is_empty(),
+            "an inactive queued retry is dropped at dispatch"
         );
 
         state
