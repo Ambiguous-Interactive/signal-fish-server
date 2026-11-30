@@ -255,16 +255,24 @@ try {
     'the logical send event stays one per label, including the reliable retry',
   );
 
+  // An acknowledgment on the wrong label is ordinary application data.
+  unreliable.onmessage?.({ data: '{"signal_fish_exchange_ack":"unreliable"}' });
+  await turn();
+  advanceTimers(500);
+  await turn();
+  const retriesAfterWrongLabel = sent.filter((probe) => probe.label === 'unreliable').length;
+  assert(retriesAfterWrongLabel > retries, 'a wrong-label acknowledgment cannot stop retries');
+
   // The peer acknowledges our probe on the reliable channel. That is the
   // delivery signal; an inbound probe alone is not.
   link.channels.get('reliable')!.onmessage?.({
     data: '{"signal_fish_exchange_ack":"unreliable"}',
   });
   await turn();
-  advanceTimers(400);
+  advanceTimers(600);
   await turn();
   assert(
-    sent.filter((probe) => probe.label === 'unreliable').length === retries,
+    sent.filter((probe) => probe.label === 'unreliable').length === retriesAfterWrongLabel,
     'the reliable ack stops further outbound retries',
   );
 
@@ -274,7 +282,10 @@ try {
   const code = await running;
   assert(code === EXIT_SUCCESS, `retry restores the exact exchange, got exit ${code}`);
   assert(
-    events.filter((event) => event['event'] === 'channel_message').length === 2,
+    events.filter(
+      (event) =>
+        event['event'] === 'channel_message' && String(event['text']).includes('"channel"'),
+    ).length === 2,
     'the retried receipt is admitted once per label',
   );
   originalError(
