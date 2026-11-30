@@ -2519,11 +2519,12 @@ impl Orchestrator<'_> {
                 self.unreliable_exchange_retries.remove(&peer);
                 continue;
             }
-            *attempts += 1;
+            *attempts = attempts.saturating_add(1);
             self.queue_unreliable_exchange_retry(peer);
         }
         if !self.unreliable_exchange_retries.is_empty() {
-            self.unreliable_exchange_retry_at = Some(now + UNRELIABLE_EXCHANGE_RETRY_INTERVAL);
+            self.unreliable_exchange_retry_at =
+                Some(checked_deadline(now, UNRELIABLE_EXCHANGE_RETRY_INTERVAL));
         }
     }
 
@@ -2707,8 +2708,10 @@ impl Orchestrator<'_> {
         self.exchange_ledger.note_sent(peer, label);
         if label == UNRELIABLE_LABEL {
             self.unreliable_exchange_retries.insert(peer, 0);
-            self.unreliable_exchange_retry_at =
-                Some(Instant::now() + UNRELIABLE_EXCHANGE_RETRY_INTERVAL);
+            self.unreliable_exchange_retry_at = Some(checked_deadline(
+                Instant::now(),
+                UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
+            ));
         }
         if ExchangeLedger::missing_labels(self.exchange_ledger.sent_on_current_link.get(&peer))
             .is_empty()
