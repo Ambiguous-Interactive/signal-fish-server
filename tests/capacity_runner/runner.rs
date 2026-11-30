@@ -58,6 +58,20 @@ use crate::websocket_test_helpers::WsStream;
 /// ceiling, same rationale as the shared harness `CONNECT_TIMEOUT`).
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Backstop after the delivery drain and one bounded reconnect. A
+/// room-replacement rejoin must not be aborted by the drain deadline while
+/// its documented dial, upgrade, authentication, or join steps are still live.
+const HARD_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
+
+/// A reconnect can perform the dial, upgrade, authentication, and join steps in
+/// sequence, each with its own `STEP_TIMEOUT`. The hard deadline must admit the
+/// whole sequence, not one step.
+const RECONNECT_STEP_BUDGET: Duration = STEP_TIMEOUT.saturating_mul(4);
+
+/// Leave room to publish the pending reconnect stage before the hard backstop
+/// aborts the peer task.
+const RECONNECT_DEADLINE_MARGIN: Duration = Duration::from_millis(100);
+
 /// WebSocket read chunk carried by each capacity-runner peer.
 const PEER_READ_BUFFER_BYTES: usize = 16 * 1024;
 
@@ -822,6 +836,16 @@ pub(super) async fn run_with_capture(
     // drain after that send — never one at the expense of the other.
     let quiescence_us =
         max_intended_us + micros(config.generator_lag_bound) + micros(config.drain_grace);
+    let max_reconnects = plans
+        .iter()
+        .map(|plan| plan.sends.churn_instants().count())
+        .max()
+        .unwrap_or(0);
+    let hard_deadline_us = peer_deadline_us(
+        quiescence_us,
+        hook_extra_us,
+        reconnect_budget_us(max_reconnects),
+    );
     let (mut start_tx, start_rx) = tokio::sync::watch::channel(None);
     let mut readiness = Vec::new();
 
@@ -993,6 +1017,7 @@ pub(super) async fn run_with_capture(
             (sink, rx, player_id, tails),
             Arc::clone(&log),
             quiescence_us,
+            hard_deadline_us,
             hold_reads_for,
             is_slow_reader,
         );
@@ -1015,8 +1040,9 @@ pub(super) async fn run_with_capture(
         )
         .await?;
     log.set_workload_epoch(epoch.into_std());
-    // This covers schedule, declared hooks, lag allowance, and delivery drain.
-    let hard_deadline = epoch + Duration::from_micros(quiescence_us + hook_extra_us + 5_000_000);
+    // This covers schedule, declared hooks, lag allowance, delivery drain, and
+    // one bounded reconnect step.
+    let hard_deadline = epoch + Duration::from_micros(hard_deadline_us);
 
     // Stop every evidence producer before taking final records or propagating errors.
     let mut interrupted = None;
@@ -1573,6 +1599,49 @@ async fn connect_and_join(
     // recipient owes no GameData at or below this sequence").
     let tails = collect_join_tails(joined.current_players, retain_tails);
     Ok((sink, rx, joined.player_id, tails))
+}
+
+/// Rejoin inside the run's hard peer deadline. The inner dial, upgrade,
+/// authentication, and join steps keep their individual `STEP_TIMEOUT`; this
+/// outer bound only prevents the whole rejoin from outliving the run.
+#[allow(clippy::too_many_arguments)]
+async fn reconnect_and_join(
+    deadline: Instant,
+    ws_url: &str,
+    encoding: Encoding,
+    room_code: String,
+    players_per_room: u32,
+    plan: &SenderPlan,
+    game_data_format: Option<GameDataEncoding>,
+    progress: Option<&PeerProgress>,
+) -> Result<
+    (
+        WsSink,
+        WsReceiver,
+        signal_fish_server::protocol::PlayerId,
+        crate::snapshot_tails::SnapshotTails,
+    ),
+    String,
+> {
+    match tokio::time::timeout_at(
+        deadline,
+        connect_and_join(
+            ws_url,
+            encoding,
+            room_code,
+            players_per_room,
+            plan,
+            false,
+            game_data_format,
+            progress,
+            true,
+        ),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(reconnect_deadline_detail(progress)),
+    }
 }
 
 fn collect_join_tails(
@@ -2225,6 +2294,34 @@ struct PeerChurnCycle {
     rejoin_room_code: String,
 }
 
+/// Every reconnect a peer can schedule needs its full bounded sequence.
+fn reconnect_budget_us(reconnects: usize) -> u64 {
+    u64::try_from(reconnects)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(micros(RECONNECT_STEP_BUDGET))
+}
+
+/// The hard peer deadline covers the delivery drain, every declared hook, and
+/// every bounded reconnect sequence.
+fn peer_deadline_us(quiescence_us: u64, hook_extra_us: u64, reconnect_budget_us: u64) -> u64 {
+    quiescence_us + hook_extra_us + reconnect_budget_us + micros(HARD_DEADLINE_MARGIN)
+}
+
+/// Describe a reconnect that exhausted its bounded deadline without hiding the
+/// pending stage.
+fn reconnect_deadline_detail(progress: Option<&PeerProgress>) -> String {
+    progress.map(PeerProgress::snapshot).map_or_else(
+        || "reconnect deadline exceeded".to_string(),
+        |snapshot| {
+            format!(
+                "reconnect deadline exceeded in stage {} (last completed {})",
+                snapshot.stage,
+                snapshot.last_completed_stage.unwrap_or("none")
+            )
+        },
+    )
+}
+
 /// One peer's whole session lifecycle.
 ///
 /// Sends follow the schedule independent of response completion (generator
@@ -2256,6 +2353,7 @@ async fn peer_task(
     ),
     log: Arc<EventLog>,
     quiescence_us: u64,
+    peer_deadline_us: u64,
     hold_reads_for: Option<Duration>,
     never_read: bool,
 ) {
@@ -2294,6 +2392,7 @@ async fn peer_task(
         progress.start(epoch);
     }
     let until = epoch + Duration::from_micros(quiescence_us);
+    let peer_deadline = epoch + Duration::from_micros(peer_deadline_us);
     let hold_reads_until = hold_reads_for.map(|pause| epoch + pause);
 
     'sessions: loop {
@@ -2308,16 +2407,18 @@ async fn peer_task(
                 if let Some(progress) = &facts.progress {
                     progress.enter("reconnecting", incarnation + 1);
                 }
-                match connect_and_join(
+                let reconnect_deadline = peer_deadline
+                    .checked_sub(RECONNECT_DEADLINE_MARGIN)
+                    .unwrap_or(peer_deadline);
+                match reconnect_and_join(
+                    reconnect_deadline,
                     &facts.ws_url,
                     facts.encoding,
                     cycle.rejoin_room_code.clone(),
                     facts.players_per_room,
                     &plan,
-                    false,
                     facts.game_data_format,
                     facts.progress.as_ref(),
-                    true,
                 )
                 .await
                 {
@@ -4266,6 +4367,219 @@ mod session_poll_tests {
         }
     }
 
+    /// Accept one TCP connection and stall before the WebSocket upgrade.
+    async fn stalled_upgrade_fixture() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+        (format!("ws://{address}"), server)
+    }
+
+    /// #1352: a stalled rejoin reports the pending stage at its own deadline
+    /// instead of letting the peer task outlive the run's hard backstop.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_deadline_reports_the_pending_upgrade_stage() {
+        let (url, server) = stalled_upgrade_fixture().await;
+        let progress = PeerProgress::new();
+        progress.start(Instant::now());
+        progress.enter("reconnecting", 2);
+        let plan = crate::unit_context().plans.remove(0);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let reconnect = reconnect_and_join(
+            deadline,
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must not complete"
+        );
+        let started = Instant::now();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let failure = reconnect.await.unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_millis(250));
+        assert!(failure.contains("websocket_upgrade"), "{failure}");
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.stage, "websocket_upgrade");
+        assert_eq!(snapshot.last_completed_stage, Some("socket_connect"));
+        assert_eq!(snapshot.incarnation, 2);
+        abort_and_join(vec![server]).await.unwrap();
+    }
+
+    /// #1352: a slow but successful rejoin that outlives the old five-second
+    /// drain margin is admitted by the hard peer deadline.
+    #[tokio::test(start_paused = true)]
+    async fn slow_successful_rejoin_outlives_the_old_drain_margin() {
+        use signal_fish_server::protocol::{LobbyState, RoomJoinedPayload};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server_accepted = std::sync::Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let delay = tokio::time::sleep(Duration::from_secs(6));
+                server_accepted.notify_one();
+                tokio::spawn(async move {
+                    delay.await;
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
+                        return;
+                    };
+                    let Some(Ok(Message::Text(request))) = socket.next().await else {
+                        return;
+                    };
+                    let Ok(ClientMessage::JoinRoom {
+                        room_code: Some(room_code),
+                        ..
+                    }) = serde_json::from_str(&request)
+                    else {
+                        return;
+                    };
+                    let joined = ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
+                        room_id: PlayerId::new_v4(),
+                        room_code,
+                        player_id: PlayerId::new_v4(),
+                        game_name: GAME_NAME.to_string(),
+                        max_players: 2,
+                        supports_authority: false,
+                        current_players: Vec::new(),
+                        is_authority: false,
+                        lobby_state: LobbyState::Lobby,
+                        ready_players: Vec::new(),
+                        relay_type: "WebSocket".to_string(),
+                        current_spectators: Vec::new(),
+                        ice_servers: Vec::new(),
+                        reconnection_token: None,
+                    }));
+                    let _ = socket
+                        .send(Message::Text(
+                            serde_json::to_string(&joined).unwrap().into(),
+                        ))
+                        .await;
+                    while let Some(Ok(_)) = socket.next().await {}
+                });
+            }
+        });
+        let url = format!("ws://{address}");
+        let plan = crate::unit_context().plans.remove(0);
+        let progress = PeerProgress::new();
+        progress.start(Instant::now());
+        progress.enter("reconnecting", 2);
+        let old_deadline = Instant::now() + HARD_DEADLINE_MARGIN;
+        let reconnect = reconnect_and_join(
+            old_deadline,
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must not complete"
+        );
+        accepted.notified().await;
+        tokio::time::advance(HARD_DEADLINE_MARGIN).await;
+        let failure = reconnect.await.unwrap_err();
+        assert!(failure.contains("websocket_upgrade"), "{failure}");
+        let started = Instant::now();
+        let reconnect = reconnect_and_join(
+            Instant::now() + Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1))),
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the delayed upgrade must still be pending"
+        );
+        accepted.notified().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let (_sink, _rx, _player, _tails) = reconnect
+            .await
+            .expect("the hard deadline admits the full reconnect sequence");
+        assert_eq!(started.elapsed(), Duration::from_secs(6));
+        abort_and_join(vec![server]).await.unwrap();
+    }
+
+    /// #1352: the hard peer deadline admits the full reconnect sequence before
+    /// its own backstop fires.
+    #[tokio::test(start_paused = true)]
+    async fn hard_peer_deadline_admits_the_full_reconnect_sequence() {
+        assert_eq!(reconnect_budget_us(0), 0);
+        assert_eq!(
+            reconnect_budget_us(2),
+            2 * micros(RECONNECT_STEP_BUDGET),
+            "every scheduled reconnect needs its own bounded sequence"
+        );
+        assert_eq!(
+            peer_deadline_us(4_169_299, 0, reconnect_budget_us(1)),
+            4_169_299 + reconnect_budget_us(1) + micros(HARD_DEADLINE_MARGIN),
+            "the drain deadline alone must not abort a live reconnect sequence"
+        );
+        let (url, server) = stalled_upgrade_fixture().await;
+        let plan = crate::unit_context().plans.remove(0);
+        let deadline =
+            Instant::now() + Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1)));
+        let progress = PeerProgress::new();
+        progress.start(Instant::now());
+        progress.enter("reconnecting", 2);
+        let reconnect = reconnect_and_join(
+            deadline,
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must still be pending"
+        );
+        let started = Instant::now();
+        tokio::time::advance(STEP_TIMEOUT).await;
+        let failure = reconnect.await.unwrap_err();
+        assert_eq!(
+            started.elapsed(),
+            STEP_TIMEOUT,
+            "the outer hard deadline must not cut the inner step short"
+        );
+        assert!(failure.contains("timed out after 30s"), "{failure}");
+        abort_and_join(vec![server]).await.unwrap();
+    }
+
     #[tokio::test]
     /// Exercise repeated incarnations while retaining one fixed-size progress snapshot.
     async fn peer_lifecycle_storage_stays_constant_across_repeated_churn() {
@@ -4723,6 +5037,7 @@ mod session_poll_tests {
             (sink, reader, PlayerId::nil(), Default::default()),
             Arc::clone(&log),
             1_000_000,
+            peer_deadline_us(1_000_000, 0, reconnect_budget_us(1)),
             None,
             false,
         ));
@@ -5666,6 +5981,29 @@ mod session_poll_tests {
         }
     }
 
+    /// Poll a reconnect future without letting paused time advance. Return its
+    /// output if it completes, or `None` once `stage` is observed.
+    async fn poll_until_stage<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+        progress: &PeerProgress,
+        stage: &str,
+    ) -> Option<F::Output> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let std::task::Poll::Ready(output) = futures_util::poll!(future.as_mut()) {
+                return Some(output);
+            }
+            if progress.snapshot().stage == stage {
+                return None;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "socket I/O did not reach {stage}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn stopped_generator_preserves_held_and_later_receipts_until_session_end() {
         use signal_fish_server::protocol::{
@@ -5756,6 +6094,7 @@ mod session_poll_tests {
                 (sink, reader, PlayerId::new_v4(), Default::default()),
                 Arc::clone(&log),
                 4_000_000,
+                peer_deadline_us(4_000_000, 0, reconnect_budget_us(1)),
                 Some(Duration::from_secs(2)),
                 false,
             ));
