@@ -20411,6 +20411,9 @@ Linux ARM64, Rust 1.94.0. The retained Windows failure is job 126327787655
 in full CI 41754426614. It panicked at
 `tracing-subscriber-0.3.23/src/layer/context.rs:264` with
 `the subscriber should have data for the current span (Id(824633720833))`.
+The failing head `4a6a0b5a` contains the raw guard. The fix head
+`c76a0149` replaces it with `tracing::instrument`. The next Windows
+qualification passed on the repaired source.
 
 The pre-fix room-leave operation created a span and held a raw `Span::enter`
 guard across `get_client_room(...).await`. A future polled on one worker and
