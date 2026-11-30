@@ -314,7 +314,10 @@ for (const unpaidInitiates of [false, true]) {
         const healthyReceipts = events.filter(
           (event) => event['event'] === 'channel_message' && event['peer'] === healthy,
         ).length;
-        for (const channel of healthyLink.channels.values()) channel.receive();
+        for (const channel of healthyLink.channels.values())
+          channel.onmessage?.({
+            data: JSON.stringify({ event: 'healthy-traffic', channel: channel.label }),
+          });
         await turn();
         assert(
           events.filter(

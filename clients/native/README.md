@@ -28,6 +28,8 @@ A remote close or a stopped channel event stream triggers link cleanup and
 relay fallback. A missing channel, failed send, or stalled exchange send uses
 the same cleanup and keeps the signaling session live. Each local exchange
 send has a one-second limit and respects the shorter active operation deadline.
+The zero-retransmit unreliable probe is retried on the same link until its
+receipt arrives or the exchange window ends; reliable probes stay one-shot.
 A failed or expired send keeps its exchange debt; a failed signaling write
 still ends the session. The engine observes every required channel as open before
 reporting a connected pair. Delayed open callbacks do not revive channels

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Reject game names that contain only whitespace (#1847).
+- Retry the reference clients' unreliable exchange probe after an allowed loss
+  while reliable receipts stay one-shot (#889).
 
 ## [0.14.0] - 2026-11-29
 

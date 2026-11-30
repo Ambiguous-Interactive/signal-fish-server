@@ -93,6 +93,11 @@ const RELAY_SEND_SETTLE: Duration = Duration::from_millis(250);
 // A probe only enqueues local data. A stalled driver must release the
 // orchestrator promptly so it can process relay traffic and keepalives.
 const CHANNEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bounded retransmission of the unreliable exchange probe. The channel has
+/// zero SCTP retransmits, so one allowed loss must not fail a healthy pair.
+/// Reliable probes stay one-shot: their loss is a real fault.
+const UNRELIABLE_EXCHANGE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_UNRELIABLE_EXCHANGE_RETRIES: u8 = 8;
 
 fn checked_deadline(start: Instant, duration: Duration) -> Instant {
     start.checked_add(duration).unwrap_or(start)
@@ -462,8 +467,14 @@ impl ExchangeLedger {
             .insert(label.to_string());
     }
 
-    fn note_received(&mut self, peer: PlayerId, label: String) {
-        self.received.entry(peer).or_default().insert(label);
+    fn note_received(&mut self, peer: PlayerId, label: String) -> bool {
+        self.received.entry(peer).or_default().insert(label)
+    }
+
+    fn has_received(&self, peer: PlayerId, label: &str) -> bool {
+        self.received
+            .get(&peer)
+            .is_some_and(|labels| labels.contains(label))
     }
 
     fn label_complete(&self, expected: &BTreeSet<PlayerId>, label: &str) -> bool {
@@ -750,6 +761,9 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
         peer_status_from: BTreeSet::new(),
         exchange_ledger: ExchangeLedger::default(),
         deferred_exchange: VecDeque::new(),
+        unreliable_exchange_retry_at: None,
+        unreliable_exchange_retries: BTreeMap::new(),
+        reported_exchange_receipts: BTreeSet::new(),
         #[cfg(test)]
         exchange_send_hook: None,
         exchange_released: cli.exchange_release_file.is_none(),
@@ -1422,6 +1436,9 @@ struct DeferredExchangeSend {
     peer: PlayerId,
     label: &'static str,
     channel: Option<std::sync::Arc<dyn webrtc::data_channel::DataChannel>>,
+    /// A transport retry for an unreceived unreliable probe; it must not
+    /// re-arm the logical one-shot send evidence.
+    retry: bool,
 }
 
 /// Single-task state machine driving the session after the room is joined.
@@ -1538,6 +1555,13 @@ struct Orchestrator<'a> {
     exchange_ledger: ExchangeLedger,
     /// Deferred work owns the channel identity so replacements cannot inherit old sends.
     deferred_exchange: VecDeque<DeferredExchangeSend>,
+    /// Next bounded retry of an unreceived unreliable exchange probe.
+    unreliable_exchange_retry_at: Option<Instant>,
+    /// Retry count per unpaid peer; the cap bounds an unreachable peer.
+    unreliable_exchange_retries: BTreeMap<PlayerId, u8>,
+    /// Physical exchange receipts already surfaced; a same-generation retry
+    /// does not emit a second logical message.
+    reported_exchange_receipts: BTreeSet<(PlayerId, u64, String)>,
     #[cfg(test)]
     exchange_send_hook: Option<std::sync::Arc<std::sync::Mutex<ExchangeSendHook>>>,
     /// Whether an optional harness gate has released the application exchange.
@@ -1887,9 +1911,10 @@ impl Orchestrator<'_> {
         // on top could resurrect departed members or stale readiness.
         self.present = present;
         self.members_seen.extend(self.present.iter().copied());
-        for peer in &self.present {
-            if *peer != self.my_id {
-                self.exchange_ledger.reset_incarnation(*peer);
+        for peer in self.present.clone() {
+            if peer != self.my_id {
+                self.exchange_ledger.reset_incarnation(peer);
+                self.clear_peer_exchange_retry_evidence(peer);
             }
         }
         self.lobby_state = Some(payload.lobby_state.clone());
@@ -1998,6 +2023,9 @@ impl Orchestrator<'_> {
         if let Some(at) = self.unreliable_exchange_release_poll_at {
             wake = wake.min(at);
         }
+        if let Some(at) = self.unreliable_exchange_retry_at {
+            wake = wake.min(at);
+        }
         wake
     }
 
@@ -2096,6 +2124,7 @@ impl Orchestrator<'_> {
         self.process_p2p_rebuild_gate(now).await?;
         self.process_exchange_gate(now).await?;
         self.process_unreliable_exchange_gate(now).await?;
+        self.process_unreliable_exchange_retry(now);
         self.process_selected_pair_evidence(now);
         let ready_probes = take_ready_selected_pair_probes(&mut self.selected_pair_rx);
         let run_deadline = self.run_deadline;
@@ -2464,6 +2493,53 @@ impl Orchestrator<'_> {
         Ok(())
     }
 
+    /// Re-send the zero-retransmit unreliable probe while its receipt is
+    /// missing. Reliable receipts stay one-shot, so reliable loss still fails.
+    fn process_unreliable_exchange_retry(&mut self, now: Instant) {
+        if self.unreliable_exchange_retry_at.is_none_or(|at| now < at) {
+            return;
+        }
+        self.unreliable_exchange_retry_at = None;
+        let peers: Vec<PlayerId> = self
+            .exchange_ledger
+            .obligations
+            .iter()
+            .copied()
+            .filter(|peer| {
+                self.connected_pairs.contains(peer)
+                    && self
+                        .exchange_ledger
+                        .has_sent_on_current_link(*peer, UNRELIABLE_LABEL)
+                    && !self.exchange_ledger.has_received(*peer, UNRELIABLE_LABEL)
+            })
+            .collect();
+        for peer in peers {
+            let attempts = self.unreliable_exchange_retries.entry(peer).or_insert(0);
+            if *attempts >= MAX_UNRELIABLE_EXCHANGE_RETRIES {
+                self.unreliable_exchange_retries.remove(&peer);
+                continue;
+            }
+            *attempts += 1;
+            self.queue_unreliable_exchange_retry(peer);
+        }
+        if !self.unreliable_exchange_retries.is_empty() {
+            self.unreliable_exchange_retry_at = Some(now + UNRELIABLE_EXCHANGE_RETRY_INTERVAL);
+        }
+    }
+
+    fn clear_unreliable_exchange_retry(&mut self, peer: PlayerId) {
+        self.unreliable_exchange_retries.remove(&peer);
+        if self.unreliable_exchange_retries.is_empty() {
+            self.unreliable_exchange_retry_at = None;
+        }
+    }
+
+    fn clear_peer_exchange_retry_evidence(&mut self, peer: PlayerId) {
+        self.clear_unreliable_exchange_retry(peer);
+        self.reported_exchange_receipts
+            .retain(|(receipt_peer, _, _)| *receipt_peer != peer);
+    }
+
     fn exchange_gate_ready(&self) -> bool {
         self.all_expected_pairs_connected()
             && self.expected_peers.iter().all(|peer| {
@@ -2488,8 +2564,19 @@ impl Orchestrator<'_> {
                 peer,
                 label,
                 channel: self.engine.channel(peer, label),
+                retry: false,
             });
         }
+    }
+
+    /// Queue only the transport retry; the logical send event stays one-shot.
+    fn queue_unreliable_exchange_retry(&mut self, peer: PlayerId) {
+        self.deferred_exchange.push_back(DeferredExchangeSend {
+            peer,
+            label: UNRELIABLE_LABEL,
+            channel: self.engine.channel(peer, UNRELIABLE_LABEL),
+            retry: true,
+        });
     }
 
     /// Find the first queued probe whose peer state is available.
@@ -2505,6 +2592,7 @@ impl Orchestrator<'_> {
             peer,
             label,
             channel: queued_channel,
+            retry,
         }) = self
             .dispatchable_exchange_position()
             .and_then(|position| self.deferred_exchange.remove(position))
@@ -2525,7 +2613,12 @@ impl Orchestrator<'_> {
             };
             if same_channel
                 && self.connected_pairs.contains(&peer)
-                && !self.exchange_ledger.has_sent_on_current_link(peer, label)
+                && if retry {
+                    self.exchange_ledger.has_sent_on_current_link(peer, label)
+                        && !self.exchange_ledger.has_received(peer, label)
+                } else {
+                    !self.exchange_ledger.has_sent_on_current_link(peer, label)
+                }
             {
                 let text = format!(
                     r#"{{"from":"{}","channel":"{}","seq":0}}"#,
@@ -2566,7 +2659,7 @@ impl Orchestrator<'_> {
                     )
                     .await
                 {
-                    self.complete_exchange_send(peer, label, text, result)
+                    self.complete_exchange_send(peer, label, text, result, retry)
                         .await?;
                 }
             }
@@ -2599,6 +2692,7 @@ impl Orchestrator<'_> {
         label: &str,
         text: String,
         result: Result<(), String>,
+        retry: bool,
     ) -> Result<(), FatalError> {
         if let Err(message) = result {
             emit(&Event::Error { message });
@@ -2606,7 +2700,16 @@ impl Orchestrator<'_> {
                 .handle_peer_transport_loss(peer, &format!("data-channel send failed on {label}"))
                 .await;
         }
+        if retry {
+            // A retry owns no new logical send evidence.
+            return Ok(());
+        }
         self.exchange_ledger.note_sent(peer, label);
+        if label == UNRELIABLE_LABEL {
+            self.unreliable_exchange_retries.insert(peer, 0);
+            self.unreliable_exchange_retry_at =
+                Some(Instant::now() + UNRELIABLE_EXCHANGE_RETRY_INTERVAL);
+        }
         if ExchangeLedger::missing_labels(self.exchange_ledger.sent_on_current_link.get(&peer))
             .is_empty()
         {
@@ -2663,7 +2766,7 @@ impl Orchestrator<'_> {
                 .engine
                 .channel_send_operation(peer, label, text.clone(), deadline, &mut send)
                 .await;
-            self.complete_exchange_send(peer, label, text, result)
+            self.complete_exchange_send(peer, label, text, result, false)
                 .await?;
         }
         Ok(())
@@ -3235,7 +3338,7 @@ impl Orchestrator<'_> {
                 ..
             } => {
                 if self.engine.accept_channel_send(peer, &label) {
-                    self.complete_exchange_send(peer, &label, text, result)
+                    self.complete_exchange_send(peer, &label, text, result, false)
                         .await?;
                 }
             }
@@ -3265,6 +3368,7 @@ impl Orchestrator<'_> {
             }
             EngineEvent::ChannelMessage {
                 peer,
+                generation,
                 label,
                 text,
                 queue_permit,
@@ -3275,7 +3379,17 @@ impl Orchestrator<'_> {
                     && is_exchange_probe(peer, &label, &text)
                     && self.exchange_window_open_at(received_at).await?
                 {
+                    if !self
+                        .reported_exchange_receipts
+                        .insert((peer, generation, label.clone()))
+                    {
+                        // A same-generation retry is one logical receipt.
+                        return Ok(());
+                    }
                     self.exchange_ledger.note_received(peer, label.clone());
+                    if label == UNRELIABLE_LABEL {
+                        self.clear_unreliable_exchange_retry(peer);
+                    }
                 }
                 crate::event_output::stdout().emit_with_permit(
                     &Event::ChannelMessage {
@@ -3344,6 +3458,7 @@ impl Orchestrator<'_> {
         self.engine.report_peer_loss(peer, reason);
         self.selected_pair_evidence.clear(peer);
         self.connected_pairs.remove(&peer);
+        self.clear_peer_exchange_retry_evidence(peer);
         self.p2p_reconnected_pairs.remove(&peer);
         self.ice_gathering_complete.remove(&peer);
         self.pending_signals.remove(&peer);
@@ -3369,6 +3484,7 @@ impl Orchestrator<'_> {
         self.engine.invalidate_pending_receipts(peer);
         self.selected_pair_evidence.clear(peer);
         self.connected_pairs.remove(&peer);
+        self.clear_peer_exchange_retry_evidence(peer);
         self.p2p_reconnected_pairs.remove(&peer);
         self.ice_gathering_complete.remove(&peer);
         self.pair_retry_attempts.remove(&peer);
@@ -3733,6 +3849,7 @@ impl Orchestrator<'_> {
         self.p2p_reconnected_pairs.remove(&peer);
         self.ice_gathering_complete.remove(&peer);
         self.peer_status_from.remove(&peer);
+        self.clear_peer_exchange_retry_evidence(peer);
         self.pending_signals.remove(&peer);
         self.pending_signal_deadlines.remove(&peer);
         if let Err(error) = self.engine.remove_peer(peer).await {
@@ -4075,6 +4192,7 @@ impl Orchestrator<'_> {
     async fn reset_peer_exchange_incarnation(&mut self, player_id: PlayerId) {
         self.engine.invalidate_pending_receipts(player_id);
         self.exchange_ledger.reset_incarnation(player_id);
+        self.clear_peer_exchange_retry_evidence(player_id);
         if self.expected_peers.contains(&player_id) {
             self.prepare_retained_pair_replacement(player_id).await;
         }
@@ -5320,6 +5438,9 @@ mod tests {
             peer_status_from: BTreeSet::new(),
             exchange_ledger: ExchangeLedger::default(),
             deferred_exchange: VecDeque::new(),
+            unreliable_exchange_retry_at: None,
+            unreliable_exchange_retries: BTreeMap::new(),
+            reported_exchange_receipts: BTreeSet::new(),
             #[cfg(test)]
             exchange_send_hook: None,
             exchange_released: cli.exchange_release_file.is_none(),
@@ -5469,6 +5590,72 @@ mod tests {
                 .unwrap();
         }
         assert!(state.exchange_ledger.unmet_criteria().is_empty());
+        state.engine.remove_peer(peer).await.unwrap();
+    }
+
+    // Regression #889: retry only the zero-retransmit unreliable probe, and
+    // only while its receipt is missing.
+    #[tokio::test]
+    async fn unreliable_exchange_retry_is_bounded_and_stops_on_receipt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _server_ws = server.await.unwrap();
+        let cli = Cli::parse_from([
+            "reference-native",
+            "--server-url",
+            &url,
+            "--create-room",
+            "--exchange",
+        ]);
+        let me = PlayerId::from_u128(1);
+        let peer = PlayerId::from_u128(2);
+        let mut state = fixture_orchestrator(&cli, ws, me);
+        state.engine.pair_with(peer, false, &[]).await.unwrap();
+        state.connected_pairs.insert(peer);
+        state.exchange_ledger.note_connected(peer);
+        state.exchange_ledger.note_sent(peer, RELIABLE_LABEL);
+        state.exchange_ledger.note_sent(peer, UNRELIABLE_LABEL);
+
+        let now = Instant::now();
+        state.unreliable_exchange_retry_at = Some(now);
+        state.unreliable_exchange_retries.insert(peer, 0);
+        state.process_unreliable_exchange_retry(now);
+        let retry = state
+            .deferred_exchange
+            .pop_front()
+            .expect("one retry is queued");
+        assert_eq!(retry.peer, peer);
+        assert_eq!(retry.label, UNRELIABLE_LABEL);
+        assert!(retry.retry);
+
+        state
+            .exchange_ledger
+            .note_received(peer, UNRELIABLE_LABEL.to_string());
+        state.clear_unreliable_exchange_retry(peer);
+        state.unreliable_exchange_retry_at = Some(now + Duration::from_secs(1));
+        state.process_unreliable_exchange_retry(now + Duration::from_secs(1));
+        assert!(
+            state.deferred_exchange.is_empty(),
+            "a paid receipt stops retries"
+        );
+
+        state
+            .unreliable_exchange_retries
+            .insert(peer, super::MAX_UNRELIABLE_EXCHANGE_RETRIES);
+        state.exchange_ledger.received.remove(&peer);
+        state.unreliable_exchange_retry_at = Some(now);
+        state.process_unreliable_exchange_retry(now);
+        assert!(
+            state.deferred_exchange.is_empty(),
+            "the retry budget is finite"
+        );
+        assert!(!state.unreliable_exchange_retries.contains_key(&peer));
+
         state.engine.remove_peer(peer).await.unwrap();
     }
 

@@ -654,7 +654,7 @@ async fn exchange_transport_evidence_preserves_current_link_and_cutoff_debt() {
     state.exchange_ledger.note_link_open(peer);
     let observed = clock.observe_next_task();
     state
-        .complete_exchange_send(peer, RELIABLE_LABEL, "reliable".into(), Ok(()))
+        .complete_exchange_send(peer, RELIABLE_LABEL, "reliable".into(), Ok(()), false)
         .await
         .unwrap();
     assert_eq!(
@@ -663,7 +663,7 @@ async fn exchange_transport_evidence_preserves_current_link_and_cutoff_debt() {
         "historical sends must not start a current-link sample"
     );
     state
-        .complete_exchange_send(peer, UNRELIABLE_LABEL, "unreliable".into(), Ok(()))
+        .complete_exchange_send(peer, UNRELIABLE_LABEL, "unreliable".into(), Ok(()), false)
         .await
         .unwrap();
     assert_eq!(
@@ -672,7 +672,7 @@ async fn exchange_transport_evidence_preserves_current_link_and_cutoff_debt() {
         "completing both current-link sends starts one independent query"
     );
     state
-        .complete_exchange_send(peer, UNRELIABLE_LABEL, "duplicate".into(), Ok(()))
+        .complete_exchange_send(peer, UNRELIABLE_LABEL, "duplicate".into(), Ok(()), false)
         .await
         .unwrap();
     assert_eq!(observed.load(Ordering::SeqCst), 1);

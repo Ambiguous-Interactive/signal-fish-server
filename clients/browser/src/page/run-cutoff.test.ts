@@ -708,7 +708,12 @@ for (const [scenario, timerOrder, p2pTimeoutSecs, cutoff, exchange] of (
     // A blocked send keeps its 50 ms retry wake. Deliver it late at the run
     // cutoff, as a delayed browser task would, without extending the run.
     const expectedWake =
-      scenario.startsWith('live-sent-') || scenario.startsWith('late-sent-') ? 550 : 1100;
+      scenario.startsWith('live-sent-') ||
+      scenario.startsWith('late-sent-') ||
+      scenario === 'missing-unreliable' ||
+      scenario === 'live-received-unreliable'
+        ? 550
+        : 1100;
     assert(
       wake !== undefined && wake.at === expectedWake,
       `${scenario}: room wake targets the next retry or cutoff; observed ${wake?.at}`,
