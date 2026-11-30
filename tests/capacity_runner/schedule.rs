@@ -248,8 +248,40 @@ impl ChurnPlan {
 /// inside the scheduled-send span, so quiescence always covers every rejoin.
 pub fn build_run_shape(config: &RunConfig) -> Result<(Vec<SenderPlan>, ChurnPlan), String> {
     let plans = build_plans(config)?;
-    let churn = build_churn(config, &plans)?;
+    let mut churn = build_churn(config, &plans)?;
+    apply_reconnect_delay(config, &mut churn)?;
     apply_churn_shifts(plans, churn)
+}
+
+/// Negative-control hook: extend every planned rejoin by the configured delay.
+/// The offline gap stays workload shape, so post-disconnect sends shift with it.
+/// A delayed rejoin may not pass the peer's next scheduled disconnect.
+fn apply_reconnect_delay(config: &RunConfig, churn: &mut ChurnPlan) -> Result<(), String> {
+    let Some(delay) = config.reconnect_delay else {
+        return Ok(());
+    };
+    let delay_us = micros(delay);
+    if delay_us == 0 {
+        return Ok(());
+    }
+    let mut last_rejoin: BTreeMap<String, u64> = BTreeMap::new();
+    for cycle in &mut churn.cycles {
+        for (peer, rejoin) in &mut cycle.reconnects_us {
+            if let Some(previous) = last_rejoin.get(peer.as_str()) {
+                if *previous > cycle.disconnect_us {
+                    return Err(format!(
+                        "reconnect delay moves peer {peer} rejoin ({previous} µs) past its next \
+                         disconnect ({} µs)",
+                        cycle.disconnect_us
+                    ));
+                }
+            }
+            let delayed = rejoin.saturating_add(delay_us);
+            *rejoin = delayed;
+            last_rejoin.insert(peer.clone(), delayed);
+        }
+    }
+    Ok(())
 }
 
 /// Deterministic churn plan for one run. `None` produces an empty plan; the
@@ -1035,5 +1067,26 @@ mod tests {
             interval: Duration::from_micros(2),
         };
         assert!(build_run_shape(&config).is_err());
+    }
+
+    #[test]
+    fn reconnect_delay_rejects_a_rejoin_past_the_peers_next_disconnect() {
+        let mut config = crate::scenario_config(crate::config::Encoding::V3Json);
+        config.rooms = 1;
+        config.players_per_room = 2;
+        config.warmup = Duration::from_millis(100);
+        config.duration = Duration::from_secs(1);
+        config.churn = ChurnSchedule::RoomReplacement {
+            fraction_percent: 100,
+            start: Duration::from_millis(200),
+            window: Duration::from_millis(50),
+            interval: Duration::from_millis(500),
+        };
+        config.reconnect_delay = Some(Duration::from_secs(8));
+        let error = build_run_shape(&config).unwrap_err();
+        assert!(
+            error.contains("past its next disconnect"),
+            "two waves plus an 8 s delay must be rejected: {error}"
+        );
     }
 }

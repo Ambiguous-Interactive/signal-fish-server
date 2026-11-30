@@ -356,6 +356,14 @@ pub struct RunConfig {
     /// run ID before any join; serialized for audit only.
     #[serde(default)]
     pub room_code_prefix: Option<String>,
+    /// Negative-control hook: delay every rejoin by this long after the
+    /// scheduled offline window, simulating a slow dial, upgrade, or join.
+    #[serde(default, with = "duration_micros_option")]
+    pub reconnect_delay: Option<Duration>,
+    /// Negative-control hook: use the pre-#1352 five-second hard margin
+    /// instead of the full reconnect budget.
+    #[serde(default, skip_serializing_if = "legacy_reconnect_deadline_disabled")]
+    pub legacy_reconnect_deadline: bool,
 }
 
 pub(crate) fn default_planned_record_budget() -> u64 {
@@ -383,6 +391,10 @@ fn planned_record_budget_is_default(value: &u64) -> bool {
 }
 
 fn receipt_timings_disabled(enabled: &bool) -> bool {
+    !enabled
+}
+
+fn legacy_reconnect_deadline_disabled(enabled: &bool) -> bool {
     !enabled
 }
 
@@ -835,6 +847,8 @@ impl RunConfig {
             slow_reader: false,
             kill_server_after: None,
             room_code_prefix: None,
+            reconnect_delay: None,
+            legacy_reconnect_deadline: false,
         })
     }
 }

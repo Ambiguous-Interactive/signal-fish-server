@@ -5762,6 +5762,94 @@ async fn a_room_replacement_cycles_whole_rooms_while_others_keep_serving() {
     );
 }
 
+/// #1352: the same full room-replacement run under the legacy five-second
+/// margin and under the full reconnect budget. One room's peers are delayed
+/// 8 s after the wave; the legacy run aborts before the rejoin with the
+/// historical deadline shape, while the full-budget run completes with exact
+/// delivery and replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_delayed_rejoin_reproduces_the_historical_deadline_shape_and_the_full_budget_recovers_it()
+{
+    let legacy_output = tempfile::tempdir().unwrap();
+    let mut legacy_config = scenario_config(Encoding::V3Json);
+    legacy_config.rooms = 2;
+    legacy_config.players_per_room = 2;
+    legacy_config.warmup = Duration::from_millis(100);
+    legacy_config.duration = Duration::from_millis(200);
+    legacy_config.send_rate_per_sender = 20.0;
+    legacy_config.drain_grace = Duration::from_secs(2);
+    legacy_config.generator_lag_bound = Duration::from_millis(500);
+    legacy_config.churn = ChurnSchedule::RoomReplacement {
+        fraction_percent: 50,
+        start: Duration::from_millis(150),
+        window: Duration::from_millis(50),
+        interval: Duration::from_secs(60),
+    };
+    legacy_config.reconnect_delay = Some(Duration::from_secs(8));
+    legacy_config.legacy_reconnect_deadline = true;
+    legacy_config.output_dir = legacy_output.path().to_path_buf();
+
+    let legacy = runner::run(legacy_config.clone())
+        .await
+        .expect("legacy run completes");
+    assert!(!legacy.summary.valid, "{:?}", legacy.summary.reasons);
+    assert!(
+        legacy
+            .summary
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, oracle::InvalidReason::RunnerDeadlineExceeded { .. })),
+        "the legacy margin must abort the delayed rejoin: {:?}",
+        legacy.summary.reasons
+    );
+    assert!(
+        legacy
+            .summary
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, oracle::InvalidReason::ChurnNotPerformed { .. })),
+        "the legacy run must not record the delayed rejoin: {:?}",
+        legacy.summary.reasons
+    );
+    let legacy_progress: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(legacy_output.path().join("peer-progress.json"))
+            .expect("legacy peer lifecycle artifact"),
+    )
+    .expect("legacy peer lifecycle JSON");
+    assert!(
+        legacy_progress
+            .as_object()
+            .expect("legacy planned peers")
+            .values()
+            .any(|row| row["stage"] == "offline" || row["stage"] == "reconnecting"),
+        "the aborted peers must be waiting to rejoin: {legacy_progress}"
+    );
+
+    let full_output = tempfile::tempdir().unwrap();
+    let mut full_config = legacy_config;
+    full_config.legacy_reconnect_deadline = false;
+    full_config.output_dir = full_output.path().to_path_buf();
+    let full = runner::run(full_config)
+        .await
+        .expect("full-budget run completes");
+    assert!(full.summary.valid, "{:?}", full.summary.reasons);
+    assert_eq!(full.summary.totals.unsent, 0);
+    assert_eq!(full.summary.totals.outstanding, 0);
+    for recipient in &full.summary.per_recipient {
+        assert!(recipient.connected_through, "{}", recipient.recipient);
+        assert_eq!(recipient.missing, 0, "{}", recipient.recipient);
+        assert_eq!(recipient.duplicates, 0, "{}", recipient.recipient);
+        assert_eq!(recipient.misrouted, 0, "{}", recipient.recipient);
+    }
+    let replayed = artifacts::replay(full_output.path()).expect("replay full-budget artifacts");
+    assert_eq!(
+        serde_json::to_value(&replayed).expect("serialize replay"),
+        serde_json::to_value(&full.summary).expect("serialize summary"),
+        "replaying the artifacts must reproduce the full-budget summary"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Concurrent-rejoin identity controls (deterministic, no server): snapshot
 // attribution must resolve through the recorded registry — exactly, per
@@ -6241,6 +6329,8 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         slow_reader: false,
         kill_server_after: None,
         room_code_prefix: None,
+        reconnect_delay: None,
+        legacy_reconnect_deadline: false,
     }
 }
 
