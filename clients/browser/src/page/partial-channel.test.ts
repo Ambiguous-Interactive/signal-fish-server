@@ -75,6 +75,7 @@ for (const firstLabel of ['reliable', 'unreliable']) {
       }
       send(text: string): void {
         assert(this.readyState === 'open', `${description}: send on an open channel`);
+        if (text.includes('signal_fish_exchange_ack')) return;
         probes.push(text);
       }
       receive(): void {

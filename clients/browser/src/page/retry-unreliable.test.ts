@@ -49,6 +49,7 @@ class Channel {
   }
   send(text: string): void {
     assert(this.readyState === 'open', `send on a live ${this.label} channel`);
+    if (text.includes('signal_fish_exchange_ack')) return;
     sent.push({ label: this.label, text });
   }
   receive(from = peer): void {
@@ -228,7 +229,20 @@ try {
     'the logical send event stays one per label',
   );
 
-  // The retry arrives. The exchange completes without another send event.
+  // The peer acknowledges our probe on the reliable channel. That is the
+  // delivery signal; an inbound probe alone is not.
+  link.channels.get('reliable')!.onmessage?.({
+    data: '{"signal_fish_exchange_ack":"unreliable"}',
+  });
+  await turn();
+  advanceTimers(400);
+  await turn();
+  assert(
+    sent.filter((probe) => probe.label === 'unreliable').length === retries,
+    'the reliable ack stops further outbound retries',
+  );
+
+  // The retry arrived. The exchange completes without another send event.
   advanceTimers(2100);
   await turn();
   const code = await running;

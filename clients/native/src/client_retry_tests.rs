@@ -2483,6 +2483,9 @@ async fn probe_before_open_and_loss_before_send_preserve_debt_until_replacement(
                         if let EngineEvent::ChannelMessage { label, text, .. } =
                             replacement_events.recv().await.unwrap()
                         {
+                            if is_exchange_ack(&text) {
+                                continue;
+                            }
                             assert!(is_exchange_probe(me, &label, &text));
                             assert!(labels.insert(label), "replacement sends each probe once");
                         }
@@ -2633,6 +2636,9 @@ async fn deferred_exchange_respects_observed_loss_before_close_dispatch() {
                             remote_events.recv().await.unwrap()
                         {
                             assert_eq!(label, surviving_label);
+                            if is_exchange_ack(&text) {
+                                continue;
+                            }
                             assert!(is_exchange_probe(me, &label, &text));
                             break;
                         }

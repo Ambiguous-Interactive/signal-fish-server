@@ -98,6 +98,9 @@ const CHANNEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// Reliable probes stay one-shot: their loss is a real fault.
 const UNRELIABLE_EXCHANGE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_UNRELIABLE_EXCHANGE_RETRIES: u8 = 8;
+/// Private reliable-channel control message. An inbound unreliable probe is
+/// not an acknowledgment of ours; this ack is the delivery signal.
+const UNRELIABLE_PROBE_ACK: &str = r#"{"signal_fish_exchange_ack":"unreliable"}"#;
 
 fn checked_deadline(start: Instant, duration: Duration) -> Instant {
     start.checked_add(duration).unwrap_or(start)
@@ -333,6 +336,10 @@ fn is_exchange_probe(peer: PlayerId, label: &str, text: &str) -> bool {
     payload.get("from").and_then(serde_json::Value::as_str) == Some(peer.to_string().as_str())
         && payload.get("channel").and_then(serde_json::Value::as_str) == Some(label)
         && payload.get("seq").and_then(serde_json::Value::as_f64) == Some(0.0)
+}
+
+fn is_exchange_ack(text: &str) -> bool {
+    text == UNRELIABLE_PROBE_ACK
 }
 
 /// Replace only an exact new Godot unreliable send retired before selection.
@@ -760,6 +767,7 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
         unreliable_exchange_retry_peers: BTreeSet::new(),
         retry_exchange_sends_in_flight: BTreeSet::new(),
         reported_exchange_receipts: BTreeSet::new(),
+        acked_exchange_probes: BTreeSet::new(),
         #[cfg(test)]
         exchange_send_hook: None,
         exchange_released: cli.exchange_release_file.is_none(),
@@ -1562,6 +1570,8 @@ struct Orchestrator<'a> {
     /// Physical exchange receipts already surfaced; a same-generation retry
     /// does not emit a second logical message.
     reported_exchange_receipts: BTreeSet<(PlayerId, u64, String)>,
+    /// Physical unreliable probes the peer acknowledged on the reliable path.
+    acked_exchange_probes: BTreeSet<(PlayerId, u64)>,
     #[cfg(test)]
     exchange_send_hook: Option<std::sync::Arc<std::sync::Mutex<ExchangeSendHook>>>,
     /// Whether an optional harness gate has released the application exchange.
@@ -2549,6 +2559,8 @@ impl Orchestrator<'_> {
             .retain(|(pending_peer, _)| *pending_peer != peer);
         self.reported_exchange_receipts
             .retain(|(receipt_peer, _, _)| *receipt_peer != peer);
+        self.acked_exchange_probes
+            .retain(|(acked_peer, _)| *acked_peer != peer);
     }
 
     fn exchange_gate_ready(&self) -> bool {
@@ -3398,6 +3410,11 @@ impl Orchestrator<'_> {
                 received_at,
                 ..
             } => {
+                if label == RELIABLE_LABEL && is_exchange_ack(&text) {
+                    // The reliable path proves the peer received our probe.
+                    self.clear_unreliable_exchange_retry(peer);
+                    return Ok(());
+                }
                 if self.cli.exchange
                     && is_exchange_probe(peer, &label, &text)
                     && self.exchange_window_open_at(received_at).await?
@@ -3410,6 +3427,20 @@ impl Orchestrator<'_> {
                         return Ok(());
                     }
                     self.exchange_ledger.note_received(peer, label.clone());
+                    if label == UNRELIABLE_LABEL
+                        && !self.acked_exchange_probes.contains(&(peer, generation))
+                    {
+                        if let Some(reliable) = self.engine.channel(peer, RELIABLE_LABEL) {
+                            let ack = tokio::time::timeout(
+                                Duration::from_millis(100),
+                                reliable.send_text(UNRELIABLE_PROBE_ACK),
+                            )
+                            .await;
+                            if ack.is_ok_and(|result| result.is_ok()) {
+                                self.acked_exchange_probes.insert((peer, generation));
+                            }
+                        }
+                    }
                 }
                 crate::event_output::stdout().emit_with_permit(
                     &Event::ChannelMessage {
@@ -5463,6 +5494,7 @@ mod tests {
             unreliable_exchange_retry_peers: BTreeSet::new(),
             retry_exchange_sends_in_flight: BTreeSet::new(),
             reported_exchange_receipts: BTreeSet::new(),
+            acked_exchange_probes: BTreeSet::new(),
             #[cfg(test)]
             exchange_send_hook: None,
             exchange_released: cli.exchange_release_file.is_none(),
@@ -5619,6 +5651,7 @@ mod tests {
     // keep retrying after an inbound probe that does not acknowledge ours.
     #[tokio::test]
     async fn unreliable_exchange_retry_is_bounded_and_ignores_inbound_receipt() {
+        use crate::engine::EngineEvent;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -5672,6 +5705,23 @@ mod tests {
         assert!(
             state.deferred_exchange.pop_front().is_some(),
             "an inbound receipt does not cancel our retries"
+        );
+
+        // The reliable-path acknowledgment is the delivery signal.
+        state
+            .handle_engine_event(EngineEvent::ChannelMessage {
+                peer,
+                generation: 1,
+                label: RELIABLE_LABEL.to_string(),
+                text: super::UNRELIABLE_PROBE_ACK.to_string(),
+                queue_permit: crate::engine::MessageQueuePermit::for_test(),
+                received_at: Instant::now(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !state.unreliable_exchange_retry_peers.contains(&peer),
+            "the reliable ack stops retries"
         );
 
         state

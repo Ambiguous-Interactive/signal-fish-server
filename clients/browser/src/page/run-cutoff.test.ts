@@ -142,7 +142,8 @@ for (const [scenario, timerOrder, p2pTimeoutSecs, cutoff, exchange] of (
       this.ordered = label === 'reliable';
       this.maxRetransmits = this.ordered ? null : 0;
     }
-    send() {
+    send(text = '') {
+      if (text.includes('signal_fish_exchange_ack')) return;
       sendAttempts.push({ label: this.label, at: now });
       if (
         scenario === `live-sent-${this.label}` ||

@@ -178,6 +178,9 @@ async fn pending_exchange_send_leaves_owner_available() {
                     if let EngineEvent::ChannelMessage { label, text, .. } =
                         other_events.recv().await.unwrap()
                     {
+                        if is_exchange_ack(&text) {
+                            continue;
+                        }
                         assert!(is_exchange_probe(state.my_id, &label, &text));
                         assert!(received.insert(label));
                     }
@@ -195,7 +198,8 @@ async fn pending_exchange_send_leaves_owner_available() {
                         event = state.engine_rx.recv() => state.handle_engine_event(event.unwrap()).await.unwrap(),
                         event = pair.sender_events.recv() => if let EngineEvent::ChannelMessage { label, text, .. } = event.unwrap() {
                             if text == "held-readiness" { continue; }
-                            assert!(is_exchange_probe(state.my_id, &label, &text));
+                            if is_exchange_ack(&text) { continue; }
+                        assert!(is_exchange_probe(state.my_id, &label, &text));
                             assert!(probes.insert(label), "one send per label despite duplicate queued work");
                         }
                     }
@@ -500,6 +504,9 @@ async fn completed_exchange_send_cannot_revive_a_terminal_or_replaced_link() {
                             assert_eq!(label, RELIABLE_LABEL);
                             assert!(pair.sender.is_current_generation(state.my_id, generation));
                             if text == "held-readiness" {
+                                continue;
+                            }
+                            if is_exchange_ack(&text) {
                                 continue;
                             }
                             assert!(is_exchange_probe(state.my_id, &label, &text));

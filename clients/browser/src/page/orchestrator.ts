@@ -96,6 +96,13 @@ const EXCHANGE_RETRY_MS = 50;
 const MAX_UNRELIABLE_EXCHANGE_RETRIES = 8;
 
 /**
+ * Private control message sent on the reliable channel after an unreliable
+ * probe arrives. It is the only signal that proves the peer received our
+ * outbound unreliable probe; an inbound probe alone proves the reverse.
+ */
+const UNRELIABLE_PROBE_ACK = '{"signal_fish_exchange_ack":"unreliable"}';
+
+/**
  * Keepalive cadence. `docs/guides/building-a-client.md` makes a periodic
  * `Ping` mandatory for every client (the server evicts idle connections);
  * this driver models that contract so anyone using it as a template inherits
@@ -886,6 +893,7 @@ class Orchestrator {
   private exchangeRetryAt: number | null = null;
   private readonly unreliableExchangeRetryAt = new Map<string, number>();
   private readonly unreliableExchangeRetries = new Map<string, number>();
+  private readonly ackedExchangePeers = new Map<string, Set<string>>();
   private nextDataChannelStatsAt = 0;
   private finalDataChannelStatsRequested = false;
   private readonly pendingSignals = new Map<string, unknown[]>();
@@ -985,6 +993,11 @@ class Orchestrator {
       },
       onChannelMessage: (peer, generation, label, text, textBytes, arrivedAt) => {
         if (this.finished || !this.engine.isCurrentGeneration(peer, generation)) return;
+        if (text === UNRELIABLE_PROBE_ACK) {
+          // The reliable channel proves the peer received our unreliable probe.
+          this.clearUnreliableExchangeRetry(peer);
+          return;
+        }
         // Reserve before enqueue retains the message closure.
         if (
           this.pendingChannelMessages >= MAX_PENDING_CHANNEL_MESSAGES ||
@@ -1028,6 +1041,25 @@ class Orchestrator {
               this.exchangeLedger.noteReceived(peer, label);
               if (!firstPhysicalReceipt) {
                 return;
+              }
+              if (label === UNRELIABLE_LABEL) {
+                const ackKey = `${generation}\0${label}`;
+                let acked = this.ackedExchangePeers.get(peer);
+                if (acked === undefined) {
+                  acked = new Set();
+                  this.ackedExchangePeers.set(peer, acked);
+                }
+                if (!acked.has(ackKey)) {
+                  const reliable = this.engine.channel(peer, RELIABLE_LABEL);
+                  if (reliable?.readyState === 'open') {
+                    try {
+                      reliable.send(UNRELIABLE_PROBE_ACK);
+                      acked.add(ackKey);
+                    } catch {
+                      // The peer retries its probe, so the next arrival retries the ack.
+                    }
+                  }
+                }
               }
             }
             await this.emit({ event: 'channel_message', peer, label, text }, true);
@@ -2607,6 +2639,7 @@ class Orchestrator {
   private resetPeerIncarnation(peer: string): void {
     this.exchangeLedger.resetIncarnation(peer);
     this.clearUnreliableExchangeRetry(peer);
+    this.ackedExchangePeers.delete(peer);
     this.reportedExchangeReceipts.delete(peer);
     if (this.expectedPeers.has(peer)) this.prepareRetainedPairReplacement(peer);
   }
@@ -2624,6 +2657,7 @@ class Orchestrator {
     this.peerStatusFrom.delete(peer);
     this.pendingExchangePeers.delete(peer);
     this.clearUnreliableExchangeRetry(peer);
+    this.ackedExchangePeers.delete(peer);
     this.reportedExchangeReceipts.delete(peer);
     this.reportedExchangeDiagnostics.delete(peer);
     this.pendingSignals.delete(peer);
@@ -2638,6 +2672,7 @@ class Orchestrator {
     this.connectedPairs.delete(peer);
     this.pendingExchangePeers.delete(peer);
     this.clearUnreliableExchangeRetry(peer);
+    this.ackedExchangePeers.delete(peer);
     this.reportedExchangeReceipts.delete(peer);
     this.reportedExchangeDiagnostics.delete(peer);
     this.pendingSignals.delete(peer);

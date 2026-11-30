@@ -30,7 +30,9 @@ the same cleanup and keeps the signaling session live. Each local exchange
 send has a one-second limit and respects the shorter active operation deadline.
 The zero-retransmit unreliable probe is retried on the same link at 50 ms
 intervals, up to eight times, until the exchange window ends; an inbound probe
-does not acknowledge the outbound probe. Reliable probes stay one-shot.
+does not acknowledge the outbound probe. The receiver acknowledges it with a
+private message on the reliable channel, which stops the retries. Reliable
+probes stay one-shot.
 A failed or expired send keeps its exchange debt; a failed signaling write
 still ends the session. The engine observes every required channel as open before
 reporting a connected pair. Delayed open callbacks do not revive channels

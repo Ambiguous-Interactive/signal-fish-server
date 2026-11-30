@@ -1651,6 +1651,7 @@ async fn established_setup_dispatches_exchange_queued_before_and_during_state_tr
                     };
                     {
                         assert_eq!(label, RELIABLE_LABEL);
+                        if is_exchange_ack(&text) { continue; }
                         assert!(is_exchange_probe(me, &label, &text));
                         assert!(!healthy_received);
                         healthy_received = true;
@@ -1675,6 +1676,7 @@ async fn established_setup_dispatches_exchange_queued_before_and_during_state_tr
                         _ => continue,
                     };
                     {
+                        if is_exchange_ack(&text) { continue; }
                         assert!(is_exchange_probe(me, &label, &text));
                         assert!(receipts.insert(label));
                     }

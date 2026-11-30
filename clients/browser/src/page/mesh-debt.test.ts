@@ -61,6 +61,7 @@ for (const unpaidInitiates of [false, true]) {
         }
         send(text: string): void {
           assert(this.readyState === 'open', `${context}: send on a live channel`);
+          if (text.includes('signal_fish_exchange_ack')) return;
           sent.push({ peer: this.owner, label: this.label, text });
         }
         receive(from = this.owner): void {

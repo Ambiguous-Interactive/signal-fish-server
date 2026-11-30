@@ -525,7 +525,8 @@ for (const [membershipEvent, departure, afterCutoff] of [
       readonly label: string,
       readonly generation: number,
     ) {}
-    send(_text: string): void {
+    send(text: string): void {
+      if (text.includes('signal_fish_exchange_ack')) return;
       channelSends.push(`${this.generation}:${this.label}`);
     }
     receive(text = JSON.stringify({ from: peer, channel: this.label, seq: 0 })): void {

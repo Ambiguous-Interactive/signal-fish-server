@@ -1551,6 +1551,9 @@ async fn delayed_remote_channel_admission_preserves_early_exchange_probes() {
                 if let EngineEvent::ChannelMessage { label, text, .. } =
                     remote_events.recv().await.unwrap()
                 {
+                    if is_exchange_ack(&text) {
+                        continue;
+                    }
                     assert!(is_exchange_probe(me, &label, &text));
                     assert!(receipts.insert(label));
                 }
