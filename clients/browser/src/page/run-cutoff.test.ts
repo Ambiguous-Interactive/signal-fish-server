@@ -408,8 +408,8 @@ for (const [scenario, timerOrder, p2pTimeoutSecs, cutoff, exchange] of (
       socket.deliver('Pong');
       await turn();
       assert(
-        [...timers.values()].some((timer) => timer.at === 1450),
-        'release arms the original linger cutoff',
+        [...timers.values()].some((timer) => timer.at <= 1450),
+        'release arms the original linger cutoff or its retry wake',
       );
       freshExchange = true;
       const freshPeer = replacementLinger ? peer : latePeer;
@@ -707,13 +707,7 @@ for (const [scenario, timerOrder, p2pTimeoutSecs, cutoff, exchange] of (
     const wake = [...timers.values()].at(-1);
     // A blocked send keeps its 50 ms retry wake. Deliver it late at the run
     // cutoff, as a delayed browser task would, without extending the run.
-    const expectedWake =
-      scenario.startsWith('live-sent-') ||
-      scenario.startsWith('late-sent-') ||
-      scenario === 'missing-unreliable' ||
-      scenario === 'live-received-unreliable'
-        ? 550
-        : 1100;
+    const expectedWake = scenario === 'fallback' ? 1100 : 550;
     assert(
       wake !== undefined && wake.at === expectedWake,
       `${scenario}: room wake targets the next retry or cutoff; observed ${wake?.at}`,

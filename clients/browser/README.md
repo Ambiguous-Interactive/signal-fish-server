@@ -146,8 +146,9 @@ data channels. Completed exchanges for other peers remain valid. A transport
 rebuild alone does not reset the exchange. Each replacement link sends the probes
 again within the existing exchange window so a peer can recover a lost old-link
 probe. Duplicate valid probes do not add receive obligations. The
-zero-retransmit unreliable probe is retried on the same link until its receipt
-arrives or the exchange window ends; reliable probes stay one-shot. When a new session plan replaces an
+zero-retransmit unreliable probe is retried on the same link at 50 ms
+intervals, up to eight times, until the exchange window ends; an inbound probe
+does not acknowledge the outbound probe. Reliable probes stay one-shot. When a new session plan replaces an
 established link, the client waits for its replacement channels to open or the
 P2P deadline to expire before success. Peer departure clears that wait.
 A retained logical pair emits `p2p_pair_reconnected` once when both replacement

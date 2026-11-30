@@ -213,8 +213,10 @@ try {
       sent.some((probe) => probe.label === 'unreliable'),
     'both labels carry the first probe',
   );
-  // Deliver only the reliable receipt. The unreliable probe is lost.
+  // The peer's probes arrive, but that does not acknowledge ours. Our
+  // unreliable probe is lost in the other direction and must still retry.
   link.channels.get('reliable')!.receive();
+  link.channels.get('unreliable')!.receive();
   await turn();
 
   advanceTimers(200);
@@ -227,8 +229,6 @@ try {
   );
 
   // The retry arrives. The exchange completes without another send event.
-  link.channels.get('unreliable')!.receive();
-  await turn();
   advanceTimers(2100);
   await turn();
   const code = await running;

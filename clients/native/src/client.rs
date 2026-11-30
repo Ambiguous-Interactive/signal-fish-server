@@ -471,12 +471,6 @@ impl ExchangeLedger {
         self.received.entry(peer).or_default().insert(label)
     }
 
-    fn has_received(&self, peer: PlayerId, label: &str) -> bool {
-        self.received
-            .get(&peer)
-            .is_some_and(|labels| labels.contains(label))
-    }
-
     fn label_complete(&self, expected: &BTreeSet<PlayerId>, label: &str) -> bool {
         !expected.is_empty()
             && expected.iter().all(|peer| {
@@ -763,6 +757,8 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
         deferred_exchange: VecDeque::new(),
         unreliable_exchange_retry_at: None,
         unreliable_exchange_retries: BTreeMap::new(),
+        unreliable_exchange_retry_peers: BTreeSet::new(),
+        retry_exchange_sends_in_flight: BTreeSet::new(),
         reported_exchange_receipts: BTreeSet::new(),
         #[cfg(test)]
         exchange_send_hook: None,
@@ -1559,6 +1555,10 @@ struct Orchestrator<'a> {
     unreliable_exchange_retry_at: Option<Instant>,
     /// Retry count per unpaid peer; the cap bounds an unreachable peer.
     unreliable_exchange_retries: BTreeMap<PlayerId, u8>,
+    /// Peers with an active unreliable-probe retry budget.
+    unreliable_exchange_retry_peers: BTreeSet<PlayerId>,
+    /// Deferred retry sends keyed by peer and label, consumed at completion.
+    retry_exchange_sends_in_flight: BTreeSet<(PlayerId, String)>,
     /// Physical exchange receipts already surfaced; a same-generation retry
     /// does not emit a second logical message.
     reported_exchange_receipts: BTreeSet<(PlayerId, u64, String)>,
@@ -2493,16 +2493,16 @@ impl Orchestrator<'_> {
         Ok(())
     }
 
-    /// Re-send the zero-retransmit unreliable probe while its receipt is
-    /// missing. Reliable receipts stay one-shot, so reliable loss still fails.
+    /// Re-send the zero-retransmit unreliable probe while its bounded retry
+    /// budget remains. An inbound probe is not an acknowledgment of ours, so
+    /// a receipt never cancels local retries. Reliable receipts stay one-shot.
     fn process_unreliable_exchange_retry(&mut self, now: Instant) {
         if self.unreliable_exchange_retry_at.is_none_or(|at| now < at) {
             return;
         }
         self.unreliable_exchange_retry_at = None;
         let peers: Vec<PlayerId> = self
-            .exchange_ledger
-            .obligations
+            .unreliable_exchange_retry_peers
             .iter()
             .copied()
             .filter(|peer| {
@@ -2510,19 +2510,19 @@ impl Orchestrator<'_> {
                     && self
                         .exchange_ledger
                         .has_sent_on_current_link(*peer, UNRELIABLE_LABEL)
-                    && !self.exchange_ledger.has_received(*peer, UNRELIABLE_LABEL)
             })
             .collect();
         for peer in peers {
             let attempts = self.unreliable_exchange_retries.entry(peer).or_insert(0);
             if *attempts >= MAX_UNRELIABLE_EXCHANGE_RETRIES {
                 self.unreliable_exchange_retries.remove(&peer);
+                self.unreliable_exchange_retry_peers.remove(&peer);
                 continue;
             }
             *attempts = attempts.saturating_add(1);
             self.queue_unreliable_exchange_retry(peer);
         }
-        if !self.unreliable_exchange_retries.is_empty() {
+        if !self.unreliable_exchange_retry_peers.is_empty() {
             self.unreliable_exchange_retry_at =
                 Some(checked_deadline(now, UNRELIABLE_EXCHANGE_RETRY_INTERVAL));
         }
@@ -2530,13 +2530,16 @@ impl Orchestrator<'_> {
 
     fn clear_unreliable_exchange_retry(&mut self, peer: PlayerId) {
         self.unreliable_exchange_retries.remove(&peer);
-        if self.unreliable_exchange_retries.is_empty() {
+        self.unreliable_exchange_retry_peers.remove(&peer);
+        if self.unreliable_exchange_retry_peers.is_empty() {
             self.unreliable_exchange_retry_at = None;
         }
     }
 
     fn clear_peer_exchange_retry_evidence(&mut self, peer: PlayerId) {
         self.clear_unreliable_exchange_retry(peer);
+        self.retry_exchange_sends_in_flight
+            .retain(|(pending_peer, _)| *pending_peer != peer);
         self.reported_exchange_receipts
             .retain(|(receipt_peer, _, _)| *receipt_peer != peer);
     }
@@ -2616,7 +2619,6 @@ impl Orchestrator<'_> {
                 && self.connected_pairs.contains(&peer)
                 && if retry {
                     self.exchange_ledger.has_sent_on_current_link(peer, label)
-                        && !self.exchange_ledger.has_received(peer, label)
                 } else {
                     !self.exchange_ledger.has_sent_on_current_link(peer, label)
                 }
@@ -2633,7 +2635,7 @@ impl Orchestrator<'_> {
                     .flatten();
                 #[cfg(test)]
                 let hook = self.exchange_send_hook.clone();
-                if let Some(result) = self
+                let started = self
                     .engine
                     .start_channel_send(
                         peer,
@@ -2658,10 +2660,17 @@ impl Orchestrator<'_> {
                                 >
                         },
                     )
-                    .await
-                {
-                    self.complete_exchange_send(peer, label, text, result, retry)
-                        .await?;
+                    .await;
+                match started {
+                    Some(result) => {
+                        self.complete_exchange_send(peer, label, text, result, retry)
+                            .await?;
+                    }
+                    None if retry => {
+                        self.retry_exchange_sends_in_flight
+                            .insert((peer, label.to_string()));
+                    }
+                    None => {}
                 }
             }
         }
@@ -2708,6 +2717,7 @@ impl Orchestrator<'_> {
         self.exchange_ledger.note_sent(peer, label);
         if label == UNRELIABLE_LABEL {
             self.unreliable_exchange_retries.insert(peer, 0);
+            self.unreliable_exchange_retry_peers.insert(peer);
             self.unreliable_exchange_retry_at = Some(checked_deadline(
                 Instant::now(),
                 UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
@@ -3341,7 +3351,10 @@ impl Orchestrator<'_> {
                 ..
             } => {
                 if self.engine.accept_channel_send(peer, &label) {
-                    self.complete_exchange_send(peer, &label, text, result, false)
+                    let retry = self
+                        .retry_exchange_sends_in_flight
+                        .remove(&(peer, label.clone()));
+                    self.complete_exchange_send(peer, &label, text, result, retry)
                         .await?;
                 }
             }
@@ -3390,9 +3403,6 @@ impl Orchestrator<'_> {
                         return Ok(());
                     }
                     self.exchange_ledger.note_received(peer, label.clone());
-                    if label == UNRELIABLE_LABEL {
-                        self.clear_unreliable_exchange_retry(peer);
-                    }
                 }
                 crate::event_output::stdout().emit_with_permit(
                     &Event::ChannelMessage {
@@ -5443,6 +5453,8 @@ mod tests {
             deferred_exchange: VecDeque::new(),
             unreliable_exchange_retry_at: None,
             unreliable_exchange_retries: BTreeMap::new(),
+            unreliable_exchange_retry_peers: BTreeSet::new(),
+            retry_exchange_sends_in_flight: BTreeSet::new(),
             reported_exchange_receipts: BTreeSet::new(),
             #[cfg(test)]
             exchange_send_hook: None,
@@ -5597,9 +5609,9 @@ mod tests {
     }
 
     // Regression #889: retry only the zero-retransmit unreliable probe, and
-    // only while its receipt is missing.
+    // keep retrying after an inbound probe that does not acknowledge ours.
     #[tokio::test]
-    async fn unreliable_exchange_retry_is_bounded_and_stops_on_receipt() {
+    async fn unreliable_exchange_retry_is_bounded_and_ignores_inbound_receipt() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -5627,6 +5639,7 @@ mod tests {
         let now = Instant::now();
         state.unreliable_exchange_retry_at = Some(now);
         state.unreliable_exchange_retries.insert(peer, 0);
+        state.unreliable_exchange_retry_peers.insert(peer);
         state.process_unreliable_exchange_retry(now);
         let retry = state
             .deferred_exchange
@@ -5636,21 +5649,28 @@ mod tests {
         assert_eq!(retry.label, UNRELIABLE_LABEL);
         assert!(retry.retry);
 
+        // An inbound probe is not an acknowledgment of ours. The asymmetric
+        // loss keeps its retry budget until the cap.
         state
             .exchange_ledger
             .note_received(peer, UNRELIABLE_LABEL.to_string());
-        state.clear_unreliable_exchange_retry(peer);
-        state.unreliable_exchange_retry_at = Some(now + Duration::from_secs(1));
-        state.process_unreliable_exchange_retry(now + Duration::from_secs(1));
+        state.unreliable_exchange_retry_at = Some(checked_deadline(
+            now,
+            super::UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
+        ));
+        state.process_unreliable_exchange_retry(checked_deadline(
+            now,
+            super::UNRELIABLE_EXCHANGE_RETRY_INTERVAL,
+        ));
         assert!(
-            state.deferred_exchange.is_empty(),
-            "a paid receipt stops retries"
+            state.deferred_exchange.pop_front().is_some(),
+            "an inbound receipt does not cancel our retries"
         );
 
         state
             .unreliable_exchange_retries
             .insert(peer, super::MAX_UNRELIABLE_EXCHANGE_RETRIES);
-        state.exchange_ledger.received.remove(&peer);
+        state.unreliable_exchange_retry_peers.insert(peer);
         state.unreliable_exchange_retry_at = Some(now);
         state.process_unreliable_exchange_retry(now);
         assert!(
@@ -5658,6 +5678,7 @@ mod tests {
             "the retry budget is finite"
         );
         assert!(!state.unreliable_exchange_retries.contains_key(&peer));
+        assert!(!state.unreliable_exchange_retry_peers.contains(&peer));
 
         state.engine.remove_peer(peer).await.unwrap();
     }

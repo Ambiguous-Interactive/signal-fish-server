@@ -559,10 +559,6 @@ export class ExchangeLedger {
     return this.sent.get(peer)?.has(label) === true;
   }
 
-  hasReceived(peer: string, label: string): boolean {
-    return this.received.get(peer)?.has(label) === true;
-  }
-
   noteSent(peer: string, label: string): void {
     let labels = this.sent.get(peer);
     if (labels === undefined) {
@@ -1030,9 +1026,6 @@ class Orchestrator {
               const firstPhysicalReceipt = !reported.has(physicalKey);
               reported.add(physicalKey);
               this.exchangeLedger.noteReceived(peer, label);
-              if (label === UNRELIABLE_LABEL) {
-                this.clearUnreliableExchangeRetry(peer);
-              }
               if (!firstPhysicalReceipt) {
                 return;
               }
@@ -2901,10 +2894,6 @@ class Orchestrator {
         continue;
       }
       this.unreliableExchangeRetryAt.delete(peer);
-      if (this.exchangeLedger.hasReceived(peer, UNRELIABLE_LABEL)) {
-        this.unreliableExchangeRetries.delete(peer);
-        continue;
-      }
       const attempt = (this.unreliableExchangeRetries.get(peer) ?? 0) + 1;
       if (attempt > MAX_UNRELIABLE_EXCHANGE_RETRIES) {
         this.unreliableExchangeRetries.delete(peer);
@@ -2953,11 +2942,7 @@ class Orchestrator {
       const alreadySent = this.exchangeSentChannels.has(channel);
       if (
         alreadySent &&
-        !(
-          retryUnreliable &&
-          label === UNRELIABLE_LABEL &&
-          !this.exchangeLedger.hasReceived(peer, UNRELIABLE_LABEL)
-        )
+        !(retryUnreliable && label === UNRELIABLE_LABEL)
       ) {
         continue;
       }
