@@ -25352,9 +25352,10 @@ fn test_nextest_config_exists_and_is_valid() {
     assert!(
         normalized.contains("binary(mtls_token_binding_e2e)")
             && normalized.contains("binary(tls_deployment_boundaries_e2e)")
+            && normalized.contains("binary(sixteen_player_matrix_e2e)")
             && normalized.contains("test-group = 'process-spawning'"),
-        "every real-binary spawn suite (mTLS, TLS deployment boundaries) must run in \
-         nextest's serialized process-spawning group"
+        "every real-binary spawn suite (mTLS, TLS deployment boundaries, clean relay matrix) \
+         must run in nextest's serialized process-spawning group"
     );
     assert!(
         normalized.contains(
