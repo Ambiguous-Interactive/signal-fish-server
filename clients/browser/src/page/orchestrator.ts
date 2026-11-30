@@ -995,7 +995,7 @@ class Orchestrator {
       },
       onChannelMessage: (peer, generation, label, text, textBytes, arrivedAt) => {
         if (this.finished || !this.engine.isCurrentGeneration(peer, generation)) return;
-        if (label === RELIABLE_LABEL && text === UNRELIABLE_PROBE_ACK) {
+        if (this.config.exchange && label === RELIABLE_LABEL && text === UNRELIABLE_PROBE_ACK) {
           // The reliable channel proves the peer received our unreliable probe.
           this.clearUnreliableExchangeRetry(peer);
           return;

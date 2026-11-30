@@ -3468,7 +3468,7 @@ impl Orchestrator<'_> {
                 received_at,
                 ..
             } => {
-                if label == RELIABLE_LABEL && is_exchange_ack(&text) {
+                if self.cli.exchange && label == RELIABLE_LABEL && is_exchange_ack(&text) {
                     // The reliable path proves the peer received our probe.
                     // A queued ack from a retired link must not stop the
                     // replacement link's retries.
