@@ -4,17 +4,14 @@ Use the [development roadmap](development/roadmap.md) to select existing issues 
 
 Guide for building, testing, and contributing to Signal Fish Server.
 
-Use the [devcontainer storage guide](development/devcontainer-storage.md) to
-measure disk use, run disposable experiments, and maintain host storage.
+Use the [devcontainer storage guide](development/devcontainer-storage.md) to measure disk use, run disposable experiments, and maintain host storage.
 
-The [production correctness audit](development/production-correctness-audit.md)
-records reviewed contracts, reproducible findings, and the remaining audit work.
+The [production correctness audit](development/production-correctness-audit.md) records reviewed contracts, reproducible findings, and the remaining audit work.
 
 ## Internal refactors without release notes
 
-Release notes describe changes users can observe. For a behavior-preserving
-refactor or internal source instrumentation, add or update
-`.github/internal-refactor.json` in the same change:
+Release notes describe changes users can observe. For a behavior-preserving refactor or internal source instrumentation, add or update `.github/internal-refactor.json` in the same
+change:
 
 ```json
 {
@@ -30,33 +27,21 @@ refactor or internal source instrumentation, add or update
 }
 ```
 
-Use `git merge-base origin/main HEAD` for the base and
-`git rev-parse BASE:src/example.rs` for an existing before blob. Use
-`git hash-object -- src/example.rs` for the worktree after blob, or
-`git rev-parse :src/example.rs` for the staged (index stage 0) after blob.
-Use the staged command when the index differs from the worktree. A new file has
-`"before": null`; a removed file has `"after": null`. Each entry must change
-content. The declaration accepts at most 32 regular files and no path aliases.
+Use `git merge-base origin/main HEAD` for the base and `git rev-parse BASE:src/example.rs` for an existing before blob. Use `git hash-object -- src/example.rs` for the worktree
+after blob, or `git rev-parse :src/example.rs` for the staged (index stage 0) after blob. Use the staged command when the index differs from the worktree. A new file has `"before":
+null`; a removed file has `"after": null`. Each entry must change content. The declaration accepts at most 32 regular files and no path aliases.
 
-Review the rationale and exact source diff in the PR. Hashes establish which
-change was classified; they do not establish semantic equivalence. Do not use
-this declaration for user-visible changes. Keep such changes in the changelog.
+Review the rationale and exact source diff in the PR. Hashes establish which change was classified; they do not establish semantic equivalence. Do not use this declaration for
+user-visible changes. Keep such changes in the changelog.
 
-For allocation probes in shared server source, review both the measurement
-helper and its call sites. Confirm that the `allocation-tracking` feature
-guards the probe and that gameplay behavior stays the same. Bind the exact
-blobs from the probe-only review. Use the same process for changes confined
-to mutation testing in `.cargo/mutants.toml`.
+For allocation probes in shared server source, review both the measurement helper and its call sites. Confirm that the `allocation-tracking` feature guards the probe and that
+gameplay behavior stays the same. Bind the exact blobs from the probe-only review. Use the same process for changes confined to mutation testing in `.cargo/mutants.toml`.
 
-The staged hook checks index blobs; its `-Worktree` preflight checks disk
-content. Hosted checks require after blobs to match the checked-out comparison
-commit. The declaration base must equal or precede the comparison merge base.
-An older base is valid only when every declared path has the same blob at both
-bases. Update the declaration after edits or rebases that change those blobs.
-An unchanged declaration is historical and never exempts a later change.
+The staged hook checks index blobs; its `-Worktree` preflight checks disk content. Hosted checks require after blobs to match the checked-out comparison commit. The declaration
+base must equal or precede the comparison merge base. An older base is valid only when every declared path has the same blob at both bases. Update the declaration after edits or
+rebases that change those blobs. An unchanged declaration is historical and never exempts a later change.
 
-Both checks use `scripts/hooks/internal-refactor.ps1`. To inspect local
-classification, run:
+Both checks use `scripts/hooks/internal-refactor.ps1`. To inspect local classification, run:
 
 ```bash
 pwsh -NoLogo -NoProfile -NonInteractive -File scripts/check-internal-refactor.ps1 -Mode Worktree
@@ -67,14 +52,12 @@ pwsh -NoLogo -NoProfile -NonInteractive -File scripts/check-internal-refactor.ps
 - Rust 1.94.0 or later (see `rust-version` in `Cargo.toml`)
 - No system libraries required for the default build
 
-Node.js 22 runs the browser installer fixture tests. These tests return with a
-skip message when Node.js is absent from a local Rust-only setup. CI installs
-Node.js and treats its absence as a failure.
+Node.js 22 runs the browser installer fixture tests. These tests return with a skip message when Node.js is absent from a local Rust-only setup. CI installs Node.js and treats its
+absence as a failure.
 
 ### CI Tooling Parity
 
-The devcontainer is expected to include the same core CLI tooling used by CI,
-pre-commit support scripts, and local test workflows, including:
+The devcontainer is expected to include the same core CLI tooling used by CI, pre-commit support scripts, and local test workflows, including:
 
 - `yq` (YAML code-block validation)
 - `taplo` (TOML code-block validation)
@@ -84,72 +67,48 @@ pre-commit support scripts, and local test workflows, including:
 - Latest Codex, OpenCode, and Nanocoder terminal clients
 - GitHub and Z.AI MCP servers for every supported coding-agent frontend
 
-To keep rebuilds reliable on Windows + WSL + Docker Desktop and avoid known
-DNS failures in the feature install path:
+To keep rebuilds reliable on Windows + WSL + Docker Desktop and avoid known DNS failures in the feature install path:
 
-- `.devcontainer/devcontainer.json` keeps `docker-outside-of-docker` configured
-   with `"moby": false`.
+- `.devcontainer/devcontainer.json` keeps `docker-outside-of-docker` configured with `"moby": false`.
 - `.devcontainer/Dockerfile` installs heavy cargo tools via `cargo-binstall`.
-- `.devcontainer/post-create.sh` skips `cargo check --all-features` warm-up by
-   default for faster startup. Set `SIGNAL_FISH_WARM_CARGO_CHECK=1` to enable it.
-- Agent CLI refreshes use a version-check fast path and run behind the editor
-  attach point. Set `SIGNAL_FISH_SKIP_AGENT_REFRESH=1` only when working in a
-  constrained/offline environment and an installed version is sufficient.
+- `.devcontainer/post-create.sh` skips `cargo check --all-features` warm-up by default for faster startup. Set `SIGNAL_FISH_WARM_CARGO_CHECK=1` to enable it.
+- Agent CLI refreshes use a version-check fast path and run behind the editor attach point. Set `SIGNAL_FISH_SKIP_AGENT_REFRESH=1` only when working in a constrained/offline
+  environment and an installed version is sufficient.
 
-Global npm packages use `/home/vscode/.npm-global`, owned by `vscode`. Run
-`npm install --global <package>` directly; do not use `sudo`.
-The root and browser-client `node_modules` named volumes are also initialized
-for the `vscode` user, so ordinary local `npm install` commands need no `sudo`.
+Global npm packages use `/home/vscode/.npm-global`, owned by `vscode`. Run `npm install --global <package>` directly; do not use `sudo`. The root and browser-client `node_modules`
+named volumes are also initialized for the `vscode` user, so ordinary local `npm install` commands need no `sudo`.
 
-Before opening a fresh clone, create `.env.local` in the repository root.
-An empty file is sufficient if you do not use authenticated MCP servers.
-For MCP access, add `GITHUB_PERSONAL_ACCESS_TOKEN` and `Z_AI_API_KEY` using
-Docker env-file syntax: one unquoted `KEY=value` per line, without `export`.
-The file is gitignored and excluded from the Docker build context. CI creates
-an empty file before starting its test container.
+Before opening a fresh clone, create `.env.local` in the repository root. An empty file is sufficient if you do not use authenticated MCP servers. For MCP access, add
+`GITHUB_PERSONAL_ACCESS_TOKEN` and `Z_AI_API_KEY` using Docker env-file syntax: one unquoted `KEY=value` per line, without `export`. The file is gitignored and excluded from the
+Docker build context. CI creates an empty file before starting its test container.
 
-The devcontainer imports this file for GitHub and other environment consumers.
-Z.AI additionally reads the repository `.env.local` **at each MCP startup**, with
-file values taking precedence over inherited `Z_AI_API_KEY`. Missing files or
-missing keys fall back to the environment; an explicit empty key fails closed.
-The launcher accepts dotenv quotes and comments without executing shell code.
-For Docker compatibility, keep entries unquoted when using the devcontainer.
-Restart Z.AI MCP servers after editing the key; no container rebuild is needed.
+The devcontainer imports this file for GitHub and other environment consumers. Z.AI additionally reads the repository `.env.local` **at each MCP startup**, with file values taking
+precedence over inherited `Z_AI_API_KEY`. Missing files or missing keys fall back to the environment; an explicit empty key fails closed. The launcher accepts dotenv quotes and
+comments without executing shell code. For Docker compatibility, keep entries unquoted when using the devcontainer. Restart Z.AI MCP servers after editing the key; no container
+rebuild is needed.
 
-All supported frontends use `.devcontainer/zai-mcp.mjs` over stdio. Vision runs
-the preinstalled binary; the remote servers use the MCP SDK bundled with the
-installed Vision package for HTTP sessions and SSE. There is no startup download.
-Claude Code, Nanocoder and OpenCode resolve the launcher from the project root;
-VS Code uses its workspace path and Codex gets an absolute path during setup.
-Codex setup migrates only repository-marked entries and preserves custom tables.
-For an existing container, apply the migration once with:
+All supported frontends use `.devcontainer/zai-mcp.mjs` over stdio. Vision runs the preinstalled binary; the remote servers use the MCP SDK bundled with the installed Vision
+package for HTTP sessions and SSE. There is no startup download. Claude Code, Nanocoder and OpenCode resolve the launcher from the project root; VS Code uses its workspace path and
+Codex gets an absolute path during setup. Codex setup migrates only repository-marked entries and preserves custom tables. For an existing container, apply the migration once with:
 
 ```bash
 python3 .devcontainer/configure-zai-mcp.py "${CODEX_HOME:-$HOME/.codex}/config.toml"
 ```
 
-Restart the affected MCP servers or agent after migration. Never paste keys
-into bug reports or committed config.
+Restart the affected MCP servers or agent after migration. Never paste keys into bug reports or committed config.
 
 ```bash
 python3 scripts/check-zai-mcp.py --live
 ```
 
-This defaults to `.env.local`; `--env-file PATH` selects another file.
-Without `--live`, it makes no network requests. The live check uses the same
-launcher as frontends and checks initialize, initialized notification, and
-list-tools without invoking search or vision tools.
+This defaults to `.env.local`; `--env-file PATH` selects another file. Without `--live`, it makes no network requests. The live check uses the same launcher as frontends and checks
+initialize, initialized notification, and list-tools without invoking search or vision tools.
 
-The startup RCA identified a credential-loading gap: Docker's env-file import was a creation-time snapshot:
-editing `.env.local` could leave GUI agents and terminals with stale or empty
-credentials. Native remote configurations relied on those inherited values, and
-the old diagnostic stopped before the notification failure reported by Codex.
-The inherited key matched `.env.local` during this investigation, so missing
-credentials do not explain the reported failure in this session. That key passed
-the complete direct HTTP handshake and all four shared launcher checks; the original frontend transport failure was not
-independently reproduced. The shared launcher removes both the stale environment dependency
-and frontend-specific HTTP handling. A valid key and Z.AI account access remain
-required.
+The startup RCA identified a credential-loading gap: Docker's env-file import was a creation-time snapshot: editing `.env.local` could leave GUI agents and terminals with stale or
+empty credentials. Native remote configurations relied on those inherited values, and the old diagnostic stopped before the notification failure reported by Codex. The inherited
+key matched `.env.local` during this investigation, so missing credentials do not explain the reported failure in this session. That key passed the complete direct HTTP handshake
+and all four shared launcher checks; the original frontend transport failure was not independently reproduced. The shared launcher removes both the stale environment dependency and
+frontend-specific HTTP handling. A valid key and Z.AI account access remain required.
 
 Validate parity at any time with:
 
@@ -218,8 +177,7 @@ cargo run -- -c
 
 ```
 
-To serve after validation succeeds, run `cargo run` without `-c`. Configuration
-file selection is automatic; `-c` does not accept a path argument.
+To serve after validation succeeds, run `cargo run` without `-c`. Configuration file selection is automatic; `-c` does not accept a path argument.
 
 ### Validate Config
 
@@ -247,20 +205,15 @@ Run the owning target during edits:
 scripts/dev-loop.sh <test-name> --clippy
 ```
 
-The development and CI Cargo profiles optimize the `syn` and `proc-macro2`
-dependencies used by source-policy tests. The server stays unoptimized.
-Changing these parser settings causes one dependency rebuild; later scoped
-runs reuse it and check the same source inputs.
+The development and CI Cargo profiles optimize the `syn` and `proc-macro2` dependencies used by source-policy tests. The server stays unoptimized. Changing these parser settings
+causes one dependency rebuild; later scoped runs reuse it and check the same source inputs.
 
-The editor keeps automatic save checks off so a full Clippy sweep cannot hold
-Cargo's build lock during scoped agent checks. Editor analysis and completion
-stay enabled. Use the Rust Analyzer `Run flycheck` command for a manual full
-editor check, or set `rust-analyzer.checkOnSave` to `true` in the workspace settings.
-See [Rust Analyzer configuration](https://rust-analyzer.github.io/book/configuration).
+The editor keeps automatic save checks off so a full Clippy sweep cannot hold Cargo's build lock during scoped agent checks. Editor analysis and completion stay enabled. Use the
+Rust Analyzer `Run flycheck` command for a manual full editor check, or set `rust-analyzer.checkOnSave` to `true` in the workspace settings. See [Rust Analyzer
+configuration](https://rust-analyzer.github.io/book/configuration).
 
-Before publication, run `cargo fmt` and `cargo clippy --all-targets
---all-features -- -D warnings` once. Hosted CI runs the full test suites.
-The commands below are for full verification or focused failure reproduction.
+Before publication, run `cargo fmt` and `cargo clippy --all-targets --all-features -- -D warnings` once. Hosted CI runs the full test suites. The commands below are for full
+verification or focused failure reproduction.
 
 ### Run All Tests
 
@@ -381,14 +334,12 @@ typos
 
 ```
 
-Technical terms that are commonly flagged as typos are configured in `.typos.toml`. If a legitimate
-technical term is flagged, add it to the `[default.extend-words]` section.
+Technical terms that are commonly flagged as typos are configured in `.typos.toml`. If a legitimate technical term is flagged, add it to the `[default.extend-words]` section.
 
 ## Benchmarks
 
-For the correctness-first ARM campaign, use the
-[audit and experiment ledger](development/arm-capacity-audit.md). It records
-subsystem coverage, measurement controls, and the next runner contract.
+For the correctness-first ARM campaign, use the [audit and experiment ledger](development/arm-capacity-audit.md). It records subsystem coverage, measurement controls, and the next
+runner contract.
 
 ```bash
 
@@ -398,8 +349,7 @@ cargo bench
 
 View results in `target/criterion/report/index.html`.
 
-Measure steady-state heap traffic in the protocol-v3 relay fan-out and
-classified outbound queue:
+Measure steady-state heap traffic in the protocol-v3 relay fan-out and classified outbound queue:
 
 ```bash
 
@@ -407,21 +357,14 @@ cargo bench --locked --bench relay_allocations --features allocation-tracking
 
 ```
 
-The allocation harness uses a warmed current-thread runtime, prebuilt shared
-payload, and warmed classified queues to isolate coordinator routing, fan-out,
-and enqueue costs. Recipient snapshots and any actually-backpressured wait set
-are rebuilt inside each measured call; healthy recipients must resolve through
-the synchronous queue fast path, and the benchmark fails above four allocation
-operations per relay plus one fixed operation for the complete 4,096-relay
-sample. The harness excludes the inbound handler's stamp and
-message construction and its outer builder allocation. It repeats each sample
-five times and fails if the samples drift or if the attempt, enqueue, and
-receiver-drain ledgers do not prove every expected delivery. Its allocator uses
-sequentially consistent counters, so its output is an allocation baseline, not
-a latency benchmark; use the ordinary Criterion benchmarks for timing.
+The allocation harness uses a warmed current-thread runtime, prebuilt shared payload, and warmed classified queues to isolate coordinator routing, fan-out, and enqueue costs.
+Recipient snapshots and any actually-backpressured wait set are rebuilt inside each measured call; healthy recipients must resolve through the synchronous queue fast path, and the
+benchmark fails above four allocation operations per relay plus one fixed operation for the complete 4,096-relay sample. The harness excludes the inbound handler's stamp and
+message construction and its outer builder allocation. It repeats each sample five times and fails if the samples drift or if the attempt, enqueue, and receiver-drain ledgers do
+not prove every expected delivery. Its allocator uses sequentially consistent counters, so its output is an allocation baseline, not a latency benchmark; use the ordinary Criterion
+benchmarks for timing.
 
-Measure the complete ingress-to-wire projection across frozen-v2 raw binary,
-protocol-v3 JSON and MessagePack, and mixed-format recipient cohorts:
+Measure the complete ingress-to-wire projection across frozen-v2 raw binary, protocol-v3 JSON and MessagePack, and mixed-format recipient cohorts:
 
 ```bash
 
@@ -429,15 +372,11 @@ cargo bench --locked --bench relay_serialization_allocations --features allocati
 
 ```
 
-This required CI benchmark checks five identical samples per 2-, 8-, and
-16-player cell. It proves exact wire digests, codec-operation counts, delivery
-ledgers, queue drainage, and allocation-operation, reallocation, and allocated-
-byte ceilings. When projection work repeats within a relay's recipient set, it
-uses one 472-byte lazy frame cache; single-recipient, non-repeating, and
-frozen-v2 raw-passthrough relays do not allocate it.
+This required CI benchmark checks five identical samples per 2-, 8-, and 16-player cell. It proves exact wire digests, codec-operation counts, delivery ledgers, queue drainage, and
+allocation-operation, reallocation, and allocated- byte ceilings. When projection work repeats within a relay's recipient set, it uses one 472-byte lazy frame cache;
+single-recipient, non-repeating, and frozen-v2 raw-passthrough relays do not allocate it.
 
-The ignored real-WebSocket saturation diagnostic retains the exact 16-player
-rates used for release-profile comparisons without adding them to default CI:
+The ignored real-WebSocket saturation diagnostic retains the exact 16-player rates used for release-profile comparisons without adding them to default CI:
 
 ```bash
 
@@ -448,12 +387,9 @@ cargo test --release --locked --all-features \
 
 ```
 
-It runs 960 and 1,920 messages per second per sender, validates the complete
-delivery ledger, and prints throughput, latency, backpressure, and RSS
-observations. Compare revisions on the same idle machine in alternating order;
-the output is diagnostic rather than a portable capacity threshold.
-When the base revision predates this named test, apply only the harness diff to
-its clean worktree before building so both binaries execute identical inputs:
+It runs 960 and 1,920 messages per second per sender, validates the complete delivery ledger, and prints throughput, latency, backpressure, and RSS observations. Compare revisions
+on the same idle machine in alternating order; the output is diagnostic rather than a portable capacity threshold. When the base revision predates this named test, apply only the
+harness diff to its clean worktree before building so both binaries execute identical inputs:
 
 ```bash
 
@@ -463,84 +399,46 @@ git diff 875057d -- tests/sixteen_player_matrix_e2e.rs |
 
 ```
 
-Do not interpret a zero-test filter result from the unmodified base as a
-comparison run.
+Do not interpret a zero-test filter result from the unmodified base as a comparison run.
 
-Hosted-runner timing policy is measured separately by the
-`Relay Timing Observations` workflow. Its daily/manual matrix runs five complete
-all-feature clean-grid repetitions in a dedicated process on Linux, Windows,
-and macOS, keeps every delivery, conformance, zero-backpressure, and
-zero-eviction oracle, but deliberately does not gate the observed wall clock.
-Each job retains raw output, one JSONL row per completed cell, and an explicit
-attempt manifest for 30 days, the repository's configured maximum, including
-RED-run artifacts. At the nominal daily cadence, that covers the 20-allocation
-cohort plus a 10-day audit margin. Because missed or delayed schedules can
-stretch the cohort, maintainers audit it incrementally and download an attempt
-before its artifact expires when collection will exceed 30 days. Records
-identify the event, attempt, commit, exact Rust toolchain, workload schema,
-runner image, and completion state.
+Hosted-runner timing policy is measured separately by the `Relay Timing Observations` workflow. Its daily/manual matrix runs five complete all-feature clean-grid repetitions in a
+dedicated process on Linux, Windows, and macOS, keeps every delivery, conformance, zero-backpressure, and zero-eviction oracle, but deliberately does not gate the observed wall
+clock. Each job retains raw output, one JSONL row per completed cell, and an explicit attempt manifest for 30 days, the repository's configured maximum, including RED-run
+artifacts. At the nominal daily cadence, that covers the 20-allocation cohort plus a 10-day audit margin. Because missed or delayed schedules can stretch the cohort, maintainers
+audit it incrementally and download an attempt before its artifact expires when collection will exceed 30 days. Records identify the event, attempt, commit, exact Rust toolchain,
+workload schema, runner image, and completion state.
 
-Issue #274's platform decision uses the first 20 consecutive scheduled,
-first-attempt allocations per operating system after `relay-clean-v1` lands
-(100 requested observations per cell). Manual, pull-request, and rerun samples
-are diagnostic only. The GitHub workflow-run ledger is the denominator: a RED,
-cancelled, missing-artifact, incomplete, different-toolchain, or different
-workload-version attempt invalidates that enablement cohort instead of being
-dropped in favor of a later green run. A replacement cohort requires a
-documented cause and a new workload version before collection restarts.
+Issue #274's platform decision uses the first 20 consecutive scheduled, first-attempt allocations per operating system after `relay-clean-v1` lands (100 requested observations per
+cell). Manual, pull-request, and rerun samples are diagnostic only. The GitHub workflow-run ledger is the denominator: a RED, cancelled, missing-artifact, incomplete,
+different-toolchain, or different workload-version attempt invalidates that enablement cohort instead of being dropped in favor of a later green run. A replacement cohort requires
+a documented cause and a new workload version before collection restarts.
 
-The dedicated-process observations may justify only an equivalently isolated,
-all-feature PR timing job; they cannot set a threshold for the concurrently
-loaded broad Nextest job. The current 250 ms ceiling is a candidate for that
-isolated job only if every eligible observation is below it and the largest
-retains at least 2x headroom (at most 125 ms). Otherwise the platform stays
-correctness-only. A new ceiling must not be invented from one outlier or one
-shared-runner sample.
+The dedicated-process observations may justify only an equivalently isolated, all-feature PR timing job; they cannot set a threshold for the concurrently loaded broad Nextest job.
+The current 250 ms ceiling is a candidate for that isolated job only if every eligible observation is below it and the largest retains at least 2x headroom (at most 125 ms).
+Otherwise the platform stays correctness-only. A new ceiling must not be invented from one outlier or one shared-runner sample.
 
 The `relay-clean-v1` cohort decides issue #274's lane placement:
 
-- **macOS stays correctness-only**, permanently. Its dedicated-process
-  distribution contains observations above the 125 ms headroom ceiling (worst
-  p99 ≈ 165 ms) while every correctness oracle stayed green — direct evidence
-  that hosted-macOS wall clock tracks shared-tenancy scheduling, not relay
-  behavior.
-- **Linux and Windows keep their existing 250 ms p99 wall-clock ceiling** in
-  the broad Nextest matrix, unchanged (the gate excludes only macOS). The
-  cohort validates keeping it: worst dedicated-process observations were
-  ≈ 12 ms (Linux) and ≈ 24 ms (Windows) with zero backpressure, at least 5x
-  inside the 125 ms candidacy bar.
-- **No new dedicated isolated PR timing job is added for any platform**: no
-  platform needs more gating than it already has, correctness oracles run
-  everywhere, and issue #379's path-aware per-PR fan-out proposal was
-  replayed against merge history and closed as not planned (2026-09-12).
+- **macOS stays correctness-only**, permanently. Its dedicated-process distribution contains observations above the 125 ms headroom ceiling (worst p99 ≈ 165 ms) while every
+  correctness oracle stayed green — direct evidence that hosted-macOS wall clock tracks shared-tenancy scheduling, not relay behavior.
+- **Linux and Windows keep their existing 250 ms p99 wall-clock ceiling** in the broad Nextest matrix, unchanged (the gate excludes only macOS). The cohort validates keeping it:
+  worst dedicated-process observations were ≈ 12 ms (Linux) and ≈ 24 ms (Windows) with zero backpressure, at least 5x inside the 125 ms candidacy bar.
+- **No new dedicated isolated PR timing job is added for any platform**: no platform needs more gating than it already has, correctness oracles run everywhere, and issue #379's
+  path-aware per-PR fan-out proposal was replayed against merge history and closed as not planned (2026-09-12).
 
-Issue #274's comment history retains the full per-allocation audit
-(manifests, toolchain/workload pins, and the per-OS distributions, including
-the final cohort allocation).
+Issue #274's comment history retains the full per-allocation audit (manifests, toolchain/workload pins, and the per-OS distributions, including the final cohort allocation).
 
-P56's H14 validation uses the existing `scenario-profiles` job in
-`Verification Nightly`, preserving the same profile-CI runner and precursor
-context as the post-fix baseline. The exact
-`unsupported_message_pack_fallback_does_not_flap_weaker_recipient` selector
-runs after unrelated scenario or relay-matrix failures when checkout, the Rust
-toolchain, and Nextest setup succeeded. Its raw log and versioned attempt
-manifest are uploaded immediately afterward for the repository's 30-day
-maximum, before a later experiment can fail or consume the job timeout.
-That retention covers the 20-allocation cohort plus a 10-day margin only at the
-nominal daily cadence; maintainers audit incrementally and download attempts
-before expiry if schedule gaps stretch collection beyond 30 days.
+P56's H14 validation uses the existing `scenario-profiles` job in `Verification Nightly`, preserving the same profile-CI runner and precursor context as the post-fix baseline. The
+exact `unsupported_message_pack_fallback_does_not_flap_weaker_recipient` selector runs after unrelated scenario or relay-matrix failures when checkout, the Rust toolchain, and
+Nextest setup succeeded. Its raw log and versioned attempt manifest are uploaded immediately afterward for the repository's 30-day maximum, before a later experiment can fail or
+consume the job timeout. That retention covers the 20-allocation cohort plus a 10-day margin only at the nominal daily cadence; maintainers audit incrementally and download
+attempts before expiry if schedule gaps stretch collection beyond 30 days.
 
-The fixed cohort is `h14-capacity-v1`: the first 20 consecutive scheduled,
-first-attempt allocations after the P56 production fix. Eligibility depends
-only on the scheduled event and first run attempt, never on test outcome,
-artifact presence, or completeness. A RED, cancelled, skipped, missing, or
-incomplete attempt therefore breaks acceptance instead of creating a sliding
-green-only window; reruns and manual/PR runs are diagnostic. Scheduled run
-`31070254464` was manually audited before manifests existed and remains the
-first eligible observation because this evidence-only instrumentation changes
-neither production code, workload, runner context, nor test oracle. A cohort
-restart requires a documented causal fix or workload change and a new contract
-version.
+The fixed cohort is `h14-capacity-v1`: the first 20 consecutive scheduled, first-attempt allocations after the P56 production fix. Eligibility depends only on the scheduled event
+and first run attempt, never on test outcome, artifact presence, or completeness. A RED, cancelled, skipped, missing, or incomplete attempt therefore breaks acceptance instead of
+creating a sliding green-only window; reruns and manual/PR runs are diagnostic. Scheduled run `31070254464` was manually audited before manifests existed and remains the first
+eligible observation because this evidence-only instrumentation changes neither production code, workload, runner context, nor test oracle. A cohort restart requires a documented
+causal fix or workload change and a new contract version.
 
 ## Code Coverage
 
@@ -573,9 +471,7 @@ docker build -t signal-fish-server --cache-from ghcr.io/ambiguous-interactive/si
 
 ### Run Image
 
-The image ships the secure compiled defaults (metrics auth and the app-ID
-allowlist on). For a local trial, opt into the open development posture
-explicitly:
+The image ships the secure compiled defaults (metrics auth and the app-ID allowlist on). For a local trial, opt into the open development posture explicitly:
 
 ```bash
 
@@ -775,8 +671,7 @@ async fn test_websocket_connection() {
 
 ### Minimum Supported Rust Version (MSRV)
 
-The project MSRV is defined in `Cargo.toml` (`rust-version = "1.94.0"`). This is the oldest
-Rust compiler version guaranteed to build the project.
+The project MSRV is defined in `Cargo.toml` (`rust-version = "1.94.0"`). This is the oldest Rust compiler version guaranteed to build the project.
 
 ### Verifying MSRV Consistency
 
@@ -824,8 +719,7 @@ When a dependency requires a newer Rust version, follow the MSRV update checklis
    - Update `CHANGELOG.md`
    - Document reason for MSRV bump in commit message
 
-See [MSRV Management](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/main/.llm/skills/msrv-management/SKILL.md)
-for comprehensive MSRV management guidance.
+See [MSRV Management](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/main/.llm/skills/msrv-management/SKILL.md) for comprehensive MSRV management guidance.
 
 ## Continuous Integration
 
@@ -886,15 +780,12 @@ Enable git hooks as a final last-resort guard:
 
 Use the two reviewed workflows in the [release runbook](releasing.md):
 
-1. Dispatch **Prepare Release**, review its generated version/changelog pull
-   request, and merge only after required checks pass.
-2. Dispatch **Release - Publish Crate** from the default branch. It selects the
-   reviewed version-introduction commit and creates the immutable annotated tag,
-   crate, GitHub Release, binaries, SBOM, and versioned container artifacts.
+1. Dispatch **Prepare Release**, review its generated version/changelog pull request, and merge only after required checks pass.
+2. Dispatch **Release - Publish Crate** from the default branch. It selects the reviewed version-introduction commit and creates the immutable annotated tag, crate, GitHub Release,
+   binaries, SBOM, and versioned container artifacts.
 3. Run the independent public-artifact verification from the release runbook.
 
-Do not edit release metadata or create and push version tags by hand during the
-normal release path.
+Do not edit release metadata or create and push version tags by hand during the normal release path.
 
 ## Next Steps
 

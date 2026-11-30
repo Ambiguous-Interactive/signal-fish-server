@@ -1,10 +1,7 @@
 # Spectator
 
-This scenario shows the server's current spectator contract. A spectator joins a
-running room by its code, receives a roster and spectator snapshot, then live
-relay data and public room events. Spectators never send `GameData` and never
-affect the lobby or readiness. On v3, check the `spectator_relay` capability
-before enabling this flow.
+This scenario shows the server's current spectator contract. A spectator joins a running room by its code, receives a roster and spectator snapshot, then live relay data and public
+room events. Spectators never send `GameData` and never affect the lobby or readiness. On v3, check the `spectator_relay` capability before enabling this flow.
 
 Throughout this page:
 
@@ -13,15 +10,13 @@ Throughout this page:
 - Observer2, spectator id `00000000-0000-0000-0000-000000000052`, joins later.
 - Room `11111111-1111-1111-1111-111111111111`, code `ABC123`.
 
-The spectator authenticates with the same `Authenticate` operation as a player
-(see step 1 of the [v2 two-player relay](v2-two-player-relay.md) flow). The
-examples below assume `/v3/ws` with protocol 3 negotiated. The lifecycle is the
-same in v2, but v2 omits player epochs.
+The spectator authenticates with the same `Authenticate` operation as a player (see step 1 of the [v2 two-player relay](v2-two-player-relay.md) flow). The examples below assume
+`/v3/ws` with protocol 3 negotiated. The lifecycle is the same in v2, but v2 omits player epochs.
 
 ## 1. Observer1 joins as a spectator
 
-Intent: Observer1 joins an existing room as a read-only observer. Unlike `JoinRoom`, `JoinAsSpectator` **requires**
-a `room_code` — a spectator can only watch a room that already exists.
+Intent: Observer1 joins an existing room as a read-only observer. Unlike `JoinRoom`, `JoinAsSpectator` **requires** a `room_code` — a spectator can only watch a room that already
+exists.
 
 Observer1 sends:
 
@@ -76,32 +71,24 @@ The server admits Observer1 and replies with the current room snapshot:
 }
 ```
 
-Next: Observer1 renders the baseline. Alice and Bob receive
-`NewSpectatorJoined`. Observer1 then receives live room broadcasts.
+Next: Observer1 renders the baseline. Alice and Bob receive `NewSpectatorJoined`. Observer1 then receives live room broadcasts.
 
 ## 2. Gameplay continues over the relay
 
-Intent: Alice sends `GameData` that includes the application state needed for
-viewing. Bob and Observer1 receive the same player payload. On v3, Observer1
-uses the snapshot's `epoch` and `seq` watermarks as its relay baseline.
-Reliable delivery stays contiguous; lossy delivery has exact `DeliveryReport`
-gaps under the existing queue rules. A late viewer needs an application state
-snapshot from a player; the server does not replay prior gameplay.
+Intent: Alice sends `GameData` that includes the application state needed for viewing. Bob and Observer1 receive the same player payload. On v3, Observer1 uses the snapshot's
+`epoch` and `seq` watermarks as its relay baseline. Reliable delivery stays contiguous; lossy delivery has exact `DeliveryReport` gaps under the existing queue rules. A late viewer
+needs an application state snapshot from a player; the server does not replay prior gameplay.
 
-Next: Observer1 updates its read-only view. It receives no private session plan
-and does not enter the seated roster. Direct or WebRTC gameplay requires an
-additional server relay payload for viewing.
+Next: Observer1 updates its read-only view. It receives no private session plan and does not enter the seated roster. Direct or WebRTC gameplay requires an additional server relay
+payload for viewing.
 
 ## 3. A second spectator joins
 
-Intent: Observer2 joins the same room (sending the identical `JoinAsSpectator` with `spectator_name: "Observer2"`).
-Observer2 receives its own `SpectatorJoined`. Players and existing spectators
-receive the newcomer notification.
+Intent: Observer2 joins the same room (sending the identical `JoinAsSpectator` with `spectator_name: "Observer2"`). Observer2 receives its own `SpectatorJoined`. Players and
+existing spectators receive the newcomer notification.
 
-Alice, Bob, and Observer1 receive `NewSpectatorJoined`, carrying the new spectator and the
-full updated spectator list (protocol v2 connections; on v3 connections the
-event is a join delta — `current_spectators` is `[]` and `spectator_count`
-holds the room total):
+Alice, Bob, and Observer1 receive `NewSpectatorJoined`, carrying the new spectator and the full updated spectator list (protocol v2 connections; on v3 connections the event is a
+join delta — `current_spectators` is `[]` and `spectator_count` holds the room total):
 
 ```json
 {
@@ -163,8 +150,7 @@ The server confirms to **Observer1**:
 }
 ```
 
-and tells Alice and Bob that Observer1 is gone (protocol v2 shape; on v3
-connections `current_spectators` is `[]` and `spectator_count` is `1`):
+and tells Alice and Bob that Observer1 is gone (protocol v2 shape; on v3 connections `current_spectators` is `[]` and `spectator_count` is `1`):
 
 ```json
 {
@@ -183,5 +169,4 @@ connections `current_spectators` is `[]` and `spectator_count` is `1`):
 }
 ```
 
-Next: Observer1's client returns to its menu. The players' game is unaffected — spectators joining and leaving
-never change lobby state, readiness, or the relay/transport plan.
+Next: Observer1's client returns to its menu. The players' game is unaffected — spectators joining and leaving never change lobby state, readiness, or the relay/transport plan.

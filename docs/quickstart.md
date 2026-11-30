@@ -51,8 +51,7 @@ The server listens on port 3536. Open
 
 ## 2. Create a Room
 
-On that health page, open the browser's developer console and paste this
-JavaScript:
+On that health page, open the browser's developer console and paste this JavaScript:
 
 ```javascript
 const alice = new WebSocket("ws://localhost:3536/v2/ws");
@@ -63,8 +62,7 @@ alice.onopen = () => alice.send(JSON.stringify({
 }));
 ```
 
-Alice receives a `RoomJoined` message. Copy `data.room_code` from that message.
-Leaving out `room_code` is what creates a new room.
+Alice receives a `RoomJoined` message. Copy `data.room_code` from that message. Leaving out `room_code` is what creates a new room.
 
 ## 3. Join the Room
 
@@ -79,19 +77,14 @@ bob.onopen = () => bob.send(JSON.stringify({
 }));
 ```
 
-Bob receives `RoomJoined`, and Alice receives `PlayerJoined`. You now have two
-players in the same room.
+Bob receives `RoomJoined`, and Alice receives `PlayerJoined`. You now have two players in the same room.
 
-This example uses the open app-ID policy — disabled explicitly by the Docker
-command's environment overrides above and by `config.example.json`, never by
-the image itself. A production allowlist requires `Authenticate` before
-`JoinRoom`; see [Application identification and access](authentication.md).
+This example uses the open app-ID policy — disabled explicitly by the Docker command's environment overrides above and by `config.example.json`, never by the image itself. A
+production allowlist requires `Authenticate` before `JoinRoom`; see [Application identification and access](authentication.md).
 
 ## Next Steps
 
-- [Build a client](guides/building-a-client.md) to handle room events and game
-  data.
-- [Learn about rooms and lobbies](concepts/rooms-and-lobbies.md) to ready players
-  and start a game.
+- [Build a client](guides/building-a-client.md) to handle room events and game data.
+- [Learn about rooms and lobbies](concepts/rooms-and-lobbies.md) to ready players and start a game.
 - [Read the protocol reference](protocol.md) for all client and server messages.
 - [Configure the server](configuration.md) before deploying it.

@@ -1,11 +1,8 @@
 # Rust Client Guide
 
-This guide walks through building a Rust client for Signal Fish Server using
-`tokio-tungstenite`. Every section includes working code examples that
-demonstrate the full v2 relay-floor lifecycle: connecting, creating and joining
-rooms, exchanging game data, readying up, reconnecting, and spectating.
-Peer-to-peer/WebRTC (protocol v3) is a separate opt-in upgrade covered in the
-[Platform Integration Guide](platform-integration.md).
+This guide walks through building a Rust client for Signal Fish Server using `tokio-tungstenite`. Every section includes working code examples that demonstrate the full v2
+relay-floor lifecycle: connecting, creating and joining rooms, exchanging game data, readying up, reconnecting, and spectating. Peer-to-peer/WebRTC (protocol v3) is a separate
+opt-in upgrade covered in the [Platform Integration Guide](platform-integration.md).
 
 ## Dependencies
 
@@ -29,19 +26,15 @@ jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 - **serde + serde_json** -- JSON serialization matching the server protocol
 - **uuid** -- player and room identifiers are UUIDs
 - **url** -- URL parsing for the WebSocket endpoint
-- **Jiff** -- parse RFC 3339 timestamps with the `serde` feature.
-  The `connected_at` field is optional and appears only on the v2 wire.
+- **Jiff** -- parse RFC 3339 timestamps with the `serde` feature. The `connected_at` field is optional and appears only on the v2 wire.
 
 ## Connecting
 
 Establish a WebSocket connection to the server's v2 endpoint.
 
-First fetch `GET http://localhost:3536/v2/client-config` (or the v3 companion)
-and configure tungstenite's `WebSocketConfig::max_message_size` to at least the
-returned `max_outbound_message_size` before opening the socket. The value is
-also present in the successful upgrade response header
-`x-signal-fish-max-outbound-message-size`, but pre-connect metadata is what
-lets the receive allocation limit be correct on the first connection.
+First fetch `GET http://localhost:3536/v2/client-config` (or the v3 companion) and configure tungstenite's `WebSocketConfig::max_message_size` to at least the returned
+`max_outbound_message_size` before opening the socket. The value is also present in the successful upgrade response header `x-signal-fish-max-outbound-message-size`, but
+pre-connect metadata is what lets the receive allocation limit be correct on the first connection.
 
 ```rust
 use tokio_tungstenite::connect_async;
@@ -65,14 +58,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`connect_async` returns a `WebSocketStream` that you split into a `SplitSink`
-(for sending) and a `SplitStream` (for receiving) using `StreamExt::split`.
+`connect_async` returns a `WebSocketStream` that you split into a `SplitSink` (for sending) and a `SplitStream` (for receiving) using `StreamExt::split`.
 
 ## Message Types
 
-The server protocol uses JSON messages with a `type` field and an optional
-`data` field. Define matching Rust types with serde's adjacently tagged
-representation.
+The server protocol uses JSON messages with a `type` field and an optional `data` field. Define matching Rust types with serde's adjacently tagged representation.
 
 ### Client Messages
 
@@ -461,8 +451,7 @@ pub enum ServerMessage {
 
 ## Creating a Room
 
-Send `JoinRoom` without a `room_code` to create a new room. The server responds
-with `RoomJoined` containing the generated room code.
+Send `JoinRoom` without a `room_code` to create a new room. The server responds with `RoomJoined` containing the generated room code.
 
 ```rust
 use futures_util::{SinkExt, StreamExt};
@@ -507,8 +496,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The `room_code` in the response is a 6-character code (by default) that other
-players use to join.
+The `room_code` in the response is a 6-character code (by default) that other players use to join.
 
 ## Joining a Room
 
@@ -575,8 +563,7 @@ The `game_name` must match the game name used when the room was created.
 
 ## Handling Messages
 
-Use a loop over the `SplitStream` to handle incoming server messages. Match on
-the `ServerMessage` variants to react to each event.
+Use a loop over the `SplitStream` to handle incoming server messages. Match on the `ServerMessage` variants to react to each event.
 
 ```rust
 use futures_util::StreamExt;
@@ -674,8 +661,7 @@ async fn message_loop(
 }
 ```
 
-For production clients, run the message loop in a separate tokio task so you can
-send messages concurrently:
+For production clients, run the message loop in a separate tokio task so you can send messages concurrently:
 
 ```rust
 let (write, read) = ws_stream.split();
@@ -696,8 +682,7 @@ reader_handle.await?;
 
 ## Sending Game Data
 
-The `GameData` message carries an arbitrary JSON payload. Use
-`serde_json::json!` for ad-hoc data or serialize your own game structs.
+The `GameData` message carries an arbitrary JSON payload. Use `serde_json::json!` for ad-hoc data or serialize your own game structs.
 
 ```rust
 use futures_util::SinkExt;
@@ -731,8 +716,7 @@ async fn send_move(
 }
 ```
 
-When the server relays this to other players, the incoming `ServerMessage::GameData`
-includes a `from_player` field identifying the sender:
+When the server relays this to other players, the incoming `ServerMessage::GameData` includes a `from_player` field identifying the sender:
 
 ```json
 {
@@ -749,8 +733,7 @@ includes a `from_player` field identifying the sender:
 }
 ```
 
-You can also define typed game data structs and serialize them into the
-`serde_json::Value`:
+You can also define typed game data structs and serialize them into the `serde_json::Value`:
 
 ```rust
 use serde::Serialize;
@@ -779,13 +762,9 @@ let msg = ClientMessage::GameData {
 
 ## Ready Up Flow
 
-Players toggle readiness by sending `PlayerReady`. In `lobby` state, the first
-send marks a player ready and the next send marks them unready. The lobby
-transitions through three states: `waiting`, `lobby`, and `finalized`. Note that
-`LobbyStateChanged` is only ever broadcast with `lobby_state` `lobby` (the
-`waiting` and `finalized` values appear only in the `lobby_state` field of
-`RoomJoined`/`Reconnected`); the move into `finalized` is signaled by a
-`GameStarting` frame, not by a `LobbyStateChanged` carrying `finalized`.
+Players toggle readiness by sending `PlayerReady`. In `lobby` state, the first send marks a player ready and the next send marks them unready. The lobby transitions through three
+states: `waiting`, `lobby`, and `finalized`. Note that `LobbyStateChanged` is only ever broadcast with `lobby_state` `lobby` (the `waiting` and `finalized` values appear only in
+the `lobby_state` field of `RoomJoined`/`Reconnected`); the move into `finalized` is signaled by a `GameStarting` frame, not by a `LobbyStateChanged` carrying `finalized`.
 
 ```rust
 use futures_util::{SinkExt, StreamExt};
@@ -897,21 +876,16 @@ async fn ready_up_and_wait(
 The state machine flow:
 
 1. **waiting** -- room is empty, waiting for the first player
-2. **lobby** -- players are present and coordinating readiness (`max_players`
-   is a ceiling; the room need not be full)
-3. **finalized** -- a member sent `StartGame` while every current player was
-   ready, and the game is starting
+2. **lobby** -- players are present and coordinating readiness (`max_players` is a ceiling; the room need not be full)
+3. **finalized** -- a member sent `StartGame` while every current player was ready, and the game is starting
 
-Readiness alone does not start the game: once every current player is ready
-(`all_ready: true`), a member sends `StartGame` to finalize the lobby. A player
-leaving during `lobby` no longer regresses the room to `waiting`.
+Readiness alone does not start the game: once every current player is ready (`all_ready: true`), a member sends `StartGame` to finalize the lobby. A player leaving during `lobby`
+no longer regresses the room to `waiting`.
 
 ## Reconnection Handling
 
-When a player disconnects, the server generates a reconnection token bound
-to the player ID and room ID. Store your `player_id` and `room_id` from the
-`RoomJoined` response. The `auth_token` for the `Reconnect` message is
-provided through the reconnection mechanism at disconnect time.
+When a player disconnects, the server generates a reconnection token bound to the player ID and room ID. Store your `player_id` and `room_id` from the `RoomJoined` response. The
+`auth_token` for the `Reconnect` message is provided through the reconnection mechanism at disconnect time.
 
 ```rust
 use uuid::Uuid;
@@ -1009,13 +983,11 @@ async fn reconnect(
 }
 ```
 
-The reconnection window is configurable on the server (default: 300 seconds).
-After the window expires, you must join as a new player.
+The reconnection window is configurable on the server (default: 300 seconds). After the window expires, you must join as a new player.
 
 ## Spectator Mode
 
-Spectators observe a room without participating. They receive room events
-but cannot send `PlayerReady` (cannot toggle readiness) or `GameData`.
+Spectators observe a room without participating. They receive room events but cannot send `PlayerReady` (cannot toggle readiness) or `GameData`.
 
 ```rust
 use futures_util::{SinkExt, StreamExt};
@@ -1157,8 +1129,7 @@ write
 
 ## Error Handling
 
-The server sends structured errors with an optional `error_code` field. Handle
-common error codes to provide a good player experience.
+The server sends structured errors with an optional `error_code` field. Handle common error codes to provide a good player experience.
 
 ### Common Error Codes
 
@@ -1871,10 +1842,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Application ID handshake (optional)
 
-When the server has `enforce_app_id_allowlist` enabled, you must send an
-`Authenticate` message as the very first message after connecting. The server
-will close the connection if the handshake is not received within the
-configured timeout (default: 10 seconds).
+When the server has `enforce_app_id_allowlist` enabled, you must send an `Authenticate` message as the very first message after connecting. The server will close the connection if
+the handshake is not received within the configured timeout (default: 10 seconds).
 
 ```rust
 use futures_util::{SinkExt, StreamExt};
@@ -1949,16 +1918,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-When the app label is accepted, the server sends the frozen-wire
-`Authenticated` frame and then `ProtocolInfo`
-(both v2 and v3; v3-only fields such as `protocol_version` and `transports` are
-omitted on v2). Read and handle (or intentionally skip) the `ProtocolInfo` frame
-rather than treating it as unexpected.
+When the app label is accepted, the server sends the frozen-wire `Authenticated` frame and then `ProtocolInfo` (both v2 and v3; v3-only fields such as `protocol_version` and
+`transports` are omitted on v2). Read and handle (or intentionally skip) the `ProtocolInfo` frame rather than treating it as unexpected.
 
-The `app_id` is a public identifier, not a secret. It is safe to embed in game
-builds, but any client can replay it. The server matches it against
-`allowed_apps` for access, quota accounting, and accidental room separation;
-this is not hostile-client tenant isolation.
+The `app_id` is a public identifier, not a secret. It is safe to embed in game builds, but any client can replay it. The server matches it against `allowed_apps` for access, quota
+accounting, and accidental room separation; this is not hostile-client tenant isolation.
 
 ## Next Steps
 

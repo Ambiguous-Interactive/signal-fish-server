@@ -1,7 +1,6 @@
 # CI/CD Testing Infrastructure - Summary
 
-This document provides a quick overview of the comprehensive testing
-and automation infrastructure added to prevent CI/CD issues from recurring.
+This document provides a quick overview of the comprehensive testing and automation infrastructure added to prevent CI/CD issues from recurring.
 
 ## What Was Added
 
@@ -32,9 +31,7 @@ Updated `.githooks/pre-commit` to keep only sub-second, staged-file guards:
 
 - Staged whitespace checks
 - Panic-prone production Rust addition detection
-- Metadata guards for non-production-Rust commits: generated skills-index
-  freshness with auto-repair, `.llm` file size, README badge, and hook speed
-  policy checks
+- Metadata guards for non-production-Rust commits: generated skills-index freshness with auto-repair, `.llm` file size, README badge, and hook speed policy checks
 
 ### 4. Comprehensive Documentation
 
@@ -135,8 +132,7 @@ This infrastructure prevents **entire categories** of CI/CD issues:
 - Tests check workflows use concurrency groups
 - Tests check workflows have timeouts
 - Tests validate minimal permissions principle
-- A required Linux allocation gate enforces operation, reallocation, and byte
-  ceilings for relay serialization across 2-, 8-, and 16-player rooms
+- A required Linux allocation gate enforces operation, reallocation, and byte ceilings for relay serialization across 2-, 8-, and 16-player rooms
 
 ## Test Coverage Statistics
 

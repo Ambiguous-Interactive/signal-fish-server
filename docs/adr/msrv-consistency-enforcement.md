@@ -4,12 +4,10 @@
 
 **Date**: 2026-02-16
 
-**Context**: Recent CI/CD failures were caused by MSRV (Minimum Supported Rust Version)
-inconsistencies between configuration files. When the Rust toolchain was updated from 1.87.0
+**Context**: Recent CI/CD failures were caused by MSRV (Minimum Supported Rust Version) inconsistencies between configuration files. When the Rust toolchain was updated from 1.87.0
 to 1.88.0, multiple files needed coordinated updates, and missing updates caused CI failures.
 
-**Decision**: Implement automated MSRV consistency enforcement at multiple levels to prevent
-future toolchain-related CI/CD issues.
+**Decision**: Implement automated MSRV consistency enforcement at multiple levels to prevent future toolchain-related CI/CD issues.
 
 ---
 
@@ -23,8 +21,7 @@ The project defines its MSRV in multiple configuration files:
 - `Dockerfile` (`FROM rust:X.Y`) - Production build environment
 - `.devcontainer/Dockerfile` - Development environment
 
-When updating the MSRV, all files must be updated consistently. Manual updates are error-prone
-and can cause:
+When updating the MSRV, all files must be updated consistently. Manual updates are error-prone and can cause:
 
 - CI failures due to mismatched Rust versions
 - Dependency incompatibilities (new dep requires newer Rust than specified MSRV)
@@ -37,8 +34,7 @@ and can cause:
 
 ### 1. Single Source of Truth
 
-`Cargo.toml` `rust-version` field is the canonical MSRV definition. All other files derive
-their Rust version from this field.
+`Cargo.toml` `rust-version` field is the canonical MSRV definition. All other files derive their Rust version from this field.
 
 **Rationale**: Cargo's native MSRV field provides:
 
@@ -89,8 +85,7 @@ This skill provides AI agents with:
 - Troubleshooting guidance for MSRV-related errors
 - Examples of proper commit messages
 
-**Rationale**: AI agents frequently contribute to this codebase. Explicit guidance prevents
-common mistakes and ensures consistent MSRV management practices.
+**Rationale**: AI agents frequently contribute to this codebase. Explicit guidance prevents common mistakes and ensures consistent MSRV management practices.
 
 ### 4. Updated Existing Skills
 
@@ -190,9 +185,8 @@ The `msrv` CI job runs on every push and pull request:
 
 **Version Format Normalization**:
 
-Docker images use shortened version tags (`rust:1.88-bookworm`) while Cargo.toml uses
-full semantic versioning (`1.88.0`). The CI validation normalizes both formats to
-major.minor for comparison to avoid false failures.
+Docker images use shortened version tags (`rust:1.88-bookworm`) while Cargo.toml uses full semantic versioning (`1.88.0`). The CI validation normalizes both formats to major.minor
+for comparison to avoid false failures.
 
 **Why normalize instead of requiring exact format?**
 
@@ -255,13 +249,11 @@ fi
 
 ### Alternative 3: Script to Auto-Update All Files
 
-**Rejected**: Could mask understanding of MSRV impact; prefer explicit manual updates
-with validation.
+**Rejected**: Could mask understanding of MSRV impact; prefer explicit manual updates with validation.
 
 ### Alternative 4: Dependabot Auto-MSRV Updates
 
-**Rejected**: MSRV updates should be deliberate, coordinated decisions (not automatic).
-Current policy: Dependabot ignores Rust version updates; manual MSRV bumps only.
+**Rejected**: MSRV updates should be deliberate, coordinated decisions (not automatic). Current policy: Dependabot ignores Rust version updates; manual MSRV bumps only.
 
 ---
 
