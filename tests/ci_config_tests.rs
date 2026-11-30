@@ -25356,6 +25356,32 @@ fn test_nextest_config_exists_and_is_valid() {
         "every real-binary spawn suite (mTLS, TLS deployment boundaries) must run in \
          nextest's serialized process-spawning group"
     );
+    let parsed: toml::Value =
+        toml::from_str(&normalized).expect(".config/nextest.toml must parse as TOML");
+    let overrides = parsed
+        .get("profile")
+        .and_then(|profile| profile.get("default"))
+        .and_then(|default| default.get("overrides"))
+        .and_then(toml::Value::as_array)
+        .expect("profile.default.overrides must be an array");
+    let relay = overrides
+        .iter()
+        .find(|entry| {
+            entry
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|filter| {
+                    filter
+                        .split(" or ")
+                        .any(|term| term.trim() == "binary(sixteen_player_matrix_e2e)")
+                })
+        })
+        .expect("the clean relay matrix must be a positive term in an owning nextest override");
+    assert_eq!(
+        relay.get("test-group").and_then(toml::Value::as_str),
+        Some("process-spawning"),
+        "the clean relay matrix override must use nextest's serialized process-spawning group"
+    );
     assert!(
         normalized.contains(
             "filter = 'binary(public_api_privacy_tests) or \
