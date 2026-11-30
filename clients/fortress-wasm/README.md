@@ -72,17 +72,25 @@ The deterministic native time-sync tests require zero waits with symmetric
 delivery and equal simulation cadence. They also require the released Fortress
 dependency to recommend a three-frame wait under directional delivery delay
 or a peer simulation pause. These cases retain exact message delivery and
-confirmed checksum agreement. The retained #1616 reports show the same shape:
-the waiting peer advanced more simulation frames than its remote (1,957 versus
-1,229 in the initial released phase; 2,405 versus 730 after the same-port
-restart), both peers delivered every application message, and all compared
-checksums matched. The former live zero-wait gate rejected that documented
-correction. The live gate now requires complete, immediate consumption and
-verifies each requested skip. The retained reports do not contain per-callback
-delivery timestamps, so they cannot choose between directional delivery delay
-and a simulation pause. Both are allowed Fortress timing, both produce the same
-three-frame correction, and neither is a first-party transport or server
-defect. The native Fortress gate retains its stricter zero-stall boundary.
+confirmed checksum agreement.
+
+The retained #1616 reports show the same shape. The waiting peer advanced more
+simulation frames than its remote (1,957 versus 1,229 in the initial released
+phase; 2,405 versus 730 after the same-port restart), both peers delivered every
+application message, and all compared checksums matched. The generating advance
+took 0 us and 100 us. The callback interval was 17.7 ms and 17.4 ms, the remote
+poll took 0 us, and the deepest relay queue age was 17.5 ms and 17.4 ms. No peer
+stalled. A single server or relay hold of about one frame cannot produce the
+full three-frame correction. The former live zero-wait gate rejected this
+documented Fortress correction. The live gate now requires complete, immediate
+consumption and verifies each requested skip.
+
+The retained reports do not contain per-callback delivery timestamps. They
+cannot choose directional delivery delay from a peer simulation pause. Both are
+allowed Fortress timing and both produce the same three-frame correction. The
+reports do not establish a first-party transport or server cause for the wait.
+The zero-wait gate was the defect. The native Fortress gate retains its stricter
+zero-stall boundary.
 
 The runner then executes a one-admission-per-callback negative control and
 requires the same healthy validator to classify that run as the expected

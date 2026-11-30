@@ -1277,6 +1277,8 @@ function runOriginalWaitReportSelfTests() {
       report.frames_advanced > peer_frames_advanced,
       `${name}: waiting peer must advance more simulation frames (${artifact})`,
     );
+    const timing = retainedTimingViolations(name, report);
+    assert(timing.length === 0, `${name}: retained timing evidence failed: ${timing}`);
     const live = healthViolations(name, report, true);
     assert(live.length === 0, `${name}: retained healthy report failed the live gate: ${live}`);
     const former = healthViolations(name, report, false);
@@ -1298,6 +1300,58 @@ function runOriginalWaitReportSelfTests() {
       assert(rejected, `${name}: invalid retained wait passed: ${JSON.stringify(changed)}`);
     }
   }
+  for (const [description, mutate] of [
+    ["slow advance", (report) => { report.wait_generation_observations.events[0].advance_us = 5_000; }],
+    ["slow callback", (report) => { report.wait_generation_observations.events[0].callback_interval_us = 50_000; }],
+    ["slow remote poll", (report) => { report.wait_generation_observations.events[0].remote_poll_us = 50_000; }],
+    ["stalled callback", (report) => { report.callback_intervals.max_us = 500_000; }],
+    ["long relay hold", (report) => { report.peak_oldest_queue_age_us = 500_000; }],
+    ["mismatched frame lead", (report) => { report.wait_generation_observations.events[0].frames_ahead = 4; }],
+  ]) {
+    const report = structuredClone(reports[0].report);
+    mutate(report);
+    assert(
+      retainedTimingViolations("timing mutation", report).length > 0,
+      `retained timing mutation passed: ${description}`,
+    );
+  }
+}
+
+// Bound the first-party holds that could explain the retained correction.
+// One frame is about 16.7 ms. A slow advance, callback stall, slow remote
+// poll, or relay hold near or above that span would make the wait evidence
+// ambiguous. The retained reports stay below these limits.
+function retainedTimingViolations(name, report) {
+  const limits = {
+    generating_advance_us: 100,
+    callback_interval_us: 17_700,
+    remote_poll_us: 1_000,
+    observed_callback_interval_us: 22_600,
+    oldest_queue_age_us: 17_500,
+  };
+  const generation = report.wait_generation_observations.events[0];
+  const violations = [];
+  if (generation.advance_us > limits.generating_advance_us) {
+    violations.push(`${name}: generating advance ${generation.advance_us} us`);
+  }
+  if (generation.callback_interval_us > limits.callback_interval_us) {
+    violations.push(`${name}: generating callback interval ${generation.callback_interval_us} us`);
+  }
+  if (generation.remote_poll_us > limits.remote_poll_us) {
+    violations.push(`${name}: generating remote poll ${generation.remote_poll_us} us`);
+  }
+  if (report.callback_intervals.max_us > limits.observed_callback_interval_us) {
+    violations.push(`${name}: maximum callback interval ${report.callback_intervals.max_us} us`);
+  }
+  if (report.peak_oldest_queue_age_us > limits.oldest_queue_age_us) {
+    violations.push(`${name}: oldest relay queue age ${report.peak_oldest_queue_age_us} us`);
+  }
+  if (generation.frames_ahead !== generation.skip_frames) {
+    violations.push(
+      `${name}: frames_ahead ${generation.frames_ahead} != skip_frames ${generation.skip_frames}`,
+    );
+  }
+  return violations;
 }
 
 function runHealthGateSelfTests() {
