@@ -248,8 +248,26 @@ impl ChurnPlan {
 /// inside the scheduled-send span, so quiescence always covers every rejoin.
 pub fn build_run_shape(config: &RunConfig) -> Result<(Vec<SenderPlan>, ChurnPlan), String> {
     let plans = build_plans(config)?;
-    let churn = build_churn(config, &plans)?;
+    let mut churn = build_churn(config, &plans)?;
+    apply_reconnect_delay(config, &mut churn);
     apply_churn_shifts(plans, churn)
+}
+
+/// Negative-control hook: extend every planned rejoin by the configured delay.
+/// The offline gap stays workload shape, so post-disconnect sends shift with it.
+fn apply_reconnect_delay(config: &RunConfig, churn: &mut ChurnPlan) {
+    let Some(delay) = config.reconnect_delay else {
+        return;
+    };
+    let delay_us = micros(delay);
+    if delay_us == 0 {
+        return;
+    }
+    for cycle in &mut churn.cycles {
+        for rejoin in cycle.reconnects_us.values_mut() {
+            *rejoin = rejoin.saturating_add(delay_us);
+        }
+    }
 }
 
 /// Deterministic churn plan for one run. `None` produces an empty plan; the

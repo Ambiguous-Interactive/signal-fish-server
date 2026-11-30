@@ -841,10 +841,17 @@ pub(super) async fn run_with_capture(
         .map(|plan| plan.sends.churn_instants().count())
         .max()
         .unwrap_or(0);
+    let total_reconnect_delay_us = micros(config.reconnect_delay.unwrap_or_default())
+        .saturating_mul(u64::try_from(max_reconnects).unwrap_or(0));
+    let (deadline_quiescence_us, reconnect_allowance_us) = if config.legacy_reconnect_deadline {
+        (quiescence_us.saturating_sub(total_reconnect_delay_us), 0)
+    } else {
+        (quiescence_us, reconnect_budget_us(max_reconnects))
+    };
     let hard_deadline_us = peer_deadline_us(
-        quiescence_us,
+        deadline_quiescence_us,
         hook_extra_us,
-        reconnect_budget_us(max_reconnects),
+        reconnect_allowance_us,
     );
     let (mut start_tx, start_rx) = tokio::sync::watch::channel(None);
     let mut readiness = Vec::new();
