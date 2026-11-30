@@ -8242,6 +8242,51 @@ Run the paired decode and evaluation experiment with
 The manual Capacity Spool Profile workflow runs the same command on hosted
 ARM64 and retains the attempt reports and logs.
 
+## Planned-record budget qualification (#775)
+
+#775 allows either streamed/bounded generator state or an explicit safe
+workload budget before allocation. The planned-record budget implements the
+second path.
+
+The one-room ten-minute cell (120 s warm-up, 600 s measurement, 16 players,
+60 sends/s) plans 11,059,712 send and delivery records. That is below the
+default 32,000,000-record generator budget, so it is admitted. The upper
+999-room shape plans 11,048,652,288 records and is refused before any output
+directory or connection is created. The refusal names the full offered count;
+no work is silently reduced. The regression
+`planned_record_budget_admits_the_long_cell_and_refuses_the_upper_shape` pins
+the boundary, and
+`planned_record_budget_refuses_large_work_before_artifacts_or_connections`
+pins the pre-artifact refusal.
+
+The retained one-room long cell `d6160297-fee9-4a81-bf65-e03be13ab561`
+completed all 691,232 sends and 10,368,480 exact deliveries with zero unsent
+or outstanding work. Maximum generator lag was 109,869 us against the
+unchanged 250,000 us bound. Sampled generator peak RSS was 736,202,752 bytes;
+sampled server peak RSS was 68,837,376 bytes. The run took 1,004.66 s end to
+end. Raw artifacts and the full summary are in issue #1009; the local capture
+remains under `progress/session-707/long-cell/`.
+
+The complete-fanout memory probe measures increasing synthetic workloads in a
+fresh process. On Linux ARM64 at base `d7e673bd`:
+
+| Sends per peer | Receipts | Retained event capacity (bytes) | Collected RSS (bytes) | After-oracle RSS (bytes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 24,000 | 1,638,400 | 14,716,928 | 17,788,928 |
+| 1,000 | 240,000 | 16,384,000 | 29,585,408 | 32,550,912 |
+| 5,000 | 1,200,000 | 139,337,728 | 95,318,016 | 98,217,984 |
+
+Every probe retains `summary.valid=true`, zero outstanding deliveries, and
+the exact expected receipt count. Retained capacity grows with the offered
+deliveries; the budget prevents the upper shape from reaching that path.
+Reproduce with:
+
+```bash
+CAPACITY_MEMORY_PROBE_SENDS=5000 cargo nextest run --locked --all-features \
+  --test capacity_runner --run-ignored ignored-only \
+  -E 'test(generator_memory_profile_on_complete_fanout)' --no-capture
+```
+
 Reproduce the two-room live cell with a fresh output directory on Linux
 ARM64. The standalone test checks the exact replay before it exits.
 

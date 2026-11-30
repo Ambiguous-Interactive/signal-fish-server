@@ -151,6 +151,30 @@ async fn planned_record_budget_refuses_large_work_before_artifacts_or_connection
     );
 }
 
+#[test]
+fn planned_record_budget_admits_the_long_cell_and_refuses_the_upper_shape() {
+    let mut config = scenario_config(Encoding::V3Json);
+    config.rooms = 1;
+    config.players_per_room = 16;
+    config.send_rate_per_sender = 60.0;
+    config.warmup = Duration::from_secs(120);
+    config.duration = Duration::from_secs(600);
+    let planned = config
+        .validate_planned_record_budget()
+        .expect("the one-room ten-minute cell must fit the default generator budget");
+    assert_eq!(planned, 11_059_712);
+
+    config.rooms = 999;
+    let error = config
+        .validate_planned_record_budget()
+        .expect_err("the upper 999-room shape must be refused before allocation");
+    assert!(error.contains("11048652288"), "full offered count: {error}");
+    assert!(
+        error.contains("planned_record_budget is 32000000"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn payload_budget_refuses_large_frames_before_artifacts_or_connections() {
     let parent = tempfile::tempdir().expect("output parent");
