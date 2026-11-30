@@ -1,14 +1,11 @@
 # Error Codes Reference
 
-Signal Fish Server uses structured error codes to communicate failures
-to clients. Every error response includes a human-readable `message`
-field and an `error_code` string that clients can match on
-programmatically.
+Signal Fish Server uses structured error codes to communicate failures to clients. Every error response includes a human-readable `message` field and an `error_code` string that
+clients can match on programmatically.
 
 ## How Errors Are Delivered
 
-Errors arrive as server messages over the WebSocket connection. The
-server uses several message types depending on the context:
+Errors arrive as server messages over the WebSocket connection. The server uses several message types depending on the context:
 
 - `Error` -- general errors that can occur at any point
 - `RoomJoinFailed` -- errors specific to joining a room
@@ -17,23 +14,15 @@ server uses several message types depending on the context:
 - `SpectatorJoinFailed` -- errors when joining as a spectator
 - `AuthorityResponse` -- authority request denials (with `granted: false`)
 
-All of these message types include an `error_code` field containing one
-of the codes documented below. The `error_code` field is optional in
-some message types, but when present it is always a `SCREAMING_SNAKE_CASE`
-string.
+All of these message types include an `error_code` field containing one of the codes documented below. The `error_code` field is optional in some message types, but when present it
+is always a `SCREAMING_SNAKE_CASE` string.
 
-For v3 delivery gaps, `Error` is not the accounting record. An unsupported
-payload is preceded by an exact `DeliveryReport` range; that prior report is
-what authorizes the missing sequence. On a congested connection a final error
-can be lost, so WebSocket close codes such as `4002 slow_consumer` are
-authoritative.
+For v3 delivery gaps, `Error` is not the accounting record. An unsupported payload is preceded by an exact `DeliveryReport` range; that prior report is what authorizes the missing
+sequence. On a congested connection a final error can be lost, so WebSocket close codes such as `4002 slow_consumer` are authoritative.
 
-The outbound message-size contract uses RFC 6455 close code `1009` with reason
-`outbound_message_too_large`. It means the server rejected one complete encoded
-application payload before writing any prefix because it exceeded the value
-advertised in `ProtocolInfo.max_outbound_message_size` (and the matching HTTP
-upgrade response header). Browser and v2 clients discover the value before
-connecting from `/v2/client-config` or `/v3/client-config`.
+The outbound message-size contract uses RFC 6455 close code `1009` with reason `outbound_message_too_large`. It means the server rejected one complete encoded application payload
+before writing any prefix because it exceeded the value advertised in `ProtocolInfo.max_outbound_message_size` (and the matching HTTP upgrade response header). Browser and v2
+clients discover the value before connecting from `/v2/client-config` or `/v3/client-config`.
 
 ### Example Error Message
 
@@ -63,15 +52,13 @@ connecting from `/v2/client-config` or `/v3/client-config`.
 
 ## Error Code Categories
 
-Error codes are organized into categories. The category ranges (1xxx,
-2xxx, etc.) appear in source comments for organizational purposes; the
-wire format uses string codes, not numeric values.
+Error codes are organized into categories. The category ranges (1xxx, 2xxx, etc.) appear in source comments for organizational purposes; the wire format uses string codes, not
+numeric values.
 
 ### Authentication Errors (1xxx)
 
-Legacy wire errors related to app-ID admission and session establishment. The
-shipped `Authenticate` message contains only a replayable public app ID; these
-names do not imply client credentials.
+Legacy wire errors related to app-ID admission and session establishment. The shipped `Authenticate` message contains only a replayable public app ID; these names do not imply
+client credentials.
 
 | Error Code | Description |
 |---|---|
@@ -90,8 +77,7 @@ names do not imply client credentials.
 
 ### Validation Errors (2xxx)
 
-Errors caused by invalid input, malformed messages, or constraint
-violations.
+Errors caused by invalid input, malformed messages, or constraint violations.
 
 | Error Code | Description |
 |---|---|
@@ -128,8 +114,7 @@ Errors related to room lifecycle, capacity, and membership.
 
 ### Authority Errors (4xxx)
 
-Errors related to the authority system, which designates a single
-client as the authoritative source of game state.
+Errors related to the authority system, which designates a single client as the authoritative source of game state.
 
 | Error Code | Description |
 |---|---|
@@ -148,8 +133,7 @@ Errors triggered by exceeding request or connection limits.
 
 ### Reconnection Errors (6xxx)
 
-Errors that occur when a client attempts to rejoin a room after a
-disconnection using a stored reconnection token.
+Errors that occur when a client attempts to rejoin a room after a disconnection using a stored reconnection token.
 
 | Error Code | Description |
 |---|---|
@@ -171,9 +155,7 @@ Errors related to spectator (read-only observer) mode.
 
 ### Signaling Errors (8xxx)
 
-Errors related to targeted WebRTC signal relay (protocol v3 `Signal`
-messages). The signal envelope is validated; the opaque payload is
-never parsed.
+Errors related to targeted WebRTC signal relay (protocol v3 `Signal` messages). The signal envelope is validated; the opaque payload is never parsed.
 
 | Error Code | Description |
 |---|---|
@@ -185,8 +167,7 @@ never parsed.
 
 ### Server Errors (9xxx)
 
-Internal server failures. These typically indicate transient issues
-that may resolve on retry.
+Internal server failures. These typically indicate transient issues that may resolve on retry.
 
 | Error Code | Description |
 |---|---|
@@ -194,23 +175,16 @@ that may resolve on retry.
 | `STORAGE_ERROR` | A storage error occurred while processing the request. |
 | `SERVER_DRAINING` | The server is draining for shutdown. New room creation, reconnection admission, and spectator joins are rejected; existing sockets will close with `4000 server_shutdown` at the drain deadline. |
 
-The public Rust `ErrorCode` enum retains `INVALID_TOKEN`,
-`AUTHENTICATION_REQUIRED`, `APP_ID_EXPIRED`, `APP_ID_REVOKED`,
-`APP_ID_SUSPENDED`, and `SERVICE_UNAVAILABLE` as non-emitted compatibility
-tokens. Signal Fish Server does not emit any of them; specifically, the shipped
-in-memory allowlist cannot produce the three app-status outcomes. Invalid
-reconnect credentials use `RECONNECTION_TOKEN_INVALID`, a missing app-ID
-handshake uses `MISSING_APP_ID`, HTTP admission can return status 503, and
-WebSocket shutdown uses `SERVER_DRAINING`. Rust consumers and code generators
-can read the same set from `ErrorCode::NON_EMITTED`.
+The public Rust `ErrorCode` enum retains `INVALID_TOKEN`, `AUTHENTICATION_REQUIRED`, `APP_ID_EXPIRED`, `APP_ID_REVOKED`, `APP_ID_SUSPENDED`, and `SERVICE_UNAVAILABLE` as
+non-emitted compatibility tokens. Signal Fish Server does not emit any of them; specifically, the shipped in-memory allowlist cannot produce the three app-status outcomes. Invalid
+reconnect credentials use `RECONNECTION_TOKEN_INVALID`, a missing app-ID handshake uses `MISSING_APP_ID`, HTTP admission can return status 503, and WebSocket shutdown uses
+`SERVER_DRAINING`. Rust consumers and code generators can read the same set from `ErrorCode::NON_EMITTED`.
 
 ---
 
 ## Handling Errors in Client Code
 
-Error codes are delivered as strings, so clients can match on them
-directly. The following Rust example demonstrates a pattern for
-handling error codes received from the server.
+Error codes are delivered as strings, so clients can match on them directly. The following Rust example demonstrates a pattern for handling error codes received from the server.
 
 ```rust
 /// Represents an error response from Signal Fish Server.
@@ -263,123 +237,79 @@ fn handle_server_error(error: &ServerError) {
 
 ### Room is full (`ROOM_FULL`)
 
-The room has reached its `max_players` limit. To resolve this, wait for
-a player to leave and retry, or create a new room by sending a
-`JoinRoom` message without a `room_code`.
+The room has reached its `max_players` limit. To resolve this, wait for a player to leave and retry, or create a new room by sending a `JoinRoom` message without a `room_code`.
 
 ### Rate limited (`RATE_LIMIT_EXCEEDED`)
 
-Your client is sending messages faster than the server allows. Implement
-exponential backoff: wait 1 second, then 2, then 4, and so on before
-retrying. The `Authenticated` response includes a `rate_limits` object
-whose per-minute value is enforced when configured. Its per-hour and per-day
-values are legacy advisory projections and are not enforced by the server.
+Your client is sending messages faster than the server allows. Implement exponential backoff: wait 1 second, then 2, then 4, and so on before retrying. The `Authenticated` response
+includes a `rate_limits` object whose per-minute value is enforced when configured. Its per-hour and per-day values are legacy advisory projections and are not enforced by the
+server.
 
-The two budgets that use this code recover differently: room and spectator
-admission refusals arrive on `RoomJoinFailed` / `SpectatorJoinFailed` and
-leave the connection open, while the per-minute value, when configured, is
-the per-app handshake budget — an over-budget `Authenticate` is refused
-with `AuthenticationError` and the connection is closed. Wait out the
-window before reconnecting: the lockout ends when earlier successful
-handshakes age out of the window, so retrying early neither helps nor
-hurts, and a low, steady reconnect rate is the polite choice for the
-app's other players.
+The two budgets that use this code recover differently: room and spectator admission refusals arrive on `RoomJoinFailed` / `SpectatorJoinFailed` and leave the connection open,
+while the per-minute value, when configured, is the per-app handshake budget — an over-budget `Authenticate` is refused with `AuthenticationError` and the connection is closed.
+Wait out the window before reconnecting: the lockout ends when earlier successful handshakes age out of the window, so retrying early neither helps nor hurts, and a low, steady
+reconnect rate is the polite choice for the app's other players.
 
-A third budget also answers with this code: the per-sender game-data relay
-byte budget (`rate_limit.max_relay_bytes`, issue #519). An over-budget
-`GameData` frame (text or binary) is refused with an inline `Error` frame,
-is not relayed, consumes no budget, and the connection stays open; the
-lockout ends when the shared fixed rate-limit window resets. A client
-hitting it is submitting relay traffic faster than the deployment's
-configured ceiling — back off to the budget's sustained rate
-(`max_relay_bytes / time_window` bytes per second). Allowlisted deployments
-can replace the server-wide budget per tenant with
-`security.allowed_apps[].max_relay_bytes` (issue #530); the same rejection
-semantics apply at the override's ceiling.
+A third budget also answers with this code: the per-sender game-data relay byte budget (`rate_limit.max_relay_bytes`, issue #519). An over-budget `GameData` frame (text or binary)
+is refused with an inline `Error` frame, is not relayed, consumes no budget, and the connection stays open; the lockout ends when the shared fixed rate-limit window resets. A
+client hitting it is submitting relay traffic faster than the deployment's configured ceiling — back off to the budget's sustained rate (`max_relay_bytes / time_window` bytes per
+second). Allowlisted deployments can replace the server-wide budget per tenant with `security.allowed_apps[].max_relay_bytes` (issue #530); the same rejection semantics apply at
+the override's ceiling.
 
-A fourth budget answers the same way: the relaying room's aggregate
-per-window ceiling (`rate_limit.max_room_relay_bytes`, issue #530). It
-rejects a frame whose sender budget had room but whose roommates' joint
-traffic exhausted the room's window; the same back-off advice applies, and
-the room's operators can raise the ceiling if its aggregate traffic is
-legitimate. Where the sender-budget rejection consumes no budget at all,
-the room-ceiling rejection retains the sender-budget charge the frame
-already committed — a client that keeps submitting into an exhausted room
-also burns its own window headroom.
+A fourth budget answers the same way: the relaying room's aggregate per-window ceiling (`rate_limit.max_room_relay_bytes`, issue #530). It rejects a frame whose sender budget had
+room but whose roommates' joint traffic exhausted the room's window; the same back-off advice applies, and the room's operators can raise the ceiling if its aggregate traffic is
+legitimate. Where the sender-budget rejection consumes no budget at all, the room-ceiling rejection retains the sender-budget charge the frame already committed — a client that
+keeps submitting into an exhausted room also burns its own window headroom.
 
 ### Reconnection expired (`RECONNECTION_EXPIRED`)
 
-The reconnection window has closed since the client disconnected. The
-stored `auth_token` is no longer valid. The client must rejoin the room
-as a new player by sending a fresh `JoinRoom` message.
+The reconnection window has closed since the client disconnected. The stored `auth_token` is no longer valid. The client must rejoin the room as a new player by sending a fresh
+`JoinRoom` message.
 
 ### Reconnect on a closing socket (`RECONNECTION_FAILED`)
 
-A `Reconnect` delivered on a socket the server has already scheduled to
-close — the activity-timeout reaper fired, an idle/slow-consumer close
-landed, or teardown caught up with the attempt — is refused with
-`ReconnectionFailed` and `RECONNECTION_FAILED` without consuming the
-token. The close frame that follows (best-effort) carries the precise
-cause (for example `4003 activity_timeout`). Retry from a fresh
-connection: while the token window is open — barring unrelated lifecycle
-refusals (drain, room deletion) — the same token reconnects normally
-there.
+A `Reconnect` delivered on a socket the server has already scheduled to close — the activity-timeout reaper fired, an idle/slow-consumer close landed, or teardown caught up with
+the attempt — is refused with `ReconnectionFailed` and `RECONNECTION_FAILED` without consuming the token. The close frame that follows (best-effort) carries the precise cause (for
+example `4003 activity_timeout`). Retry from a fresh connection: while the token window is open — barring unrelated lifecycle refusals (drain, room deletion) — the same token
+reconnects normally there.
 
 ### Server draining (`SERVER_DRAINING`)
 
-The process is shutting down gracefully. New room creation, reconnection
-attempts (`ReconnectionFailed` with `SERVER_DRAINING`), and spectator joins
-(`SpectatorJoinFailed` with `SERVER_DRAINING`) are refused during the drain,
-and connected sockets close with WebSocket code `4000` and reason
-`server_shutdown` at the drain deadline. Protocol v3 clients may first receive
-`GoingAway`; v2 clients see only the close frame. Retry on another healthy
-instance and create or join a fresh room.
+The process is shutting down gracefully. New room creation, reconnection attempts (`ReconnectionFailed` with `SERVER_DRAINING`), and spectator joins (`SpectatorJoinFailed` with
+`SERVER_DRAINING`) are refused during the drain, and connected sockets close with WebSocket code `4000` and reason `server_shutdown` at the drain deadline. Protocol v3 clients may
+first receive `GoingAway`; v2 clients see only the close frame. Retry on another healthy instance and create or join a fresh room.
 
 ### Invalid input (`INVALID_INPUT`)
 
-The message format or content does not meet validation requirements.
-Check that:
+The message format or content does not meet validation requirements. Check that:
 
 - `game_name` is non-empty and within length limits
 - `player_name` meets the server's naming rules (see `ProtocolInfo`)
 - `room_code` follows the expected format
 - `max_players` is a positive number within allowed limits
 - The overall message size does not exceed the server's limit
-- Delivery metadata uses a known class token, a non-null value, and a `u32` key
-  when present
-- `RoomOperation` was sent with the negotiated `room_operation_ids` capability
-  (a pre-v3 connection instead receives `UNSUPPORTED_PROTOCOL_VERSION`)
+- Delivery metadata uses a known class token, a non-null value, and a `u32` key when present
+- `RoomOperation` was sent with the negotiated `room_operation_ids` capability (a pre-v3 connection instead receives `UNSUPPORTED_PROTOCOL_VERSION`)
 
 ### Invalid delivery class (`INVALID_DELIVERY_CLASS`)
 
-Delivery metadata is valid only on negotiated-v3 JSON `GameData`. Use no key
-with an omitted or `reliable` class, a required `u32` key with `latest`, or no
-key with `volatile`. Raw binary frames and pre-v3 messages cannot carry delivery
-metadata. A recognized, well-typed but illegal pairing reaches
-`INVALID_DELIVERY_CLASS`; an unknown class token, wrong type, out-of-range key,
-or explicit `null` fails decoding as `INVALID_INPUT`. The invalid message is
-not relayed.
+Delivery metadata is valid only on negotiated-v3 JSON `GameData`. Use no key with an omitted or `reliable` class, a required `u32` key with `latest`, or no key with `volatile`. Raw
+binary frames and pre-v3 messages cannot carry delivery metadata. A recognized, well-typed but illegal pairing reaches `INVALID_DELIVERY_CLASS`; an unknown class token, wrong type,
+out-of-range key, or explicit `null` fails decoding as `INVALID_INPUT`. The invalid message is not relayed.
 
 ### App-ID admission failures (`UNAUTHORIZED`, `INVALID_APP_ID`)
 
-Verify that your `app_id` is present in the configured allowlist and is itself
-acceptable: control characters (newlines, ANSI escapes) or a length over 256
-bytes are rejected with `INVALID_APP_ID` in every mode. Send an `Authenticate`
-message before attempting room operations when app-ID allowlist enforcement is
-enabled. A recognized ID is still public and replayable; see
-[Application identification](../authentication.md).
+Verify that your `app_id` is present in the configured allowlist and is itself acceptable: control characters (newlines, ANSI escapes) or a length over 256 bytes are rejected with
+`INVALID_APP_ID` in every mode. Send an `Authenticate` message before attempting room operations when app-ID allowlist enforcement is enabled. A recognized ID is still public and
+replayable; see [Application identification](../authentication.md).
 
 ### Spectator join failed
 
-`SPECTATOR_JOIN_FAILED`, `SPECTATOR_NOT_ALLOWED`, `INVALID_PLAYER_NAME`,
-`INVALID_GAME_NAME`, `INVALID_ROOM_CODE`, `RATE_LIMIT_EXCEEDED`,
-`ROOM_NOT_FOUND`, `TOO_MANY_SPECTATORS`, or `STORAGE_ERROR`
+`SPECTATOR_JOIN_FAILED`, `SPECTATOR_NOT_ALLOWED`, `INVALID_PLAYER_NAME`, `INVALID_GAME_NAME`, `INVALID_ROOM_CODE`, `RATE_LIMIT_EXCEEDED`, `ROOM_NOT_FOUND`, `TOO_MANY_SPECTATORS`,
+or `STORAGE_ERROR`
 
-Spectator mode must be enabled for the room. Verify the room exists,
-supports spectators, and has not reached its spectator capacity limit.
-These codes arrive on a `SpectatorJoinFailed` message, not on `Error`:
-every `JoinAsSpectator` is answered by `SpectatorJoined` or
-`SpectatorJoinFailed`.
+Spectator mode must be enabled for the room. Verify the room exists, supports spectators, and has not reached its spectator capacity limit. These codes arrive on a
+`SpectatorJoinFailed` message, not on `Error`: every `JoinAsSpectator` is answered by `SpectatorJoined` or `SpectatorJoinFailed`.
 
 ---
 

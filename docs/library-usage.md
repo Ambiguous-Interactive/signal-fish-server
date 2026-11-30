@@ -1,14 +1,10 @@
 # Library Usage
 
-Signal Fish Server is published as both a binary and a library crate. Embed the signaling server into your own
-Rust application.
+Signal Fish Server is published as both a binary and a library crate. Embed the signaling server into your own Rust application.
 
-`EnhancedGameServer::new` returns `Arc<EnhancedGameServer>`. Call
-`handle_provide_connection_info` through that `Arc`, rather than a borrowed
-`&EnhancedGameServer`. Its owned metadata transaction continues if the calling
-task is canceled. A running Direct host endpoint update publishes a fresh
-`SessionPlan` without a membership change; a rejected publication before commit
-leaves the old metadata intact and returns an error to the player.
+`EnhancedGameServer::new` returns `Arc<EnhancedGameServer>`. Call `handle_provide_connection_info` through that `Arc`, rather than a borrowed `&EnhancedGameServer`. Its owned
+metadata transaction continues if the calling task is canceled. A running Direct host endpoint update publishes a fresh `SessionPlan` without a membership change; a rejected
+publication before commit leaves the old metadata intact and returns an error to the player.
 
 ## Add Dependency
 
@@ -23,34 +19,22 @@ axum = "0.8"
 
 ## Timestamp migration
 
-Server APIs now expose `jiff::Timestamp` for UTC timestamps and
-`jiff::SignedDuration` for signed expiry intervals. Use
-`Timestamp::from_second(seconds)` for epoch seconds and
-`SignedDuration::from_secs(seconds)` for expiry arguments. Custom database
-implementations must update their cleanup method signatures.
+Server APIs now expose `jiff::Timestamp` for UTC timestamps and `jiff::SignedDuration` for signed expiry intervals. Use `Timestamp::from_second(seconds)` for epoch seconds and
+`SignedDuration::from_secs(seconds)` for expiry arguments. Custom database implementations must update their cleanup method signatures.
 
-Existing UTC timestamps use the same wire format and fractional precision.
-Jiff timestamps use its supported calendar range and POSIX time. Embedders
-that supplied extended-year dates or synthetic leap-second representations
-must convert those values before passing them to the server.
-Reconnect and queue deadlines still use the monotonic clock.
+Existing UTC timestamps use the same wire format and fractional precision. Jiff timestamps use its supported calendar range and POSIX time. Embedders that supplied extended-year
+dates or synthetic leap-second representations must convert those values before passing them to the server. Reconnect and queue deadlines still use the monotonic clock.
 
 ## Basic Embedded Server
 
-Run this complete example with `cargo run --example embedded_server` from the
-repository. For another application, use the dependencies above and copy the
-code below. Use the [configuration guide](configuration.md) to provide valid
-settings. The default metrics policy needs a configured token.
-Press Ctrl+C to send the shutdown advisory, close sockets, and wait for cleanup
-before the runtime exits. The server closes the listening socket when shutdown
-starts. Accepted connections can finish during the drain. If an HTTP connection
-stays open past the WebSocket drain and final settle period, the starter closes
-that connection and returns a timeout. Signal setup failures return the original
-error after cleanup.
+Run this complete example with `cargo run --example embedded_server` from the repository. For another application, use the dependencies above and copy the code below. Use the
+[configuration guide](configuration.md) to provide valid settings. The default metrics policy needs a configured token. Press Ctrl+C to send the shutdown advisory, close sockets,
+and wait for cleanup before the runtime exits. The server closes the listening socket when shutdown starts. Accepted connections can finish during the drain. If an HTTP connection
+stays open past the WebSocket drain and final settle period, the starter closes that connection and returns a timeout. Signal setup failures return the original error after
+cleanup.
 
-The source is [examples/embedded_server.rs](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/main/examples/embedded_server.rs).
-The example and this block use the same code. The tests run its startup and
-shutdown functions against an in-memory server.
+The source is [examples/embedded_server.rs](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/main/examples/embedded_server.rs). The example and this block use the
+same code. The tests run its startup and shutdown functions against an in-memory server.
 
 ```rust
 use signal_fish_server::{
@@ -199,40 +183,26 @@ pub async fn serve_until(
 }
 ```
 
-Keep the owning Tokio runtime alive until the shutdown drain finishes. Canceling
-an individual socket caller leaves its owned supervisor running. Destroying the
-runtime cancels every task and cannot complete asynchronous connection cleanup.
-If you destroy the runtime before draining, discard the server instance. Do not
-reuse a surviving `Arc<EnhancedGameServer>` on another runtime: its registrations,
-room membership, and connection metrics can retain state from dead sockets.
+Keep the owning Tokio runtime alive until the shutdown drain finishes. Canceling an individual socket caller leaves its owned supervisor running. Destroying the runtime cancels
+every task and cannot complete asynchronous connection cleanup. If you destroy the runtime before draining, discard the server instance. Do not reuse a surviving
+`Arc<EnhancedGameServer>` on another runtime: its registrations, room membership, and connection metrics can retain state from dead sockets.
 
-The supplied WebSocket routers accept HTTP/1.1 GET and HTTP/2 extended CONNECT.
-If you mount a raw WebSocket handler, allow both methods and enable extended
-CONNECT on your HTTP/2 listener. Keep the required Origin policy extension.
+The supplied WebSocket routers accept HTTP/1.1 GET and HTTP/2 extended CONNECT. If you mount a raw WebSocket handler, allow both methods and enable extended CONNECT on your HTTP/2
+listener. Keep the required Origin policy extension.
 
-The admission API now returns `RegisterClientError::AdmissionFailed` when
-admission unwinds or its owned task ends before handoff. It returns no connection
-identity for that attempt. This is a breaking Rust API change: add an
-`AdmissionFailed` arm to exhaustive matches on `RegisterClientError`. Handle it
-as a failed connection attempt. The WebSocket path reports close code `1011`
-with reason `admission_failed`. Panic payloads are not returned to the client.
+The admission API now returns `RegisterClientError::AdmissionFailed` when admission unwinds or its owned task ends before handoff. It returns no connection identity for that
+attempt. This is a breaking Rust API change: add an `AdmissionFailed` arm to exhaustive matches on `RegisterClientError`. Handle it as a failed connection attempt. The WebSocket
+path reports close code `1011` with reason `admission_failed`. Panic payloads are not returned to the client.
 
 ## Custom Storage Backend
 
-The fragments below are schematic. They need your storage implementation and
-all remaining `GameDatabase` methods. Add `async-trait` and `uuid` to your
-application dependencies.
+The fragments below are schematic. They need your storage implementation and all remaining `GameDatabase` methods. Add `async-trait` and `uuid` to your application dependencies.
 
-Implement the `GameDatabase` trait for custom room-record storage. This alone
-does not persist a live room across process restart; read the
-[consistency and durability contract](architecture/consistency-and-durability.md)
-before designing a custom backend.
+Implement the `GameDatabase` trait for custom room-record storage. This alone does not persist a live room across process restart; read the [consistency and durability
+contract](architecture/consistency-and-durability.md) before designing a custom backend.
 
-Override `get_total_room_count` with your storage's exact live-room count:
-its trait default fails closed (returns an error), and the server-wide room
-ceiling (`server.max_rooms`, on by default) consults it on every room
-creation, so a backend that does not implement the query refuses every
-creation:
+Override `get_total_room_count` with your storage's exact live-room count: its trait default fails closed (returns an error), and the server-wide room ceiling (`server.max_rooms`,
+on by default) consults it on every room creation, so a backend that does not implement the query refuses every creation:
 
 ```rust
 
@@ -348,23 +318,17 @@ let game_server = EnhancedGameServer::new(
 
 ## Custom Routing Coordinators
 
-A custom `MessageCoordinator` that reports known routes must implement
-`lease_room_routes`. Return the seated player IDs and an owned routing fence in
-`RoomRoutesLease`. The fence must prevent route changes until the lease drops.
-Ready toggles and authority transfers hold this lease through their state writes
-and release it before message delivery. The default rejects known routes because
-an unfenced snapshot cannot protect those commits.
+A custom `MessageCoordinator` that reports known routes must implement `lease_room_routes`. Return the seated player IDs and an owned routing fence in `RoomRoutesLease`. The fence
+must prevent route changes until the lease drops. Ready toggles and authority transfers hold this lease through their state writes and release it before message delivery. The
+default rejects known routes because an unfenced snapshot cannot protect those commits.
 
-Also implement `lease_room_member_route` for authority requests and peer metadata
-writes. Keep the member route stable until its lease drops. Adapters that return
-unknown routing retain their storage-only behavior. The shipped in-memory
-coordinator implements both leases; applications using it need no migration.
+Also implement `lease_room_member_route` for authority requests and peer metadata writes. Keep the member route stable until its lease drops. Adapters that return unknown routing
+retain their storage-only behavior. The shipped in-memory coordinator implements both leases; applications using it need no migration.
 
 ## Custom Router Integration
 
-This fragment needs `game_server` from the complete example, a
-`SocketAddr` import, and your `api_status` handler. Use the complete example's
-shutdown path when you serve the merged router.
+This fragment needs `game_server` from the complete example, a `SocketAddr` import, and your `api_status` handler. Use the complete example's shutdown path when you serve the
+merged router.
 
 Integrate Signal Fish into an existing Axum application:
 
@@ -463,18 +427,14 @@ signal-fish-server = { version = "0.14.0", features = ["tls", "legacy-fullmesh"]
 Available features:
 
 - `tls` - Built-in TLS/mTLS support
-- `legacy-fullmesh` - Upstream matchbox full-mesh signaling mode. **Dangerous
-  if exposed**: it carries none of the main service's controls — no
-  authentication, no app allowlist, no rate limits, no telemetry, and no
-  graceful shutdown (a matchbox 0.14 limitation). It binds the main port + 1.
-  It must never face the public internet in hosted deployments; use it only
-  for local interop testing against legacy matchbox clients.
+- `legacy-fullmesh` - Upstream matchbox full-mesh signaling mode. **Dangerous if exposed**: it carries none of the main service's controls — no authentication, no app allowlist, no
+  rate limits, no telemetry, and no graceful shutdown (a matchbox 0.14 limitation). It binds the main port + 1. It must never face the public internet in hosted deployments; use it
+  only for local interop testing against legacy matchbox clients.
 
 ## Testing
 
-This fragment is schematic. It needs constructor arguments and a room created
-through the WebSocket API. For a runnable embedding test, see
-[the starter tests](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/main/tests/library_usage_tests.rs).
+This fragment is schematic. It needs constructor arguments and a room created through the WebSocket API. For a runnable embedding test, see [the starter
+tests](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/main/tests/library_usage_tests.rs).
 
 Use the library in your tests:
 

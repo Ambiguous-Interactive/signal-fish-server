@@ -12,9 +12,8 @@ ADR-001 - Accepted
 
 ## Context
 
-WebSocket connections are inherently fragile and can be disrupted by network issues, mobile device sleep/wake
-cycles, browser tab suspension, or temporary connectivity loss. In multiplayer gaming scenarios, dropping a
-player entirely due to a brief network hiccup creates a poor user experience and can break game sessions.
+WebSocket connections are inherently fragile and can be disrupted by network issues, mobile device sleep/wake cycles, browser tab suspension, or temporary connectivity loss. In
+multiplayer gaming scenarios, dropping a player entirely due to a brief network hiccup creates a poor user experience and can break game sessions.
 
 Without reconnection support, any connection loss requires:
 
@@ -72,11 +71,9 @@ Expiration       → Background cleanup task removes expired tokens
 
 ### 4. Security Considerations
 
-- Tokens are single-use on success and expire after the reconnection window; a
-  failed restore attempt releases the claim so the client may retry with the same
-  token until the window expires
-- Tokens are validated against player_id and room_id, so a successfully consumed
-  token cannot be replayed against a different player or room
+- Tokens are single-use on success and expire after the reconnection window; a failed restore attempt releases the claim so the client may retry with the same token until the
+  window expires
+- Tokens are validated against player_id and room_id, so a successfully consumed token cannot be replayed against a different player or room
 - Prevents players from reconnecting while already connected (duplicate connection guard)
 - Room state validation ensures room still exists before allowing reconnection
 
@@ -119,9 +116,7 @@ Core implementation lives in:
 ### Positive
 
 - **Seamless recovery**: Players can recover from brief network interruptions without losing their session
-- **Control continuity**: Bounded event replay restores or explicitly marks gaps
-  in room-control history; gameplay state still requires application-level
-  synchronization
+- **Control continuity**: Bounded event replay restores or explicitly marks gaps in room-control history; gameplay state still requires application-level synchronization
 - **Authority preservation**: Players can maintain their authority role across reconnections
 - **Configurable**: Can be disabled for simpler deployments or enabled with custom window sizes
 - **Observable**: Rich metrics enable monitoring of reconnection patterns and success rates
@@ -147,26 +142,22 @@ Core implementation lives in:
 
 ### 1. No Reconnection Support
 
-**Rejected**: Poor user experience for mobile/unreliable networks. Industry standard for real-time multiplayer
-games includes reconnection support.
+**Rejected**: Poor user experience for mobile/unreliable networks. Industry standard for real-time multiplayer games includes reconnection support.
 
 ### 2. Stateless Reconnection (Client-Side State)
 
-**Rejected for identity and room control**: Letting a client fabricate its
-identity, membership, or authority state would open security holes. Gameplay
-state synchronization still belongs to the application because the signaling
-server does not own that state.
+**Rejected for identity and room control**: Letting a client fabricate its identity, membership, or authority state would open security holes. Gameplay state synchronization still
+belongs to the application because the signaling server does not own that state.
 
 ### 3. Persistent Connection IDs
 
-**Rejected**: Would require database persistence and doesn't align with our in-memory-only architecture.
-Reconnection tokens with time-limited validity are sufficient for the target use case.
+**Rejected**: Would require database persistence and doesn't align with our in-memory-only architecture. Reconnection tokens with time-limited validity are sufficient for the
+target use case.
 
 ### 4. Full Application Gameplay Snapshot on Reconnect
 
-**Rejected**: The signaling server does not own application gameplay state and
-cannot serialize it. Reconnect does send an authoritative snapshot of the
-server-owned membership/lobby fields, plus bounded control replay.
+**Rejected**: The signaling server does not own application gameplay state and cannot serialize it. Reconnect does send an authoritative snapshot of the server-owned
+membership/lobby fields, plus bounded control replay.
 
 ## References
 

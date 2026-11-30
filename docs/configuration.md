@@ -6,8 +6,7 @@ Signal Fish Server uses a JSON config file with environment variable overrides.
 
 On startup, the server looks for `config.json` in the working directory.
 
-See [`config.example.json`](../config.example.json) for a local-development
-reference, and the table below for all available overrides.
+See [`config.example.json`](../config.example.json) for a local-development reference, and the table below for all available overrides.
 
 ## Essential Settings
 
@@ -217,11 +216,9 @@ Complete reference of all configuration options with environment variable overri
 | `SIGNAL_FISH__WEBSOCKET__DELIVERY_STATS_INTERVAL_SECS` | `websocket.delivery_stats_interval_secs` | `0` | Seconds between v3 aggregate `RelayStats` and counter-only `DeliveryReport` snapshots (`0` disables periodic snapshots, not exact gap reports; must be ≤ `3600`) |
 | `RUST_LOG` | -- | `info` | Standard `tracing` log filter used when `logging.level` is `null` |
 
-`relay_types.default_relay_type` and `game_relay_mappings` configure legacy
-integration labels emitted as `relay_type`. Changing them changes that
-informational string only; it does not select a TCP, UDP, WebSocket, WebRTC, or
-external relay path. Executable v3 routing comes from `session` negotiation,
-and the authenticated WebSocket relay floor remains available independently.
+`relay_types.default_relay_type` and `game_relay_mappings` configure legacy integration labels emitted as `relay_type`. Changing them changes that informational string only; it
+does not select a TCP, UDP, WebSocket, WebRTC, or external relay path. Executable v3 routing comes from `session` negotiation, and the authenticated WebSocket relay floor remains
+available independently.
 
 ## Common Configurations
 
@@ -296,28 +293,19 @@ and the authenticated WebSocket relay floor remains available independently.
 ```
 
 - `max_room_creations` - Max room creations per player per time window (must be > 0)
-- `max_join_attempts` - Shared max room-creation, `JoinRoom`, and `JoinAsSpectator` attempts
-  per player per time window (must be > 0)
+- `max_join_attempts` - Shared max room-creation, `JoinRoom`, and `JoinAsSpectator` attempts per player per time window (must be > 0)
 - `max_signals` - Max validated WebRTC Signal dispatch attempts per player per time window (must be > 0)
 - `max_signal_errors` - Detailed rejected-signal errors per player per window before generic rate-limit errors
-- `max_inbound_error_replies` - Per-connection inbound error-reply budget per time window:
-  how many polite per-frame replies the server produces for one connection — an `Error`,
-  `RoomJoinFailed`, `SpectatorJoinFailed`, or `ReconnectionFailed` refusal, an
-  `AuthenticationError` handshake refusal, an `AuthorityResponse` denial or internal-error
-  reply, a room-operation or moderation failure envelope, or the `Pong` answering an
-  application `Ping` — before closing the connection with `4006 inbound_rate_limited`. This includes failure replies to
-  admitted frames (a storage error, for example). Admitted and answered traffic carries its
-  own per-kind budgets, so only amplified rejections hit this gate (must be > 0)
+- `max_inbound_error_replies` - Per-connection inbound error-reply budget per time window: how many polite per-frame replies the server produces for one connection — an `Error`,
+  `RoomJoinFailed`, `SpectatorJoinFailed`, or `ReconnectionFailed` refusal, an `AuthenticationError` handshake refusal, an `AuthorityResponse` denial or internal-error reply, a
+  room-operation or moderation failure envelope, or the `Pong` answering an application `Ping` — before closing the connection with `4006 inbound_rate_limited`. This includes
+  failure replies to admitted frames (a storage error, for example). Admitted and answered traffic carries its own per-kind budgets, so only amplified rejections hit this gate
+  (must be > 0)
 - `time_window` - Rate limit window in seconds
 
-These budgets use **fixed-window** accounting: a player's counters reset to
-zero together when the limiter next consults them after `time_window` has
-elapsed since their window started (re-anchoring the window at that moment),
-so a player can spend the full budget at the end of one window and again at
-the start of the next (up to twice the configured count across a boundary).
-This is distinct from the per-application handshake limiter
-(`security.allowed_apps[].rate_limit_per_minute`), which uses a sliding
-window.
+These budgets use **fixed-window** accounting: a player's counters reset to zero together when the limiter next consults them after `time_window` has elapsed since their window
+started (re-anchoring the window at that moment), so a player can spend the full budget at the end of one window and again at the start of the next (up to twice the configured
+count across a boundary). This is distinct from the per-application handshake limiter (`security.allowed_apps[].rate_limit_per_minute`), which uses a sliding window.
 
 ## Protocol Settings
 
@@ -337,38 +325,21 @@ window.
 
 ```
 
-`room_code_length` must be greater than zero. The code plus the minimum
-JSON join request must fit `security.max_message_size`. The code plus the
-reserved JSON `RoomJoined` envelope must fit `security.max_outbound_message_size`.
-The request needs at least 77 bytes beyond the ASCII code for two one-byte
-names and required fields. The reply bound includes one player, required fields, and maximum widths of
-mandatory timestamps, counters, capacity, booleans, and lobby state.
-Longer names, optional request fields, additional players, credentials,
-and ICE entries need additional space. These startup bounds reject impossible
-combinations; the runtime frame limits still apply to each complete message.
+`room_code_length` must be greater than zero. The code plus the minimum JSON join request must fit `security.max_message_size`. The code plus the reserved JSON `RoomJoined`
+envelope must fit `security.max_outbound_message_size`. The request needs at least 77 bytes beyond the ASCII code for two one-byte names and required fields. The reply bound
+includes one player, required fields, and maximum widths of mandatory timestamps, counters, capacity, booleans, and lobby state. Longer names, optional request fields, additional
+players, credentials, and ICE entries need additional space. These startup bounds reject impossible combinations; the runtime frame limits still apply to each complete message.
 
-**Migration:** Startup and direct library construction now reject code lengths
-that consume required envelope space. Shorten `protocol.room_code_length` or
-increase the named frame cap. Keep additional space for your actual room
-contents and client request fields. The default six-character codes are
-unchanged. When
-`server.room_code_prefix` is configured, surrounding whitespace is trimmed,
-the prefix must contain only ASCII letters or digits, and it must be shorter
-than the total code length so at least one random character remains. Startup
-rejects settings that could generate a code the explicit join path would not
-accept.
+**Migration:** Startup and direct library construction now reject code lengths that consume required envelope space. Shorten `protocol.room_code_length` or increase the named frame
+cap. Keep additional space for your actual room contents and client request fields. The default six-character codes are unchanged. When `server.room_code_prefix` is configured,
+surrounding whitespace is trimmed, the prefix must contain only ASCII letters or digits, and it must be shorter than the total code length so at least one random character remains.
+Startup rejects settings that could generate a code the explicit join path would not accept.
 
-The prefix consumes part of the 32-character clean-code namespace. If `s` is
-the remaining random suffix length, each game has `32^s` generated suffixes.
-Keep the expected active-room count below 1% of that space (for example, a
-four-character suffix has 1,048,576 possibilities and comfortably covers the
-default 1,000-room cap). Automatic creation makes at most eight independent
-attempts, counts them as one rate-limited client operation, and reports
-collisions through `race_conditions.room_code_collisions`. The adjacent
-`room_code_retry_*` fields report logical retry operations, recoveries,
-exhaustions, and their recovery rate without mixing them into infrastructure
-retry accounting. Exhausting the budget fails the creation without exposing
-candidate codes or changing the behavior of explicit room-code requests.
+The prefix consumes part of the 32-character clean-code namespace. If `s` is the remaining random suffix length, each game has `32^s` generated suffixes. Keep the expected
+active-room count below 1% of that space (for example, a four-character suffix has 1,048,576 possibilities and comfortably covers the default 1,000-room cap). Automatic creation
+makes at most eight independent attempts, counts them as one rate-limited client operation, and reports collisions through `race_conditions.room_code_collisions`. The adjacent
+`room_code_retry_*` fields report logical retry operations, recoveries, exhaustions, and their recovery rate without mixing them into infrastructure retry accounting. Exhausting
+the budget fails the creation without exposing candidate codes or changing the behavior of explicit room-code requests.
 
 ## WebSocket Settings
 
@@ -398,43 +369,23 @@ candidate codes or changing the behavior of explicit room-code requests.
 - `enable_batching` - Opt-in outbound batching (off by default; on adds up to `batch_interval_ms` latency per hop)
 - `batch_size` - Max messages per batch (must be > 0 when batching is enabled; maximum: 65,536)
 - `batch_interval_ms` - Batch flush interval
-- `auth_timeout_secs` - Exclusive deadline for app-ID handshake input after
-  connect
-- `http_header_read_timeout_secs` - Pre-upgrade HTTP header-read deadline. A
-  raw-HTTP client that does not finish transmitting request headers within it
-  is closed before any handler runs (bounds pre-upgrade slowloris; issue
-  #518). Applied on both the plain and TLS serve paths.
-- `idle_timeout_secs` - Exclusive post-handshake inbound-frame deadline
-  (default: 300; `0` disables). A handshake-complete connection that produces no inbound WebSocket
-  frame of any kind (including Ping/Pong) for this long receives a
-  `CONNECTION_IDLE_TIMEOUT` error and is closed through the normal disconnect
-  path, so the reconnection grace period still applies. The error is delivered
-  on the connection's own outbound channel, so it reaches the client even
-  though the `server.ping_timeout` state reaper (default 30s) has usually
-  already removed a silent client's server-side registration by then. Clients
-  that heartbeat (which `server.ping_timeout` already requires) are never
-  affected by the 300s default. Keep this enabled in production — it reclaims
-  zombie sockets that would otherwise hold file descriptors open indefinitely.
-- `server_ping_interval_secs` / `pong_timeout_secs` - The server sends an RFC
-  6455 Ping after an otherwise-idle 10-second interval by default and requires
-  its matching Pong within 5 seconds. Recent decoded inbound non-Pong activity
-  skips the probe. A completed outbound application write still allows the Ping
-  to be sent, so a read-only client can return an automatic Pong and refresh the
-  inbound-activity reaper, but it supersedes that probe's deadline because the
-  Ping may be queued behind constrained output. The probe is written directly
-  by the socket layer, outside the application data/control queues; a silent
-  authoritative miss closes with `4003 activity_timeout`. Queue sojourn and
-  selected-write deadlines independently close an outbound path that stops
-  draining with `4002 slow_consumer`. Completed outbound writes do not prove
-  that the client-to-server path works, so keep `server.ping_timeout` nonzero
-  when its independent inbound-activity bound is required. Size that timeout
-  above `server_ping_interval_secs` plus the worst measured Ping queue/write
-  delay and operational jitter; otherwise the activity reaper can legitimately
-  win before an automatic Pong arrives. The defaults provide nominal
-  headroom, but do not turn an arbitrarily backlogged network into a fixed
-  delivery guarantee.
-  Set the interval to `0` to disable server probes. The Pong timeout must remain
-  greater than `0`; both fields are capped at 3600 seconds.
+- `auth_timeout_secs` - Exclusive deadline for app-ID handshake input after connect
+- `http_header_read_timeout_secs` - Pre-upgrade HTTP header-read deadline. A raw-HTTP client that does not finish transmitting request headers within it is closed before any
+  handler runs (bounds pre-upgrade slowloris; issue #518). Applied on both the plain and TLS serve paths.
+- `idle_timeout_secs` - Exclusive post-handshake inbound-frame deadline (default: 300; `0` disables). A handshake-complete connection that produces no inbound WebSocket frame of
+  any kind (including Ping/Pong) for this long receives a `CONNECTION_IDLE_TIMEOUT` error and is closed through the normal disconnect path, so the reconnection grace period still
+  applies. The error is delivered on the connection's own outbound channel, so it reaches the client even though the `server.ping_timeout` state reaper (default 30s) has usually
+  already removed a silent client's server-side registration by then. Clients that heartbeat (which `server.ping_timeout` already requires) are never affected by the 300s default.
+  Keep this enabled in production — it reclaims zombie sockets that would otherwise hold file descriptors open indefinitely.
+- `server_ping_interval_secs` / `pong_timeout_secs` - The server sends an RFC 6455 Ping after an otherwise-idle 10-second interval by default and requires its matching Pong within
+  5 seconds. Recent decoded inbound non-Pong activity skips the probe. A completed outbound application write still allows the Ping to be sent, so a read-only client can return an
+  automatic Pong and refresh the inbound-activity reaper, but it supersedes that probe's deadline because the Ping may be queued behind constrained output. The probe is written
+  directly by the socket layer, outside the application data/control queues; a silent authoritative miss closes with `4003 activity_timeout`. Queue sojourn and selected-write
+  deadlines independently close an outbound path that stops draining with `4002 slow_consumer`. Completed outbound writes do not prove that the client-to-server path works, so keep
+  `server.ping_timeout` nonzero when its independent inbound-activity bound is required. Size that timeout above `server_ping_interval_secs` plus the worst measured Ping
+  queue/write delay and operational jitter; otherwise the activity reaper can legitimately win before an automatic Pong arrives. The defaults provide nominal headroom, but do not
+  turn an arbitrarily backlogged network into a fixed delivery guarantee. Set the interval to `0` to disable server probes. The Pong timeout must remain greater than `0`; both
+  fields are capped at 3600 seconds.
 
   > **Warning:** the three liveness mechanisms are independent, and each may be
   > disabled alone, but `server.ping_timeout=0` together with
@@ -443,50 +394,28 @@ candidate codes or changing the behavior of explicit room-code requests.
   > connection, per-IP slot, and room seat indefinitely: nothing writes to an
   > idle peer, so nothing ever fails. The server logs a startup warning for
   > this combination; keep at least one mechanism enabled in production.
-- `socket_send_buffer_bytes` - Requested TCP send buffer inherited by accepted
-  sockets (default: 65536; `0` keeps the operating-system default; maximum 16
-  MiB). This bounds bytes application data can hand to TCP ahead of a later
-  WebSocket Ping or priority report. Operating systems may clamp the request or
-  report a larger accounting value (Linux commonly reports twice the request).
-- `send_queue_capacity` - Per-connection data queue capacity in messages
-  (default: 1024; must be ≥ 1). Reliable messages wait for space and apply
-  sender backpressure. V3 `latest` and `volatile` messages never wait: their
-  class policy accounts for any omission in a prior exact `DeliveryReport`.
-  Larger values absorb bigger relay bursts; queue slots hold pointers, so the
-  configured capacity costs little until messages actually queue.
-- `control_queue_capacity` - Per-connection control-plane queue capacity in
-  messages (default: 128; must be ≥ 2). Within the active recipient generation,
-  negotiated v3 drains this dedicated lane strictly before data, keeping exact
-  delivery reports, peer lifecycle events, errors, and heartbeats from starving
-  behind game data. The recipient's own room/spectator transitions are
-  generation barriers that drain old-room data first. If exact accountability
-  cannot be queued, the connection fails closed before later data is exposed.
-- `slow_consumer_timeout_ms` - How long (milliseconds) delivery may wait for
-  reliable space in a full data queue before the recipient is disconnected as
-  a slow consumer (default: 5000; must be > 0 and ≤ 600000). A connection that
-  cannot absorb reliable traffic for this long is closed with authoritative
-  WebSocket code `4002 slow_consumer`; the `SLOW_CONSUMER` error is best effort.
-  Capacity that becomes available strictly before the exclusive deadline and
-  remains continuously available may be claimed after a delayed producer poll;
-  capacity first available at or after the deadline may not.
-  `latest` and `volatile` do not use this wait.
-- `max_sojourn_ms` - Reliable messages are closed loudly with `4002
-  slow_consumer` when the oldest reliable queue/batch item cannot complete its
-  socket write within this end-to-end deadline (default: 15000; must be > 0).
-  Control messages use their own enqueue timestamp, so stale lossy data cannot
-  age a fresh report. Latest/volatile queue age is resolved by their explicit
-  drop/coalesce policy; once selected for the socket, this value bounds write
-  progress so a transport that stops draining cannot wedge the writer. Write
-  completion must be observed strictly before this exclusive deadline; a
-  completion ready at or after it expires. The value must exceed
-  `batch_interval_ms` when batching is enabled.
-- `delivery_stats_interval_secs` - Periodic v3 aggregate/counter snapshot
-  cadence (default: 0, disabled; must be ≤ 3600). This does not suppress exact
-  gap-bearing `DeliveryReport` frames, which are emitted whenever a lossy class
-  or unsupported format omits a sequence range.
+- `socket_send_buffer_bytes` - Requested TCP send buffer inherited by accepted sockets (default: 65536; `0` keeps the operating-system default; maximum 16 MiB). This bounds bytes
+  application data can hand to TCP ahead of a later WebSocket Ping or priority report. Operating systems may clamp the request or report a larger accounting value (Linux commonly
+  reports twice the request).
+- `send_queue_capacity` - Per-connection data queue capacity in messages (default: 1024; must be ≥ 1). Reliable messages wait for space and apply sender backpressure. V3 `latest`
+  and `volatile` messages never wait: their class policy accounts for any omission in a prior exact `DeliveryReport`. Larger values absorb bigger relay bursts; queue slots hold
+  pointers, so the configured capacity costs little until messages actually queue.
+- `control_queue_capacity` - Per-connection control-plane queue capacity in messages (default: 128; must be ≥ 2). Within the active recipient generation, negotiated v3 drains this
+  dedicated lane strictly before data, keeping exact delivery reports, peer lifecycle events, errors, and heartbeats from starving behind game data. The recipient's own
+  room/spectator transitions are generation barriers that drain old-room data first. If exact accountability cannot be queued, the connection fails closed before later data is
+  exposed.
+- `slow_consumer_timeout_ms` - How long (milliseconds) delivery may wait for reliable space in a full data queue before the recipient is disconnected as a slow consumer (default:
+  5000; must be > 0 and ≤ 600000). A connection that cannot absorb reliable traffic for this long is closed with authoritative WebSocket code `4002 slow_consumer`; the
+  `SLOW_CONSUMER` error is best effort. Capacity that becomes available strictly before the exclusive deadline and remains continuously available may be claimed after a delayed
+  producer poll; capacity first available at or after the deadline may not. `latest` and `volatile` do not use this wait.
+- `max_sojourn_ms` - Reliable messages are closed loudly with `4002 slow_consumer` when the oldest reliable queue/batch item cannot complete its socket write within this end-to-end
+  deadline (default: 15000; must be > 0). Control messages use their own enqueue timestamp, so stale lossy data cannot age a fresh report. Latest/volatile queue age is resolved by
+  their explicit drop/coalesce policy; once selected for the socket, this value bounds write progress so a transport that stops draining cannot wedge the writer. Write completion
+  must be observed strictly before this exclusive deadline; a completion ready at or after it expires. The value must exceed `batch_interval_ms` when batching is enabled.
+- `delivery_stats_interval_secs` - Periodic v3 aggregate/counter snapshot cadence (default: 0, disabled; must be ≤ 3600). This does not suppress exact gap-bearing `DeliveryReport`
+  frames, which are emitted whenever a lossy class or unsupported format omits a sequence range.
 
-See [Delivery semantics](protocol.md#delivery-semantics) for class policies and
-the exact gap-authorization contract.
+See [Delivery semantics](protocol.md#delivery-semantics) for class policies and the exact gap-authorization contract.
 
 ## Session Topology (Protocol v3)
 
@@ -508,37 +437,25 @@ the exact gap-authorization contract.
 - `default_topology` - Preferred topology for games not in `game_topology_mappings` (`relay`, `host`, `mesh`; default: `mesh`)
 - `game_topology_mappings` - Per-game topology overrides, e.g. `{"FastFPS": "mesh", "BoardGame": "host"}`
 - `enable_webrtc` - Permit the WebRTC transport for `mesh`/`host` upgrades (default: true)
-- `enable_direct` - Permit the Direct (LAN/routable) transport for `host`
-  upgrades (default: true). Selection still requires every member to advertise
-  `host + direct` and at least one electable host to provide a validated Direct
-  endpoint; otherwise the ladder continues to the relay floor.
-- `enable_ice_pregather` - Surface the composed ICE list (static `ice_servers`, then STUN, then a freshly minted
-  TURN credential) on `RoomJoined`/`Reconnected` so v3 WebRTC-capable clients can pre-gather ICE candidates during
-  the lobby wait (default: true). Only fires for non-relay-desired games in non-finalized rooms; the `SessionPlan`
-  ICE list supersedes it. Set `false` to mint TURN credentials only via `SessionPlan` emission
-  (finalize / late-join / host-failover re-plan) (see [TURN deployment](deployment-turn.md))
-- `ice_servers` - Static ICE (STUN/TURN) servers advertised in a WebRTC `SessionPlan` and in the pre-gather list;
-  appended before any TURN-derived entries. Every URL must use a `stun:`/`stuns:`/`turn:`/`turns:` scheme
-  and contain no whitespace or control characters anywhere (both validated at startup: browsers
-  parse these URLs with the WebRTC ICE grammar, so a URL they cannot parse must never be
-  advertised)
+- `enable_direct` - Permit the Direct (LAN/routable) transport for `host` upgrades (default: true). Selection still requires every member to advertise `host + direct` and at least
+  one electable host to provide a validated Direct endpoint; otherwise the ladder continues to the relay floor.
+- `enable_ice_pregather` - Surface the composed ICE list (static `ice_servers`, then STUN, then a freshly minted TURN credential) on `RoomJoined`/`Reconnected` so v3 WebRTC-capable
+  clients can pre-gather ICE candidates during the lobby wait (default: true). Only fires for non-relay-desired games in non-finalized rooms; the `SessionPlan` ICE list supersedes
+  it. Set `false` to mint TURN credentials only via `SessionPlan` emission (finalize / late-join / host-failover re-plan) (see [TURN deployment](deployment-turn.md))
+- `ice_servers` - Static ICE (STUN/TURN) servers advertised in a WebRTC `SessionPlan` and in the pre-gather list; appended before any TURN-derived entries. Every URL must use a
+  `stun:`/`stuns:`/`turn:`/`turns:` scheme and contain no whitespace or control characters anywhere (both validated at startup: browsers parse these URLs with the WebRTC ICE
+  grammar, so a URL they cannot parse must never be advertised)
 
-Every upgrade gracefully degrades to the `relay` floor, so a fully-disabled
-deployment keeps working exactly like v2. ICE servers are advertised only when a
-WebRTC topology (`mesh`, or `host` with the WebRTC transport) is actually
-selected — plus, with `enable_ice_pregather`, at join/reconnect time for v3
-WebRTC-capable members of non-relay-desired games still in the lobby. The
-default `mesh` topology is non-relay, so capable v3 rooms settle on the richest
-ladder rung and eligible joiners are pre-gathered; pin `default_topology:
-"relay"` to cap every room at the floor instead — each v3 member then receives
-an explicit no-peer `relay`/`relay` `SessionPlan`, and no ICE is pre-gathered
-at all. V2 members receive no plan.
+Every upgrade gracefully degrades to the `relay` floor, so a fully-disabled deployment keeps working exactly like v2. ICE servers are advertised only when a WebRTC topology
+(`mesh`, or `host` with the WebRTC transport) is actually selected — plus, with `enable_ice_pregather`, at join/reconnect time for v3 WebRTC-capable members of non-relay-desired
+games still in the lobby. The default `mesh` topology is non-relay, so capable v3 rooms settle on the richest ladder rung and eligible joiners are pre-gathered; pin
+`default_topology: "relay"` to cap every room at the floor instead — each v3 member then receives an explicit no-peer `relay`/`relay` `SessionPlan`, and no ICE is pre-gathered at
+all. V2 members receive no plan.
 
 ## TURN and STUN (ICE Credentials) (Protocol v3)
 
-TURN is **fully self-hosted**: when enabled, the server self-mints short-lived
-coturn REST credentials for a TURN server **you** run. No third-party cloud is
-ever contacted and no external credentials are required.
+TURN is **fully self-hosted**: when enabled, the server self-mints short-lived coturn REST credentials for a TURN server **you** run. No third-party cloud is ever contacted and no
+external credentials are required.
 
 ```json
 
@@ -554,34 +471,24 @@ ever contacted and no external credentials are required.
 
 ```
 
-- `enabled` - Mint and advertise self-hosted TURN credentials (default: false).
-  When false, the block is inert and only `stun_urls` is advertised
+- `enabled` - Mint and advertise self-hosted TURN credentials (default: false). When false, the block is inert and only `stun_urls` is advertised
 - `static_auth_secret` - coturn `--static-auth-secret`. Required when `enabled`
 - `urls` - TURN server URLs, e.g. `["turn:turn.example.com:3478"]`. Required (non-empty) when `enabled`
 - `stun_urls` - Public STUN URLs advertised on WebRTC plans regardless of `enabled` (default: `["stun:stun.l.google.com:19302"]`)
-- Both URL lists follow the same ICE URL hygiene as `session.ice_servers`: an ICE scheme and no
-  whitespace or control characters anywhere, validated at startup
-- `credential_ttl_secs` - Lifetime in seconds of a minted TURN credential. Must be `> 0` and at
-  most `86400` (24 hours) when enabled (default: 3600)
+- Both URL lists follow the same ICE URL hygiene as `session.ice_servers`: an ICE scheme and no whitespace or control characters anywhere, validated at startup
+- `credential_ttl_secs` - Lifetime in seconds of a minted TURN credential. Must be `> 0` and at most `86400` (24 hours) when enabled (default: 3600)
 
 ### Security: `static_auth_secret` is server-only
 
-`turn.static_auth_secret` is a **server-only secret** and is **never sent to
-clients** — only the short-lived ephemeral username/credential pair derived from
-it ever reaches a client. It must match the value passed to coturn via
-`--static-auth-secret` (coturn `--use-auth-secret`). Prefer setting it via the
-environment variable `SIGNAL_FISH__TURN__STATIC_AUTH_SECRET` rather than checking
-it into the config file.
+`turn.static_auth_secret` is a **server-only secret** and is **never sent to clients** — only the short-lived ephemeral username/credential pair derived from it ever reaches a
+client. It must match the value passed to coturn via `--static-auth-secret` (coturn `--use-auth-secret`). Prefer setting it via the environment variable
+`SIGNAL_FISH__TURN__STATIC_AUTH_SECRET` rather than checking it into the config file.
 
 ### STUN phone-home note
 
-`turn.stun_urls` defaults to a public Google STUN server
-(`stun:stun.l.google.com:19302`). It is only advertised to clients once a WebRTC
-topology (`mesh`, or `host` with the WebRTC transport) is actually selected — or,
-with `session.enable_ice_pregather`, when a v3 WebRTC-capable client joins a
-non-relay-desired game's lobby. The default `mesh` topology is non-relay, so
-eligible v3 lobby joiners are advertised the STUN entry by default. Operators
-who want no third-party STUN dependency should set `stun_urls: []`.
+`turn.stun_urls` defaults to a public Google STUN server (`stun:stun.l.google.com:19302`). It is only advertised to clients once a WebRTC topology (`mesh`, or `host` with the
+WebRTC transport) is actually selected — or, with `session.enable_ice_pregather`, when a v3 WebRTC-capable client joins a non-relay-desired game's lobby. The default `mesh`
+topology is non-relay, so eligible v3 lobby joiners are advertised the STUN entry by default. Operators who want no third-party STUN dependency should set `stun_urls: []`.
 
 ## Validation
 
@@ -601,36 +508,23 @@ cargo run -- --print-config
 
 ```
 
-Use `--print-config-evidence` to record a redacted snapshot and fingerprints
-of the redacted and full loaded config. See [config fingerprints](run-modes.md#config-fingerprints).
+Use `--print-config-evidence` to record a redacted snapshot and fingerprints of the redacted and full loaded config. See [config fingerprints](run-modes.md#config-fingerprints).
 
 ### Strict keys in the `security` subtree
 
-Keys under `security` (including `security.transport`,
-`security.transport.tls`, `security.transport.token_binding`, and
-`security.allowed_apps` entries) are strictly validated: an unknown key is a
-startup error, not a silently ignored typo. A typo'd security knob would
-otherwise start the server with that knob's default — for example
-`tls.enable` instead of `tls.enabled` starts the server plaintext while the
-operator believes TLS is on. Other config sections tolerate unknown keys for
-forward compatibility, and removed legacy keys
-(`security.require_websocket_auth`, `security.authorized_apps`,
-`turn.mode`) are normalized or ignored by the loader.
+Keys under `security` (including `security.transport`, `security.transport.tls`, `security.transport.token_binding`, and `security.allowed_apps` entries) are strictly validated: an
+unknown key is a startup error, not a silently ignored typo. A typo'd security knob would otherwise start the server with that knob's default — for example `tls.enable` instead of
+`tls.enabled` starts the server plaintext while the operator believes TLS is on. Other config sections tolerate unknown keys for forward compatibility, and removed legacy keys
+(`security.require_websocket_auth`, `security.authorized_apps`, `turn.mode`) are normalized or ignored by the loader.
 
 ### Token-binding subprotocol names
 
-When token binding is enabled, `security.transport.token_binding.subprotocol`
-must be one nonempty ASCII HTTP token, as required by
-[RFC 6455](https://www.rfc-editor.org/rfc/rfc6455#section-4.1).
-Letters, digits, and HTTP token punctuation are valid. Spaces, commas, other
-separators, controls, and non-ASCII characters are invalid. Startup and library
-construction reject invalid names. The default is `signalfish.tokenbinding.v2`;
-custom names such as `game.binding-v2` are valid.
+When token binding is enabled, `security.transport.token_binding.subprotocol` must be one nonempty ASCII HTTP token, as required by [RFC
+6455](https://www.rfc-editor.org/rfc/rfc6455#section-4.1). Letters, digits, and HTTP token punctuation are valid. Spaces, commas, other separators, controls, and non-ASCII
+characters are invalid. Startup and library construction reject invalid names. The default is `signalfish.tokenbinding.v2`; custom names such as `game.binding-v2` are valid.
 
-If an existing configuration uses an invalid name, replace it with a valid
-token on both the server and clients. The server does not trim or rewrite names.
-Names in the reserved `signalfish.tokenbinding.` namespace must remain exactly
-`signalfish.tokenbinding.v2`.
+If an existing configuration uses an invalid name, replace it with a valid token on both the server and clients. The server does not trim or rewrite names. Names in the reserved
+`signalfish.tokenbinding.` namespace must remain exactly `signalfish.tokenbinding.v2`.
 
 ## Next Steps
 

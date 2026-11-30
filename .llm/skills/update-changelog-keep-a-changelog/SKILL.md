@@ -47,6 +47,8 @@ description: >-
    hard maximum. Name the change and its externally visible effect. Keep
    mechanics (seam names, counter names, lock orders, red proofs, internal
    budgets) in docs, tests, and the ledger — never in the changelog.
+10. LINE LENGTH: wrap entries at up to 180 columns. Keep a one-sentence entry
+    on one line when it fits.
 
 ---
 

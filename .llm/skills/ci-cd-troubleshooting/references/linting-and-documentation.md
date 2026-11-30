@@ -225,7 +225,7 @@ cargo binstall --locked --disable-strategies quick-install,compile "rumdl@$(cat 
 | Rule | Description | Fix |
 |------|-------------|-----|
 | **MD040** | Code blocks must have language identifiers | Add language after \`\`\` (bash, Rust, json, text) |
-| **MD013** | Line length limit | Break long lines or disable rule |
+| **MD013** | Line length limit (180) | Break long lines or disable rule |
 | **MD041** | First line must be top-level heading | Add `# Title` as first line |
 | **MD046** | Code block style | Use fenced code blocks (\`\`\`) consistently |
 
