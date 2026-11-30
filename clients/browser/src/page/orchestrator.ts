@@ -894,6 +894,8 @@ class Orchestrator {
   private readonly unreliableExchangeRetryAt = new Map<string, number>();
   private readonly unreliableExchangeRetries = new Map<string, number>();
   private readonly ackedExchangePeers = new Map<string, Set<string>>();
+  /** Peers whose physical link was retired, so a new link starts clean. */
+  private readonly retiredPeers = new Set<string>();
   private nextDataChannelStatsAt = 0;
   private finalDataChannelStatsRequested = false;
   private readonly pendingSignals = new Map<string, unknown[]>();
@@ -1015,6 +1017,21 @@ class Orchestrator {
         }
         /* Membership owns all admitted payloads across physical teardown. */
         const receiptOwner = this.exchangeLedger.receiptOwner(peer);
+        let firstPhysicalReceipt = false;
+        let ackKey: string | null = null;
+        if (exchangeReceipt) {
+          // Capture the duplicate decision before output can block. Physical
+          // retirement must not let a queued duplicate emit the same receipt.
+          const physicalKey = `${generation}\0${label}`;
+          let reported = this.reportedExchangeReceipts.get(peer);
+          if (reported === undefined) {
+            reported = new Set();
+            this.reportedExchangeReceipts.set(peer, reported);
+          }
+          firstPhysicalReceipt = !reported.has(physicalKey);
+          reported.add(physicalKey);
+          if (label === UNRELIABLE_LABEL) ackKey = physicalKey;
+        }
         let receiptPending = exchangeReceipt;
         if (receiptPending) this.pendingExchangeReceipts += 1;
         this.pendingChannelMessages += 1;
@@ -1030,36 +1047,14 @@ class Orchestrator {
               return;
             }
             if (exchangeReceipt) {
-              const physicalKey = `${generation}\0${label}`;
-              let reported = this.reportedExchangeReceipts.get(peer);
-              if (reported === undefined) {
-                reported = new Set();
-                this.reportedExchangeReceipts.set(peer, reported);
+              if (firstPhysicalReceipt) {
+                this.exchangeLedger.noteReceived(peer, label);
               }
-              const firstPhysicalReceipt = !reported.has(physicalKey);
-              reported.add(physicalKey);
-              this.exchangeLedger.noteReceived(peer, label);
+              // A duplicate probe still needs an acknowledgment attempt: the
+              // first attempt may have failed, and the sender still retries.
+              if (ackKey !== null) this.acknowledgeUnreliableProbe(peer, ackKey);
               if (!firstPhysicalReceipt) {
                 return;
-              }
-              if (label === UNRELIABLE_LABEL) {
-                const ackKey = `${generation}\0${label}`;
-                let acked = this.ackedExchangePeers.get(peer);
-                if (acked === undefined) {
-                  acked = new Set();
-                  this.ackedExchangePeers.set(peer, acked);
-                }
-                if (!acked.has(ackKey)) {
-                  const reliable = this.engine.channel(peer, RELIABLE_LABEL);
-                  if (reliable?.readyState === 'open') {
-                    try {
-                      reliable.send(UNRELIABLE_PROBE_ACK);
-                      acked.add(ackKey);
-                    } catch {
-                      // The peer retries its probe, so the next arrival retries the ack.
-                    }
-                  }
-                }
               }
             }
             await this.emit({ event: 'channel_message', peer, label, text }, true);
@@ -2641,6 +2636,7 @@ class Orchestrator {
     this.clearUnreliableExchangeRetry(peer);
     this.ackedExchangePeers.delete(peer);
     this.reportedExchangeReceipts.delete(peer);
+    this.retiredPeers.delete(peer);
     if (this.expectedPeers.has(peer)) this.prepareRetainedPairReplacement(peer);
   }
 
@@ -2659,6 +2655,7 @@ class Orchestrator {
     this.clearUnreliableExchangeRetry(peer);
     this.ackedExchangePeers.delete(peer);
     this.reportedExchangeReceipts.delete(peer);
+    this.retiredPeers.delete(peer);
     this.reportedExchangeDiagnostics.delete(peer);
     this.pendingSignals.delete(peer);
     this.cancelPeerOperations(peer);
@@ -2673,7 +2670,9 @@ class Orchestrator {
     this.pendingExchangePeers.delete(peer);
     this.clearUnreliableExchangeRetry(peer);
     this.ackedExchangePeers.delete(peer);
-    this.reportedExchangeReceipts.delete(peer);
+    // Admitted receipt keys stay until the replacement link is established.
+    // Queued duplicates from the retired link must not emit a second event.
+    this.retiredPeers.add(peer);
     this.reportedExchangeDiagnostics.delete(peer);
     this.pendingSignals.delete(peer);
     this.cancelPeerOperations(peer);
@@ -2863,6 +2862,11 @@ class Orchestrator {
     // The engine reports formation once per physical link. Logical formation
     // survives authoritative replacements and expired retry waits.
     this.retryingPairs.delete(peer);
+    if (this.retiredPeers.delete(peer)) {
+      // A replacement link owns fresh receipt evidence, but queued handlers
+      // from the retired link keep their captured duplicate decision.
+      this.reportedExchangeReceipts.delete(peer);
+    }
     if (noteCurrentPairConnected(this.connectedPairs, this.pairConnectedReported, peer)) {
       this.emit({ event: 'p2p_pair_connected', peer });
     } else {
@@ -2953,6 +2957,27 @@ class Orchestrator {
   }
 
   /**
+   * Acknowledge one unreliable probe on the reliable channel. Retry until a
+   * send succeeds; the logical receipt event stays deduplicated separately.
+   */
+  private acknowledgeUnreliableProbe(peer: string, ackKey: string): void {
+    let acked = this.ackedExchangePeers.get(peer);
+    if (acked === undefined) {
+      acked = new Set();
+      this.ackedExchangePeers.set(peer, acked);
+    }
+    if (acked.has(ackKey)) return;
+    const reliable = this.engine.channel(peer, RELIABLE_LABEL);
+    if (reliable?.readyState !== 'open') return;
+    try {
+      reliable.send(UNRELIABLE_PROBE_ACK);
+      acked.add(ackKey);
+    } catch {
+      // The peer retries its probe, so the next arrival retries the ack.
+    }
+  }
+
+  /**
    * Send each exchange probe once per physical channel. Logical evidence
    * survives rebuilds, but a successful old-link send may never reach the peer.
    *
@@ -2963,7 +2988,10 @@ class Orchestrator {
   private trySendExchange(peer: string, retryUnreliable = false): boolean {
     this.assertActive();
     let complete = true;
-    for (const label of [RELIABLE_LABEL, UNRELIABLE_LABEL]) {
+    // A transport retry owns only the unreliable label. Reliable sends stay
+    // on the ordinary pending path so their logical evidence is recorded.
+    const labels = retryUnreliable ? [UNRELIABLE_LABEL] : [RELIABLE_LABEL, UNRELIABLE_LABEL];
+    for (const label of labels) {
       this.assertActive();
       if (!this.exchangeWindowOpen()) {
         return false;
@@ -2980,10 +3008,7 @@ class Orchestrator {
         continue;
       }
       const alreadySent = this.exchangeSentChannels.has(channel);
-      if (
-        alreadySent &&
-        !(retryUnreliable && label === UNRELIABLE_LABEL)
-      ) {
+      if (alreadySent && !(retryUnreliable && label === UNRELIABLE_LABEL)) {
         continue;
       }
       if (channel.readyState !== 'open') {
@@ -3010,11 +3035,6 @@ class Orchestrator {
         continue;
       }
       this.exchangeSentChannels.add(channel);
-      if (retryUnreliable) {
-        // A retry on a replacement channel must not emit a second logical
-        // send event. The first send already recorded the label.
-        continue;
-      }
       this.exchangeLedger.noteSent(peer, label);
       this.emit({ event: 'channel_message_sent', peer, label, text });
       if (label === UNRELIABLE_LABEL) {

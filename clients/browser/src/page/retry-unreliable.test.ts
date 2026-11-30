@@ -42,6 +42,9 @@ class Channel {
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
+  failNextProbe = false;
+  failNextAck = false;
+  ackAttempts = 0;
   constructor(readonly label: string) {
     this.id = label === 'reliable' ? 1 : 3;
     this.ordered = label === 'reliable';
@@ -49,7 +52,18 @@ class Channel {
   }
   send(text: string): void {
     assert(this.readyState === 'open', `send on a live ${this.label} channel`);
-    if (text.includes('signal_fish_exchange_ack')) return;
+    if (text.includes('signal_fish_exchange_ack')) {
+      this.ackAttempts += 1;
+      if (this.failNextAck) {
+        this.failNextAck = false;
+        throw new Error('ack send failed');
+      }
+      return;
+    }
+    if (this.failNextProbe) {
+      this.failNextProbe = false;
+      throw new Error('probe send failed');
+    }
     sent.push({ label: this.label, text });
   }
   receive(from = peer): void {
@@ -204,29 +218,41 @@ try {
     signal: { Answer: 'remote-answer' },
   });
   await turn();
+  const reliable = link.channels.get('reliable')!;
+  const unreliable = link.channels.get('unreliable')!;
+  // The first reliable send fails, so the transport retry path must not send
+  // it without logical send evidence. The ordinary pending path owns it.
+  reliable.failNextProbe = true;
+  // The first acknowledgment attempt fails, so a duplicate probe must retry it.
+  reliable.failNextAck = true;
   link.open();
   await turn();
 
   const initial = sent.length;
-  assert(initial === 2, `both first probes are sent, got ${initial}`);
-  assert(
-    sent.some((probe) => probe.label === 'reliable') &&
-      sent.some((probe) => probe.label === 'unreliable'),
-    'both labels carry the first probe',
-  );
+  assert(initial === 1, `only the unreliable first probe is sent, got ${initial}`);
+  assert(sent[0]?.label === 'unreliable', 'the unreliable label carries the first probe');
   // The peer's probes arrive, but that does not acknowledge ours. Our
   // unreliable probe is lost in the other direction and must still retry.
-  link.channels.get('reliable')!.receive();
-  link.channels.get('unreliable')!.receive();
+  reliable.receive();
+  unreliable.receive();
   await turn();
+  assert(reliable.ackAttempts === 1, 'the first acknowledgment attempt fails');
+  // The sender retries its probe. The receiver must retry the failed ack even
+  // though the logical receipt event is deduplicated.
+  unreliable.receive();
+  await turn();
+  assert(reliable.ackAttempts === 2, 'a duplicate probe retries the acknowledgment');
 
   advanceTimers(200);
   await turn();
   const retries = sent.filter((probe) => probe.label === 'unreliable').length;
   assert(retries > 1, `an allowed unreliable loss is retried, got ${retries} sends`);
+  const sendEvents = events.filter((event) => event['event'] === 'channel_message_sent');
   assert(
-    events.filter((event) => event['event'] === 'channel_message_sent').length === 2,
-    'the logical send event stays one per label',
+    sendEvents.length === 2 &&
+      sendEvents.some((event) => event['label'] === 'reliable') &&
+      sendEvents.some((event) => event['label'] === 'unreliable'),
+    'the logical send event stays one per label, including the reliable retry',
   );
 
   // The peer acknowledges our probe on the reliable channel. That is the

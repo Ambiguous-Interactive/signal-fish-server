@@ -2512,31 +2512,60 @@ impl Orchestrator<'_> {
             self.unreliable_exchange_retries.clear();
             self.unreliable_exchange_retry_peers.clear();
             self.unreliable_exchange_retry_at = None;
+            self.deferred_exchange.retain(|send| !send.retry);
             return;
         }
         if self.unreliable_exchange_retry_at.is_none_or(|at| now < at) {
             return;
         }
         self.unreliable_exchange_retry_at = None;
+        // Retire peers that no longer own a current link or a current-link
+        // send. Their entries stay removed while another peer keeps the
+        // shared timer armed.
+        let candidates: Vec<PlayerId> = self
+            .unreliable_exchange_retry_peers
+            .iter()
+            .copied()
+            .collect();
+        let mut active = BTreeSet::new();
+        for peer in candidates {
+            if self.connected_pairs.contains(&peer)
+                && self
+                    .exchange_ledger
+                    .has_sent_on_current_link(peer, UNRELIABLE_LABEL)
+            {
+                active.insert(peer);
+            } else {
+                self.unreliable_exchange_retries.remove(&peer);
+            }
+        }
+        self.unreliable_exchange_retry_peers = active;
         let peers: Vec<PlayerId> = self
             .unreliable_exchange_retry_peers
             .iter()
             .copied()
-            .filter(|peer| {
-                self.connected_pairs.contains(peer)
-                    && self
-                        .exchange_ledger
-                        .has_sent_on_current_link(*peer, UNRELIABLE_LABEL)
-            })
             .collect();
         for peer in peers {
-            let attempts = self.unreliable_exchange_retries.entry(peer).or_insert(0);
-            if *attempts >= MAX_UNRELIABLE_EXCHANGE_RETRIES {
+            // One retry per peer is in flight at a time so a late completion
+            // cannot consume a newer retry's marker.
+            if self
+                .retry_exchange_sends_in_flight
+                .contains(&(peer, UNRELIABLE_LABEL.to_string()))
+            {
+                continue;
+            }
+            let attempts = self
+                .unreliable_exchange_retries
+                .get(&peer)
+                .copied()
+                .unwrap_or(0);
+            if attempts >= MAX_UNRELIABLE_EXCHANGE_RETRIES {
                 self.unreliable_exchange_retries.remove(&peer);
                 self.unreliable_exchange_retry_peers.remove(&peer);
                 continue;
             }
-            *attempts = attempts.saturating_add(1);
+            self.unreliable_exchange_retries
+                .insert(peer, attempts.saturating_add(1));
             self.queue_unreliable_exchange_retry(peer);
         }
         if !self.unreliable_exchange_retry_peers.is_empty() {
@@ -2627,6 +2656,17 @@ impl Orchestrator<'_> {
                 || (label == UNRELIABLE_LABEL && !self.unreliable_exchange_released)
             {
                 return Ok(());
+            }
+            if retry {
+                if !self.exchange_window_open_at(Instant::now()).await? {
+                    return Ok(());
+                }
+                if self
+                    .retry_exchange_sends_in_flight
+                    .contains(&(peer, label.to_string()))
+                {
+                    return Ok(());
+                }
             }
             let current_channel = self.engine.channel(peer, label);
             let same_channel = match (&queued_channel, &current_channel) {
@@ -3419,17 +3459,17 @@ impl Orchestrator<'_> {
                     && is_exchange_probe(peer, &label, &text)
                     && self.exchange_window_open_at(received_at).await?
                 {
-                    if !self
-                        .reported_exchange_receipts
-                        .insert((peer, generation, label.clone()))
-                    {
-                        // A same-generation retry is one logical receipt.
-                        return Ok(());
+                    let first_receipt =
+                        self.reported_exchange_receipts
+                            .insert((peer, generation, label.clone()));
+                    if first_receipt {
+                        self.exchange_ledger.note_received(peer, label.clone());
                     }
-                    self.exchange_ledger.note_received(peer, label.clone());
                     if label == UNRELIABLE_LABEL
                         && !self.acked_exchange_probes.contains(&(peer, generation))
                     {
+                        // A duplicate probe still needs an acknowledgment
+                        // attempt: the first reliable send may have failed.
                         if let Some(reliable) = self.engine.channel(peer, RELIABLE_LABEL) {
                             let ack = tokio::time::timeout(
                                 Duration::from_millis(100),
@@ -3440,6 +3480,10 @@ impl Orchestrator<'_> {
                                 self.acked_exchange_probes.insert((peer, generation));
                             }
                         }
+                    }
+                    if !first_receipt {
+                        // A same-generation retry is one logical receipt.
+                        return Ok(());
                     }
                 }
                 crate::event_output::stdout().emit_with_permit(
@@ -3809,6 +3853,11 @@ impl Orchestrator<'_> {
         self.p2p_reconnected_pairs.remove(&peer);
         self.connected_pairs.remove(&peer);
         self.ice_gathering_complete.remove(&peer);
+        // A retry marker belongs to the retired physical link. Its stopped
+        // send task will never complete, so do not let it classify a fresh
+        // replacement send as a retry.
+        self.retry_exchange_sends_in_flight
+            .retain(|(pending_peer, _)| *pending_peer != peer);
         // Sent/received labels are logical exchange evidence, not physical
         // generation state. Retrying the transport cannot erase either side
         // of an already observed debt.
@@ -5736,6 +5785,42 @@ mod tests {
         );
         assert!(!state.unreliable_exchange_retries.contains_key(&peer));
         assert!(!state.unreliable_exchange_retry_peers.contains(&peer));
+
+        // A disconnected peer must not keep the shared timer armed forever.
+        state.unreliable_exchange_retries.insert(peer, 1);
+        state.unreliable_exchange_retry_peers.insert(peer);
+        state.connected_pairs.remove(&peer);
+        state.unreliable_exchange_retry_at = Some(now);
+        state.process_unreliable_exchange_retry(now, true);
+        assert!(state.unreliable_exchange_retry_peers.is_empty());
+        assert!(state.unreliable_exchange_retry_at.is_none());
+        assert!(state.deferred_exchange.is_empty());
+
+        // One in-flight retry blocks a second while the timer stays armed.
+        state.connected_pairs.insert(peer);
+        state.exchange_ledger.note_sent(peer, UNRELIABLE_LABEL);
+        state.unreliable_exchange_retries.insert(peer, 0);
+        state.unreliable_exchange_retry_peers.insert(peer);
+        state
+            .retry_exchange_sends_in_flight
+            .insert((peer, UNRELIABLE_LABEL.to_string()));
+        state.unreliable_exchange_retry_at = Some(now);
+        state.process_unreliable_exchange_retry(now, true);
+        assert!(
+            state.deferred_exchange.is_empty(),
+            "an in-flight retry cannot overlap another"
+        );
+        assert_eq!(state.unreliable_exchange_retries.get(&peer), Some(&0));
+        assert!(state.unreliable_exchange_retry_at.is_some());
+        state.retry_exchange_sends_in_flight.clear();
+
+        // A closed exchange window discards a queued transport retry.
+        state.queue_unreliable_exchange_retry(peer);
+        assert!(state.deferred_exchange.iter().any(|send| send.retry));
+        state.process_unreliable_exchange_retry(now, false);
+        assert!(state.deferred_exchange.iter().all(|send| !send.retry));
+        assert!(state.unreliable_exchange_retry_peers.is_empty());
+        assert!(state.unreliable_exchange_retry_at.is_none());
 
         state.engine.remove_peer(peer).await.unwrap();
     }

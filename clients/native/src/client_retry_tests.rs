@@ -1443,11 +1443,20 @@ async fn formed_pair_accepts_remote_retry_after_window_expiry() {
                     .unwrap();
             }
             state
+                .retry_exchange_sends_in_flight
+                .insert((peer, UNRELIABLE_LABEL.to_string()));
+            state
                 .handle_signal(peer, generation, json!({"PairRetry": 1}))
                 .await
                 .unwrap();
             assert_eq!(state.pair_retry_attempts.get(&peer), Some(&1),
                 "initiate={initiate}, close_before_marker={close_before_marker}: formed peer must join remote rebuild without a local harness gate");
+            assert!(
+                !state
+                    .retry_exchange_sends_in_flight
+                    .contains(&(peer, UNRELIABLE_LABEL.to_string())),
+                "a rebuilt link retires the old in-flight retry marker"
+            );
             assert!(state.engine.is_current_generation(peer, 2));
             assert!(state.retrying_pairs.contains(&peer));
             assert!(!state.connected_pairs.contains(&peer));

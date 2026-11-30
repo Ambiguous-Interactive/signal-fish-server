@@ -10,8 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Reject game names that contain only whitespace (#1847).
-- Acknowledge the reference clients' unreliable exchange probe on the reliable
-  channel and retry it after an allowed loss (#889).
+- Reference clients retry a lost unreliable exchange probe for up to eight 50 ms attempts and acknowledge receipt on the reliable channel (#889).
 
 ## [0.14.0] - 2026-11-29
 
