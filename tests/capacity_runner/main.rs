@@ -876,9 +876,11 @@ fn pressure_overlay() -> serde_json::Value {
 /// The slower declared rate reduces generator work during this pressure control.
 /// Every omission must carry its exact gap report, the run must stay valid,
 /// and the server counter must equal the oracle's gap coverage.
-/// Retry only when every invalidation is generator saturation and the
-/// whole-process heartbeat covers the largest lag. A declared sender stall,
-/// runtime-only delay, or socket wait keeps the original failure.
+/// Retry only when every invalidation is generator saturation, every
+/// saturated send has a covering pause that accounts for its own lag, and
+/// the aggregate saturation reason is explained by a recorded saturation.
+/// A declared sender stall, runtime-only delay, or socket wait keeps the
+/// original failure.
 fn should_retry_host_pause(
     reasons: &[oracle::InvalidReason],
     evidence: &runner::HostPauseEvidence,
@@ -890,7 +892,7 @@ fn should_retry_host_pause(
     {
         return false;
     }
-    let max_lag_us = reasons
+    let max_reason_lag_us = reasons
         .iter()
         .filter_map(|reason| match reason {
             oracle::InvalidReason::GeneratorSaturated { max_lag_us, .. } => Some(*max_lag_us),
@@ -898,7 +900,19 @@ fn should_retry_host_pause(
         })
         .max()
         .unwrap_or(0);
-    max_lag_us > 0 && evidence.max_gap_us >= max_lag_us
+    let Some(max_saturation_lag_us) = evidence
+        .saturations
+        .iter()
+        .map(|saturation| saturation.lag_us)
+        .max()
+    else {
+        return false;
+    };
+    max_reason_lag_us <= max_saturation_lag_us
+        && evidence
+            .saturations
+            .iter()
+            .all(|saturation| saturation.pause_us >= saturation.lag_us)
 }
 
 /// Run one pressure cell. A whole-process pause invalidates the measurement;
@@ -1042,31 +1056,52 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
         max_lag_us,
         bound_us: 500_000,
     };
-    let evidence = |max_gap_us| runner::HostPauseEvidence {
-        max_gap_us,
-        gaps: vec![runner::HostPauseGap {
-            start_us: 0,
-            end_us: max_gap_us,
-        }],
+    let observation = |lag_us, pause_us| runner::HostPauseSaturation { lag_us, pause_us };
+    let evidence = |saturations: Vec<runner::HostPauseSaturation>| runner::HostPauseEvidence {
+        max_gap_us: saturations
+            .iter()
+            .map(|row| row.pause_us)
+            .max()
+            .unwrap_or(0),
+        gaps: Vec::new(),
+        saturations,
     };
 
     assert!(should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(700_000)
+        &evidence(vec![observation(600_000, 700_000)])
     ));
     assert!(should_retry_host_pause(
         &[saturation(500_001), saturation(900_000)],
-        &evidence(900_000)
+        &evidence(vec![
+            observation(500_001, 500_001),
+            observation(900_000, 900_000),
+        ])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(599_999)
+        &evidence(vec![observation(600_000, 599_999)])
+    ));
+    assert!(!should_retry_host_pause(
+        &[saturation(950_000)],
+        &evidence(vec![observation(600_000, 700_000)])
+    ));
+    assert!(!should_retry_host_pause(
+        &[saturation(800_000)],
+        &evidence(vec![observation(600_000, 900_000), observation(900_000, 0),])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(600_000), oracle::InvalidReason::ServerTerminated],
-        &evidence(900_000)
+        &evidence(vec![observation(600_000, 700_000)])
     ));
-    assert!(!should_retry_host_pause(&[], &evidence(900_000)));
+    assert!(!should_retry_host_pause(
+        &[],
+        &evidence(vec![observation(600_000, 700_000)])
+    ));
+    assert!(!should_retry_host_pause(
+        &[saturation(600_000)],
+        &evidence(Vec::new())
+    ));
 }
 
 /// Distinct coalescing keys never coalesce: a latest run whose keys rotate

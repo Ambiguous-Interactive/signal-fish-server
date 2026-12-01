@@ -366,18 +366,38 @@ impl HostPauseGap {
     }
 }
 
+/// One saturated send and the pause that covered its own lag window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct HostPauseSaturation {
+    pub lag_us: u64,
+    pub pause_us: u64,
+}
+
+/// A saturation window retained until the heartbeat has recorded every gap.
+#[derive(Debug, Clone, Copy)]
+struct PendingSaturation {
+    lag_us: u64,
+    start_us: u64,
+    end_us: u64,
+}
+
 /// Bounded heartbeat evidence for one run.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub(crate) struct HostPauseEvidence {
     pub max_gap_us: u64,
     pub gaps: Vec<HostPauseGap>,
+    pub saturations: Vec<HostPauseSaturation>,
 }
 
 impl HostPauseEvidence {
-    fn from_gaps(mut gaps: Vec<HostPauseGap>) -> Self {
+    fn new(mut gaps: Vec<HostPauseGap>, saturations: Vec<HostPauseSaturation>) -> Self {
         gaps.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
         let max_gap_us = gaps.iter().map(|gap| gap.duration_us()).max().unwrap_or(0);
-        Self { max_gap_us, gaps }
+        Self {
+            max_gap_us,
+            gaps,
+            saturations,
+        }
     }
 }
 
@@ -386,6 +406,7 @@ impl HostPauseEvidence {
 pub(crate) struct HostPauseHandle {
     origin: Instant,
     gaps: Arc<Mutex<Vec<HostPauseGap>>>,
+    saturations: Arc<Mutex<Vec<PendingSaturation>>>,
 }
 
 impl Default for HostPauseHandle {
@@ -393,6 +414,7 @@ impl Default for HostPauseHandle {
         Self {
             origin: Instant::now(),
             gaps: Arc::new(Mutex::new(Vec::new())),
+            saturations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -441,8 +463,39 @@ impl HostPauseHandle {
         )
     }
 
+    /// Keep the run-epoch window that belongs to one saturated send. The
+    /// covering pause is resolved at finish, after the heartbeat thread has
+    /// recorded the gap and joined.
+    fn record_saturation_epoch(&self, epoch: Instant, lag_us: u64, start_us: u64, end_us: u64) {
+        let offset_us = micros(epoch.saturating_duration_since(self.origin));
+        self.saturations
+            .lock()
+            .expect("host pause saturations")
+            .push(PendingSaturation {
+                lag_us,
+                start_us: start_us.saturating_add(offset_us),
+                end_us: end_us.saturating_add(offset_us),
+            });
+    }
+
     fn evidence(&self) -> HostPauseEvidence {
-        HostPauseEvidence::from_gaps(self.gaps.lock().expect("host pause evidence").clone())
+        let gaps = self.gaps.lock().expect("host pause evidence").clone();
+        let saturations = self
+            .saturations
+            .lock()
+            .expect("host pause saturations")
+            .iter()
+            .map(|saturation| HostPauseSaturation {
+                lag_us: saturation.lag_us,
+                pause_us: gaps
+                    .iter()
+                    .filter(|gap| gap.overlaps(saturation.start_us, saturation.end_us))
+                    .map(|gap| gap.duration_us())
+                    .max()
+                    .unwrap_or(0),
+            })
+            .collect();
+        HostPauseEvidence::new(gaps, saturations)
     }
 }
 
@@ -461,6 +514,7 @@ impl HostHeartbeat {
         let handle = HostPauseHandle {
             origin,
             gaps: Arc::new(Mutex::new(Vec::new())),
+            saturations: Arc::new(Mutex::new(Vec::new())),
         };
         let thread_handle = handle.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -506,7 +560,7 @@ impl HostHeartbeat {
         evidence
             .gaps
             .retain(|gap| gap.start_us < gap.end_us && gap.end_us > 0);
-        HostPauseEvidence::from_gaps(evidence.gaps)
+        HostPauseEvidence::new(evidence.gaps, evidence.saturations)
     }
 
     fn stop_and_join(&mut self) {
@@ -1666,7 +1720,8 @@ struct SendLagObservation<'a> {
     sent_us: Option<u64>,
     preparation_us: Option<u64>,
     write_elapsed_us: Option<u64>,
-    /// Whole-process pause that covers this send's intended-to-observed window.
+    /// Pause known when this report was written. The invalid-run
+    /// `host_pause.saturations` rows are the authoritative retry evidence.
     host_pause: Option<HostPauseGap>,
     reporting_worker: Option<diagnostics::ThreadScheduling>,
     /// Run-relative bounds enclose the wall read and worker snapshot.
@@ -2709,6 +2764,12 @@ async fn peer_task(
                             facts
                                 .host_pause
                                 .gap_covering_epoch(epoch, send.intended_us, wake_us);
+                        facts.host_pause.record_saturation_epoch(
+                            epoch,
+                            lag,
+                            send.intended_us,
+                            wake_us,
+                        );
                         report_send_lag(
                             &log,
                             &send_lag_observation(
@@ -2805,11 +2866,18 @@ async fn peer_task(
                         return failed_transport_write(&log, &plan.name, error.to_string());
                     }
                     let sent_us = micros(epoch.elapsed());
-                    if sent_us.saturating_sub(send.intended_us) > facts.generator_lag_bound_us {
+                    let completed_lag = sent_us.saturating_sub(send.intended_us);
+                    if completed_lag > facts.generator_lag_bound_us {
                         let host_pause =
                             facts
                                 .host_pause
                                 .gap_covering_epoch(epoch, send.intended_us, sent_us);
+                        facts.host_pause.record_saturation_epoch(
+                            epoch,
+                            completed_lag,
+                            send.intended_us,
+                            sent_us,
+                        );
                         report_send_lag(
                             &log,
                             &send_lag_observation(
@@ -5520,6 +5588,18 @@ mod session_poll_tests {
         let evidence = handle.evidence();
         assert_eq!(evidence.max_gap_us, 900);
         assert_eq!(evidence.gaps.len(), 2);
+        assert!(evidence.saturations.is_empty());
+
+        let epoch = handle.origin + Duration::from_micros(50);
+        handle.record_saturation_epoch(epoch, 600, 100, 500);
+        let evidence = handle.evidence();
+        assert_eq!(
+            evidence.saturations,
+            vec![HostPauseSaturation {
+                lag_us: 600,
+                pause_us: 500,
+            }]
+        );
     }
 
     #[test]
