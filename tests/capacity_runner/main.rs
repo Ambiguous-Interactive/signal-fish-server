@@ -876,6 +876,11 @@ fn pressure_overlay() -> serde_json::Value {
 /// The slower declared rate reduces generator work during this pressure control.
 /// Every omission must carry its exact gap report, the run must stay valid,
 /// and the server counter must equal the oracle's gap coverage.
+/// Wake and report edges can sit a few hundred microseconds outside the
+/// heartbeat gap. The heartbeat sleeps every 5 ms; 10 ms admits that edge
+/// jitter and still rejects a gap that covers only a small part of the lag.
+const HOST_PAUSE_COVERAGE_SLACK_US: u64 = 10_000;
+
 /// Retry only when every invalidation is generator saturation, every
 /// saturated send has a covering pause that accounts for its own lag, and
 /// the aggregate saturation reason is explained by a recorded saturation.
@@ -909,10 +914,12 @@ fn should_retry_host_pause(
         return false;
     };
     max_reason_lag_us <= max_saturation_lag_us
-        && evidence
-            .saturations
-            .iter()
-            .all(|saturation| saturation.pause_us >= saturation.lag_us)
+        && evidence.saturations.iter().all(|saturation| {
+            saturation
+                .pause_us
+                .saturating_add(HOST_PAUSE_COVERAGE_SLACK_US)
+                >= saturation.lag_us
+        })
 }
 
 /// Run one pressure cell. A whole-process pause invalidates the measurement;
@@ -1078,9 +1085,17 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
             observation(900_000, 900_000),
         ])
     ));
+    assert!(should_retry_host_pause(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 590_000)])
+    ));
     assert!(!should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(vec![observation(600_000, 599_999)])
+        &evidence(vec![observation(600_000, 589_999)])
+    ));
+    assert!(!should_retry_host_pause(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 1)])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(950_000)],

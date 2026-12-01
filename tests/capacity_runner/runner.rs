@@ -364,6 +364,13 @@ impl HostPauseGap {
     fn overlaps(self, start_us: u64, end_us: u64) -> bool {
         self.start_us <= end_us && self.end_us >= start_us
     }
+
+    /// The part of `[start_us, end_us]` this pause covers.
+    fn overlap_us(self, start_us: u64, end_us: u64) -> u64 {
+        let start_us = self.start_us.max(start_us);
+        let end_us = self.end_us.min(end_us);
+        end_us.saturating_sub(start_us)
+    }
 }
 
 /// One saturated send and the pause that covered its own lag window.
@@ -461,6 +468,10 @@ impl HostPauseHandle {
             start_us.saturating_add(offset_us),
             end_us.saturating_add(offset_us),
         )
+        .map(|gap| HostPauseGap {
+            start_us: gap.start_us.saturating_sub(offset_us),
+            end_us: gap.end_us.saturating_sub(offset_us),
+        })
     }
 
     /// Keep the run-epoch window that belongs to one saturated send. The
@@ -489,8 +500,7 @@ impl HostPauseHandle {
                 lag_us: saturation.lag_us,
                 pause_us: gaps
                     .iter()
-                    .filter(|gap| gap.overlaps(saturation.start_us, saturation.end_us))
-                    .map(|gap| gap.duration_us())
+                    .map(|gap| gap.overlap_us(saturation.start_us, saturation.end_us))
                     .max()
                     .unwrap_or(0),
             })
@@ -5591,13 +5601,27 @@ mod session_poll_tests {
         assert!(evidence.saturations.is_empty());
 
         let epoch = handle.origin + Duration::from_micros(50);
-        handle.record_saturation_epoch(epoch, 600, 100, 500);
+        handle.record_saturation_epoch(epoch, 400, 100, 500);
         let evidence = handle.evidence();
         assert_eq!(
             evidence.saturations,
             vec![HostPauseSaturation {
+                lag_us: 400,
+                pause_us: 400,
+            }]
+        );
+
+        let partial = HostPauseHandle::default();
+        partial.record(HostPauseGap {
+            start_us: 100,
+            end_us: 600,
+        });
+        partial.record_saturation_epoch(partial.origin + Duration::from_micros(50), 600, 100, 700);
+        assert_eq!(
+            partial.evidence().saturations,
+            vec![HostPauseSaturation {
                 lag_us: 600,
-                pause_us: 500,
+                pause_us: 450,
             }]
         );
     }
