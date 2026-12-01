@@ -19,7 +19,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -74,6 +75,15 @@ const RECONNECT_DEADLINE_MARGIN: Duration = Duration::from_millis(100);
 
 /// WebSocket read chunk carried by each capacity-runner peer.
 const PEER_READ_BUFFER_BYTES: usize = 16 * 1024;
+
+/// A heartbeat wake at least this late is a whole-process pause candidate.
+const HOST_PAUSE_MIN_US: u64 = 10_000;
+
+/// Bound the retained pause rows; only the largest gaps matter to a verdict.
+const HOST_PAUSE_MAX_GAPS: usize = 64;
+
+/// Short enough to see a sub-bound pause, long enough to stay cheap.
+const HOST_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Receive-buffer clamp for the slow-reader control's designated peer (see
 /// `websocket_test_helpers::connect_with_small_recv_buffer`).
@@ -339,6 +349,180 @@ impl Drop for PreparationEvidence<'_> {
     }
 }
 
+/// One whole-process pause observed by the heartbeat thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct HostPauseGap {
+    pub start_us: u64,
+    pub end_us: u64,
+}
+
+impl HostPauseGap {
+    fn duration_us(self) -> u64 {
+        self.end_us.saturating_sub(self.start_us)
+    }
+
+    fn overlaps(self, start_us: u64, end_us: u64) -> bool {
+        self.start_us <= end_us && self.end_us >= start_us
+    }
+}
+
+/// Bounded heartbeat evidence for one run.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub(crate) struct HostPauseEvidence {
+    pub max_gap_us: u64,
+    pub gaps: Vec<HostPauseGap>,
+}
+
+impl HostPauseEvidence {
+    fn from_gaps(mut gaps: Vec<HostPauseGap>) -> Self {
+        gaps.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
+        let max_gap_us = gaps.iter().map(|gap| gap.duration_us()).max().unwrap_or(0);
+        Self { max_gap_us, gaps }
+    }
+}
+
+/// Cloneable handle used by sender tasks to attribute a late send.
+#[derive(Debug, Clone)]
+pub(crate) struct HostPauseHandle {
+    origin: Instant,
+    gaps: Arc<Mutex<Vec<HostPauseGap>>>,
+}
+
+impl Default for HostPauseHandle {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            gaps: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl HostPauseHandle {
+    fn record(&self, gap: HostPauseGap) {
+        let mut gaps = self.gaps.lock().expect("host pause evidence");
+        if gaps.len() < HOST_PAUSE_MAX_GAPS {
+            gaps.push(gap);
+            return;
+        }
+        if let Some((index, smallest)) = gaps
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, recorded)| recorded.duration_us())
+        {
+            if gap.duration_us() > smallest.duration_us() {
+                gaps[index] = gap;
+            }
+        }
+    }
+
+    /// The largest recorded pause that overlaps `[start_us, end_us]`.
+    fn gap_covering(&self, start_us: u64, end_us: u64) -> Option<HostPauseGap> {
+        self.gaps
+            .lock()
+            .expect("host pause evidence")
+            .iter()
+            .copied()
+            .filter(|gap| gap.overlaps(start_us, end_us))
+            .max_by_key(|gap| gap.duration_us())
+    }
+
+    /// Attribute a run-epoch window. The heartbeat starts before the epoch,
+    /// so shift the window into the heartbeat's own origin.
+    fn gap_covering_epoch(
+        &self,
+        epoch: Instant,
+        start_us: u64,
+        end_us: u64,
+    ) -> Option<HostPauseGap> {
+        let offset_us = micros(epoch.saturating_duration_since(self.origin));
+        self.gap_covering(
+            start_us.saturating_add(offset_us),
+            end_us.saturating_add(offset_us),
+        )
+    }
+
+    fn evidence(&self) -> HostPauseEvidence {
+        HostPauseEvidence::from_gaps(self.gaps.lock().expect("host pause evidence").clone())
+    }
+}
+
+/// A heartbeat OS thread independent of the Tokio runtime.
+///
+/// A Tokio-runtime stall freezes tasks but not this thread, so a heartbeat
+/// gap distinguishes a whole-process pause from runtime or generator work.
+struct HostHeartbeat {
+    handle: HostPauseHandle,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostHeartbeat {
+    fn start(origin: Instant) -> Result<Self, String> {
+        let handle = HostPauseHandle {
+            origin,
+            gaps: Arc::new(Mutex::new(Vec::new())),
+        };
+        let thread_handle = handle.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("capacity-host-heartbeat".to_string())
+            .spawn(move || {
+                let mut last = Instant::now();
+                while !thread_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(HOST_HEARTBEAT_INTERVAL);
+                    let now = Instant::now();
+                    let gap_us = micros(now.saturating_duration_since(last));
+                    if gap_us >= HOST_PAUSE_MIN_US {
+                        thread_handle.record(HostPauseGap {
+                            start_us: micros(last.saturating_duration_since(origin)),
+                            end_us: micros(now.saturating_duration_since(origin)),
+                        });
+                    }
+                    last = now;
+                }
+            })
+            .map_err(|error| format!("spawn host heartbeat: {error}"))?;
+        Ok(Self {
+            handle,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn handle(&self) -> HostPauseHandle {
+        self.handle.clone()
+    }
+
+    /// Stop the heartbeat and rebase retained gaps onto the run epoch.
+    fn finish(mut self, epoch: Instant) -> HostPauseEvidence {
+        self.stop_and_join();
+        let offset_us = micros(epoch.saturating_duration_since(self.handle.origin));
+        let mut evidence = self.handle.evidence();
+        for gap in &mut evidence.gaps {
+            gap.start_us = gap.start_us.saturating_sub(offset_us);
+            gap.end_us = gap.end_us.saturating_sub(offset_us);
+        }
+        evidence
+            .gaps
+            .retain(|gap| gap.start_us < gap.end_us && gap.end_us > 0);
+        HostPauseEvidence::from_gaps(evidence.gaps)
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for HostHeartbeat {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 /// The result of one completed run.
 #[derive(Debug)]
 pub struct RunOutcome {
@@ -350,6 +534,8 @@ pub struct RunOutcome {
     /// recorded absence, never omission. Failed scrapes stay visible as
     /// explicit samples in `intervals.jsonl`.
     pub final_counters: Option<serde_json::Value>,
+    /// Whole-process pauses observed during the measurement.
+    pub host_pause: HostPauseEvidence,
     pub summary: OutcomeSummary,
 }
 
@@ -633,6 +819,8 @@ pub(super) async fn run_with_capture(
         log
     };
     let log = Arc::new(log);
+    let host_heartbeat = HostHeartbeat::start(Instant::now())?;
+    let host_pause_handle = host_heartbeat.handle();
 
     // Server: spawn the compiled binary or connect to an external endpoint.
     let server_slot: Arc<tokio::sync::Mutex<Option<ServerProcess>>> =
@@ -1016,6 +1204,7 @@ pub(super) async fn run_with_capture(
                 },
                 game_data_format,
                 progress: Some(progress),
+                host_pause: host_pause_handle.clone(),
             },
             churn_cycles,
             start_rx.clone(),
@@ -1084,6 +1273,7 @@ pub(super) async fn run_with_capture(
         });
     }
     auxiliary_result?;
+    let host_pause = host_heartbeat.finish(epoch);
     let interval_samples = take_interval_samples(&samples);
 
     // The registry is complete only after every peer task is done: record
@@ -1223,6 +1413,7 @@ pub(super) async fn run_with_capture(
         );
         evidence["peer_lifecycle"] =
             serde_json::to_value(&lifecycle).expect("peer progress serializes");
+        evidence["host_pause"] = serde_json::to_value(&host_pause).expect("host pause serializes");
         if let Some(interruption) = &interruption {
             evidence["peer_interruption"] = interruption.clone();
         }
@@ -1258,6 +1449,7 @@ pub(super) async fn run_with_capture(
         run_id,
         output_dir: config.output_dir,
         final_counters,
+        host_pause,
         summary,
     })
 }
@@ -1474,6 +1666,8 @@ struct SendLagObservation<'a> {
     sent_us: Option<u64>,
     preparation_us: Option<u64>,
     write_elapsed_us: Option<u64>,
+    /// Whole-process pause that covers this send's intended-to-observed window.
+    host_pause: Option<HostPauseGap>,
     reporting_worker: Option<diagnostics::ThreadScheduling>,
     /// Run-relative bounds enclose the wall read and worker snapshot.
     report_started_us: u64,
@@ -1489,6 +1683,7 @@ fn send_lag_observation<'a>(
     bound_us: u64,
     wake_us: u64,
     write_times: Option<(u64, u64)>,
+    host_pause: Option<HostPauseGap>,
 ) -> SendLagObservation<'a> {
     let observed_us = write_times.map_or(wake_us, |(_, sent_us)| sent_us);
     let report_started_us = micros(epoch.elapsed());
@@ -1517,6 +1712,7 @@ fn send_lag_observation<'a>(
         sent_us: write_times.map(|(_, sent)| sent),
         preparation_us: write_times.map(|(start, _)| start.saturating_sub(wake_us)),
         write_elapsed_us: write_times.map(|(start, sent)| sent.saturating_sub(start)),
+        host_pause,
         reporting_worker,
         report_started_us,
         report_finished_us,
@@ -2275,6 +2471,7 @@ struct PeerFacts {
     experiment: ExperimentContext,
     game_data_format: Option<GameDataEncoding>,
     progress: Option<PeerProgress>,
+    host_pause: HostPauseHandle,
 }
 
 /// The unsupported-format experiment context one peer's sends and inbound
@@ -2508,6 +2705,10 @@ async fn peer_task(
                     let wake_us = micros(epoch.elapsed());
                     let lag = wake_us.saturating_sub(send.intended_us);
                     if lag > facts.generator_lag_bound_us {
+                        let host_pause =
+                            facts
+                                .host_pause
+                                .gap_covering_epoch(epoch, send.intended_us, wake_us);
                         report_send_lag(
                             &log,
                             &send_lag_observation(
@@ -2517,6 +2718,7 @@ async fn peer_task(
                                 facts.generator_lag_bound_us,
                                 wake_us,
                                 None,
+                                host_pause,
                             ),
                         );
                         log.push_fault(InvalidReason::GeneratorSaturated {
@@ -2604,6 +2806,10 @@ async fn peer_task(
                     }
                     let sent_us = micros(epoch.elapsed());
                     if sent_us.saturating_sub(send.intended_us) > facts.generator_lag_bound_us {
+                        let host_pause =
+                            facts
+                                .host_pause
+                                .gap_covering_epoch(epoch, send.intended_us, sent_us);
                         report_send_lag(
                             &log,
                             &send_lag_observation(
@@ -2613,6 +2819,7 @@ async fn peer_task(
                                 facts.generator_lag_bound_us,
                                 wake_us,
                                 Some((write_start_us, sent_us)),
+                                host_pause,
                             ),
                         );
                     }
@@ -5036,6 +5243,7 @@ mod session_poll_tests {
                 },
                 game_data_format: None,
                 progress: None,
+                host_pause: HostPauseHandle::default(),
             },
             Vec::new(),
             receiver,
@@ -5267,7 +5475,7 @@ mod session_poll_tests {
             phase: crate::schedule::Phase::Measured,
         };
         let observation =
-            send_lag_observation(Instant::now(), "r0p3", send, 250_000, 517_628, None);
+            send_lag_observation(Instant::now(), "r0p3", send, 250_000, 517_628, None, None);
         let original = serde_json::to_value(&observation).expect("original warning");
         report_send_lag(&log, &observation);
         assert_eq!(serde_json::to_value(&observation).unwrap(), original);
@@ -5281,6 +5489,59 @@ mod session_poll_tests {
             assert_eq!(prefix[field], original[field], "trigger field {field}");
         }
         assert_eq!(prefix["receipt_push"]["count"], 0);
+    }
+
+    #[test]
+    fn host_pause_evidence_keeps_largest_gaps_and_attributes_covering_sends() {
+        let handle = HostPauseHandle::default();
+        handle.record(HostPauseGap {
+            start_us: 100,
+            end_us: 600,
+        });
+        handle.record(HostPauseGap {
+            start_us: 1_000,
+            end_us: 1_900,
+        });
+        assert_eq!(
+            handle.gap_covering(1_100, 1_500),
+            Some(HostPauseGap {
+                start_us: 1_000,
+                end_us: 1_900,
+            })
+        );
+        assert_eq!(handle.gap_covering(700, 900), None);
+        assert_eq!(
+            handle.gap_covering(200, 1_950),
+            Some(HostPauseGap {
+                start_us: 1_000,
+                end_us: 1_900,
+            })
+        );
+        let evidence = handle.evidence();
+        assert_eq!(evidence.max_gap_us, 900);
+        assert_eq!(evidence.gaps.len(), 2);
+    }
+
+    #[test]
+    fn host_pause_evidence_retains_only_the_largest_bounded_rows() {
+        let handle = HostPauseHandle::default();
+        for index in 0..(HOST_PAUSE_MAX_GAPS + 4) {
+            let start_us = u64::try_from(index).unwrap() * 1_000;
+            handle.record(HostPauseGap {
+                start_us,
+                end_us: start_us + u64::try_from(index).unwrap(),
+            });
+        }
+        let evidence = handle.evidence();
+        assert_eq!(evidence.gaps.len(), HOST_PAUSE_MAX_GAPS);
+        assert_eq!(
+            evidence.max_gap_us,
+            u64::try_from(HOST_PAUSE_MAX_GAPS + 3).unwrap()
+        );
+        assert!(
+            evidence.gaps.iter().all(|gap| gap.start_us >= 4_000),
+            "the four smallest rows must be evicted"
+        );
     }
 
     #[test]
@@ -5312,6 +5573,7 @@ mod session_poll_tests {
                 250_000,
                 wake,
                 write_times,
+                None,
             ))
             .expect("lag JSON");
             assert_eq!(evidence["stage"], stage);
@@ -5353,6 +5615,7 @@ mod session_poll_tests {
             },
             250_000,
             517_628,
+            None,
             None,
         );
         let offset_after = micros(epoch.elapsed());
@@ -6085,6 +6348,7 @@ mod session_poll_tests {
                     },
                     game_data_format: None,
                     progress: Some(progress.clone()),
+                    host_pause: HostPauseHandle::default(),
                 },
                 if churn {
                     vec![PeerChurnCycle {

@@ -675,6 +675,11 @@ async fn generator_saturation_invalidates_the_run_with_the_recorded_lag_and_unse
 
         let outcome = runner::run(config).await.expect("stall run completes");
         assert!(!outcome.summary.valid);
+        assert!(
+            !should_retry_host_pause(&outcome.summary.reasons, &outcome.host_pause),
+            "a declared sender stall must not be retried as a host pause: {:?}",
+            outcome.host_pause
+        );
         let saturated = outcome.summary.reasons.iter().any(|reason| {
             matches!(reason, oracle::InvalidReason::GeneratorSaturated { max_lag_us, bound_us }
                 if *max_lag_us >= config::micros(stall) && *bound_us == config::micros(bound))
@@ -871,6 +876,55 @@ fn pressure_overlay() -> serde_json::Value {
 /// The slower declared rate reduces generator work during this pressure control.
 /// Every omission must carry its exact gap report, the run must stay valid,
 /// and the server counter must equal the oracle's gap coverage.
+/// Retry only when every invalidation is generator saturation and the
+/// whole-process heartbeat covers the largest lag. A declared sender stall,
+/// runtime-only delay, or socket wait keeps the original failure.
+fn should_retry_host_pause(
+    reasons: &[oracle::InvalidReason],
+    evidence: &runner::HostPauseEvidence,
+) -> bool {
+    if reasons.is_empty()
+        || !reasons
+            .iter()
+            .all(|reason| matches!(reason, oracle::InvalidReason::GeneratorSaturated { .. }))
+    {
+        return false;
+    }
+    let max_lag_us = reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            oracle::InvalidReason::GeneratorSaturated { max_lag_us, .. } => Some(*max_lag_us),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    max_lag_us > 0 && evidence.max_gap_us >= max_lag_us
+}
+
+/// Run one pressure cell. A whole-process pause invalidates the measurement;
+/// retry once so an external host pause cannot fail a deterministic control.
+/// The second attempt is final.
+async fn run_pressure_cell(config: RunConfig) -> (runner::RunOutcome, tempfile::TempDir) {
+    for attempt in 0..2 {
+        let output = tempfile::tempdir().expect("create output tempdir");
+        let mut config = config.clone();
+        config.output_dir = output.path().to_path_buf();
+        let delivery_class = config.delivery_class;
+        let outcome = runner::run(config)
+            .await
+            .unwrap_or_else(|error| panic!("{delivery_class:?} pressure run: {error}"));
+        if attempt == 0 && should_retry_host_pause(&outcome.summary.reasons, &outcome.host_pause) {
+            eprintln!(
+                "pressure cell retried after a whole-process pause: {:?}",
+                outcome.host_pause
+            );
+            continue;
+        }
+        return (outcome, output);
+    }
+    unreachable!("the pressure cell returns on its second attempt")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
@@ -879,9 +933,7 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
         (DeliveryClass::Latest, "class_outcome_superseded"),
         (DeliveryClass::Volatile, "class_outcome_dropped"),
     ] {
-        let output = tempfile::tempdir().expect("create output tempdir");
         let mut config = scenario_config(Encoding::V3Json);
-        config.output_dir = output.path().to_path_buf();
         config.players_per_room = 2;
         config.delivery_class = delivery_class;
         config.latest_keys_per_sender = 1;
@@ -894,9 +946,7 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
         config.drain_grace = Duration::from_secs(2);
         config.server_overlay = pressure_overlay();
 
-        let outcome = runner::run(config)
-            .await
-            .unwrap_or_else(|error| panic!("{delivery_class:?} pressure run: {error}"));
+        let (outcome, output) = run_pressure_cell(config).await;
         let summary = &outcome.summary;
         let diagnostic = format!(
             "class={delivery_class:?}, totals={:?}, payload_bytes={:?}",
@@ -984,6 +1034,39 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
             "{diagnostic}"
         );
     }
+}
+
+#[test]
+fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() {
+    let saturation = |max_lag_us| oracle::InvalidReason::GeneratorSaturated {
+        max_lag_us,
+        bound_us: 500_000,
+    };
+    let evidence = |max_gap_us| runner::HostPauseEvidence {
+        max_gap_us,
+        gaps: vec![runner::HostPauseGap {
+            start_us: 0,
+            end_us: max_gap_us,
+        }],
+    };
+
+    assert!(should_retry_host_pause(
+        &[saturation(600_000)],
+        &evidence(700_000)
+    ));
+    assert!(should_retry_host_pause(
+        &[saturation(500_001), saturation(900_000)],
+        &evidence(900_000)
+    ));
+    assert!(!should_retry_host_pause(
+        &[saturation(600_000)],
+        &evidence(599_999)
+    ));
+    assert!(!should_retry_host_pause(
+        &[saturation(600_000), oracle::InvalidReason::ServerTerminated],
+        &evidence(900_000)
+    ));
+    assert!(!should_retry_host_pause(&[], &evidence(900_000)));
 }
 
 /// Distinct coalescing keys never coalesce: a latest run whose keys rotate
