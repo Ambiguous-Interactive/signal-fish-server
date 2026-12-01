@@ -1052,7 +1052,11 @@ class Orchestrator {
               }
               // A duplicate probe still needs an acknowledgment attempt: the
               // first attempt may have failed, and the sender still retries.
-              if (ackKey !== null) this.acknowledgeUnreliableProbe(peer, ackKey);
+              // A retained receipt from a retired link must not ack on its
+              // replacement.
+              if (ackKey !== null && this.engine.isCurrentGeneration(peer, generation)) {
+                this.acknowledgeUnreliableProbe(peer, ackKey);
+              }
               if (!firstPhysicalReceipt) {
                 return;
               }
@@ -2863,9 +2867,17 @@ class Orchestrator {
     // survives authoritative replacements and expired retry waits.
     this.retryingPairs.delete(peer);
     if (this.retiredPeers.delete(peer)) {
-      // A replacement link owns fresh receipt evidence, but queued handlers
-      // from the retired link keep their captured duplicate decision.
-      this.reportedExchangeReceipts.delete(peer);
+      // A replacement link owns fresh receipt evidence. Keep keys already
+      // admitted for the current generation so early probes cannot emit twice.
+      const generation = this.engine.generationOf(peer);
+      const reported = this.reportedExchangeReceipts.get(peer);
+      if (reported !== undefined) {
+        for (const key of Array.from(reported)) {
+          if (generation === undefined || !key.startsWith(`${generation}\0`)) {
+            reported.delete(key);
+          }
+        }
+      }
     }
     if (noteCurrentPairConnected(this.connectedPairs, this.pairConnectedReported, peer)) {
       this.emit({ event: 'p2p_pair_connected', peer });

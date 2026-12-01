@@ -1929,6 +1929,7 @@ impl Orchestrator<'_> {
             if peer != self.my_id {
                 self.exchange_ledger.reset_incarnation(peer);
                 self.clear_peer_exchange_retry_evidence(peer);
+                self.clear_peer_exchange_receipts(peer);
             }
         }
         self.lobby_state = Some(payload.lobby_state.clone());
@@ -2592,12 +2593,17 @@ impl Orchestrator<'_> {
         self.clear_unreliable_exchange_retry(peer);
         self.retry_exchange_sends_in_flight
             .retain(|(pending_peer, _)| *pending_peer != peer);
-        self.reported_exchange_receipts
-            .retain(|(receipt_peer, _, _)| *receipt_peer != peer);
         self.received_exchange_acks
             .retain(|(acked_peer, _)| *acked_peer != peer);
         self.sent_exchange_acks
             .retain(|(acked_peer, _)| *acked_peer != peer);
+    }
+
+    /// Drop receipt deduplication only when the incarnation can no longer
+    /// deliver an already-admitted receipt.
+    fn clear_peer_exchange_receipts(&mut self, peer: PlayerId) {
+        self.reported_exchange_receipts
+            .retain(|(receipt_peer, _, _)| *receipt_peer != peer);
     }
 
     fn exchange_gate_ready(&self) -> bool {
@@ -3489,6 +3495,7 @@ impl Orchestrator<'_> {
                         self.exchange_ledger.note_received(peer, label.clone());
                     }
                     if label == UNRELIABLE_LABEL
+                        && self.engine.is_current_generation(peer, generation)
                         && !self.sent_exchange_acks.contains(&(peer, generation))
                     {
                         // A duplicate probe still needs an acknowledgment
@@ -3603,6 +3610,7 @@ impl Orchestrator<'_> {
         self.selected_pair_evidence.clear(peer);
         self.connected_pairs.remove(&peer);
         self.clear_peer_exchange_retry_evidence(peer);
+        self.clear_peer_exchange_receipts(peer);
         self.p2p_reconnected_pairs.remove(&peer);
         self.ice_gathering_complete.remove(&peer);
         self.pair_retry_attempts.remove(&peer);
@@ -3973,6 +3981,7 @@ impl Orchestrator<'_> {
         self.ice_gathering_complete.remove(&peer);
         self.peer_status_from.remove(&peer);
         self.clear_peer_exchange_retry_evidence(peer);
+        self.clear_peer_exchange_receipts(peer);
         self.pending_signals.remove(&peer);
         self.pending_signal_deadlines.remove(&peer);
         if let Err(error) = self.engine.remove_peer(peer).await {
@@ -4316,6 +4325,7 @@ impl Orchestrator<'_> {
         self.engine.invalidate_pending_receipts(player_id);
         self.exchange_ledger.reset_incarnation(player_id);
         self.clear_peer_exchange_retry_evidence(player_id);
+        self.clear_peer_exchange_receipts(player_id);
         if self.expected_peers.contains(&player_id) {
             self.prepare_retained_pair_replacement(player_id).await;
         }

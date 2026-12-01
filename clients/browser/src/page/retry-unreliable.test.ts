@@ -233,7 +233,8 @@ try {
   assert(sent[0]?.label === 'unreliable', 'the unreliable label carries the first probe');
   // The peer's probes arrive, but that does not acknowledge ours. Our
   // unreliable probe is lost in the other direction and must still retry.
-  reliable.receive();
+  // The reliable probe is withheld until after the acknowledgment checks so
+  // the client cannot finish its success linger while they run.
   unreliable.receive();
   await turn();
   assert(reliable.ackAttempts === 1, 'the first acknowledgment attempt fails');
@@ -275,6 +276,10 @@ try {
     sent.filter((probe) => probe.label === 'unreliable').length === retriesAfterWrongLabel,
     'the reliable ack stops further outbound retries',
   );
+
+  // The peer's reliable probe repays the final exchange debt.
+  reliable.receive();
+  await turn();
 
   // The retry arrived. The exchange completes without another send event.
   advanceTimers(2100);
