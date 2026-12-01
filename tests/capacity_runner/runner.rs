@@ -387,10 +387,6 @@ impl HostPauseGap {
     fn busy_us(self) -> u64 {
         self.busy_end_us.saturating_sub(self.busy_start_us)
     }
-
-    fn overlaps(self, start_us: u64, end_us: u64) -> bool {
-        self.start_us <= end_us && self.end_us >= start_us
-    }
 }
 
 /// One saturated send and the pause that covered its own lag window.
@@ -459,41 +455,6 @@ impl HostPauseHandle {
         }
     }
 
-    /// The largest recorded pause on one thread that overlaps the window.
-    fn gap_covering(&self, thread: usize, start_us: u64, end_us: u64) -> Option<HostPauseGap> {
-        self.gaps[thread]
-            .lock()
-            .expect("host pause evidence")
-            .rows
-            .iter()
-            .copied()
-            .filter(|gap| gap.overlaps(start_us, end_us))
-            .max_by_key(|gap| gap.duration_us())
-    }
-
-    /// Attribute a run-epoch window. The heartbeat starts before the epoch,
-    /// so shift the window into the heartbeat's own origin.
-    fn gap_covering_epoch(
-        &self,
-        thread: usize,
-        epoch: Instant,
-        start_us: u64,
-        end_us: u64,
-    ) -> Option<HostPauseGap> {
-        let offset_us = micros(epoch.saturating_duration_since(self.origin));
-        self.gap_covering(
-            thread,
-            start_us.saturating_add(offset_us),
-            end_us.saturating_add(offset_us),
-        )
-        .map(|gap| {
-            HostPauseGap::wall(
-                gap.start_us.saturating_sub(offset_us),
-                gap.end_us.saturating_sub(offset_us),
-            )
-        })
-    }
-
     /// Keep the run-epoch window that belongs to one saturated send. The
     /// covering pause is resolved at finish, after both heartbeat threads
     /// have recorded their gaps and joined.
@@ -527,10 +488,6 @@ impl HostPauseHandle {
             .flat_map(|thread| thread.rows.iter().copied())
             .collect();
         let max_gap_us = rows.iter().map(|gap| gap.duration_us()).max().unwrap_or(0);
-        let mut display = rows;
-        display.sort_unstable_by_key(|gap| std::cmp::Reverse(gap.duration_us()));
-        display.truncate(HOST_PAUSE_EVIDENCE_MAX_GAPS);
-        display.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
         let unions: Vec<_> = gaps.iter().map(|thread| merge_gaps(&thread.rows)).collect();
         let saturations = pending
             .rows
@@ -552,12 +509,25 @@ impl HostPauseHandle {
             .collect();
         HostPauseEvidence {
             max_gap_us,
-            gaps: display,
+            gaps: rows,
             saturations,
             gaps_truncated: gaps.iter().any(|thread| thread.truncated),
             saturations_truncated: pending.truncated,
         }
     }
+}
+
+/// Rebase to the run epoch, drop empty rows, keep the largest visible rows,
+/// then return them in time order.
+fn finalize_gaps(gaps: &mut Vec<HostPauseGap>, offset_us: u64) {
+    for gap in gaps.iter_mut() {
+        gap.start_us = gap.start_us.saturating_sub(offset_us);
+        gap.end_us = gap.end_us.saturating_sub(offset_us);
+    }
+    gaps.retain(|gap| gap.start_us < gap.end_us && gap.end_us > 0);
+    gaps.sort_unstable_by_key(|gap| std::cmp::Reverse(gap.duration_us()));
+    gaps.truncate(HOST_PAUSE_EVIDENCE_MAX_GAPS);
+    gaps.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
 }
 
 /// Merge each thread's gaps into non-overlapping sorted intervals.
@@ -569,6 +539,10 @@ fn merge_gaps(gaps: &[HostPauseGap]) -> Vec<HostPauseGap> {
         if let Some(last) = merged.last_mut() {
             if gap.start_us <= last.end_us {
                 last.end_us = last.end_us.max(gap.end_us);
+                // Busy time is cumulative: keep the first start and extend the
+                // end so the merged row covers both gaps and the interval
+                // between them.
+                last.busy_end_us = gap.busy_end_us;
                 continue;
             }
         }
@@ -685,13 +659,7 @@ impl HostHeartbeat {
         self.stop_and_join();
         let offset_us = micros(epoch.saturating_duration_since(self.handle.origin));
         let mut evidence = self.handle.evidence();
-        for gap in &mut evidence.gaps {
-            gap.start_us = gap.start_us.saturating_sub(offset_us);
-            gap.end_us = gap.end_us.saturating_sub(offset_us);
-        }
-        evidence
-            .gaps
-            .retain(|gap| gap.start_us < gap.end_us && gap.end_us > 0);
+        finalize_gaps(&mut evidence.gaps, offset_us);
         evidence.max_gap_us = evidence
             .gaps
             .iter()
@@ -1858,9 +1826,6 @@ struct SendLagObservation<'a> {
     sent_us: Option<u64>,
     preparation_us: Option<u64>,
     write_elapsed_us: Option<u64>,
-    /// Pause known when this report was written. The invalid-run
-    /// `host_pause.saturations` rows are the authoritative retry evidence.
-    host_pause: Option<HostPauseGap>,
     reporting_worker: Option<diagnostics::ThreadScheduling>,
     /// Run-relative bounds enclose the wall read and worker snapshot.
     report_started_us: u64,
@@ -1876,7 +1841,6 @@ fn send_lag_observation<'a>(
     bound_us: u64,
     wake_us: u64,
     write_times: Option<(u64, u64)>,
-    host_pause: Option<HostPauseGap>,
 ) -> SendLagObservation<'a> {
     let observed_us = write_times.map_or(wake_us, |(_, sent_us)| sent_us);
     let report_started_us = micros(epoch.elapsed());
@@ -1905,7 +1869,6 @@ fn send_lag_observation<'a>(
         sent_us: write_times.map(|(_, sent)| sent),
         preparation_us: write_times.map(|(start, _)| start.saturating_sub(wake_us)),
         write_elapsed_us: write_times.map(|(start, sent)| sent.saturating_sub(start)),
-        host_pause,
         reporting_worker,
         report_started_us,
         report_finished_us,
@@ -2720,6 +2683,10 @@ fn reconnect_deadline_detail(progress: Option<&PeerProgress>) -> String {
 }
 
 /// Sum of all Tokio worker busy time since the runtime was created.
+///
+/// Tokio measures a poll that spans a process suspension as busy. That can
+/// overstate activity and suppress a host-pause retry; the error is
+/// conservative because the cell then fails instead of hiding a gap.
 fn runtime_busy_us(metrics: &tokio::runtime::RuntimeMetrics) -> u64 {
     (0..metrics.num_workers()).fold(0_u64, |total, worker| {
         total.saturating_add(micros(metrics.worker_total_busy_duration(worker)))
@@ -2905,12 +2872,6 @@ async fn peer_task(
                     let wake_us = micros(epoch.elapsed());
                     let lag = wake_us.saturating_sub(send.intended_us);
                     if lag > facts.generator_lag_bound_us {
-                        let host_pause = facts.host_pause.gap_covering_epoch(
-                            0,
-                            epoch,
-                            send.intended_us,
-                            wake_us,
-                        );
                         facts.host_pause.record_saturation_epoch(
                             epoch,
                             lag,
@@ -2926,7 +2887,6 @@ async fn peer_task(
                                 facts.generator_lag_bound_us,
                                 wake_us,
                                 None,
-                                host_pause,
                             ),
                         );
                         log.push_fault(InvalidReason::GeneratorSaturated {
@@ -3015,12 +2975,6 @@ async fn peer_task(
                     let sent_us = micros(epoch.elapsed());
                     let completed_lag = sent_us.saturating_sub(send.intended_us);
                     if completed_lag > facts.generator_lag_bound_us {
-                        let host_pause = facts.host_pause.gap_covering_epoch(
-                            0,
-                            epoch,
-                            send.intended_us,
-                            sent_us,
-                        );
                         facts.host_pause.record_saturation_epoch(
                             epoch,
                             completed_lag,
@@ -3036,7 +2990,6 @@ async fn peer_task(
                                 facts.generator_lag_bound_us,
                                 wake_us,
                                 Some((write_start_us, sent_us)),
-                                host_pause,
                             ),
                         );
                     }
@@ -5692,7 +5645,7 @@ mod session_poll_tests {
             phase: crate::schedule::Phase::Measured,
         };
         let observation =
-            send_lag_observation(Instant::now(), "r0p3", send, 250_000, 517_628, None, None);
+            send_lag_observation(Instant::now(), "r0p3", send, 250_000, 517_628, None);
         let original = serde_json::to_value(&observation).expect("original warning");
         report_send_lag(&log, &observation);
         assert_eq!(serde_json::to_value(&observation).unwrap(), original);
@@ -5715,15 +5668,6 @@ mod session_poll_tests {
             handle.record(thread, HostPauseGap::wall(100, 600));
             handle.record(thread, HostPauseGap::wall(1_000, 1_900));
         }
-        assert_eq!(
-            handle.gap_covering(0, 1_100, 1_500),
-            Some(HostPauseGap::wall(1_000, 1_900))
-        );
-        assert_eq!(handle.gap_covering(0, 700, 900), None);
-        assert_eq!(
-            handle.gap_covering(0, 200, 1_950),
-            Some(HostPauseGap::wall(1_000, 1_900))
-        );
         let evidence = handle.evidence();
         assert_eq!(evidence.max_gap_us, 900);
         assert_eq!(evidence.gaps.len(), 4);
@@ -5754,10 +5698,6 @@ mod session_poll_tests {
                 pause_us: 450,
                 runtime_busy_us: 0,
             }]
-        );
-        assert_eq!(
-            partial.gap_covering_epoch(0, partial_epoch, 120, 500),
-            Some(HostPauseGap::wall(50, 550))
         );
 
         let single = HostPauseHandle::default();
@@ -5805,16 +5745,28 @@ mod session_poll_tests {
             }
         }
         let evidence = handle.evidence();
-        assert_eq!(evidence.gaps.len(), HOST_PAUSE_EVIDENCE_MAX_GAPS);
+        assert_eq!(evidence.gaps.len(), (HOST_PAUSE_EVIDENCE_MAX_GAPS + 4) * 2);
         assert!(!evidence.gaps_truncated);
         assert_eq!(
             evidence.max_gap_us,
             u64::try_from(HOST_PAUSE_EVIDENCE_MAX_GAPS + 3).unwrap()
         );
+        let mut visible = evidence.gaps.clone();
+        finalize_gaps(&mut visible, 0);
+        assert_eq!(visible.len(), HOST_PAUSE_EVIDENCE_MAX_GAPS);
         assert!(
-            evidence.gaps.iter().all(|gap| gap.start_us >= 4_000),
+            visible.iter().all(|gap| gap.start_us >= 4_000),
             "the four smallest rows must be omitted from evidence"
         );
+
+        let mut preparation = Vec::new();
+        for index in 0..HOST_PAUSE_EVIDENCE_MAX_GAPS {
+            let start_us = u64::try_from(index).unwrap() * 1_000;
+            preparation.push(HostPauseGap::wall(start_us, start_us + 100));
+        }
+        preparation.push(HostPauseGap::wall(100_000, 100_060));
+        finalize_gaps(&mut preparation, 100_000);
+        assert_eq!(preparation, vec![HostPauseGap::wall(0, 60)]);
     }
 
     #[test]
@@ -5846,7 +5798,6 @@ mod session_poll_tests {
                 250_000,
                 wake,
                 write_times,
-                None,
             ))
             .expect("lag JSON");
             assert_eq!(evidence["stage"], stage);
@@ -5888,7 +5839,6 @@ mod session_poll_tests {
             },
             250_000,
             517_628,
-            None,
             None,
         );
         let offset_after = micros(epoch.elapsed());

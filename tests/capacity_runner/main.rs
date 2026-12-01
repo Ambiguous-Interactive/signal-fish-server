@@ -951,6 +951,8 @@ async fn run_pressure_cell(
         let mut config = config.clone();
         config.output_dir = output.path().to_path_buf();
         let delivery_class = config.delivery_class;
+        // pause_reads is this cell's pressure workload and slow_reader is a
+        // reader-side hook; neither explains a sender's scheduled-send lag.
         let declared_generator_fault = config.pause_sends.is_some()
             || config.stall_senders.is_some()
             || config.kill_server_after.is_some();
