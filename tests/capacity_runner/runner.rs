@@ -378,6 +378,7 @@ impl HostPauseGap {
 pub(crate) struct HostPauseSaturation {
     pub lag_us: u64,
     pub pause_us: u64,
+    pub runtime_busy_us: u64,
 }
 
 /// A saturation window retained until both heartbeat threads have joined.
@@ -386,6 +387,7 @@ struct PendingSaturation {
     lag_us: u64,
     start_us: u64,
     end_us: u64,
+    runtime_busy_us: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -474,7 +476,14 @@ impl HostPauseHandle {
     /// Keep the run-epoch window that belongs to one saturated send. The
     /// covering pause is resolved at finish, after both heartbeat threads
     /// have recorded their gaps and joined.
-    fn record_saturation_epoch(&self, epoch: Instant, lag_us: u64, start_us: u64, end_us: u64) {
+    fn record_saturation_epoch(
+        &self,
+        epoch: Instant,
+        lag_us: u64,
+        start_us: u64,
+        end_us: u64,
+        runtime_busy_us: u64,
+    ) {
         let offset_us = micros(epoch.saturating_duration_since(self.origin));
         let mut saturations = self.saturations.lock().expect("host pause saturations");
         if saturations.rows.len() >= HOST_PAUSE_MAX_SATURATIONS {
@@ -485,6 +494,7 @@ impl HostPauseHandle {
             lag_us,
             start_us: start_us.saturating_add(offset_us),
             end_us: end_us.saturating_add(offset_us),
+            runtime_busy_us,
         });
     }
 
@@ -521,6 +531,7 @@ impl HostPauseHandle {
                     saturation.start_us,
                     saturation.end_us,
                 ),
+                runtime_busy_us: saturation.runtime_busy_us,
             })
             .collect();
         HostPauseEvidence {
@@ -655,6 +666,12 @@ impl HostHeartbeat {
         evidence
             .gaps
             .retain(|gap| gap.start_us < gap.end_us && gap.end_us > 0);
+        evidence.max_gap_us = evidence
+            .gaps
+            .iter()
+            .map(|gap| gap.duration_us())
+            .max()
+            .unwrap_or(0);
         evidence
     }
 
@@ -2676,6 +2693,13 @@ fn reconnect_deadline_detail(progress: Option<&PeerProgress>) -> String {
     )
 }
 
+/// Sum of all Tokio worker busy time since the runtime was created.
+fn runtime_busy_us(metrics: &tokio::runtime::RuntimeMetrics) -> u64 {
+    (0..metrics.num_workers()).fold(0_u64, |total, worker| {
+        total.saturating_add(micros(metrics.worker_total_busy_duration(worker)))
+    })
+}
+
 /// One peer's whole session lifecycle.
 ///
 /// Sends follow the schedule independent of response completion (generator
@@ -2713,6 +2737,8 @@ async fn peer_task(
 ) {
     let receipt_recipient = ReceiptName::from(recipient.as_str());
     let first_measured = plan.sends.first_measured_seq();
+    let runtime_metrics = tokio::runtime::Handle::current().metrics();
+    let mut busy_at_previous_send = runtime_busy_us(&runtime_metrics);
     // This peer's incarnation index: 1 on the first connection, +1 on every
     // rejoin. It — not the server's per-connection epoch — is the stream
     // identity the sends are stamped with.
@@ -2861,11 +2887,14 @@ async fn peer_task(
                             send.intended_us,
                             wake_us,
                         );
+                        let runtime_busy =
+                            runtime_busy_us(&runtime_metrics).saturating_sub(busy_at_previous_send);
                         facts.host_pause.record_saturation_epoch(
                             epoch,
                             lag,
                             send.intended_us,
                             wake_us,
+                            runtime_busy,
                         );
                         report_send_lag(
                             &log,
@@ -2971,11 +3000,14 @@ async fn peer_task(
                             send.intended_us,
                             sent_us,
                         );
+                        let runtime_busy =
+                            runtime_busy_us(&runtime_metrics).saturating_sub(busy_at_previous_send);
                         facts.host_pause.record_saturation_epoch(
                             epoch,
                             completed_lag,
                             send.intended_us,
                             sent_us,
+                            runtime_busy,
                         );
                         report_send_lag(
                             &log,
@@ -3050,6 +3082,7 @@ async fn peer_task(
             match event {
                 SessionEvent::Send(SendOutcome::Sent) => {
                     sends.next();
+                    busy_at_previous_send = runtime_busy_us(&runtime_metrics);
                 }
                 SessionEvent::Send(SendOutcome::Stopped) => outbound_stopped = true,
                 SessionEvent::Quiescence => return,
@@ -5698,13 +5731,14 @@ mod session_poll_tests {
         assert!(evidence.saturations.is_empty());
 
         let epoch = handle.origin + Duration::from_micros(50);
-        handle.record_saturation_epoch(epoch, 400, 100, 500);
+        handle.record_saturation_epoch(epoch, 400, 100, 500, 0);
         let evidence = handle.evidence();
         assert_eq!(
             evidence.saturations,
             vec![HostPauseSaturation {
                 lag_us: 400,
                 pause_us: 400,
+                runtime_busy_us: 0,
             }]
         );
 
@@ -5719,12 +5753,13 @@ mod session_poll_tests {
             );
         }
         let partial_epoch = partial.origin + Duration::from_micros(50);
-        partial.record_saturation_epoch(partial_epoch, 600, 100, 700);
+        partial.record_saturation_epoch(partial_epoch, 600, 100, 700, 0);
         assert_eq!(
             partial.evidence().saturations,
             vec![HostPauseSaturation {
                 lag_us: 600,
                 pause_us: 450,
+                runtime_busy_us: 0,
             }]
         );
         assert_eq!(
@@ -5743,7 +5778,7 @@ mod session_poll_tests {
                 end_us: 600,
             },
         );
-        single.record_saturation_epoch(single.origin + Duration::from_micros(50), 400, 100, 500);
+        single.record_saturation_epoch(single.origin + Duration::from_micros(50), 400, 100, 500, 0);
         assert_eq!(single.evidence().saturations[0].pause_us, 0);
 
         let split = HostPauseHandle::default();
@@ -5761,7 +5796,7 @@ mod session_poll_tests {
                 end_us: 300,
             },
         );
-        split.record_saturation_epoch(split.origin, 200, 100, 300);
+        split.record_saturation_epoch(split.origin, 200, 100, 300, 0);
         assert_eq!(split.evidence().saturations[0].pause_us, 0);
 
         let overlap = HostPauseHandle::default();
@@ -5779,7 +5814,7 @@ mod session_poll_tests {
                 end_us: 300,
             },
         );
-        overlap.record_saturation_epoch(overlap.origin, 200, 100, 300);
+        overlap.record_saturation_epoch(overlap.origin, 200, 100, 300, 0);
         assert_eq!(overlap.evidence().saturations[0].pause_us, 100);
     }
 

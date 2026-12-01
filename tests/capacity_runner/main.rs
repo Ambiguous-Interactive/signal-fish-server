@@ -881,6 +881,9 @@ fn pressure_overlay() -> serde_json::Value {
 /// jitter and still rejects a gap that covers only a small part of the lag.
 const HOST_PAUSE_COVERAGE_SLACK_US: u64 = 10_000;
 
+/// Runtime work during the window means the delay was not a process pause.
+const HOST_PAUSE_RUNTIME_SLACK_US: u64 = 10_000;
+
 /// Retry only when every invalidation is generator saturation, every
 /// saturated send has a covering pause that accounts for its own lag, and
 /// the aggregate saturation reason is explained by a recorded saturation.
@@ -921,13 +924,21 @@ fn should_retry_host_pause(
                 .pause_us
                 .saturating_add(HOST_PAUSE_COVERAGE_SLACK_US)
                 >= saturation.lag_us
+                && saturation.runtime_busy_us <= HOST_PAUSE_RUNTIME_SLACK_US
         })
 }
 
 /// Run one pressure cell. A whole-process pause invalidates the measurement;
 /// retry once so an external host pause cannot fail a deterministic control.
 /// The second attempt is final.
-async fn run_pressure_cell(config: RunConfig) -> (runner::RunOutcome, tempfile::TempDir) {
+async fn run_pressure_cell(
+    config: RunConfig,
+) -> (
+    runner::RunOutcome,
+    tempfile::TempDir,
+    Option<tempfile::TempDir>,
+) {
+    let mut first_attempt = None;
     for attempt in 0..2 {
         let output = tempfile::tempdir().expect("create output tempdir");
         let mut config = config.clone();
@@ -938,12 +949,14 @@ async fn run_pressure_cell(config: RunConfig) -> (runner::RunOutcome, tempfile::
             .unwrap_or_else(|error| panic!("{delivery_class:?} pressure run: {error}"));
         if attempt == 0 && should_retry_host_pause(&outcome.summary.reasons, &outcome.host_pause) {
             eprintln!(
-                "pressure cell retried after a whole-process pause: {:?}",
-                outcome.host_pause
+                "pressure cell retried after a whole-process pause: {:?}; artifacts: {}",
+                outcome.host_pause,
+                output.path().display()
             );
+            first_attempt = Some(output);
             continue;
         }
-        return (outcome, output);
+        return (outcome, output, first_attempt);
     }
     unreachable!("the pressure cell returns on its second attempt")
 }
@@ -969,7 +982,7 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
         config.drain_grace = Duration::from_secs(2);
         config.server_overlay = pressure_overlay();
 
-        let (outcome, output) = run_pressure_cell(config).await;
+        let (outcome, output, _first_attempt) = run_pressure_cell(config).await;
         let summary = &outcome.summary;
         let diagnostic = format!(
             "class={delivery_class:?}, totals={:?}, payload_bytes={:?}",
@@ -1065,7 +1078,11 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
         max_lag_us,
         bound_us: 500_000,
     };
-    let observation = |lag_us, pause_us| runner::HostPauseSaturation { lag_us, pause_us };
+    let observation = |lag_us, pause_us, runtime_busy_us| runner::HostPauseSaturation {
+        lag_us,
+        pause_us,
+        runtime_busy_us,
+    };
     let evidence = |saturations: Vec<runner::HostPauseSaturation>| runner::HostPauseEvidence {
         max_gap_us: saturations
             .iter()
@@ -1080,42 +1097,49 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
 
     assert!(should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(vec![observation(600_000, 700_000)])
+        &evidence(vec![observation(600_000, 700_000, 0)])
     ));
     assert!(should_retry_host_pause(
         &[saturation(500_001), saturation(900_000)],
         &evidence(vec![
-            observation(500_001, 500_001),
-            observation(900_000, 900_000),
+            observation(500_001, 500_001, 0),
+            observation(900_000, 900_000, 0),
         ])
     ));
     assert!(should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(vec![observation(600_000, 590_000)])
+        &evidence(vec![observation(600_000, 590_000, 0)])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(vec![observation(600_000, 589_999)])
+        &evidence(vec![observation(600_000, 589_999, 0)])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(vec![observation(600_000, 1)])
+        &evidence(vec![observation(600_000, 1, 0)])
+    ));
+    assert!(!should_retry_host_pause(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 700_000, 600_000)])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(950_000)],
-        &evidence(vec![observation(600_000, 700_000)])
+        &evidence(vec![observation(600_000, 700_000, 0)])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(800_000)],
-        &evidence(vec![observation(600_000, 900_000), observation(900_000, 0),])
+        &evidence(vec![
+            observation(600_000, 900_000, 0),
+            observation(900_000, 0, 0),
+        ])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(600_000), oracle::InvalidReason::ServerTerminated],
-        &evidence(vec![observation(600_000, 700_000)])
+        &evidence(vec![observation(600_000, 700_000, 0)])
     ));
     assert!(!should_retry_host_pause(
         &[],
-        &evidence(vec![observation(600_000, 700_000)])
+        &evidence(vec![observation(600_000, 700_000, 0)])
     ));
     assert!(!should_retry_host_pause(
         &[saturation(600_000)],
@@ -1124,7 +1148,7 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
     let truncated = runner::HostPauseEvidence {
         max_gap_us: 900_000,
         gaps: Vec::new(),
-        saturations: vec![observation(600_000, 700_000)],
+        saturations: vec![observation(600_000, 700_000, 0)],
         gaps_truncated: false,
         saturations_truncated: true,
     };
