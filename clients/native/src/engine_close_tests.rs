@@ -1,6 +1,18 @@
 use super::{receive_tests::LivePair, *};
 use crate::socket_tests::TRANSPORT_OBSERVATION_POLL_INTERVAL;
 
+/// Wall-clock budget for observing one remote channel reset.
+///
+/// The native suite also runs under AddressSanitizer, where the test harness
+/// executes many cases in parallel. A healthy reactor task can be
+/// descheduled for several seconds under that load; the historical #1120
+/// timeout used a fixed five-second bound, which could reject a reset that
+/// was still making progress. Keep a bounded wait so a real protocol stall
+/// still fails, but leave enough headroom for scheduler pauses. The panic
+/// below retains the exact states and reactor progress when the bound is
+/// exceeded.
+const RESET_OBSERVATION_BUDGET: Duration = Duration::from_secs(30);
+
 // Regression #1219: empty-message SCTP padding is not an application byte.
 /// Empty messages preserve exact application-byte statistics through reset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2310,17 +2322,48 @@ async fn full_channel_remote_reset_starts_before_accepted_data_reaches_udp() {
     remote_reset_with_packet_history(false, false, true).await;
 }
 
+/// A healthy reset must survive a reactor scheduling pause longer than the
+/// legacy five-second observation bound (#1120).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_reset_survives_a_reactor_pause_beyond_the_legacy_budget() {
+    remote_reset_with_packet_history_and_pause(false, false, false, Some(Duration::from_secs(6)))
+        .await;
+}
+
 /// Check blocked senders across reset with the selected packet-loss and pause history.
 async fn remote_reset_with_packet_history(
     drop_remote_application_transmit: bool,
     drop_local_application_transmit: bool,
     hold_accepted_packet: bool,
 ) {
+    remote_reset_with_packet_history_and_pause(
+        drop_remote_application_transmit,
+        drop_local_application_transmit,
+        hold_accepted_packet,
+        None,
+    )
+    .await;
+}
+
+/// The shared reset history. `observed_pause` holds the local reactor after
+/// the remote close for one focused scheduling-delay control; the ordinary
+/// matrix passes `None` and runs every case.
+async fn remote_reset_with_packet_history_and_pause(
+    drop_remote_application_transmit: bool,
+    drop_local_application_transmit: bool,
+    hold_accepted_packet: bool,
+    observed_pause: Option<Duration>,
+) {
     for initiator_sends in [true, false] {
         for label in [RELIABLE_LABEL, UNRELIABLE_LABEL] {
             for limit in [1, 8] {
                 if (drop_local_application_transmit || hold_accepted_packet)
                     && (label != UNRELIABLE_LABEL || limit != 1)
+                {
+                    continue;
+                }
+                if observed_pause.is_some()
+                    && !(initiator_sends && label == RELIABLE_LABEL && limit == 1)
                 {
                     continue;
                 }
@@ -2373,7 +2416,7 @@ async fn remote_reset_with_packet_history(
                 );
                 remote_runtime.resume();
                 if hold_accepted_packet {
-                    tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::time::timeout(RESET_OBSERVATION_BUDGET, async {
                         while remote_runtime
                             .progress
                             .application_sent
@@ -2397,7 +2440,15 @@ async fn remote_reset_with_packet_history(
                  * caller suspended until the public state proves terminal reset,
                  * then re-poll its already pending operations.
                  */
-                let reset = tokio::time::timeout(Duration::from_secs(5), async {
+                let reset = tokio::time::timeout(RESET_OBSERVATION_BUDGET, async {
+                    if let Some(pause) = observed_pause {
+                        // Model a descheduled reactor under the parallel ASAN
+                        // suite: the reset is healthy, but no reset work runs
+                        // until the hold ends.
+                        local_runtime.pause().await;
+                        tokio::time::sleep(pause).await;
+                        local_runtime.resume();
+                    }
                     while !matches!(
                         channel.ready_state().await,
                         Ok(rtc::data_channel::RTCDataChannelState::Closed)
@@ -2457,7 +2508,7 @@ async fn remote_reset_with_packet_history(
                 );
                 eprintln!("remote-reset complete: {context}; remote_packets_before={before_reset}; remote_packets_after={after_reset}; local_packets_before={before_local_send}; local_packets_after={}", local_runtime.progress.snapshot());
 
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(RESET_OBSERVATION_BUDGET, async {
                     let (ready, binary, text) = tokio::join!(&mut writable, &mut binary, &mut text);
                     for result in [ready, binary, text] {
                         assert_channel_closed(result);
