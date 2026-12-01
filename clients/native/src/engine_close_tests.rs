@@ -2401,7 +2401,7 @@ async fn remote_reset_with_packet_history_and_pause(
                     before_local_send["reactor_polls"],
                     "the local driver stays held while the callers reach capacity waits"
                 );
-                if !hold_accepted_packet {
+                if !hold_accepted_packet && observed_pause.is_none() {
                     local_runtime.resume();
                 }
                 let before_reset = remote_runtime.progress.snapshot();
@@ -2443,9 +2443,9 @@ async fn remote_reset_with_packet_history_and_pause(
                 let reset = tokio::time::timeout(RESET_OBSERVATION_BUDGET, async {
                     if let Some(pause) = observed_pause {
                         // Model a descheduled reactor under the parallel ASAN
-                        // suite: the reset is healthy, but no reset work runs
-                        // until the hold ends.
-                        local_runtime.pause().await;
+                        // suite: the local hold above starts before the remote
+                        // close, so the reset cannot be processed until this
+                        // sleep ends. Then resume inside the observation window.
                         tokio::time::sleep(pause).await;
                         local_runtime.resume();
                     }
