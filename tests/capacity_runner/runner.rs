@@ -5616,13 +5616,21 @@ mod session_poll_tests {
             start_us: 100,
             end_us: 600,
         });
-        partial.record_saturation_epoch(partial.origin + Duration::from_micros(50), 600, 100, 700);
+        let partial_epoch = partial.origin + Duration::from_micros(50);
+        partial.record_saturation_epoch(partial_epoch, 600, 100, 700);
         assert_eq!(
             partial.evidence().saturations,
             vec![HostPauseSaturation {
                 lag_us: 600,
                 pause_us: 450,
             }]
+        );
+        assert_eq!(
+            partial.gap_covering_epoch(partial_epoch, 120, 500),
+            Some(HostPauseGap {
+                start_us: 50,
+                end_us: 550,
+            })
         );
     }
 
