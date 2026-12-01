@@ -20,6 +20,7 @@ for (const entryPoint of [
   'src/page/room-left.test.ts',
   'src/page/partial-channel.test.ts',
   'src/page/mesh-debt.test.ts',
+  'src/page/retry-unreliable.test.ts',
   'src/page/buffered-retirement.test.ts',
   'src/page/run-cutoff.test.ts',
   'src/page/relay-cutoff.test.ts',

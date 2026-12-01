@@ -61,6 +61,7 @@ for (const unpaidInitiates of [false, true]) {
         }
         send(text: string): void {
           assert(this.readyState === 'open', `${context}: send on a live channel`);
+          if (text.includes('signal_fish_exchange_ack')) return;
           sent.push({ peer: this.owner, label: this.label, text });
         }
         receive(from = this.owner): void {
@@ -314,7 +315,10 @@ for (const unpaidInitiates of [false, true]) {
         const healthyReceipts = events.filter(
           (event) => event['event'] === 'channel_message' && event['peer'] === healthy,
         ).length;
-        for (const channel of healthyLink.channels.values()) channel.receive();
+        for (const channel of healthyLink.channels.values())
+          channel.onmessage?.({
+            data: JSON.stringify({ event: 'healthy-traffic', channel: channel.label }),
+          });
         await turn();
         assert(
           events.filter(

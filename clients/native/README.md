@@ -14,9 +14,12 @@ library callers must use a mutable `Engine` to call `start_selected_candidate_pa
 receive-credit replies without waiting for unrelated packets or protocol timers. Packets refused at a full receive window still need normal retransmission. Remote channel resets
 follow earlier queued input before reporting closure. A remote close or a stopped channel event stream triggers link cleanup and relay fallback. A missing channel, failed send, or
 stalled exchange send uses the same cleanup and keeps the signaling session live. Each local exchange send has a one-second limit and respects the shorter active operation
-deadline. A failed or expired send keeps its exchange debt; a failed signaling write still ends the session. The engine observes every required channel as open before reporting a
-connected pair. Delayed open callbacks do not revive channels that already closed. A channel can still close after its state check. **Migration:** Native library callers must now
-await `Engine::note_channel_open`.
+deadline. The zero-retransmit unreliable probe is retried on the same link at 50 ms intervals, up to eight times, until the exchange window ends; an inbound probe does not
+acknowledge the outbound probe. The receiver acknowledges it with a private message on the reliable channel, which stops the retries. Reliable probes stay one-shot. Exchange mode
+reserves the exact probe and acknowledgment payloads on the labelled data channels. A failed or expired send keeps its exchange debt; a failed signaling write still ends the
+session. The engine observes every required channel as open before reporting a connected pair.
+Delayed open callbacks do not revive channels that already closed. A channel can still close after its state check. **Migration:** Native library callers must now await
+`Engine::note_channel_open`.
 
 Use `Engine::send_channel(peer, label).await` to select a channel for a new send. It returns `None` after observed terminal connection state, required-channel loss, or receive
 refusal, even before the owner drains the terminal event. `Engine::channel` returns raw stored handles for diagnostics and closure. A later loss can race selection. Apply an

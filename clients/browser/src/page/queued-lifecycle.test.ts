@@ -75,6 +75,7 @@ for (const [scenario, boundary] of (
       this.maxRetransmits = this.ordered ? null : 0;
     }
     send(text: string): void {
+      if (text.includes('signal_fish_exchange_ack')) return;
       probes.push({ label: this.label, text });
     }
     close(): void {
