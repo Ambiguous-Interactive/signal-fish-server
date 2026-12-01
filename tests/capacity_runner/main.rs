@@ -672,11 +672,16 @@ async fn generator_saturation_invalidates_the_run_with_the_recorded_lag_and_unse
         let stall = bound + Duration::from_millis(700);
         config.stall_senders = Some(stall);
         config.generator_lag_bound = bound;
+        let declared_generator_fault = config.stall_senders.is_some();
 
         let outcome = runner::run(config).await.expect("stall run completes");
         assert!(!outcome.summary.valid);
         assert!(
-            !should_retry_host_pause(&outcome.summary.reasons, &outcome.host_pause),
+            !should_retry_host_pause(
+                &outcome.summary.reasons,
+                &outcome.host_pause,
+                declared_generator_fault,
+            ),
             "a declared sender stall must not be retried as a host pause: {:?}",
             outcome.host_pause
         );
@@ -892,8 +897,10 @@ const HOST_PAUSE_RUNTIME_SLACK_US: u64 = 10_000;
 fn should_retry_host_pause(
     reasons: &[oracle::InvalidReason],
     evidence: &runner::HostPauseEvidence,
+    declared_generator_fault: bool,
 ) -> bool {
-    if reasons.is_empty()
+    if declared_generator_fault
+        || reasons.is_empty()
         || !reasons
             .iter()
             .all(|reason| matches!(reason, oracle::InvalidReason::GeneratorSaturated { .. }))
@@ -944,10 +951,19 @@ async fn run_pressure_cell(
         let mut config = config.clone();
         config.output_dir = output.path().to_path_buf();
         let delivery_class = config.delivery_class;
+        let declared_generator_fault = config.pause_sends.is_some()
+            || config.stall_senders.is_some()
+            || config.kill_server_after.is_some();
         let outcome = runner::run(config)
             .await
             .unwrap_or_else(|error| panic!("{delivery_class:?} pressure run: {error}"));
-        if attempt == 0 && should_retry_host_pause(&outcome.summary.reasons, &outcome.host_pause) {
+        if attempt == 0
+            && should_retry_host_pause(
+                &outcome.summary.reasons,
+                &outcome.host_pause,
+                declared_generator_fault,
+            )
+        {
             eprintln!(
                 "pressure cell retried after a whole-process pause: {:?}; artifacts: {}",
                 outcome.host_pause,
@@ -1083,6 +1099,9 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
         pause_us,
         runtime_busy_us,
     };
+    let retry = |reasons: &[oracle::InvalidReason], evidence: &runner::HostPauseEvidence| {
+        should_retry_host_pause(reasons, evidence, false)
+    };
     let evidence = |saturations: Vec<runner::HostPauseSaturation>| runner::HostPauseEvidence {
         max_gap_us: saturations
             .iter()
@@ -1095,55 +1114,57 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
         saturations_truncated: false,
     };
 
-    assert!(should_retry_host_pause(
+    assert!(retry(
         &[saturation(600_000)],
         &evidence(vec![observation(600_000, 700_000, 0)])
     ));
-    assert!(should_retry_host_pause(
+    assert!(retry(
         &[saturation(500_001), saturation(900_000)],
         &evidence(vec![
             observation(500_001, 500_001, 0),
             observation(900_000, 900_000, 0),
         ])
     ));
-    assert!(should_retry_host_pause(
+    assert!(retry(
         &[saturation(600_000)],
         &evidence(vec![observation(600_000, 590_000, 0)])
     ));
-    assert!(!should_retry_host_pause(
+    assert!(!retry(
         &[saturation(600_000)],
         &evidence(vec![observation(600_000, 589_999, 0)])
     ));
-    assert!(!should_retry_host_pause(
+    assert!(!retry(
         &[saturation(600_000)],
         &evidence(vec![observation(600_000, 1, 0)])
     ));
-    assert!(!should_retry_host_pause(
+    assert!(!retry(
         &[saturation(600_000)],
         &evidence(vec![observation(600_000, 700_000, 600_000)])
     ));
-    assert!(!should_retry_host_pause(
+    assert!(!retry(
         &[saturation(950_000)],
         &evidence(vec![observation(600_000, 700_000, 0)])
     ));
-    assert!(!should_retry_host_pause(
+    assert!(!retry(
         &[saturation(800_000)],
         &evidence(vec![
             observation(600_000, 900_000, 0),
             observation(900_000, 0, 0),
         ])
     ));
-    assert!(!should_retry_host_pause(
+    assert!(!retry(
         &[saturation(600_000), oracle::InvalidReason::ServerTerminated],
         &evidence(vec![observation(600_000, 700_000, 0)])
     ));
-    assert!(!should_retry_host_pause(
+    assert!(!retry(
         &[],
         &evidence(vec![observation(600_000, 700_000, 0)])
     ));
+    assert!(!retry(&[saturation(600_000)], &evidence(Vec::new())));
     assert!(!should_retry_host_pause(
         &[saturation(600_000)],
-        &evidence(Vec::new())
+        &evidence(vec![observation(600_000, 700_000, 0)]),
+        true,
     ));
     let truncated = runner::HostPauseEvidence {
         max_gap_us: 900_000,
@@ -1152,7 +1173,7 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
         gaps_truncated: false,
         saturations_truncated: true,
     };
-    assert!(!should_retry_host_pause(&[saturation(600_000)], &truncated));
+    assert!(!retry(&[saturation(600_000)], &truncated));
 }
 
 /// Distinct coalescing keys never coalesce: a latest run whose keys rotate
