@@ -894,6 +894,8 @@ fn should_retry_host_pause(
         || !reasons
             .iter()
             .all(|reason| matches!(reason, oracle::InvalidReason::GeneratorSaturated { .. }))
+        || evidence.saturations_truncated
+        || evidence.gaps_truncated
     {
         return false;
     }
@@ -1072,6 +1074,8 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
             .unwrap_or(0),
         gaps: Vec::new(),
         saturations,
+        gaps_truncated: false,
+        saturations_truncated: false,
     };
 
     assert!(should_retry_host_pause(
@@ -1117,6 +1121,14 @@ fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() 
         &[saturation(600_000)],
         &evidence(Vec::new())
     ));
+    let truncated = runner::HostPauseEvidence {
+        max_gap_us: 900_000,
+        gaps: Vec::new(),
+        saturations: vec![observation(600_000, 700_000)],
+        gaps_truncated: false,
+        saturations_truncated: true,
+    };
+    assert!(!should_retry_host_pause(&[saturation(600_000)], &truncated));
 }
 
 /// Distinct coalescing keys never coalesce: a latest run whose keys rotate
