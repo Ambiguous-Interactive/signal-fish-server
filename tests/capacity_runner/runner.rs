@@ -371,13 +371,6 @@ impl HostPauseGap {
     fn overlaps(self, start_us: u64, end_us: u64) -> bool {
         self.start_us <= end_us && self.end_us >= start_us
     }
-
-    /// The part of `[start_us, end_us]` this pause covers.
-    fn overlap_us(self, start_us: u64, end_us: u64) -> u64 {
-        let start_us = self.start_us.max(start_us);
-        let end_us = self.end_us.min(end_us);
-        end_us.saturating_sub(start_us)
-    }
 }
 
 /// One saturated send and the pause that covered its own lag window.
@@ -515,24 +508,19 @@ impl HostPauseHandle {
         display.sort_unstable_by_key(|gap| std::cmp::Reverse(gap.duration_us()));
         display.truncate(HOST_PAUSE_EVIDENCE_MAX_GAPS);
         display.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
+        let unions: Vec<_> = gaps.iter().map(|thread| merge_gaps(&thread.rows)).collect();
         let saturations = pending
             .rows
             .iter()
             .map(|saturation| HostPauseSaturation {
                 lag_us: saturation.lag_us,
-                // A real process pause delays both independent threads.
-                pause_us: gaps
-                    .iter()
-                    .map(|thread| {
-                        thread
-                            .rows
-                            .iter()
-                            .map(|gap| gap.overlap_us(saturation.start_us, saturation.end_us))
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .min()
-                    .unwrap_or(0),
+                // Both threads must leave one shared pause interval.
+                pause_us: shared_pause_us(
+                    &unions[0],
+                    &unions[1],
+                    saturation.start_us,
+                    saturation.end_us,
+                ),
             })
             .collect();
         HostPauseEvidence {
@@ -543,6 +531,51 @@ impl HostPauseHandle {
             saturations_truncated: pending.truncated,
         }
     }
+}
+
+/// Merge each thread's gaps into non-overlapping sorted intervals.
+fn merge_gaps(gaps: &[HostPauseGap]) -> Vec<HostPauseGap> {
+    let mut sorted = gaps.to_vec();
+    sorted.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
+    let mut merged: Vec<HostPauseGap> = Vec::new();
+    for gap in sorted {
+        if let Some(last) = merged.last_mut() {
+            if gap.start_us <= last.end_us {
+                last.end_us = last.end_us.max(gap.end_us);
+                continue;
+            }
+        }
+        merged.push(gap);
+    }
+    merged
+}
+
+/// Longest interval inside `[start_us, end_us]` covered by one gap from each
+/// sorted, non-overlapping list.
+fn shared_pause_us(
+    first: &[HostPauseGap],
+    second: &[HostPauseGap],
+    start_us: u64,
+    end_us: u64,
+) -> u64 {
+    let mut longest = 0;
+    let mut first_index = 0;
+    let mut second_index = 0;
+    while first_index < first.len() && second_index < second.len() {
+        let first_gap = first[first_index];
+        let second_gap = second[second_index];
+        let overlap_start = first_gap.start_us.max(second_gap.start_us).max(start_us);
+        let overlap_end = first_gap.end_us.min(second_gap.end_us).min(end_us);
+        if overlap_start < overlap_end {
+            longest = longest.max(overlap_end - overlap_start);
+        }
+        if first_gap.end_us < second_gap.end_us {
+            first_index += 1;
+        } else {
+            second_index += 1;
+        }
+    }
+    longest
 }
 
 /// Two heartbeat OS threads independent of the Tokio runtime.
@@ -5712,6 +5745,42 @@ mod session_poll_tests {
         );
         single.record_saturation_epoch(single.origin + Duration::from_micros(50), 400, 100, 500);
         assert_eq!(single.evidence().saturations[0].pause_us, 0);
+
+        let split = HostPauseHandle::default();
+        split.record(
+            0,
+            HostPauseGap {
+                start_us: 100,
+                end_us: 200,
+            },
+        );
+        split.record(
+            1,
+            HostPauseGap {
+                start_us: 200,
+                end_us: 300,
+            },
+        );
+        split.record_saturation_epoch(split.origin, 200, 100, 300);
+        assert_eq!(split.evidence().saturations[0].pause_us, 0);
+
+        let overlap = HostPauseHandle::default();
+        overlap.record(
+            0,
+            HostPauseGap {
+                start_us: 100,
+                end_us: 250,
+            },
+        );
+        overlap.record(
+            1,
+            HostPauseGap {
+                start_us: 150,
+                end_us: 300,
+            },
+        );
+        overlap.record_saturation_epoch(overlap.origin, 200, 100, 300);
+        assert_eq!(overlap.evidence().saturations[0].pause_us, 100);
     }
 
     #[test]
