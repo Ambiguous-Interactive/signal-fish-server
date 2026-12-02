@@ -57,7 +57,7 @@ mod schedule;
 mod snapshot_tails;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -4470,6 +4470,30 @@ async fn hook_and_class_mismatches_are_refused_before_any_spawn() {
     );
 }
 
+/// Preserve the first attempt before a host-pause retry. The preserved
+/// directory is a sibling of the configured output directory, so the final
+/// attempt keeps the caller's path and both evidence sets survive.
+fn preserve_first_attempt(output_dir: &Path) -> Result<PathBuf, String> {
+    let name = output_dir
+        .file_name()
+        .ok_or_else(|| format!("output directory {} has no file name", output_dir.display()))?;
+    let preserved = output_dir.with_file_name(format!("{}.attempt-1", name.to_string_lossy()));
+    if preserved.exists() {
+        return Err(format!(
+            "refusing to overwrite preserved attempt {}",
+            preserved.display()
+        ));
+    }
+    std::fs::rename(output_dir, &preserved).map_err(|error| {
+        format!(
+            "preserve first attempt {} -> {}: {error}",
+            output_dir.display(),
+            preserved.display()
+        )
+    })?;
+    Ok(preserved)
+}
+
 /// Standalone entry point for a capacity host: configure the run entirely
 /// through `CAPACITY_RUNNER_*` environment variables (see
 /// `config::RunConfig::from_env`), e.g. against a release-profile server:
@@ -4487,6 +4511,12 @@ async fn hook_and_class_mismatches_are_refused_before_any_spawn() {
 #[ignore = "standalone capacity-host entry point: shape via CAPACITY_RUNNER_*"]
 fn a_standalone_env_configured_run_writes_artifacts_and_replays() {
     let config = RunConfig::from_env().expect("CAPACITY_RUNNER_* env is valid");
+    let output_dir = config.output_dir.clone();
+    // The standalone entry point has no declared fault hook. Keep the same
+    // predicate as the scoped cells so a future hook cannot retry.
+    let declared_generator_fault = config.pause_sends.is_some()
+        || config.stall_senders.is_some()
+        || config.kill_server_after.is_some();
     let spool_budget = match std::env::var("CAPACITY_RUNNER_ROOM_SPOOL_BYTES") {
         Ok(value) => Some(
             value
@@ -4509,11 +4539,43 @@ fn a_standalone_env_configured_run_writes_artifacts_and_replays() {
         .enable_all()
         .build()
         .expect("build standalone capacity runtime");
-    let outcome = runtime
-        .block_on(runner::run_with_capture(config, spool_budget))
-        .expect("run completes");
+    let mut first_attempt = None;
+    let outcome = loop {
+        let outcome = runtime
+            .block_on(runner::run_with_capture(config.clone(), spool_budget))
+            .expect("run completes");
+        if first_attempt.is_none()
+            && should_retry_host_pause(
+                &outcome.summary.reasons,
+                &outcome.host_pause,
+                declared_generator_fault,
+            )
+        {
+            let preserved = preserve_first_attempt(&output_dir).expect("preserve first attempt");
+            eprintln!(
+                "standalone capacity run retried after a whole-process pause: {:?}; first attempt: {}",
+                outcome.host_pause,
+                preserved.display()
+            );
+            first_attempt = Some(preserved);
+            continue;
+        }
+        break outcome;
+    };
     drop(runtime);
-    println!("run {} valid: {}", outcome.run_id, outcome.summary.valid);
+    println!(
+        "run {} valid: {}{}",
+        outcome.run_id,
+        outcome.summary.valid,
+        first_attempt
+            .as_ref()
+            .map(|path| format!(
+                " (retried after a whole-process pause; first attempt: {})",
+                path.display()
+            ))
+            .unwrap_or_default()
+    );
+    println!("host_pause: {:?}", outcome.host_pause);
     for reason in &outcome.summary.reasons {
         println!("reason: {reason:?}");
     }
@@ -4527,9 +4589,39 @@ fn a_standalone_env_configured_run_writes_artifacts_and_replays() {
         serde_json::to_value(&outcome.summary).expect("serialize summary"),
         "replaying the artifacts must reproduce the outcome summary"
     );
+    if first_attempt.is_some() {
+        assert!(
+            outcome.summary.valid,
+            "a host-pause retry must produce a valid run"
+        );
+    }
     if spool_budget.is_some() {
         assert!(outcome.summary.valid, "room capture run invalidated");
     }
+}
+
+#[test]
+fn standalone_retry_preserves_the_first_attempt_artifacts() {
+    let root = tempfile::tempdir().expect("attempt root");
+    let output = root.path().join("capacity-run");
+    std::fs::create_dir(&output).expect("create output");
+    std::fs::write(output.join("summary.json"), b"first").expect("write marker");
+
+    let preserved = preserve_first_attempt(&output).expect("preserve first attempt");
+    assert_eq!(preserved, root.path().join("capacity-run.attempt-1"));
+    assert_eq!(
+        std::fs::read_to_string(preserved.join("summary.json")).expect("read marker"),
+        "first"
+    );
+    assert!(!output.exists(), "the retry output path must be free");
+
+    std::fs::create_dir(&output).expect("create retry output");
+    let error = preserve_first_attempt(&output).expect_err("refuse overwrite");
+    assert!(error.contains("refusing"), "{error}");
+    assert!(
+        output.exists(),
+        "the refused source directory stays in place"
+    );
 }
 
 // ---------------------------------------------------------------------------
