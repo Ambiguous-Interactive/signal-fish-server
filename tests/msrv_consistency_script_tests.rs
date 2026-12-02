@@ -258,6 +258,81 @@ fn test_msrv_script_parses_dockerfile_from_line_variants() {
     }
 }
 
+fn base_msrv_files(devcontainer: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
+    let mut files = vec![
+        ("Cargo.toml", MATCHING_CLIENT_MANIFEST),
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.88.0\"\n"),
+        ("clippy.toml", "msrv = \"1.88.0\"\n"),
+        ("Dockerfile", "FROM rust:1.88-bookworm\n"),
+        ("clients/native/Cargo.toml", MATCHING_CLIENT_MANIFEST),
+        ("clients/fortress/Cargo.toml", MATCHING_CLIENT_MANIFEST),
+        ("clients/fortress-wasm/Cargo.toml", MATCHING_WASM_MANIFEST),
+        ("fuzz/Cargo.toml", MATCHING_CLIENT_MANIFEST),
+    ];
+    if let Some(comment) = devcontainer {
+        files.push((".devcontainer/Dockerfile", comment));
+    }
+    files
+}
+
+#[test]
+fn test_msrv_script_reports_devcontainer_comment_states() {
+    let (exit_code, output) =
+        run_msrv_script_with_files(&base_msrv_files(Some("# no msrv here\n")));
+    assert_eq!(
+        exit_code, 0,
+        "missing comment must stay informational.\n{output}"
+    );
+    assert!(
+        output.contains("no MSRV comment found"),
+        "missing comment must be named in the output.\n{output}"
+    );
+    assert!(
+        output.contains("Consider adding: # Project MSRV: 1.88.0"),
+        "missing comment must include the suggested line.\n{output}"
+    );
+
+    let (exit_code, output) =
+        run_msrv_script_with_files(&base_msrv_files(Some("# Project MSRV: 1.88.0\n")));
+    assert_eq!(exit_code, 0, "matching comment must pass.\n{output}");
+    assert!(
+        output.contains("MSRV comment correct: 1.88.0"),
+        "matching comment must be reported as correct.\n{output}"
+    );
+
+    let (exit_code, output) =
+        run_msrv_script_with_files(&base_msrv_files(Some("# Project MSRV: 1.87.0\n")));
+    assert_eq!(
+        exit_code, 0,
+        "mismatched comment must stay informational.\n{output}"
+    );
+    assert!(
+        output.contains("MSRV comment: 1.87.0, current MSRV: 1.88.0"),
+        "mismatched comment must show both versions.\n{output}"
+    );
+
+    let (exit_code, output) =
+        run_msrv_script_with_files(&base_msrv_files(Some("# Project MSRV: latest\n")));
+    assert_eq!(
+        exit_code, 0,
+        "malformed comment must stay informational.\n{output}"
+    );
+    assert!(
+        output.contains("MSRV comment: , current MSRV: 1.88.0"),
+        "malformed comment must use an empty value, not the no-comment branch.\n{output}"
+    );
+
+    let (exit_code, output) = run_msrv_script_with_files(&base_msrv_files(None));
+    assert_eq!(
+        exit_code, 0,
+        "absent devcontainer file must pass.\n{output}"
+    );
+    assert!(
+        !output.contains("INFO: .devcontainer/Dockerfile"),
+        "absent devcontainer file must stay silent.\n{output}"
+    );
+}
+
 #[test]
 fn test_repository_passes_msrv_consistency_script() {
     // Run the checker against the REAL repository tree (not a synthetic

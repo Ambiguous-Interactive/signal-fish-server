@@ -142,8 +142,6 @@ class Checker:
 
     def devcontainer_comment(self) -> str | None:
         path = self.root / ".devcontainer" / "Dockerfile"
-        if not path.is_file():
-            return None
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
@@ -156,22 +154,22 @@ class Checker:
         return None
 
     def check_devcontainer(self) -> None:
+        if not (self.root / ".devcontainer" / "Dockerfile").is_file():
+            return
         comment = self.devcontainer_comment()
-        if comment is None:
-            return
         target = ".devcontainer/Dockerfile"
-        if comment == self.msrv:
-            print(
-                f"{self.paint(self.green, '✓ INFO')}: "
-                f"{target} (MSRV comment correct: {comment})"
-            )
-            return
-        if not comment:
+        if comment is None:
             print(
                 f"{self.paint(self.yellow, '⚠ INFO')}: "
                 f"{target} (no MSRV comment found)"
             )
             print(f"  Consider adding: # Project MSRV: {self.msrv}")
+            return
+        if comment == self.msrv:
+            print(
+                f"{self.paint(self.green, '✓ INFO')}: "
+                f"{target} (MSRV comment correct: {comment})"
+            )
             return
         print(
             f"{self.paint(self.yellow, '⚠ INFO')}: {target} "
