@@ -5,6 +5,7 @@ mod common;
 use common::{bash_command, repo_root, unique_temp_dir, write_file};
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 const CHECKER_FILES: [&str; 3] = [

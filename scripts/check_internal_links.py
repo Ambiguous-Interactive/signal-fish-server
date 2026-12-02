@@ -331,11 +331,13 @@ def normalize_path(path: str) -> str:
 
 def repository_relative_path(root: str, target: str) -> str | None:
     """Return ``target`` relative to ``root``, or ``None`` when it escapes."""
-    if target == root:
+    normalized_root = os.path.normcase(root)
+    normalized_target = os.path.normcase(target)
+    if normalized_target == normalized_root:
         return "."
-    prefix = root + os.sep
-    if target.startswith(prefix):
-        return target[len(prefix) :]
+    prefix = normalized_root + os.sep
+    if normalized_target.startswith(prefix):
+        return target[len(root) + 1 :]
     return None
 
 
