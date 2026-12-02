@@ -1,11 +1,16 @@
 {
-  "base": "0b4917d4f8b7384b035c70c03853162073af060d",
-  "reason": "Record the pinned-source reproduction and regression for the historical Godot 4.3 startup prefix gap. This change adds test coverage and internal patch documentation only; production behavior and the published artifact are unchanged.",
+  "base": "43cc57a59496a1294d6739b0a03eb0efb5476c6f",
+  "reason": "Update the browser reference client's pinned Playwright patch release. The client's test-only browser tooling behavior is unchanged; no server or SDK runtime behavior changes.",
   "files": [
     {
-      "path": "third_party/rtc/PATCH.md",
-      "before": "fa660fc7544eca990641ba9e79a9d164f0718e0d",
-      "after": "95ef03889af02802811ae58844355e96b1fed49d"
+      "path": "clients/browser/package.json",
+      "before": "3d0958fd683ed63c5e2e0e9aa716b737adf7b674",
+      "after": "ca1f85f6672a70db586060913ba9128c833bf35c"
+    },
+    {
+      "path": "clients/browser/package-lock.json",
+      "before": "6da742295a70ac70439febac4f9a6e6f1023c25b",
+      "after": "33013a9f8e5e40573bdf96509f3f956292f8d0be"
     }
   ]
 }
