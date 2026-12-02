@@ -52,6 +52,18 @@ async fn send_http2_preface(stream: &mut TcpStream) {
         .expect("send HTTP/2 preface and SETTINGS");
 }
 
+/// Wait for a closed listener to refuse a fresh loopback connection.
+///
+/// Windows can spend longer than the previous 2 s bound in SYN retries before
+/// a closed port returns `ConnectionRefused`. The assertion is unchanged: an
+/// accepted connection or a timeout still fails.
+async fn loopback_refusal(addr: SocketAddr) -> std::io::Error {
+    tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(addr))
+        .await
+        .expect("loopback connection attempt finishes")
+        .expect_err("the listener accepted a fresh connection")
+}
+
 async fn wait_for_http2_frame(stream: &mut TcpStream, frame_type: u8, flags: u8) -> u64 {
     loop {
         let mut header = [0; 9];
@@ -116,10 +128,7 @@ async fn plain_shutdown_releases_listener_before_signaling_accepted_http2() {
     .await
     .expect("GOAWAY follows shutdown of the listener");
     assert!(goaway >= 8, "GOAWAY body");
-    let dial = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
-        .await
-        .expect("loopback connection attempt finishes")
-        .expect_err("the old listener must refuse connections after GOAWAY");
+    let dial = loopback_refusal(addr).await;
     assert_eq!(dial.kind(), std::io::ErrorKind::ConnectionRefused);
 
     drop(http2);
@@ -345,12 +354,10 @@ async fn starter_shutdown_bounds_unresponsive_http2_peer() {
     )
     .await
     .expect("the existing HTTP/2 peer receives GOAWAY");
-    let reconnect = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
-        .await
-        .expect("loopback connection attempt finishes");
+    let reconnect = loopback_refusal(addr).await;
     assert_eq!(
-        reconnect.as_ref().err().map(std::io::Error::kind),
-        Some(std::io::ErrorKind::ConnectionRefused),
+        reconnect.kind(),
+        std::io::ErrorKind::ConnectionRefused,
         "the listener must refuse fresh TCP connections while the drain is active: {reconnect:?}"
     );
 

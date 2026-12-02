@@ -15,19 +15,40 @@ fn copy_reader_script(temp_root: &std::path::Path) {
     }
 }
 
+/// Quote one shell argument with single quotes.
+///
+/// The nested runner script below must forward arguments byte-for-byte. A
+/// native Windows parent that spawns `bash.exe` with an argument containing
+/// double quotes or backslashes is re-parsed by the MSYS2 runtime before the
+/// script starts; the section argument for the escape control is changed and
+/// the reader exits 1. Writing the exact command to a script keeps the public
+/// entrypoint under test without relying on native Windows argv quoting.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 fn run_reader_bytes(args: &[&str], toml: &[u8]) -> (i32, String) {
     let temp_root = unique_temp_dir("read-toml-string");
     copy_reader_script(temp_root.path());
     fs::write(temp_root.path().join("sample.toml"), toml).expect("write sample TOML bytes");
 
+    let mut runner = String::from(
+        "#!/usr/bin/env bash\nset -euo pipefail\nexec bash scripts/read-toml-string.sh",
+    );
+    for arg in args {
+        runner.push(' ');
+        runner.push_str(&shell_quote(arg));
+    }
+    runner.push('\n');
+    write_file(&temp_root.path().join("run-reader.sh"), &runner);
+
     let output = bash_command()
-        .arg("scripts/read-toml-string.sh")
-        .args(args)
+        .arg("run-reader.sh")
         .current_dir(temp_root.path())
         .output()
         .unwrap_or_else(|e| {
             panic!(
-                "Failed to run read-toml-string.sh in {}: {e}",
+                "Failed to run run-reader.sh in {}: {e}",
                 temp_root.path().display()
             )
         });
