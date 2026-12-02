@@ -278,7 +278,20 @@ class Checker:
         return 0
 
 
+def configure_stdio() -> None:
+    """Keep UTF-8 diagnostics writable under a narrow console encoding."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (LookupError, ValueError):
+            pass
+
+
 def main() -> int:
+    configure_stdio()
     root = _repo_root()
     os.chdir(root)
     return Checker(root).run()
