@@ -4909,7 +4909,19 @@ mod session_poll_tests {
         let (_sink, _rx, _player, _tails) = reconnect
             .await
             .expect("the hard deadline admits the full reconnect sequence");
-        assert_eq!(started.elapsed(), Duration::from_secs(6));
+        // The paused clock can auto-advance through unrelated timers while the
+        // real socket work runs, so the exact 6 s advance is not portable. The
+        // contract is the boundary: the rejoin must outlive the old five-second
+        // drain margin and must finish inside the hard peer deadline.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed > HARD_DEADLINE_MARGIN,
+            "the rejoin must outlive the old drain margin: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1))),
+            "the rejoin must finish inside the hard peer deadline: {elapsed:?}"
+        );
         abort_and_join(vec![server]).await.unwrap();
     }
 
