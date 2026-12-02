@@ -129,19 +129,19 @@ class Checker:
         )
 
     def dockerfile_rust(self) -> str:
-        # Accept build flags before the image, an AS suffix, and both 1.88 and
-        # 1.88.0 forms. Anchor on whitespace before rust: so a multi-arch
-        # --platform base is not read as an empty version.
+        # Use the first FROM line with a numeric rust: tag, like the previous
+        # checker. Accept build flags before the image, an AS suffix, and both
+        # 1.88 and 1.88.0 forms. An unparseable tag returns the line so the
+        # comparison fails instead of skipping to a later stage.
         try:
             lines = (self.root / "Dockerfile").read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
             return ""
         for line in lines:
-            if not re.match(r"^FROM\s", line):
+            if not re.match(r"^FROM\s", line) or not re.search(r"rust:\d", line):
                 continue
             match = re.search(r"\srust:(\d+\.\d+)", line)
-            if match:
-                return match.group(1)
+            return match.group(1) if match else line
         return ""
 
     def devcontainer_comment(self) -> str | None:

@@ -233,6 +233,10 @@ fn test_msrv_script_parses_dockerfile_from_line_variants() {
             "FROM --platform=$BUILDPLATFORM rust:1.88-bookworm AS chef\n\
              FROM debian:bookworm-slim AS runtime\n",
         ),
+        (
+            "latest-then-version",
+            "FROM rust:latest\nFROM rust:1.88-bookworm\n",
+        ),
     ];
 
     for (name, dockerfile) in dockerfiles {
@@ -256,6 +260,26 @@ fn test_msrv_script_parses_dockerfile_from_line_variants() {
             "variant '{name}' must extract rust=1.88 from the FROM line.\nOutput:\n{output}"
         );
     }
+}
+
+#[test]
+fn test_msrv_script_rejects_an_unparseable_first_rust_image() {
+    let mut files = base_msrv_files(Some("# Project MSRV: 1.88.0\n"));
+    for entry in &mut files {
+        if entry.0 == "Dockerfile" {
+            entry.1 = "FROM rust:1-bookworm\nFROM rust:1.88-bookworm\n";
+        }
+    }
+
+    let (exit_code, output) = run_msrv_script_with_files(&files);
+    assert_eq!(
+        exit_code, 1,
+        "an unparseable first Rust image must fail even when a later image matches.\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile (rust=FROM rust:1-bookworm"),
+        "the first Rust image must be reported, not skipped.\n{output}"
+    );
 }
 
 fn base_msrv_files(devcontainer: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
