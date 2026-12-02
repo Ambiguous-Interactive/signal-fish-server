@@ -18396,7 +18396,13 @@ JSON 16-player p99 is 11,907 us alone and 18,503 us with overlap. The package
 verifier also passes. These Linux ARM64 observations do not reproduce the
 historical 422,623 us failure or prove that compilation caused it. They do not
 qualify the historical all-feature graph. No scheduling policy or threshold is
-changed, and #956 remains open.
+changed. #956 closed on 2026-12-02 after the separate `Package and API
+Validation` job was made to wait for `Nextest`, removing the cross-job nested
+build overlap. The matrix and package verifier also share the nextest
+`process-spawning` group for same-invocation safety. The historical 422,623 us
+observation remains unreproduced and retained. Five hosted clean-grid samples
+per OS on 2026-12-01 keep 16-player p99 between 4,267 and 22,978 us with zero
+backpressure.
 
 Subsequent matched controls use the all-feature relay binary. JSON 16-player
 p99 is 80,835 us alone and 16,446 us with nested compilation; MessagePack is

@@ -2508,6 +2508,26 @@ fn test_ci_enforces_relay_allocation_ceilings() {
 }
 
 #[test]
+fn test_ci_package_validation_waits_for_nextest_to_avoid_relay_overlap() {
+    // Issue #956: the historical 16-player relay p99 failure ran in the nextest
+    // job while the separate package-validation job performed a cold nested
+    // build. A nextest test group serializes only within one invocation, so the
+    // job edge is the repair that removes the cross-job CPU contention.
+    let workflow = read_live_file(&repo_root().join(".github/workflows/ci.yml"));
+    let package = extract_workflow_job_block(&workflow, "package-validation")
+        .expect("ci.yml must define the package-validation job");
+    assert!(
+        package.contains("needs: [quick-check, nextest]"),
+        "package-validation must wait for the nextest job so its nested package \
+         build cannot overlap the clean relay matrix (issue #956)"
+    );
+    assert!(
+        package.contains("--test package_contents_tests"),
+        "the guarded job must remain the owner of the nested package verifier"
+    );
+}
+
+#[test]
 fn test_ci_nextest_lane_installs_cargo_mutants_for_inventory_guard() {
     let workflow = read_live_file(&repo_root().join(".github/workflows/ci.yml"));
     let job =
