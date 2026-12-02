@@ -9681,11 +9681,19 @@ mixed negotiated-channel, required-channel closure, stale-callback, and binary
 ownership controls. The repair changes no public API or server wire message.
 Track the confirmed defect in #1250 and retain these controls for #912.
 
-The captured Godot 4.3 incident in #1244 has the same missing-prefix symptom,
-but that does not prove a common cause. Matched Godot runtime comparisons and
-service/network qualification remain separate evidence. The Rust and .NET
-SDKs own signaling and relay, not this native peer stack. Their current
-READMEs assign peer networking to the application. Godot #355 tracks the
+The captured Godot 4.3 incident in #1244 is attributed to this ordering defect.
+The pinned `c5272199` source consumes eleven startup packets before the separate
+event queue initializes the negotiated channel, so only sequences 11..31 reach
+the application. `pinned_godot_incident_replays_connection_marker_prefix_gap`
+feeds that exact eleven-packet prefix before the connection event and then the
+remaining 21 packets. The pinned source delivers only 11..31; the shared read
+queue delivers 0..31 on current source. The historical run did not instrument
+its event-poll timing, but its first delivered sequence and absent channel-level
+rejection match this mechanism. Matched current-source Godot 4.3 isolated and
+loaded controls preserve every reliable chunk in both offer roles and fresh
+generations. Service and remote-network qualification remain separate evidence.
+The Rust and .NET SDKs own signaling and relay, not this native peer stack. Their
+current READMEs assign peer networking to the application. Godot #355 tracks the
 reference Engine pairing and probe migration.
 
 The matched Godot 4.3 control uses official Linux ARM64 Godot 4.3,

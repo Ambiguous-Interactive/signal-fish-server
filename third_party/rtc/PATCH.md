@@ -276,10 +276,20 @@ the burst. The public Engine control sends 128 exact snapshot packets as soon
 as the reliable channel opens in each direction, then repeats on a fresh link.
 See [#1250](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1250).
 Replacement qualification in #912 must retain
-`negotiated_startup_burst_preserves_every_reliable_prefix_before_event_poll`
+`negotiated_startup_burst_preserves_every_reliable_prefix_before_event_poll`,
+`pinned_godot_incident_replays_connection_marker_prefix_gap`,
 and `godot_profile_preserves_startup_snapshot_prefix_in_both_fresh_generations`.
-The cause of the captured Godot 4.3 incident in #1244 remains separate until
-matched runtime evidence establishes it.
+
+The captured Godot 4.3 incident in #1244 is attributed to this ordering defect.
+The pinned `c5272199` source consumed eleven startup packets before the separate
+event queue initialized the negotiated channel, so only sequences 11..31 reached
+the application. The new control feeds that exact eleven-packet prefix, polls the
+connection event, then supplies the remaining 21 packets. On the pinned source it
+delivers only 11..31; the shared read queue delivers 0..31 on current source. The
+historical run did not instrument its event-poll timing, but its first delivered
+sequence and absent channel-level rejection match this mechanism. Matched
+current-source Godot 4.3 isolated and loaded controls preserve every reliable
+chunk in both offer roles and fresh generations.
 
 The #1244 SCTP snapshot also reports accepted, redundant, and refused DATA
 attempts. The conversion preserves association-owned counters without resetting

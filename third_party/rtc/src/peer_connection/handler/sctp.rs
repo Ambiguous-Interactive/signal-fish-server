@@ -3424,6 +3424,18 @@ mod tests {
     fn client_with_data_before_cookie_ack(
         negotiated: bool,
     ) -> (SctpHandlerContext, Vec<Bytes>, Vec<Bytes>) {
+        let (ctx, cookie_ack, early_data, _) =
+            client_with_data_batches_before_cookie_ack(negotiated, None);
+        (ctx, cookie_ack, early_data)
+    }
+
+    /// Hold COOKIE-ACK while an established server emits DCEP or negotiated gameplay DATA.
+    /// An optional prefix splits the 32 negotiated packets into two transmit batches so a
+    /// caller can poll the connection event before the tail arrives.
+    fn client_with_data_batches_before_cookie_ack(
+        negotiated: bool,
+        prefix_len: Option<usize>,
+    ) -> (SctpHandlerContext, Vec<Bytes>, Vec<Bytes>, Vec<Bytes>) {
         let now = Instant::now();
 
         let mut client_ep = Endpoint::new(
@@ -3505,19 +3517,41 @@ mod tests {
             .unwrap();
             (PayloadProtocolIdentifier::Dcep, vec![Bytes::from(open)])
         };
+        let split_at = if negotiated {
+            prefix_len.unwrap_or(payloads.len())
+        } else {
+            payloads.len()
+        };
+        assert!(split_at <= payloads.len());
+        let (first, second) = payloads.split_at(split_at);
         {
             let mut stream = server_conn.open_stream(1, ppi).unwrap();
-            for payload in payloads {
-                stream.write_sctp(now, &payload, ppi).unwrap();
+            for payload in first {
+                stream.write_sctp(now, payload, ppi).unwrap();
             }
         }
         let early_data = drain_transmits(&mut server_conn, now);
         assert!(!early_data.is_empty(), "server must produce startup DATA");
 
+        let late_data = if second.is_empty() {
+            Vec::new()
+        } else {
+            {
+                let mut stream = server_conn.stream(1).unwrap();
+                for payload in second {
+                    stream.write_sctp(now, payload, ppi).unwrap();
+                }
+            }
+            let late_data = drain_transmits(&mut server_conn, now);
+            assert!(!late_data.is_empty(), "server must produce startup tail DATA");
+            late_data
+        };
+
         (
             client_ctx(now, client_ep, client_ch, client_conn),
             cookie_ack,
             early_data,
+            late_data,
         )
     }
 
@@ -4192,6 +4226,73 @@ mod tests {
             }
             assert!(pc.poll_data_read().is_none());
         }
+    }
+
+    /// Issue #1244: the captured Godot 4.3 incident started generation 2 at
+    /// sequence 11. On pinned c5272199, eleven startup packets were consumed
+    /// before the separate SCTP connection event initialized the negotiated
+    /// channel; the remaining 21 were delivered as 11..31. The read-queue
+    /// connection marker must preserve all 32 packets in that exact shape.
+    #[test]
+    fn pinned_godot_incident_replays_connection_marker_prefix_gap() {
+        use crate::data_channel::RTCDataChannelInit;
+        use crate::peer_connection::{RTCPeerConnectionBuilder, message::RTCMessage};
+
+        let now = Instant::now();
+        let (ctx, cookie_ack, early_data, late_data) =
+            client_with_data_batches_before_cookie_ack(true, Some(11));
+        assert_eq!(early_data.len(), 1, "prefix is one startup datagram");
+        assert_eq!(late_data.len(), 1, "tail is one startup datagram");
+
+        let mut pc = RTCPeerConnectionBuilder::new().build(now).unwrap();
+        let id = pc
+            .create_data_channel(
+                "reliable",
+                Some(RTCDataChannelInit {
+                    negotiated: Some(1),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .id();
+        while pc.poll_event().is_some() {}
+        pc.dtls_transport_mut().dtls_role = RTCDtlsRole::Client;
+        pc.pipeline_context.sctp_handler_context = ctx;
+
+        // The captured incident consumed eleven packets before the event poll
+        // that initialized the negotiated channel.
+        for packet in cookie_ack.into_iter().chain(early_data) {
+            pc.get_sctp_handler()
+                .handle_read(raw_read(now, packet))
+                .unwrap();
+            pc.pump_reads(None);
+        }
+        while pc.poll_event().is_some() {}
+
+        for packet in late_data {
+            pc.get_sctp_handler()
+                .handle_read(raw_read(now, packet))
+                .unwrap();
+            pc.pump_reads(None);
+        }
+        while pc.poll_event().is_some() {}
+        assert!(matches!(
+            pc.poll_data_read().unwrap().message,
+            RTCMessage::DataChannelOpened(opened) if opened == id
+        ));
+
+        for seq in 0u8..32 {
+            let receipt = pc.poll_data_read().unwrap_or_else(|| {
+                panic!("pinned Godot startup prefix lost at {seq}")
+            });
+            assert!(
+                matches!(receipt.message,
+                    RTCMessage::DataChannelMessage(channel, ref message)
+                        if channel == id && message.data == [seq, 0xff, 0][..]),
+                "wrong reliable packet at {seq}"
+            );
+        }
+        assert!(pc.poll_data_read().is_none());
     }
 
     /// With the pipeline already at its bound, inbound DATA must be left in the reassembly
