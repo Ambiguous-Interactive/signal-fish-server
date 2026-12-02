@@ -11,6 +11,7 @@ on:
       - ".rumdl-version"
       - "scripts/check-markdown.sh"
       - "scripts/check-markdown-link-text.sh"
+      - "scripts/check_markdown_link_text.py"
       - ".github/workflows/markdownlint.yml"
 
 # Restrict permissions to minimum required for the job
