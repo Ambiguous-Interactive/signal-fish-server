@@ -1309,7 +1309,11 @@ jobs:
 
   package-validation:
     name: Package and API Validation
-    needs: quick-check
+    # The nested package build must not run while the clean relay matrix is
+    # measuring latency (#956). The matrix runs in the nextest job, so wait for
+    # it to finish. The nextest process-spawning group still serializes these
+    # tests if a future lane runs them in one invocation.
+    needs: [quick-check, nextest]
     if: github.event_name == 'pull_request' && needs.quick-check.outputs.packaging == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

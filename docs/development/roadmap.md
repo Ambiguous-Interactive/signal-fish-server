@@ -92,12 +92,13 @@ analyzer-limit investigation.
 | [#1436][i1436] | First-use 64-byte difference is isolated; allocation-site attribution remains open. |
 | [#1650][i1650] | Refused-start macOS allocation mismatch still needs source-level attribution. |
 
-Post-baseline closure (2026-12-02): existing #956 is closed. The clean relay
-matrix now shares the nextest `process-spawning` group with the nested package
-verifier, and the group membership is pinned by
-`test_nextest_config_exists_and_is_valid`. The historical 422,623 us p99
-observation is retained but unreproduced. Five hosted clean-grid samples per OS
-keep 16-player p99 between 4,267 and 22,978 us with zero backpressure.
+Post-baseline closure (2026-12-02): existing #956 is closed. The separate
+`Package and API Validation` job now waits for `Nextest`, so its cold nested
+build cannot overlap the clean relay matrix. The matrix and package verifier
+also share the nextest `process-spawning` group for same-invocation safety.
+The historical 422,623 us p99 observation is retained but unreproduced. Five
+hosted clean-grid samples per OS keep 16-player p99 between 4,267 and 22,978 us
+with zero backpressure.
 
 ### Delivery tooling
 
