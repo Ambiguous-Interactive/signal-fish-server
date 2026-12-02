@@ -26,8 +26,9 @@ from pathlib import Path
 
 from read_toml_string import read_scalar
 
+# signal-fish-client-godot 0.9.0 requires Rust 1.94 for this fixture.
 FORTRESS_WASM_MSRV_REQUIRED = "1.94.0"
-README = "See .llm/skills/msrv-management/SKILL.md for detailed guidance."
+FIX_GUIDANCE = "See .llm/skills/msrv-management/SKILL.md for detailed guidance."
 
 
 def _repo_root() -> Path:
@@ -128,6 +129,9 @@ class Checker:
         )
 
     def dockerfile_rust(self) -> str:
+        # Accept build flags before the image, an AS suffix, and both 1.88 and
+        # 1.88.0 forms. Anchor on whitespace before rust: so a multi-arch
+        # --platform base is not read as an empty version.
         try:
             lines = (self.root / "Dockerfile").read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
@@ -203,7 +207,7 @@ class Checker:
             print(f"{index}. Update {file_name}:")
             print(f"   {value}")
             print()
-        print(README)
+        print(FIX_GUIDANCE)
         print()
 
     def run(self) -> int:
@@ -244,6 +248,9 @@ class Checker:
         )
         self.check_toml("clippy.toml", "msrv", None, "msrv", False)
         self.check_dockerfile()
+        # Missing standalone manifests are hard failures: a move must update
+        # this checker rather than silently drop MSRV coverage. The WASM
+        # fixture compares against its own adapter-imposed floor.
         manifest_checks = [
             ("clients/native/Cargo.toml", "rust-version", None),
             ("fuzz/Cargo.toml", "rust-version", None),
