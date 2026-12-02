@@ -113,7 +113,7 @@ class TrackedPaths:
 
 
 class MarkdownScanner:
-    """Yield inline link targets with their one-based line numbers."""
+    """Return inline link targets with their one-based line numbers."""
 
     def scan(self, path: Path) -> list[tuple[int, str]]:
         """Return every inline link target in ``path``."""
@@ -446,7 +446,9 @@ class Checker:
             self.broken_links += 1
             return
 
-        if not self._target_is_tracked(Path(full_path), relative_target):
+        # Git always reports repository paths with forward slashes.
+        tracked_relative = relative_target.replace(os.sep, "/")
+        if not self._target_is_tracked(Path(full_path), tracked_relative):
             print(
                 f"{markdown_file}:{line_number}: link '{target}' -> target exists "
                 f"locally but is not tracked by git (resolved to {full_path})"
