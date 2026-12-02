@@ -8,7 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Attribute the historical native Godot 4.3 reliable startup prefix loss to the connection-marker ordering defect and pin the exact eleven-packet regression (#1244).
 - Reject game names that contain only whitespace (#1847).
 - Reference clients in exchange mode retry a lost unreliable probe for up to eight 50 ms attempts and acknowledge delivery on the reliable channel (#889).
 
