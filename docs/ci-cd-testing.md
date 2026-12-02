@@ -1083,5 +1083,8 @@ cgroup v2 ancestors. A cgroup namespace can hide outer limits; the snapshots do 
 kernel files are reported as unavailable. These snapshots do not measure per-test CPU usage.
 
 The relay matrix prints each completed cell's full observation before checking its p99 limit. A failed limit therefore retains throughput, completion time, latency percentiles,
-backpressure, and RSS. The limit and delivery checks stay the same. See [#956](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/956) for the unresolved hosted
-latency failure and the controlled overlap results.
+backpressure, and RSS. The limit and delivery checks stay the same. [#956](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/956) retains the historical hosted
+latency observation and the controlled overlap results. The confirmed scheduling exposure was that the clean matrix could overlap the nested package verifier. The matrix now shares
+the nextest `process-spawning` group with that verifier, and the group membership is pinned by `test_nextest_config_exists_and_is_valid`. Five hosted clean-grid samples per OS on
+2026-12-01 keep the 16-player p99 between 4,267 and 22,978 us (maximum sample 25,369 us) with zero backpressure.
+The historical 422,623 us observation remains unreproduced and is retained, not claimed as a current regression.
