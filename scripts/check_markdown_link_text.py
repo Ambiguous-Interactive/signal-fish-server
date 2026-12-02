@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from markdown_code_spans import mask_code_spans
+
 EXIT_OK = 0
 EXIT_VIOLATION = 1
 EXIT_USAGE = 2
@@ -266,60 +268,6 @@ def update_fence(line: str, fence: tuple[str, int] | None) -> tuple[str, int] | 
     ):
         return None
     return fence
-
-
-def backslash_escaped(text: str, index: int) -> bool:
-    """Return whether the character at ``index`` follows an odd backslash run."""
-    backslashes = 0
-    position = index - 1
-    while position >= 0 and text[position] == "\\":
-        backslashes += 1
-        position -= 1
-    return backslashes % 2 == 1
-
-
-def mask_code_spans(text: str) -> str:
-    """Mask matched inline code spans across a paragraph block.
-
-    CommonMark code spans may contain line endings, but an unmatched or
-    backslash-escaped backtick run is literal text. Only an unescaped run with
-    a later unescaped run of the same length is masked, so a literal backtick
-    cannot hide a real link.
-    """
-    characters = list(text)
-    index = 0
-    length = len(text)
-    while index < length:
-        if text[index] != "`" or backslash_escaped(text, index):
-            index += 1
-            continue
-
-        run_end = index
-        while run_end < length and text[run_end] == "`":
-            run_end += 1
-        run_length = run_end - index
-
-        closing_start = run_end
-        matched = False
-        while closing_start < length:
-            # Backslashes are literal inside a code span, so any run of the
-            # same length closes it, even when preceded by a backslash.
-            if text[closing_start] != "`":
-                closing_start += 1
-                continue
-            closing_end = closing_start
-            while closing_end < length and text[closing_end] == "`":
-                closing_end += 1
-            if closing_end - closing_start == run_length:
-                for position in range(index, closing_end):
-                    characters[position] = " "
-                index = closing_end
-                matched = True
-                break
-            closing_start = closing_end
-        if not matched:
-            index = run_end
-    return "".join(characters)
 
 
 def link_stem(target_without_anchor: str) -> str:
