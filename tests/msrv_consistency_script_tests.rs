@@ -30,22 +30,15 @@ fn copy_msrv_script(temp_root: &std::path::Path) {
     }
 }
 
-fn run_msrv_script_with_files(files: &[(&str, &str)]) -> (i32, String) {
-    let temp_root = unique_temp_dir("msrv-consistency");
-    copy_msrv_script(temp_root.path());
-
-    for (path, content) in files {
-        write_file(&temp_root.path().join(path), content);
-    }
-
+fn run_msrv_script_at(temp_root: &std::path::Path) -> (i32, String) {
     let output = bash_command()
         .arg("scripts/check-msrv-consistency.sh")
-        .current_dir(temp_root.path())
+        .current_dir(temp_root)
         .output()
         .unwrap_or_else(|e| {
             panic!(
                 "Failed to run check-msrv-consistency.sh in {}: {e}",
-                temp_root.path().display()
+                temp_root.display()
             )
         });
 
@@ -56,6 +49,37 @@ fn run_msrv_script_with_files(files: &[(&str, &str)]) -> (i32, String) {
         output.status.code().unwrap_or(-1),
         combined.replace("\r\n", "\n"),
     )
+}
+
+fn run_msrv_script_with_files(files: &[(&str, &str)]) -> (i32, String) {
+    let temp_root = unique_temp_dir("msrv-consistency");
+    copy_msrv_script(temp_root.path());
+
+    for (path, content) in files {
+        write_file(&temp_root.path().join(path), content);
+    }
+
+    run_msrv_script_at(temp_root.path())
+}
+
+fn run_msrv_script_with_bytes(overrides: &[(&str, &[u8])]) -> (i32, String) {
+    let temp_root = unique_temp_dir("msrv-consistency-bytes");
+    copy_msrv_script(temp_root.path());
+
+    for (path, content) in base_msrv_files(Some("# Project MSRV: 1.88.0\n")) {
+        write_file(&temp_root.path().join(path), content);
+    }
+    for (path, content) in overrides {
+        let destination = temp_root.path().join(path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .unwrap_or_else(|e| panic!("Failed to create {}: {e}", parent.display()));
+        }
+        fs::write(&destination, content)
+            .unwrap_or_else(|e| panic!("Failed to write {}: {e}", destination.display()));
+    }
+
+    run_msrv_script_at(temp_root.path())
 }
 
 #[test]
@@ -279,6 +303,67 @@ fn test_msrv_script_rejects_an_unparsable_first_rust_image() {
     assert!(
         output.contains("Dockerfile (rust=FROM rust:1-bookworm"),
         "the first Rust image must be reported, not skipped.\n{output}"
+    );
+}
+
+#[test]
+fn test_msrv_script_fails_closed_without_a_canonical_msrv() {
+    let files: Vec<_> = base_msrv_files(Some("# Project MSRV: 1.88.0\n"))
+        .into_iter()
+        .filter(|(path, _)| *path != "Cargo.toml")
+        .collect();
+    let (exit_code, output) = run_msrv_script_with_files(&files);
+    assert_eq!(
+        exit_code, 2,
+        "missing Cargo.toml must fail closed.\n{output}"
+    );
+    assert!(
+        output.contains("Cargo.toml not found in repository root"),
+        "missing Cargo.toml must be named.\n{output}"
+    );
+
+    for (name, cargo) in [
+        ("missing key", "[package]\nname = \"sample\"\n"),
+        ("malformed", "[package\nrust-version = \"1.88.0\"\n"),
+    ] {
+        let mut files = base_msrv_files(Some("# Project MSRV: 1.88.0\n"));
+        for entry in &mut files {
+            if entry.0 == "Cargo.toml" {
+                entry.1 = cargo;
+            }
+        }
+        let (exit_code, output) = run_msrv_script_with_files(&files);
+        assert_eq!(
+            exit_code, 2,
+            "{name} Cargo.toml must fail closed.\n{output}"
+        );
+        assert!(
+            output.contains("Could not extract rust-version from Cargo.toml"),
+            "{name} Cargo.toml must report the extraction failure.\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_msrv_script_tolerates_non_utf8_dockerfile_comments() {
+    let (exit_code, output) = run_msrv_script_with_bytes(&[
+        ("Dockerfile", b"FROM rust:1.88-bookworm\n# \xff\n"),
+        (
+            ".devcontainer/Dockerfile",
+            b"# Project MSRV: 1.88.0\n# \xff\n",
+        ),
+    ]);
+    assert_eq!(
+        exit_code, 0,
+        "non-UTF-8 comments must not hide valid Rust image and MSRV lines.\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile (rust=1.88)"),
+        "the Rust image must still be parsed.\n{output}"
+    );
+    assert!(
+        output.contains("MSRV comment correct: 1.88.0"),
+        "the devcontainer comment must still be parsed.\n{output}"
     );
 }
 

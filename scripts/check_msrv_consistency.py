@@ -73,12 +73,14 @@ class Checker:
         except KeyError:
             return ""
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            sys.stdout.flush()
             print(
                 f"ERROR: Could not read TOML file {file_name}: {error}",
                 file=sys.stderr,
             )
             return ""
         except TypeError as error:
+            sys.stdout.flush()
             print(f"ERROR: TOML value is not a scalar: {error}", file=sys.stderr)
             return ""
 
@@ -134,8 +136,10 @@ class Checker:
         # 1.88 and 1.88.0 forms. An unparsable tag returns the line so the
         # comparison fails instead of skipping to a later stage.
         try:
-            lines = (self.root / "Dockerfile").read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
+            lines = (self.root / "Dockerfile").read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+        except OSError:
             return ""
         for line in lines:
             if not re.match(r"^FROM\s", line) or not re.search(r"rust:\d", line):
@@ -147,8 +151,8 @@ class Checker:
     def devcontainer_comment(self) -> str | None:
         path = self.root / ".devcontainer" / "Dockerfile"
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
             return None
         for line in lines:
             if "# Project MSRV:" not in line:
