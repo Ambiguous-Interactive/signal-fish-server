@@ -334,8 +334,8 @@ cannot exclude an intermediate abandonment. No message payload is retained.
 prove neither UDP delivery nor per-message receipt. `messages_abandoned` counts
 partial-reliability retirement once per message. A send row remains an enqueue
 result. The extra samples can affect scheduling; retain source and binary hashes
-and keep strict gameplay failures visible. This evidence does not attribute the
-#1264 or Godot #458 failures; historical #1244 is attributed separately.
+and keep strict gameplay failures visible. This evidence does not attribute
+issue #1264 or Godot #458; historical #1244 is attributed separately.
 
 `transmission_selected=false` on an abandonment means no fragment was selected
 for send before retirement. A true value also covers acknowledged fragment
