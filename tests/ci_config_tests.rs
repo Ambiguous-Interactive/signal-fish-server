@@ -2036,6 +2036,7 @@ fn test_ci_workflow_msrv_normalization() {
     let ci_workflow = root.join(".github/workflows/ci.yml");
     let content = read_live_file(&ci_workflow);
     let script_content = read_live_file(&root.join("scripts/check-msrv-consistency.sh"));
+    let checker_content = read_live_file(&root.join("scripts/check_msrv_consistency.py"));
 
     assert!(
         content.contains("bash scripts/check-msrv-consistency.sh"),
@@ -2045,16 +2046,23 @@ fn test_ci_workflow_msrv_normalization() {
     );
 
     assert!(
-        script_content
-            .contains("MSRV_SHORT=$(echo \"$MSRV\" | sed -E 's/([0-9]+\\.[0-9]+).*/\\1/')"),
-        "scripts/check-msrv-consistency.sh must normalize MSRV to major.minor \
+        script_content.contains("check_msrv_consistency.py"),
+        "scripts/check-msrv-consistency.sh must delegate to the typed Python \
+         checker so the shell entrypoint and caller contract stay stable."
+    );
+
+    assert!(
+        checker_content.contains("re.sub(r\"(\\d+\\.\\d+).*\", r\"\\1\", self.msrv, count=1)"),
+        "scripts/check_msrv_consistency.py must normalize MSRV to major.minor \
          format for Dockerfile comparison. This prevents false failures when \
          comparing 1.88.0 (Cargo.toml) to 1.88 (Dockerfile)."
     );
 
     assert!(
-        script_content.contains("check_file \"Dockerfile\" \"$MSRV_SHORT\" \"$DOCKERFILE_RUST\""),
-        "scripts/check-msrv-consistency.sh must compare Dockerfile version \
+        checker_content.contains("self.check_file(")
+            && checker_content.contains("self.msrv_short")
+            && checker_content.contains("self.dockerfile_rust()"),
+        "scripts/check_msrv_consistency.py must compare the Dockerfile version \
          against normalized MSRV_SHORT, not full MSRV."
     );
 }
@@ -2079,20 +2087,25 @@ fn test_msrv_script_consistency_with_ci() {
     }
 
     let script_content = read_live_file(&script);
+    let checker_content = read_live_file(&root.join("scripts/check_msrv_consistency.py"));
     let ci_content = read_live_file(&ci_workflow);
 
-    // The script should normalize MSRV to major.minor for Dockerfile comparison,
-    // and CI should call that script instead of maintaining duplicate logic.
-    let normalization_pattern = "sed -E 's/([0-9]+\\.[0-9]+).*/\\1/'";
-
+    // The Python checker should normalize MSRV to major.minor for Dockerfile
+    // comparison, and CI should call that checker instead of maintaining
+    // duplicate logic.
     assert!(
-        script_content.contains(normalization_pattern),
-        "Local script must normalize MSRV version (found in check-msrv-consistency.sh)"
+        script_content.contains("check_msrv_consistency.py"),
+        "Local entrypoint must delegate to check_msrv_consistency.py"
     );
 
     assert!(
-        script_content.contains("MSRV_SHORT"),
-        "Local script should use MSRV_SHORT variable for normalized version"
+        checker_content.contains("self.msrv_short"),
+        "Python checker must keep the normalized major.minor MSRV for Dockerfile comparison"
+    );
+
+    assert!(
+        checker_content.contains("re.sub(r\"(\\d+\\.\\d+).*\", r\"\\1\", self.msrv, count=1)"),
+        "Python checker must normalize the MSRV by keeping the major.minor prefix"
     );
 
     assert!(
