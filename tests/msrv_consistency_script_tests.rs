@@ -263,7 +263,7 @@ fn test_msrv_script_parses_dockerfile_from_line_variants() {
 }
 
 #[test]
-fn test_msrv_script_rejects_an_unparseable_first_rust_image() {
+fn test_msrv_script_rejects_an_unparsable_first_rust_image() {
     let mut files = base_msrv_files(Some("# Project MSRV: 1.88.0\n"));
     for entry in &mut files {
         if entry.0 == "Dockerfile" {
@@ -274,7 +274,7 @@ fn test_msrv_script_rejects_an_unparseable_first_rust_image() {
     let (exit_code, output) = run_msrv_script_with_files(&files);
     assert_eq!(
         exit_code, 1,
-        "an unparseable first Rust image must fail even when a later image matches.\n{output}"
+        "an unparsable first Rust image must fail even when a later image matches.\n{output}"
     );
     assert!(
         output.contains("Dockerfile (rust=FROM rust:1-bookworm"),

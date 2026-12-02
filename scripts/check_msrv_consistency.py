@@ -131,7 +131,7 @@ class Checker:
     def dockerfile_rust(self) -> str:
         # Use the first FROM line with a numeric rust: tag, like the previous
         # checker. Accept build flags before the image, an AS suffix, and both
-        # 1.88 and 1.88.0 forms. An unparseable tag returns the line so the
+        # 1.88 and 1.88.0 forms. An unparsable tag returns the line so the
         # comparison fails instead of skipping to a later stage.
         try:
             lines = (self.root / "Dockerfile").read_text(encoding="utf-8").splitlines()
