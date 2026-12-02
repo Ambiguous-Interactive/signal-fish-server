@@ -1,11 +1,11 @@
 {
-  "base": "54fecc27636681936bab0cc84310e9cbabe84e14",
-  "reason": "Add a test-only dev-dependency for the #1426 current-span regression probe. The new direct edge is dev-only; production code, runtime behavior, and the published artifact are unchanged.",
+  "base": "0b4917d4f8b7384b035c70c03853162073af060d",
+  "reason": "Record the pinned-source reproduction and regression for the historical Godot 4.3 startup prefix gap. This change adds test coverage and internal patch documentation only; production behavior and the published artifact are unchanged.",
   "files": [
     {
-      "path": "Cargo.toml",
-      "before": "3c354e31b65406ad1632a9f17cb3f0559266edf1",
-      "after": "0b0177b7fc438e75ddee5f84f273c4e5aed9173d"
+      "path": "third_party/rtc/PATCH.md",
+      "before": "fa660fc7544eca990641ba9e79a9d164f0718e0d",
+      "after": "95ef03889af02802811ae58844355e96b1fed49d"
     }
   ]
 }
