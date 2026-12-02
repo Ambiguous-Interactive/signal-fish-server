@@ -19,7 +19,7 @@ const STANDALONE_MANIFESTS: [&str; 4] = [
 fn copy_msrv_script(temp_root: &std::path::Path) {
     for script_name in [
         "check-msrv-consistency.sh",
-        "read-toml-string.sh",
+        "check_msrv_consistency.py",
         "read_toml_string.py",
     ] {
         let script_src = repo_root().join("scripts").join(script_name);
