@@ -287,13 +287,11 @@ async fn opt_in_receipt_timings_write_complete_sidecar_without_changing_replay()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn small_reliable_relay_scenario_passes_and_artifacts_replay_to_the_same_summary() {
-    let output = tempfile::tempdir().expect("create output tempdir");
     let config = RunConfig {
-        output_dir: output.path().to_path_buf(),
         ..scenario_config(Encoding::V3Json)
     };
 
-    let outcome = runner::run(config).await.expect("scenario run completes");
+    let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
     assert_eq!(outcome.output_dir, output.path());
     assert!(
         outcome.summary.valid,
@@ -935,10 +933,11 @@ fn should_retry_host_pause(
         })
 }
 
-/// Run one pressure cell. A whole-process pause invalidates the measurement;
+/// Run one capacity cell. A whole-process pause invalidates the measurement;
 /// retry once so an external host pause cannot fail a deterministic control.
-/// The second attempt is final.
-async fn run_pressure_cell(
+/// The second attempt is final. A declared generator fault, runtime-only
+/// delay, or socket wait keeps the original failure.
+async fn run_cell_with_host_pause_retry(
     config: RunConfig,
 ) -> (
     runner::RunOutcome,
@@ -950,15 +949,15 @@ async fn run_pressure_cell(
         let output = tempfile::tempdir().expect("create output tempdir");
         let mut config = config.clone();
         config.output_dir = output.path().to_path_buf();
-        let delivery_class = config.delivery_class;
-        // pause_reads is this cell's pressure workload and slow_reader is a
+        let label = format!("{:?}/{:?}", config.encoding, config.delivery_class);
+        // pause_reads is the pressure workload and slow_reader is a
         // reader-side hook; neither explains a sender's scheduled-send lag.
         let declared_generator_fault = config.pause_sends.is_some()
             || config.stall_senders.is_some()
             || config.kill_server_after.is_some();
         let outcome = runner::run(config)
             .await
-            .unwrap_or_else(|error| panic!("{delivery_class:?} pressure run: {error}"));
+            .unwrap_or_else(|error| panic!("{label} capacity run: {error}"));
         if attempt == 0
             && should_retry_host_pause(
                 &outcome.summary.reasons,
@@ -967,7 +966,7 @@ async fn run_pressure_cell(
             )
         {
             eprintln!(
-                "pressure cell retried after a whole-process pause: {:?}; artifacts: {}",
+                "{label} capacity cell retried after a whole-process pause: {:?}; artifacts: {}",
                 outcome.host_pause,
                 output.path().display()
             );
@@ -976,7 +975,7 @@ async fn run_pressure_cell(
         }
         return (outcome, output, first_attempt);
     }
-    unreachable!("the pressure cell returns on its second attempt")
+    unreachable!("the capacity cell returns on its second attempt")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1000,7 +999,7 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
         config.drain_grace = Duration::from_secs(2);
         config.server_overlay = pressure_overlay();
 
-        let (outcome, output, _first_attempt) = run_pressure_cell(config).await;
+        let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
         let summary = &outcome.summary;
         let diagnostic = format!(
             "class={delivery_class:?}, totals={:?}, payload_bytes={:?}",
@@ -1979,7 +1978,6 @@ async fn exact_payload_cells_record_actual_ingress_and_egress_sizes_and_replay()
         (Encoding::V3Json, DeliveryClass::Volatile),
     ] {
         for bytes in [96, 1024] {
-            let output = tempfile::tempdir().expect("exact cell output");
             let mut config = wire_correctness_config(encoding);
             config.payload_bytes = bytes;
             // Explicitly admit the exact sender payload total. Replay must
@@ -1988,8 +1986,7 @@ async fn exact_payload_cells_record_actual_ingress_and_egress_sizes_and_replay()
                 u64::from(config.rooms) * u64::from(config.players_per_room) * u64::from(bytes);
             let expected_payload_budget = config.sender_payload_budget_bytes;
             config.delivery_class = delivery_class;
-            config.output_dir = output.path().to_path_buf();
-            let outcome = runner::run(config).await.expect("exact cell");
+            let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
             assert_eq!(
                 artifacts::read_manifest(output.path())
                     .expect("cell manifest")
