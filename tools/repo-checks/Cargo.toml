@@ -72,6 +72,10 @@ name = "generate_skills_index_script_tests"
 path = "../../tests/generate_skills_index_script_tests.rs"
 
 [[test]]
+name = "internal_link_checker_script_tests"
+path = "../../tests/internal_link_checker_script_tests.rs"
+
+[[test]]
 name = "internal_refactor_gate_tests"
 path = "../../tests/internal_refactor_gate_tests.rs"
 
