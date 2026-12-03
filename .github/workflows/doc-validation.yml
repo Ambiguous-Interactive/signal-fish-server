@@ -63,8 +63,8 @@ env:
   # Keep these pinned versions in sync with .devcontainer/Dockerfile ARGs.
   # Enforced by scripts/check-tooling-parity.sh.
   TAPLO_CLI_VERSION: 0.10.0
-  YQ_VERSION: v4.54.1
-  YQ_AMD64_SHA256: 8e34fc298390875de416e6a4afcb8cabeceb25d9aa8506c1a2f9353cf702ea5f
+  YQ_VERSION: v4.54.3
+  YQ_AMD64_SHA256: 129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
   # Enforce strict rustdoc validation
   RUSTDOCFLAGS: "-D warnings -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links -D rustdoc::invalid_codeblock_attributes"
 
