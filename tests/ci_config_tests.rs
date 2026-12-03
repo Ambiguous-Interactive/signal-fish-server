@@ -2036,6 +2036,7 @@ fn test_ci_workflow_msrv_normalization() {
     let ci_workflow = root.join(".github/workflows/ci.yml");
     let content = read_live_file(&ci_workflow);
     let script_content = read_live_file(&root.join("scripts/check-msrv-consistency.sh"));
+    let checker_content = read_live_file(&root.join("scripts/check_msrv_consistency.py"));
 
     assert!(
         content.contains("bash scripts/check-msrv-consistency.sh"),
@@ -2045,16 +2046,23 @@ fn test_ci_workflow_msrv_normalization() {
     );
 
     assert!(
-        script_content
-            .contains("MSRV_SHORT=$(echo \"$MSRV\" | sed -E 's/([0-9]+\\.[0-9]+).*/\\1/')"),
-        "scripts/check-msrv-consistency.sh must normalize MSRV to major.minor \
+        script_content.contains("check_msrv_consistency.py"),
+        "scripts/check-msrv-consistency.sh must delegate to the typed Python \
+         checker so the shell entrypoint and caller contract stay stable."
+    );
+
+    assert!(
+        checker_content.contains("re.sub(r\"(\\d+\\.\\d+).*\", r\"\\1\", self.msrv, count=1)"),
+        "scripts/check_msrv_consistency.py must normalize MSRV to major.minor \
          format for Dockerfile comparison. This prevents false failures when \
          comparing 1.88.0 (Cargo.toml) to 1.88 (Dockerfile)."
     );
 
     assert!(
-        script_content.contains("check_file \"Dockerfile\" \"$MSRV_SHORT\" \"$DOCKERFILE_RUST\""),
-        "scripts/check-msrv-consistency.sh must compare Dockerfile version \
+        checker_content.contains("self.check_file(")
+            && checker_content.contains("self.msrv_short")
+            && checker_content.contains("self.dockerfile_rust()"),
+        "scripts/check_msrv_consistency.py must compare the Dockerfile version \
          against normalized MSRV_SHORT, not full MSRV."
     );
 }
@@ -2079,20 +2087,25 @@ fn test_msrv_script_consistency_with_ci() {
     }
 
     let script_content = read_live_file(&script);
+    let checker_content = read_live_file(&root.join("scripts/check_msrv_consistency.py"));
     let ci_content = read_live_file(&ci_workflow);
 
-    // The script should normalize MSRV to major.minor for Dockerfile comparison,
-    // and CI should call that script instead of maintaining duplicate logic.
-    let normalization_pattern = "sed -E 's/([0-9]+\\.[0-9]+).*/\\1/'";
-
+    // The Python checker should normalize MSRV to major.minor for Dockerfile
+    // comparison, and CI should call that checker instead of maintaining
+    // duplicate logic.
     assert!(
-        script_content.contains(normalization_pattern),
-        "Local script must normalize MSRV version (found in check-msrv-consistency.sh)"
+        script_content.contains("check_msrv_consistency.py"),
+        "Local entrypoint must delegate to check_msrv_consistency.py"
     );
 
     assert!(
-        script_content.contains("MSRV_SHORT"),
-        "Local script should use MSRV_SHORT variable for normalized version"
+        checker_content.contains("self.msrv_short"),
+        "Python checker must keep the normalized major.minor MSRV for Dockerfile comparison"
+    );
+
+    assert!(
+        checker_content.contains("re.sub(r\"(\\d+\\.\\d+).*\", r\"\\1\", self.msrv, count=1)"),
+        "Python checker must normalize the MSRV by keeping the major.minor prefix"
     );
 
     assert!(
@@ -2504,6 +2517,26 @@ fn test_ci_enforces_relay_allocation_ceilings() {
             "cargo bench --locked --bench relay_serialization_allocations --features allocation-tracking",
         ],
         "keep both complete optimized allocation budgets; do not add filters or change profiles"
+    );
+}
+
+#[test]
+fn test_ci_package_validation_waits_for_nextest_to_avoid_relay_overlap() {
+    // Issue #956: the historical 16-player relay p99 failure ran in the nextest
+    // job while the separate package-validation job performed a cold nested
+    // build. A nextest test group serializes only within one invocation, so the
+    // job edge is the repair that removes the cross-job CPU contention.
+    let workflow = read_live_file(&repo_root().join(".github/workflows/ci.yml"));
+    let package = extract_workflow_job_block(&workflow, "package-validation")
+        .expect("ci.yml must define the package-validation job");
+    assert!(
+        package.contains("needs: [quick-check, nextest]"),
+        "package-validation must wait for the nextest job so its nested package \
+         build cannot overlap the clean relay matrix (issue #956)"
+    );
+    assert!(
+        package.contains("--test package_contents_tests"),
+        "the guarded job must remain the owner of the nested package verifier"
     );
 }
 
@@ -4921,6 +4954,51 @@ fn test_markdown_config_exists() {
     for rule in ["MD041", "MD060", "MD076", "MD077"] {
         assert!(!rules.contains(rule));
     }
+}
+
+#[test]
+fn test_text_line_length_policy_is_180() {
+    let root = repo_root();
+    let markdown = read_live_file(&root.join(".rumdl.toml"));
+    let md013 = markdown
+        .split_once("[MD013]")
+        .map(|(_, section)| section)
+        .expect(".rumdl.toml must configure MD013");
+    for key in [
+        "heading-line-length",
+        "code-block-line-length",
+        "line-length",
+    ] {
+        let expected = format!("{key} = 180");
+        assert!(
+            md013.lines().any(|line| line.trim() == expected),
+            "MD013 {key} must be 180 columns so CHANGELOG entries can stay on one line.\n\
+             Section:\n{md013}"
+        );
+    }
+    assert!(
+        markdown.contains("line_length = 180"),
+        ".rumdl.toml must set the global line length to 180 columns.\n{markdown}"
+    );
+
+    let yaml = read_live_file(&root.join(".yamllint.yml"));
+    let line_length = yaml
+        .split_once("line-length:")
+        .map(|(_, section)| section)
+        .expect(".yamllint.yml must configure line-length");
+    assert!(
+        line_length
+            .lines()
+            .take(3)
+            .any(|line| line.trim() == "max: 180"),
+        ".yamllint.yml line-length max must be 180 columns.\n{line_length}"
+    );
+
+    let guidance = read_live_file(&root.join("docs/development.md"));
+    assert!(
+        guidance.contains("Lines should not exceed 180 characters"),
+        "docs/development.md must state the 180-column Markdown limit.\n{guidance}"
+    );
 }
 
 #[test]
@@ -18705,38 +18783,47 @@ fn test_internal_link_validators_check_tracked_targets() {
     let root = repo_root();
     let script_content = read_file(&root.join("scripts/check-internal-links.sh"));
     let script_content_live = strip_comment_lines(&script_content);
+    let checker_content = read_file(&root.join("scripts/check_internal_links.py"));
     let fast_link_content = read_live_file(&root.join("scripts/check-links-fast.sh"));
     let validate_ci_content = read_live_file(&root.join("scripts/validate-ci.sh"));
 
     assert!(
-        script_content_live.contains("git ls-files"),
-        "scripts/check-internal-links.sh must verify that local link targets are tracked by git.\n\
+        checker_content.contains("git") && checker_content.contains("ls-files"),
+        "scripts/check_internal_links.py must verify that local link targets \
+         are tracked by git.\n\
          This prevents links from passing locally because an untracked file exists while \
          failing in CI after a clean checkout."
     );
 
     assert!(
-        script_content_live.contains("TRACKED_FILE_LIST")
-            && script_content_live.contains("path_in_null_list")
-            && script_content_live.contains("load_tracked_paths"),
-        "scripts/check-internal-links.sh must preload tracked Git paths once \
-         into Bash 3.2-compatible null-delimited files instead of spawning \
-         `git ls-files` for every link target. This keeps all-file validation \
+        checker_content.contains("class TrackedPaths")
+            && checker_content.contains("_load_tracked")
+            && checker_content.contains("markdown_files"),
+        "scripts/check_internal_links.py must preload tracked Git paths once \
+         and reuse them for every link target instead of spawning \
+         `git ls-files` for each target. This keeps all-file validation \
          fast enough for CI and portable on macOS runners."
     );
 
     assert!(
-        script_content_live.contains("git ls-files -z -- '*.md'"),
-        "scripts/check-internal-links.sh --all should discover tracked Markdown \
+        checker_content.contains("\"*.md\""),
+        "scripts/check_internal_links.py --all should discover tracked Markdown \
          files from git instead of scanning ignored local artifacts. CI checks \
          tracked files only, while explicit file arguments still allow local \
          one-off validation."
     );
 
     assert!(
-        script_content_live.contains("target resolves outside the repository"),
-        "scripts/check-internal-links.sh must reject relative links that escape \
+        checker_content.contains("target resolves outside the repository"),
+        "scripts/check_internal_links.py must reject relative links that escape \
          the repository, even when the target exists on the local filesystem."
+    );
+
+    assert!(
+        script_content_live.contains("check_internal_links.py")
+            && !script_content_live.contains("perl"),
+        "scripts/check-internal-links.sh must delegate to the typed Python \
+         checker and must not keep the embedded Perl parser."
     );
 
     assert!(
@@ -25355,6 +25442,32 @@ fn test_nextest_config_exists_and_is_valid() {
             && normalized.contains("test-group = 'process-spawning'"),
         "every real-binary spawn suite (mTLS, TLS deployment boundaries) must run in \
          nextest's serialized process-spawning group"
+    );
+    let parsed: toml::Value =
+        toml::from_str(&normalized).expect(".config/nextest.toml must parse as TOML");
+    let overrides = parsed
+        .get("profile")
+        .and_then(|profile| profile.get("default"))
+        .and_then(|default| default.get("overrides"))
+        .and_then(toml::Value::as_array)
+        .expect("profile.default.overrides must be an array");
+    let relay = overrides
+        .iter()
+        .find(|entry| {
+            entry
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|filter| {
+                    filter
+                        .split(" or ")
+                        .any(|term| term.trim() == "binary(sixteen_player_matrix_e2e)")
+                })
+        })
+        .expect("the clean relay matrix must be a positive term in an owning nextest override");
+    assert_eq!(
+        relay.get("test-group").and_then(toml::Value::as_str),
+        Some("process-spawning"),
+        "the clean relay matrix override must use nextest's serialized process-spawning group"
     );
     assert!(
         normalized.contains(

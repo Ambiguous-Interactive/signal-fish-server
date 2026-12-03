@@ -18,7 +18,9 @@ Use these samples for source and wire qualification. The timings do
 not establish a speed change or server capacity.
 
 - Seed 1524 [samples](seed-1524/samples.json), [summary](seed-1524/summary.csv),
-  [source manifest](seed-1524/environment.json), and [Rust wires](seed-1524/rust-wire.json).
+  [source manifest](seed-1524/environment.json),
+  [harness settings](seed-1524/harness-settings.json), and [Rust wires](seed-1524/rust-wire.json).
 - Seed 1525 [samples](seed-1525/samples.json), [summary](seed-1525/summary.csv),
-  [source manifest](seed-1525/environment.json), and [Rust wires](seed-1525/rust-wire.json).
+  [source manifest](seed-1525/environment.json),
+  [harness settings](seed-1525/harness-settings.json), and [Rust wires](seed-1525/rust-wire.json).
 - [Order comparisons](order-cohorts.csv).

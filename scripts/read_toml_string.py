@@ -281,6 +281,19 @@ def _lookup(
     raise KeyError(key)
 
 
+def read_scalar(path: Path, key: str, section: str | None = None) -> str:
+    """Read and render one TOML scalar from ``path``.
+
+    The function raises ``KeyError`` when the key or declared section is absent,
+    and the usual ``tomllib``/``OSError`` exceptions when the file is malformed
+    or unreadable. The CLI below maps those exceptions to the public exit codes.
+    """
+    text = path.read_text(encoding="utf-8")
+    data = tomllib.loads(text)
+    value = _lookup(data, key, section, _declared_sections(text))
+    return _format_scalar(value)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 3 or len(argv) > 4:
         print("Usage: read-toml-string.sh <file> <key> [section]", file=sys.stderr)
@@ -295,19 +308,12 @@ def main(argv: list[str]) -> int:
         return 2
 
     try:
-        text = path.read_text(encoding="utf-8")
-        data = tomllib.loads(text)
+        rendered = read_scalar(path, key, section)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         print(f"ERROR: Could not read TOML file {file_name}: {error}", file=sys.stderr)
         return 3
-
-    try:
-        value = _lookup(data, key, section, _declared_sections(text))
     except KeyError:
         return 1
-
-    try:
-        rendered = _format_scalar(value)
     except TypeError as error:
         print(f"ERROR: TOML value is not a scalar: {error}", file=sys.stderr)
         return 3

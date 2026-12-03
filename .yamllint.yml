@@ -4,9 +4,9 @@
 extends: default
 
 rules:
-  # Line length - allow up to 120 characters
+  # Line length - allow up to 180 characters
   line-length:
-    max: 120
+    max: 180
     level: warning
 
   # Allow empty values

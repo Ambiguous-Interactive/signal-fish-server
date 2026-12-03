@@ -45,6 +45,7 @@ const [mode, exportDirectoryArg, serverBinaryArg, artifactDirectoryArg, buildSha
 if (mode === "self-test") {
   runHealthGateSelfTests();
   runWaitObservationSelfTests();
+  runOriginalWaitReportSelfTests();
   runDrainGateSelfTests();
   runSyncGateSelfTests();
   runOverflowGateSelfTests();
@@ -1125,6 +1126,268 @@ function runWaitObservationSelfTests() {
     catch { rejected = true; }
     assert(rejected, `invalid wait trace passed: ${JSON.stringify(report)}`);
   }
+}
+
+/*
+ * Retained #1616 reports. In both phases the waiting peer advanced more
+ * simulation frames than its remote, every application message was
+ * delivered, and every compared checksum matched. Fortress recommends its
+ * documented three-frame wait; the former live zero-wait gate rejected the
+ * correct report. Pin both shapes so a return to that gate, a late
+ * consumption, or a misapplied skip fails this self-test. The retained report
+ * stays a failing wait control; the other health gates must pass with the wait
+ * count cleared.
+ */
+function runOriginalWaitReportSelfTests() {
+  const thresholds = {
+    target_confirmed_frames: 600,
+    nominal_fps: 60,
+    min_checksum_samples: 8,
+    min_completed_messages_per_second: 120,
+    max_pipeline_queue_depth: 64,
+    max_oldest_queue_age_us: 500_000,
+    max_confirmation_lag: 8,
+    max_rollback_depth: 8,
+    max_stall_rate_permille: 20,
+  };
+  const base = {
+    acceptance_thresholds: thresholds,
+    confirmed_frame: 600,
+    target_reached_callback: 600,
+    stall_count: 0,
+    events_discarded_total: 0,
+    final_pipeline_queue_depth: 0,
+    peak_pipeline_queue_depth: 4,
+    peak_oldest_queue_age_us: 17_400,
+    relay_malformed: 0,
+    relay_wrong_destination: 0,
+    relay_unknown_sender: 0,
+    relay_outbound_overflow: 0,
+    relay_inbound_overflow: 0,
+    relay_inbound_overflow_fault: null,
+    overflow_replays_sent: 0,
+    relay_encode_failures: 0,
+    relay_completion_underflow: 0,
+    relay_send_retries: 0,
+    client_messages_undecodable: 0,
+    checksums_compared: 9,
+    checksums_matched: 9,
+    checksums_mismatched: 0,
+    max_rollback_depth: 5,
+    wait_recommendations: 1,
+  };
+  const restartGeneration = {
+    elapsed_us: 4_119_400, callback: 251, poll: 251, callback_interval_us: 17_400,
+    remote_poll_us: 0, advance_us: 100, frame_before_advance: 139,
+    frame_before_poll: 139, current_frame: 140, confirmed_frame: 134,
+    frames_ahead: 3, local_frames_behind: -4, remote_frames_behind: 2,
+    skip_frames: 3, skipped_callbacks: 0, relay_received: 306, relay_queue_depth: 3,
+  };
+  const restartConsumption = {
+    elapsed_us: 4_136_800, callback: 252, poll: 252, callback_interval_us: 17_500,
+    remote_poll_us: 0, advance_us: null, frame_before_advance: null,
+    frame_before_poll: 140, current_frame: 140, confirmed_frame: 135,
+    frames_ahead: 3, local_frames_behind: -4, remote_frames_behind: 2,
+    skip_frames: 3, skipped_callbacks: 3, relay_received: 308, relay_queue_depth: 1,
+  };
+  const initialGeneration = {
+    elapsed_us: 3_918_700, callback: 239, poll: 239, callback_interval_us: 17_700,
+    remote_poll_us: 0, advance_us: 0, frame_before_advance: 216,
+    frame_before_poll: 216, current_frame: 217, confirmed_frame: 211,
+    frames_ahead: 3, local_frames_behind: -4, remote_frames_behind: 3,
+    skip_frames: 3, skipped_callbacks: 0, relay_received: 473, relay_queue_depth: 2,
+  };
+  const initialConsumption = {
+    elapsed_us: 3_935_300, callback: 240, poll: 240, callback_interval_us: 16_600,
+    remote_poll_us: 0, advance_us: null, frame_before_advance: null,
+    frame_before_poll: 217, current_frame: 217, confirmed_frame: 212,
+    frames_ahead: 3, local_frames_behind: -4, remote_frames_behind: 3,
+    skip_frames: 3, skipped_callbacks: 3, relay_received: 475, relay_queue_depth: 1,
+  };
+  const reports = [
+    {
+      name: "original restart creator",
+      artifact: "PR #1735 attempt 1, artifact 14553671583, creator build 213b9f9d",
+      peer_frames_advanced: 730,
+      report: {
+        ...base,
+        role: "creator",
+        callback_count: 728,
+        poll_count: 728,
+        active_callback_count: 606,
+        callback_intervals: {
+          samples: 606, min_us: 0, max_us: 22_600, mean_us: 16_559,
+          p95_us: 17_500, p99_us: 17_700,
+        },
+        current_frame: 603,
+        game_frame: 603,
+        game_checksum: 18_215_163_542_701_347_000,
+        frames_advanced: 2_405,
+        rollback_count: 565,
+        confirmation_lag_current: 4,
+        confirmation_lag_max: 6,
+        client_game_data_sent: 1_323,
+        client_game_data_sent_during_run: 1_314,
+        client_game_data_received: 1_322,
+        relay_frames_enqueued: 1_323,
+        relay_frames_enqueued_during_run: 1_312,
+        relay_frames_received: 1_322,
+        running_elapsed_ms: 10_190,
+        wait_generation_observations: { events: [restartGeneration], omitted: 0 },
+        wait_observations: { events: [restartConsumption], omitted: 0 },
+      },
+    },
+    {
+      name: "original initial joiner",
+      artifact: "PR #1741 attempt 1, artifact 14578928613, joiner build 8ada0232",
+      peer_frames_advanced: 1_229,
+      report: {
+        ...base,
+        role: "joiner",
+        callback_count: 636,
+        poll_count: 636,
+        active_callback_count: 605,
+        callback_intervals: {
+          samples: 605, min_us: 0, max_us: 22_300, mean_us: 16_631,
+          p95_us: 17_800, p99_us: 17_900,
+        },
+        peak_oldest_queue_age_us: 17_500,
+        current_frame: 602,
+        game_frame: 602,
+        game_checksum: 1_046_881_508_083_177_000,
+        frames_advanced: 1_957,
+        rollback_count: 568,
+        confirmation_lag_current: 3,
+        confirmation_lag_max: 6,
+        client_game_data_sent: 1_321,
+        client_game_data_sent_during_run: 1_312,
+        client_game_data_received: 1_321,
+        relay_frames_enqueued: 1_321,
+        relay_frames_enqueued_during_run: 1_310,
+        relay_frames_received: 1_321,
+        running_elapsed_ms: 10_201,
+        wait_generation_observations: { events: [initialGeneration], omitted: 0 },
+        wait_observations: { events: [initialConsumption], omitted: 0 },
+      },
+    },
+  ];
+  for (const { name, artifact, peer_frames_advanced, report } of reports) {
+    validateWaitObservations(report, name);
+    validateWaitGenerationObservations(report, name);
+    validateCompletedWaits(report, name);
+    assert(
+      report.frames_advanced > peer_frames_advanced,
+      `${name}: waiting peer must advance more simulation frames (${artifact})`,
+    );
+    const timing = retainedTimingViolations(name, report);
+    assert(timing.length === 0, `${name}: retained timing evidence failed: ${timing}`);
+    // Keep the attempt as a failing wait control. The other health gates must
+    // pass when the wait count is cleared; this test does not change the
+    // zero-wait acceptance policy.
+    const gates = healthViolations(name, { ...report, wait_recommendations: 0 }, false);
+    assert(gates.length === 0, `${name}: retained health gates failed: ${gates}`);
+    const former = healthViolations(name, report, false);
+    assert(
+      former.length === 1 && former[0] === `${name}: wait_recommendations=1`,
+      `${name}: former zero-wait gate did not reject the retained report: ${former}`,
+    );
+    const consumed = report.wait_observations.events[0];
+    for (const changed of [
+      { wait_observations: { events: [], omitted: 0 } },
+      { wait_observations: { events: [{ ...consumed, callback: consumed.callback + 1,
+        poll: consumed.poll + 1 }], omitted: 0 } },
+      { wait_observations: { events: [{ ...consumed, skipped_callbacks: 2 }], omitted: 0 } },
+      { wait_observations: { events: [{ ...consumed, skip_frames: 4 }], omitted: 0 } },
+    ]) {
+      let rejected = false;
+      try { validateCompletedWaits({ ...report, ...changed }, `${name} invalid`); }
+      catch { rejected = true; }
+      assert(rejected, `${name}: invalid retained wait passed: ${JSON.stringify(changed)}`);
+    }
+  }
+  for (const [description, mutate] of [
+    ["slow advance", (report) => { report.wait_generation_observations.events[0].advance_us = 5_000; }],
+    ["slow callback", (report) => { report.wait_generation_observations.events[0].callback_interval_us = 50_000; }],
+    ["slow remote poll", (report) => { report.wait_generation_observations.events[0].remote_poll_us = 50_000; }],
+    ["stalled callback", (report) => { report.callback_intervals.max_us = 500_000; }],
+    ["long relay hold", (report) => { report.peak_oldest_queue_age_us = 500_000; }],
+    ["mismatched frame lead", (report) => { report.wait_generation_observations.events[0].frames_ahead = 4; }],
+    ["missing advance", (report) => { delete report.wait_generation_observations.events[0].advance_us; }],
+    ["missing callback interval", (report) => { delete report.wait_generation_observations.events[0].callback_interval_us; }],
+    ["missing remote poll", (report) => { delete report.wait_generation_observations.events[0].remote_poll_us; }],
+    ["missing callback maximum", (report) => { delete report.callback_intervals.max_us; }],
+    ["missing queue age", (report) => { delete report.peak_oldest_queue_age_us; }],
+    ["missing frame lead", (report) => { delete report.wait_generation_observations.events[0].frames_ahead; }],
+    ["missing skip count", (report) => { delete report.wait_generation_observations.events[0].skip_frames; }],
+  ]) {
+    const report = structuredClone(reports[0].report);
+    mutate(report);
+    assert(
+      retainedTimingViolations("timing mutation", report).length > 0,
+      `retained timing mutation passed: ${description}`,
+    );
+  }
+}
+
+// Bound the first-party holds that could explain the retained correction.
+// One frame is about 16.7 ms. A slow advance, callback stall, slow remote
+// poll, or relay hold near or above that span would make the wait evidence
+// ambiguous. The retained reports stay below these limits.
+function retainedTimingViolations(name, report) {
+  const limits = {
+    generating_advance_us: 100,
+    callback_interval_us: 17_700,
+    remote_poll_us: 1_000,
+    observed_callback_interval_us: 22_600,
+    oldest_queue_age_us: 17_500,
+  };
+  const generation = report.wait_generation_observations.events[0];
+  const maxCallback = report.callback_intervals?.max_us;
+  const violations = [];
+  const requireFinite = (label, value) => {
+    if (Number.isFinite(value)) return true;
+    violations.push(`${name}: missing ${label}`);
+    return false;
+  };
+  if (
+    requireFinite("generating advance", generation.advance_us) &&
+    generation.advance_us > limits.generating_advance_us
+  ) {
+    violations.push(`${name}: generating advance ${generation.advance_us} us`);
+  }
+  if (
+    requireFinite("generating callback interval", generation.callback_interval_us) &&
+    generation.callback_interval_us > limits.callback_interval_us
+  ) {
+    violations.push(`${name}: generating callback interval ${generation.callback_interval_us} us`);
+  }
+  if (
+    requireFinite("generating remote poll", generation.remote_poll_us) &&
+    generation.remote_poll_us > limits.remote_poll_us
+  ) {
+    violations.push(`${name}: generating remote poll ${generation.remote_poll_us} us`);
+  }
+  if (
+    requireFinite("maximum callback interval", maxCallback) &&
+    maxCallback > limits.observed_callback_interval_us
+  ) {
+    violations.push(`${name}: maximum callback interval ${maxCallback} us`);
+  }
+  if (
+    requireFinite("oldest relay queue age", report.peak_oldest_queue_age_us) &&
+    report.peak_oldest_queue_age_us > limits.oldest_queue_age_us
+  ) {
+    violations.push(`${name}: oldest relay queue age ${report.peak_oldest_queue_age_us} us`);
+  }
+  const leadPresent =
+    requireFinite("frames ahead", generation.frames_ahead) &&
+    requireFinite("skip frames", generation.skip_frames);
+  if (leadPresent && generation.frames_ahead !== generation.skip_frames) {
+    violations.push(
+      `${name}: frames_ahead ${generation.frames_ahead} != skip_frames ${generation.skip_frames}`,
+    );
+  }
+  return violations;
 }
 
 function runHealthGateSelfTests() {

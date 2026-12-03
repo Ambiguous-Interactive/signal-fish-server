@@ -9681,11 +9681,24 @@ mixed negotiated-channel, required-channel closure, stale-callback, and binary
 ownership controls. The repair changes no public API or server wire message.
 Track the confirmed defect in #1250 and retain these controls for #912.
 
-The captured Godot 4.3 incident in #1244 has the same missing-prefix symptom,
-but that does not prove a common cause. Matched Godot runtime comparisons and
-service/network qualification remain separate evidence. The Rust and .NET
-SDKs own signaling and relay, not this native peer stack. Their current
-READMEs assign peer networking to the application. Godot #355 tracks the
+The captured Godot 4.3 incident in #1244 identifies this ordering defect as the
+supported cause. The pinned driver batch-drains up to 64 UDP datagrams before
+its next event poll, so a COOKIE-ACK and following startup DATA can both be
+consumed before the negotiated channel is initialized. The pinned `c5272199`
+source consumes eleven such packets, and only sequences 11..31 reach the
+application. `pinned_godot_incident_replays_connection_marker_prefix_gap`
+encodes that driver batch shape: eleven packets and the handshake are processed
+before the event poll, then the remaining 21 arrive. The pinned source delivers
+only 11..31; the shared read queue delivers 0..31 on current source. The
+historical run did not retain per-packet event-poll timing, but its first
+delivered sequence and absent rejection/discard counters match this path, while
+reliable SCTP retransmission excludes wire loss. The audit keeps that timing
+limit explicit and does not claim a byte-for-byte run reconstruction. Matched
+current-source Godot 4.3 isolated and loaded controls preserve every reliable
+chunk in both offer roles and fresh generations. Service and remote-network
+qualification remain separate evidence.
+The Rust and .NET SDKs own signaling and relay, not this native peer stack. Their
+current READMEs assign peer networking to the application. Godot #355 tracks the
 reference Engine pairing and probe migration.
 
 The matched Godot 4.3 control uses official Linux ARM64 Godot 4.3,
@@ -15161,8 +15174,8 @@ found no other raw entered-span guard across an await.
 Windows job 126327787655 in full CI 41754426614 reports missing current-span
 data in tracing-subscriber before a connection completes its handshake. Its
 full decoded log is retained with the source and runner identity. The trace
-leak is confirmed independently, but the Windows panic remains unattributed
-in #1426. A passing qualification must not close that investigation by itself.
+leak is confirmed independently. F426 attributes the Windows panic to that
+leak and records the pre-fix red control; #1426 closes there.
 
 ### F275–F277 — Accepted P2P control delivery after cancellation
 
@@ -18383,7 +18396,13 @@ JSON 16-player p99 is 11,907 us alone and 18,503 us with overlap. The package
 verifier also passes. These Linux ARM64 observations do not reproduce the
 historical 422,623 us failure or prove that compilation caused it. They do not
 qualify the historical all-feature graph. No scheduling policy or threshold is
-changed, and #956 remains open.
+changed. #956 closed on 2026-12-02 after the separate `Package and API
+Validation` job was made to wait for `Nextest`, removing the cross-job nested
+build overlap. The matrix and package verifier also share the nextest
+`process-spawning` group for same-invocation safety. The historical 422,623 us
+observation remains unreproduced and retained. Five hosted clean-grid samples
+per OS on 2026-12-01 keep 16-player p99 between 4,267 and 22,978 us with zero
+backpressure.
 
 Subsequent matched controls use the all-feature relay binary. JSON 16-player
 p99 is 80,835 us alone and 16,446 us with nested compilation; MessagePack is
@@ -20403,3 +20422,41 @@ tracks the refresh in
 The .NET and Godot clients use hand-written parsers that treat a null
 fingerprint as absent and need no change. The wider A01–A22 audit and
 historical failures remain open. Issue #826 stays open.
+
+### F426 — Windows missing-current-span panic attributed to the room-leave guard
+
+Issue: #1426. Base: `54fecc27636681936bab0cc84310e9cbabe84e14`;
+Linux ARM64, Rust 1.94.0. The retained Windows failure is job 126327787655
+in full CI 41754426614. It panicked at
+`tracing-subscriber-0.3.23/src/layer/context.rs:264` with
+`the subscriber should have data for the current span (Id(824633720833))`.
+The failing head `4a6a0b5a` contains the raw guard. The fix head
+`c76a0149` replaces it with `tracing::instrument`. The next Windows
+qualification passed on the repaired source.
+
+The pre-fix room-leave operation created a span and held a raw `Span::enter`
+guard across `get_client_room(...).await`. A future polled on one worker and
+dropped on another exits the guard there, while the first worker keeps the
+span at the top of its current-span stack. If the span data closes before a
+contextual log lookup on that worker, `Context::lookup_current` reaches its
+debug assertion with the ID but no stored data.
+
+The new `instrumented_room_leave_does_not_panic_the_origin_worker` control
+fails on pre-fix `be57808a` with `left: Some(1)`, `right: None` after one
+pending poll, and passes on the repaired source. The repaired code uses
+`tracing::instrument`; each poll enters and exits the span on the same
+worker. The source sweep finds no other raw entered-span guard across an
+await. A legacy-history control reproduces the exact assertion message and
+location by closing the retained current span between the registry's
+current-span and span-data lookups.
+
+The sibling legacy listener reported port 50738 already in use. That bind
+error is independent: the failed connection used the main HTTPS listener on
+50737, and the panic occurs in the log subscriber. The existing mTLS
+workload, receive deadline, and assertions are unchanged. A Windows
+qualification pass remains recorded separately.
+
+The retained log has no backtrace. The reproduction forces the close window
+with a test-only subscriber; it proves the panic mechanism, not the original
+Windows schedule. The causal link is the leaked current span, the only raw
+guard found in the source sweep. #1426 closes with this evidence.

@@ -57,7 +57,7 @@ mod schedule;
 mod snapshot_tails;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -148,6 +148,30 @@ async fn planned_record_budget_refuses_large_work_before_artifacts_or_connection
             .expect_err("refusal must not connect")
             .kind(),
         std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn planned_record_budget_admits_the_long_cell_and_refuses_the_upper_shape() {
+    let mut config = scenario_config(Encoding::V3Json);
+    config.rooms = 1;
+    config.players_per_room = 16;
+    config.send_rate_per_sender = 60.0;
+    config.warmup = Duration::from_secs(120);
+    config.duration = Duration::from_secs(600);
+    let planned = config
+        .validate_planned_record_budget()
+        .expect("the one-room ten-minute cell must fit the default generator budget");
+    assert_eq!(planned, 11_059_712);
+
+    config.rooms = 999;
+    let error = config
+        .validate_planned_record_budget()
+        .expect_err("the upper 999-room shape must be refused before allocation");
+    assert!(error.contains("11048652288"), "full offered count: {error}");
+    assert!(
+        error.contains("planned_record_budget is 32000000"),
+        "{error}"
     );
 }
 
@@ -263,13 +287,11 @@ async fn opt_in_receipt_timings_write_complete_sidecar_without_changing_replay()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn small_reliable_relay_scenario_passes_and_artifacts_replay_to_the_same_summary() {
-    let output = tempfile::tempdir().expect("create output tempdir");
     let config = RunConfig {
-        output_dir: output.path().to_path_buf(),
         ..scenario_config(Encoding::V3Json)
     };
 
-    let outcome = runner::run(config).await.expect("scenario run completes");
+    let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
     assert_eq!(outcome.output_dir, output.path());
     assert!(
         outcome.summary.valid,
@@ -648,9 +670,19 @@ async fn generator_saturation_invalidates_the_run_with_the_recorded_lag_and_unse
         let stall = bound + Duration::from_millis(700);
         config.stall_senders = Some(stall);
         config.generator_lag_bound = bound;
+        let declared_generator_fault = config.stall_senders.is_some();
 
         let outcome = runner::run(config).await.expect("stall run completes");
         assert!(!outcome.summary.valid);
+        assert!(
+            !should_retry_host_pause(
+                &outcome.summary.reasons,
+                &outcome.host_pause,
+                declared_generator_fault,
+            ),
+            "a declared sender stall must not be retried as a host pause: {:?}",
+            outcome.host_pause
+        );
         let saturated = outcome.summary.reasons.iter().any(|reason| {
             matches!(reason, oracle::InvalidReason::GeneratorSaturated { max_lag_us, bound_us }
                 if *max_lag_us >= config::micros(stall) && *bound_us == config::micros(bound))
@@ -847,6 +879,105 @@ fn pressure_overlay() -> serde_json::Value {
 /// The slower declared rate reduces generator work during this pressure control.
 /// Every omission must carry its exact gap report, the run must stay valid,
 /// and the server counter must equal the oracle's gap coverage.
+/// Wake and report edges can sit a few hundred microseconds outside the
+/// heartbeat gap. The heartbeat sleeps every 5 ms; 10 ms admits that edge
+/// jitter and still rejects a gap that covers only a small part of the lag.
+const HOST_PAUSE_COVERAGE_SLACK_US: u64 = 10_000;
+
+/// Runtime work during the window means the delay was not a process pause.
+const HOST_PAUSE_RUNTIME_SLACK_US: u64 = 10_000;
+
+/// Retry only when every invalidation is generator saturation, every
+/// saturated send has a covering pause that accounts for its own lag, and
+/// the aggregate saturation reason is explained by a recorded saturation.
+/// A declared sender stall, runtime-only delay, or socket wait keeps the
+/// original failure.
+fn should_retry_host_pause(
+    reasons: &[oracle::InvalidReason],
+    evidence: &runner::HostPauseEvidence,
+    declared_generator_fault: bool,
+) -> bool {
+    if declared_generator_fault
+        || reasons.is_empty()
+        || !reasons
+            .iter()
+            .all(|reason| matches!(reason, oracle::InvalidReason::GeneratorSaturated { .. }))
+        || evidence.saturations_truncated
+        || evidence.gaps_truncated
+    {
+        return false;
+    }
+    let max_reason_lag_us = reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            oracle::InvalidReason::GeneratorSaturated { max_lag_us, .. } => Some(*max_lag_us),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let Some(max_saturation_lag_us) = evidence
+        .saturations
+        .iter()
+        .map(|saturation| saturation.lag_us)
+        .max()
+    else {
+        return false;
+    };
+    max_reason_lag_us <= max_saturation_lag_us
+        && evidence.saturations.iter().all(|saturation| {
+            saturation
+                .pause_us
+                .saturating_add(HOST_PAUSE_COVERAGE_SLACK_US)
+                >= saturation.lag_us
+                && saturation.runtime_busy_us <= HOST_PAUSE_RUNTIME_SLACK_US
+        })
+}
+
+/// Run one capacity cell. A whole-process pause invalidates the measurement;
+/// retry once so an external host pause cannot fail a deterministic control.
+/// The second attempt is final. A declared generator fault, runtime-only
+/// delay, or socket wait keeps the original failure.
+async fn run_cell_with_host_pause_retry(
+    config: RunConfig,
+) -> (
+    runner::RunOutcome,
+    tempfile::TempDir,
+    Option<tempfile::TempDir>,
+) {
+    let mut first_attempt = None;
+    for attempt in 0..2 {
+        let output = tempfile::tempdir().expect("create output tempdir");
+        let mut config = config.clone();
+        config.output_dir = output.path().to_path_buf();
+        let label = format!("{:?}/{:?}", config.encoding, config.delivery_class);
+        // pause_reads is the pressure workload and slow_reader is a
+        // reader-side hook; neither explains a sender's scheduled-send lag.
+        let declared_generator_fault = config.pause_sends.is_some()
+            || config.stall_senders.is_some()
+            || config.kill_server_after.is_some();
+        let outcome = runner::run(config)
+            .await
+            .unwrap_or_else(|error| panic!("{label} capacity run: {error}"));
+        if attempt == 0
+            && should_retry_host_pause(
+                &outcome.summary.reasons,
+                &outcome.host_pause,
+                declared_generator_fault,
+            )
+        {
+            eprintln!(
+                "{label} capacity cell retried after a whole-process pause: {:?}; artifacts: {}",
+                outcome.host_pause,
+                output.path().display()
+            );
+            first_attempt = Some(output);
+            continue;
+        }
+        return (outcome, output, first_attempt);
+    }
+    unreachable!("the capacity cell returns on its second attempt")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
@@ -855,9 +986,7 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
         (DeliveryClass::Latest, "class_outcome_superseded"),
         (DeliveryClass::Volatile, "class_outcome_dropped"),
     ] {
-        let output = tempfile::tempdir().expect("create output tempdir");
         let mut config = scenario_config(Encoding::V3Json);
-        config.output_dir = output.path().to_path_buf();
         config.players_per_room = 2;
         config.delivery_class = delivery_class;
         config.latest_keys_per_sender = 1;
@@ -870,9 +999,7 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
         config.drain_grace = Duration::from_secs(2);
         config.server_overlay = pressure_overlay();
 
-        let outcome = runner::run(config)
-            .await
-            .unwrap_or_else(|error| panic!("{delivery_class:?} pressure run: {error}"));
+        let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
         let summary = &outcome.summary;
         let diagnostic = format!(
             "class={delivery_class:?}, totals={:?}, payload_bytes={:?}",
@@ -960,6 +1087,94 @@ async fn lossy_pressure_preserves_exact_gap_accounting_and_replay() {
             "{diagnostic}"
         );
     }
+}
+
+#[test]
+fn host_pause_retry_requires_only_saturation_and_a_covering_whole_process_gap() {
+    let saturation = |max_lag_us| oracle::InvalidReason::GeneratorSaturated {
+        max_lag_us,
+        bound_us: 500_000,
+    };
+    let observation = |lag_us, pause_us, runtime_busy_us| runner::HostPauseSaturation {
+        lag_us,
+        pause_us,
+        runtime_busy_us,
+    };
+    let retry = |reasons: &[oracle::InvalidReason], evidence: &runner::HostPauseEvidence| {
+        should_retry_host_pause(reasons, evidence, false)
+    };
+    let evidence = |saturations: Vec<runner::HostPauseSaturation>| runner::HostPauseEvidence {
+        max_gap_us: saturations
+            .iter()
+            .map(|row| row.pause_us)
+            .max()
+            .unwrap_or(0),
+        gaps: Vec::new(),
+        saturations,
+        gaps_truncated: false,
+        saturations_truncated: false,
+    };
+
+    assert!(retry(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 700_000, 0)])
+    ));
+    assert!(retry(
+        &[saturation(500_001), saturation(900_000)],
+        &evidence(vec![
+            observation(500_001, 500_001, 0),
+            observation(900_000, 900_000, 0),
+        ])
+    ));
+    assert!(retry(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 590_000, 0)])
+    ));
+    assert!(!retry(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 589_999, 0)])
+    ));
+    assert!(!retry(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 1, 0)])
+    ));
+    assert!(!retry(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 700_000, 600_000)])
+    ));
+    assert!(!retry(
+        &[saturation(950_000)],
+        &evidence(vec![observation(600_000, 700_000, 0)])
+    ));
+    assert!(!retry(
+        &[saturation(800_000)],
+        &evidence(vec![
+            observation(600_000, 900_000, 0),
+            observation(900_000, 0, 0),
+        ])
+    ));
+    assert!(!retry(
+        &[saturation(600_000), oracle::InvalidReason::ServerTerminated],
+        &evidence(vec![observation(600_000, 700_000, 0)])
+    ));
+    assert!(!retry(
+        &[],
+        &evidence(vec![observation(600_000, 700_000, 0)])
+    ));
+    assert!(!retry(&[saturation(600_000)], &evidence(Vec::new())));
+    assert!(!should_retry_host_pause(
+        &[saturation(600_000)],
+        &evidence(vec![observation(600_000, 700_000, 0)]),
+        true,
+    ));
+    let truncated = runner::HostPauseEvidence {
+        max_gap_us: 900_000,
+        gaps: Vec::new(),
+        saturations: vec![observation(600_000, 700_000, 0)],
+        gaps_truncated: false,
+        saturations_truncated: true,
+    };
+    assert!(!retry(&[saturation(600_000)], &truncated));
 }
 
 /// Distinct coalescing keys never coalesce: a latest run whose keys rotate
@@ -1763,7 +1978,6 @@ async fn exact_payload_cells_record_actual_ingress_and_egress_sizes_and_replay()
         (Encoding::V3Json, DeliveryClass::Volatile),
     ] {
         for bytes in [96, 1024] {
-            let output = tempfile::tempdir().expect("exact cell output");
             let mut config = wire_correctness_config(encoding);
             config.payload_bytes = bytes;
             // Explicitly admit the exact sender payload total. Replay must
@@ -1772,8 +1986,7 @@ async fn exact_payload_cells_record_actual_ingress_and_egress_sizes_and_replay()
                 u64::from(config.rooms) * u64::from(config.players_per_room) * u64::from(bytes);
             let expected_payload_budget = config.sender_payload_budget_bytes;
             config.delivery_class = delivery_class;
-            config.output_dir = output.path().to_path_buf();
-            let outcome = runner::run(config).await.expect("exact cell");
+            let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
             assert_eq!(
                 artifacts::read_manifest(output.path())
                     .expect("cell manifest")
@@ -4257,6 +4470,30 @@ async fn hook_and_class_mismatches_are_refused_before_any_spawn() {
     );
 }
 
+/// Preserve the first attempt before a host-pause retry. The preserved
+/// directory is a sibling of the configured output directory, so the final
+/// attempt keeps the caller's path and both evidence sets survive.
+fn preserve_first_attempt(output_dir: &Path) -> Result<PathBuf, String> {
+    let name = output_dir
+        .file_name()
+        .ok_or_else(|| format!("output directory {} has no file name", output_dir.display()))?;
+    let preserved = output_dir.with_file_name(format!("{}.attempt-1", name.to_string_lossy()));
+    if preserved.exists() {
+        return Err(format!(
+            "refusing to overwrite preserved attempt {}",
+            preserved.display()
+        ));
+    }
+    std::fs::rename(output_dir, &preserved).map_err(|error| {
+        format!(
+            "preserve first attempt {} -> {}: {error}",
+            output_dir.display(),
+            preserved.display()
+        )
+    })?;
+    Ok(preserved)
+}
+
 /// Standalone entry point for a capacity host: configure the run entirely
 /// through `CAPACITY_RUNNER_*` environment variables (see
 /// `config::RunConfig::from_env`), e.g. against a release-profile server:
@@ -4274,6 +4511,12 @@ async fn hook_and_class_mismatches_are_refused_before_any_spawn() {
 #[ignore = "standalone capacity-host entry point: shape via CAPACITY_RUNNER_*"]
 fn a_standalone_env_configured_run_writes_artifacts_and_replays() {
     let config = RunConfig::from_env().expect("CAPACITY_RUNNER_* env is valid");
+    let output_dir = config.output_dir.clone();
+    // The standalone entry point has no declared fault hook. Keep the same
+    // predicate as the scoped cells so a future hook cannot retry.
+    let declared_generator_fault = config.pause_sends.is_some()
+        || config.stall_senders.is_some()
+        || config.kill_server_after.is_some();
     let spool_budget = match std::env::var("CAPACITY_RUNNER_ROOM_SPOOL_BYTES") {
         Ok(value) => Some(
             value
@@ -4296,11 +4539,43 @@ fn a_standalone_env_configured_run_writes_artifacts_and_replays() {
         .enable_all()
         .build()
         .expect("build standalone capacity runtime");
-    let outcome = runtime
-        .block_on(runner::run_with_capture(config, spool_budget))
-        .expect("run completes");
+    let mut first_attempt = None;
+    let outcome = loop {
+        let outcome = runtime
+            .block_on(runner::run_with_capture(config.clone(), spool_budget))
+            .expect("run completes");
+        if first_attempt.is_none()
+            && should_retry_host_pause(
+                &outcome.summary.reasons,
+                &outcome.host_pause,
+                declared_generator_fault,
+            )
+        {
+            let preserved = preserve_first_attempt(&output_dir).expect("preserve first attempt");
+            eprintln!(
+                "standalone capacity run retried after a whole-process pause: {:?}; first attempt: {}",
+                outcome.host_pause,
+                preserved.display()
+            );
+            first_attempt = Some(preserved);
+            continue;
+        }
+        break outcome;
+    };
     drop(runtime);
-    println!("run {} valid: {}", outcome.run_id, outcome.summary.valid);
+    println!(
+        "run {} valid: {}{}",
+        outcome.run_id,
+        outcome.summary.valid,
+        first_attempt
+            .as_ref()
+            .map(|path| format!(
+                " (retried after a whole-process pause; first attempt: {})",
+                path.display()
+            ))
+            .unwrap_or_default()
+    );
+    println!("host_pause: {:?}", outcome.host_pause);
     for reason in &outcome.summary.reasons {
         println!("reason: {reason:?}");
     }
@@ -4314,9 +4589,39 @@ fn a_standalone_env_configured_run_writes_artifacts_and_replays() {
         serde_json::to_value(&outcome.summary).expect("serialize summary"),
         "replaying the artifacts must reproduce the outcome summary"
     );
+    if first_attempt.is_some() {
+        assert!(
+            outcome.summary.valid,
+            "a host-pause retry must produce a valid run"
+        );
+    }
     if spool_budget.is_some() {
         assert!(outcome.summary.valid, "room capture run invalidated");
     }
+}
+
+#[test]
+fn standalone_retry_preserves_the_first_attempt_artifacts() {
+    let root = tempfile::tempdir().expect("attempt root");
+    let output = root.path().join("capacity-run");
+    std::fs::create_dir(&output).expect("create output");
+    std::fs::write(output.join("summary.json"), b"first").expect("write marker");
+
+    let preserved = preserve_first_attempt(&output).expect("preserve first attempt");
+    assert_eq!(preserved, root.path().join("capacity-run.attempt-1"));
+    assert_eq!(
+        std::fs::read_to_string(preserved.join("summary.json")).expect("read marker"),
+        "first"
+    );
+    assert!(!output.exists(), "the retry output path must be free");
+
+    std::fs::create_dir(&output).expect("create retry output");
+    let error = preserve_first_attempt(&output).expect_err("refuse overwrite");
+    assert!(error.contains("refusing"), "{error}");
+    assert!(
+        output.exists(),
+        "the refused source directory stays in place"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -5738,6 +6043,94 @@ async fn a_room_replacement_cycles_whole_rooms_while_others_keep_serving() {
     );
 }
 
+/// #1352: the same full room-replacement run under the legacy five-second
+/// margin and under the full reconnect budget. One room's peers are delayed
+/// 8 s after the wave; the legacy run aborts before the rejoin with the
+/// historical deadline shape, while the full-budget run completes with exact
+/// delivery and replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_delayed_rejoin_reproduces_the_historical_deadline_shape_and_the_full_budget_recovers_it()
+{
+    let legacy_output = tempfile::tempdir().unwrap();
+    let mut legacy_config = scenario_config(Encoding::V3Json);
+    legacy_config.rooms = 2;
+    legacy_config.players_per_room = 2;
+    legacy_config.warmup = Duration::from_millis(100);
+    legacy_config.duration = Duration::from_millis(200);
+    legacy_config.send_rate_per_sender = 20.0;
+    legacy_config.drain_grace = Duration::from_secs(2);
+    legacy_config.generator_lag_bound = Duration::from_millis(500);
+    legacy_config.churn = ChurnSchedule::RoomReplacement {
+        fraction_percent: 50,
+        start: Duration::from_millis(150),
+        window: Duration::from_millis(50),
+        interval: Duration::from_secs(60),
+    };
+    legacy_config.reconnect_delay = Some(Duration::from_secs(8));
+    legacy_config.legacy_reconnect_deadline = true;
+    legacy_config.output_dir = legacy_output.path().to_path_buf();
+
+    let legacy = runner::run(legacy_config.clone())
+        .await
+        .expect("legacy run completes");
+    assert!(!legacy.summary.valid, "{:?}", legacy.summary.reasons);
+    assert!(
+        legacy
+            .summary
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, oracle::InvalidReason::RunnerDeadlineExceeded { .. })),
+        "the legacy margin must abort the delayed rejoin: {:?}",
+        legacy.summary.reasons
+    );
+    assert!(
+        legacy
+            .summary
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, oracle::InvalidReason::ChurnNotPerformed { .. })),
+        "the legacy run must not record the delayed rejoin: {:?}",
+        legacy.summary.reasons
+    );
+    let legacy_progress: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(legacy_output.path().join("peer-progress.json"))
+            .expect("legacy peer lifecycle artifact"),
+    )
+    .expect("legacy peer lifecycle JSON");
+    assert!(
+        legacy_progress
+            .as_object()
+            .expect("legacy planned peers")
+            .values()
+            .any(|row| row["stage"] == "offline" || row["stage"] == "reconnecting"),
+        "the aborted peers must be waiting to rejoin: {legacy_progress}"
+    );
+
+    let full_output = tempfile::tempdir().unwrap();
+    let mut full_config = legacy_config;
+    full_config.legacy_reconnect_deadline = false;
+    full_config.output_dir = full_output.path().to_path_buf();
+    let full = runner::run(full_config)
+        .await
+        .expect("full-budget run completes");
+    assert!(full.summary.valid, "{:?}", full.summary.reasons);
+    assert_eq!(full.summary.totals.unsent, 0);
+    assert_eq!(full.summary.totals.outstanding, 0);
+    for recipient in &full.summary.per_recipient {
+        assert!(recipient.connected_through, "{}", recipient.recipient);
+        assert_eq!(recipient.missing, 0, "{}", recipient.recipient);
+        assert_eq!(recipient.duplicates, 0, "{}", recipient.recipient);
+        assert_eq!(recipient.misrouted, 0, "{}", recipient.recipient);
+    }
+    let replayed = artifacts::replay(full_output.path()).expect("replay full-budget artifacts");
+    assert_eq!(
+        serde_json::to_value(&replayed).expect("serialize replay"),
+        serde_json::to_value(&full.summary).expect("serialize summary"),
+        "replaying the artifacts must reproduce the full-budget summary"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Concurrent-rejoin identity controls (deterministic, no server): snapshot
 // attribution must resolve through the recorded registry — exactly, per
@@ -6217,6 +6610,8 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         slow_reader: false,
         kill_server_after: None,
         room_code_prefix: None,
+        reconnect_delay: None,
+        legacy_reconnect_deadline: false,
     }
 }
 

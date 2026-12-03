@@ -1,10 +1,8 @@
 # Protocol verification obligations
 
-This inventory tracks issue [#1464](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1464).
-It covers production protocol decisions and their state and delivery boundaries.
-It is a review baseline, not a claim that the protocol has been proved.
-A source symbol in a row names the production seam. It does not imply a checked
-refinement from that seam to a handwritten model.
+This inventory tracks issue [#1464](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1464). It covers production protocol decisions and their state and delivery
+boundaries. It is a review baseline, not a claim that the protocol has been proved. A source symbol in a row names the production seam. It does not imply a checked refinement from
+that seam to a handwritten model.
 
 ## Evidence labels and shared assumptions
 
@@ -14,23 +12,16 @@ refinement from that seam to a handwritten model.
 - **Unsupported**: the pinned backend cannot check the stated target.
 - **Pending**: the required proof or correspondence has not been established.
 
-The first two labels apply only to the named contracts. A tested caller does
-not inherit its helper's proof. Every row below still requires caller/state
-correspondence unless the row explicitly says otherwise. Existing TLA+ and Z3
-results are evidence about handwritten models. They are not source proofs.
+The first two labels apply only to the named contracts. A tested caller does not inherit its helper's proof. Every row below still requires caller/state correspondence unless the
+row explicitly says otherwise. Existing TLA+ and Z3 results are evidence about handwritten models. They are not source proofs.
 
-Inputs are Rust values after deserialization unless a row covers the wire.
-Pure decisions assume a stable input snapshot. State transitions require a
-consistent current membership, connection generation, and application context.
-These assumptions must be discharged at the callers; they are not global facts.
-All properties in the inventory are safety properties unless marked liveness.
-Random UUID generation, allocator failure, process failure, and external
-transport behavior are outside the current source-linked proofs.
+Inputs are Rust values after deserialization unless a row covers the wire. Pure decisions assume a stable input snapshot. State transitions require a consistent current membership,
+connection generation, and application context. These assumptions must be discharged at the callers; they are not global facts. All properties in the inventory are safety
+properties unless marked liveness. Random UUID generation, allocator failure, process failure, and external transport behavior are outside the current source-linked proofs.
 
 ## Evidence and CI key
 
-Each row's CI key supplies its trigger and retained evidence. A key records the
-current pipeline, not a promise that every prerequisite change triggers it.
+Each row's CI key supplies its trigger and retained evidence. A key records the current pipeline, not a promise that every prerequisite change triggers it.
 
 | Key | Backend and trigger | Evidence artifact and limit |
 | --- | --- | --- |
@@ -40,24 +31,16 @@ current pipeline, not a promise that every prerequisite change triggers it.
 | R | `ci.yml`, nextest PR lane when the dependency-only optimization does not skip runtime checks | Actions test output for production unit and integration tests; finite test inputs, not universal proof |
 | N | `verification-nightly.yml`, scheduled/manual delivery trace and socket scenarios | Uploaded raw traces and replay evidence; informational lanes do not replace PR gates |
 
-Review the workflow itself when changing triggers. The formal PR path filter
-covers all `src/**` plus root `Cargo.toml`/`Cargo.lock`, so handler and dependency
-changes rerun L/K/M. This does not detect missing future obligations by itself.
-R is not a substitute for L/K/M.
+Review the workflow itself when changing triggers. The formal PR path filter covers all `src/**` plus root `Cargo.toml`/`Cargo.lock`, so handler and dependency changes rerun L/K/M.
+This does not detect missing future obligations by itself. R is not a substitute for L/K/M.
 
 ## Source-linked core and capability callers
 
-Lean negotiation theorem names below live in
-[`ProofObligations.lean`](lean/proofs/negotiation/lean/Negotiation/Verification/ProofObligations.lean).
-Aggregation contracts live in the corresponding
-[capability proof module](lean/proofs/capability/lean/Capability/Verification/ProofObligations.lean).
-Concrete callback contracts live in
-[`ConcreteCallbacks.lean`](lean/proofs/capability/lean/Capability/Verification/ConcreteCallbacks.lean).
-Production profile/trait/default contracts live in
-[`Profiles.lean`](lean/proofs/projection/lean/Projection/Verification/Profiles.lean).
-Lookup-result/default contracts live in
-[`Defaults.lean`](lean/proofs/projection/lean/Projection/Verification/Defaults.lean).
-Kani harnesses live in [`src/lib.rs`](kani/src/lib.rs).
+Lean negotiation theorem names below live in [`ProofObligations.lean`](lean/proofs/negotiation/lean/Negotiation/Verification/ProofObligations.lean). Aggregation contracts live in
+the corresponding [capability proof module](lean/proofs/capability/lean/Capability/Verification/ProofObligations.lean). Concrete callback contracts live in
+[`ConcreteCallbacks.lean`](lean/proofs/capability/lean/Capability/Verification/ConcreteCallbacks.lean). Production profile/trait/default contracts live in
+[`Profiles.lean`](lean/proofs/projection/lean/Projection/Verification/Profiles.lean). Lookup-result/default contracts live in
+[`Defaults.lean`](lean/proofs/projection/lean/Projection/Verification/Defaults.lean). Kani harnesses live in [`src/lib.rs`](kani/src/lib.rs).
 
 | ID and source | Exact obligation and input domain | Status and theorem/harness | Production adapter; CI | Negative control and remaining boundary |
 | --- | --- | --- | --- | --- |
@@ -72,11 +55,9 @@ Kani harnesses live in [`src/lib.rs`](kani/src/lib.rs).
 
 ## Session and room decisions
 
-These rows use the production [`session_policy.rs`](../../src/server/session_policy.rs)
-unless another source is linked. Input domains include empty rooms, mixed
-versions, every capability subset, all topology/transport choices, authority
-present/absent, and host endpoint present/absent. UUID and timestamp ordering
-must agree with production. Existing property tests sample these domains.
+These rows use the production [`session_policy.rs`](../../src/server/session_policy.rs) unless another source is linked. Input domains include empty rooms, mixed versions, every
+capability subset, all topology/transport choices, authority present/absent, and host endpoint present/absent. UUID and timestamp ordering must agree with production. Existing
+property tests sample these domains.
 
 | ID and source symbol | Exact obligation | Status and current backend/test | Production adapter; CI | Negative control and remaining boundary |
 | --- | --- | --- | --- | --- |
@@ -94,10 +75,8 @@ must agree with production. Existing property tests sample these domains.
 
 ## Wire, relay, and lifecycle boundaries
 
-Every public server handler also needs the applicable preconditions below when
-called directly by a library user. WebSocket authentication alone cannot prove
-those library call paths. Direct binary GameData dispatch and socket-owned
-reconnect dispatch are separate from the JSON router.
+Every public server handler also needs the applicable preconditions below when called directly by a library user. WebSocket authentication alone cannot prove those library call
+paths. Direct binary GameData dispatch and socket-owned reconnect dispatch are separate from the JSON router.
 
 | ID and source | Exact obligation and domain | Status and current evidence | Production adapter; CI | Negative control and remaining boundary |
 | --- | --- | --- | --- | --- |
@@ -129,29 +108,17 @@ These are required open obligations, not consequences of P01–P33.
 
 ## Maintenance and closure
 
-The server maintainers own contracts, assumptions and tool pins. A change to a
-source symbol, callback, configuration rule, dependency, model or workflow must
-identify affected IDs and rerun the applicable backend. Reviewers must compare
-contract changes with caller behavior and review each new assumption. A failed
-proof requires a cause: production defect, changed contract, unsupported tool
-feature or runner defect. Do not weaken a contract solely to obtain green CI.
+The server maintainers own contracts, assumptions and tool pins. A change to a source symbol, callback, configuration rule, dependency, model or workflow must identify affected IDs
+and rerun the applicable backend. Reviewers must compare contract changes with caller behavior and review each new assumption. A failed proof requires a cause: production defect,
+changed contract, unsupported tool feature or runner defect. Do not weaken a contract solely to obtain green CI.
 
-Before marking a row complete, retain the exact source and pin hashes, generated
-output, named theorem/harness, domain/bound/axiom audit, positive reachability,
-intended proof/assertion rejection from a source fault, restored-green result,
-raw logs and timings. Record CI head and evidence links. Compiler/tool failures
-are not successful fault controls. A missing theorem, renamed harness, stale
-extraction or unapproved axiom must fail its gate.
+Before marking a row complete, retain the exact source and pin hashes, generated output, named theorem/harness, domain/bound/axiom audit, positive reachability, intended
+proof/assertion rejection from a source fault, restored-green result, raw logs and timings. Record CI head and evidence links. Compiler/tool failures are not successful fault
+controls. A missing theorem, renamed harness, stale extraction or unapproved axiom must fail its gate.
 
-Review this inventory against the full message enums and public library entry
-points before using it as the issue closure checklist. New variants and direct
-library APIs need a row or an explicit mapping to an existing row. P20 covers
-the router dispatch gates; P32/P33 specify metadata and heartbeat behavior.
-P21/P26 cover socket-only binary and reconnect paths.
-The grouped rows identify further contracts to split as verification expands.
-They do not establish that every implementation path has a discharged contract.
+Review this inventory against the full message enums and public library entry points before using it as the issue closure checklist. New variants and direct library APIs need a row
+or an explicit mapping to an existing row. P20 covers the router dispatch gates; P32/P33 specify metadata and heartbeat behavior. P21/P26 cover socket-only binary and reconnect
+paths. The grouped rows identify further contracts to split as verification expands. They do not establish that every implementation path has a discharged contract.
 
-Issue closure requires all agreed source, caller, state and concurrency rows to
-have their stated evidence. Unsupported/pending rows remain open. Rust tests,
-handwritten model proofs and bounded checks must retain their labels. Tool or
-scope limits require evidence and an explicit scope decision in the issue.
+Issue closure requires all agreed source, caller, state and concurrency rows to have their stated evidence. Unsupported/pending rows remain open. Rust tests, handwritten model
+proofs and bounded checks must retain their labels. Tool or scope limits require evidence and an explicit scope decision in the issue.

@@ -11,6 +11,8 @@ on:
       - ".rumdl-version"
       - "scripts/check-markdown.sh"
       - "scripts/check-markdown-link-text.sh"
+      - "scripts/check_markdown_link_text.py"
+      - "scripts/markdown_code_spans.py"
       - ".github/workflows/markdownlint.yml"
 
 # Restrict permissions to minimum required for the job
@@ -30,7 +32,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
       - name: Install cargo-binstall
-        uses: taiki-e/install-action@v2.90.10
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-binstall
       - name: Install pinned rumdl

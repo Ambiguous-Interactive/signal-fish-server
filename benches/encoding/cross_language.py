@@ -9,10 +9,13 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import struct
 import subprocess
 import tempfile
+import tomllib
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,7 +23,40 @@ STUDY = ROOT / 'benches/encoding'
 CORPUS = ROOT / 'test-fixtures/encoding'
 # Recorded for provenance, but excluded from historical replay equality: patch
 # dependency updates and verifier fixes must not invalidate recorded cohorts.
-PROVENANCE_SOURCES = frozenset({'Cargo.lock', 'cross_language.py'})
+# Lockfiles and this verifier are provenance only. Dependency manifests keep
+# every build and execution setting exact; only their dependency declarations
+# are provenance. Harness sources, generated code, the schema, and the corpus
+# manifest remain exact.
+DEPENDENCY_LOCK_SOURCES = frozenset({
+    'Cargo.lock',
+    'csharp/packages.lock.json',
+    'typescript/package-lock.json',
+})
+HARNESS_MANIFEST_SOURCES = frozenset({
+    'Cargo.toml',
+    'csharp/EncodingStudy.csproj',
+    'typescript/package.json',
+})
+PROVENANCE_SOURCES = DEPENDENCY_LOCK_SOURCES | {'cross_language.py'}
+SETTINGS_FILE = 'harness-settings.json'
+DEPENDENCY_VERSION_KEYS = frozenset({
+    'dependencies',
+    'dev-dependencies',
+    'build-dependencies',
+})
+NPM_DEPENDENCY_VERSION_KEYS = frozenset({
+    'dependencies',
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'bundleDependencies',
+    'bundledDependencies',
+})
+NPM_OVERRIDE_KEYS = frozenset({'overrides', 'resolutions'})
+CARGO_OVERRIDE_KEYS = frozenset({'patch', 'replace'})
+DEPENDENCY_XML_TAGS = frozenset({'PackageDownload', 'PackageReference', 'PackageVersion'})
+DEPENDENCY_XML_VERSION_TAGS = frozenset({'Version', 'VersionOverride'})
+VERSION_SPEC = re.compile(r'\d+(?:\.\d+){0,2}(?:[-+][0-9A-Za-z.-]+)?\Z')
 MODES = {'typescript': ['msgpack-all-f64', 'protobuf'],
          'csharp': ['protobuf'], 'gdscript': ['msgpack-f32', 'schema-varint']}
 
@@ -217,27 +253,163 @@ def self_test(rows, rust):
         raise ValueError(f'Independent oracle accepted {mutate} mutation')
 
 
+def version_provenance(value):
+    return isinstance(value, str) and VERSION_SPEC.match(value.strip()) is not None
+
+
+def dependency_spec(spec):
+    if version_provenance(spec):
+        return '<provenance>'
+    if isinstance(spec, dict) and version_provenance(spec.get('version')):
+        return {**spec, 'version': '<provenance>'}
+    return spec
+
+
+def override_spec(spec):
+    if version_provenance(spec):
+        return '<provenance>'
+    if isinstance(spec, dict):
+        return {name: override_spec(item) for name, item in spec.items()}
+    if isinstance(spec, list):
+        return [override_spec(item) for item in spec]
+    return spec
+
+
+def normalize_dependency_table(table):
+    return {name: dependency_spec(spec) for name, spec in table.items()}
+
+
+def normalize_cargo_manifest(document):
+    for key in DEPENDENCY_VERSION_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = normalize_dependency_table(document[key])
+    workspace = document.get('workspace')
+    if isinstance(workspace, dict) and isinstance(workspace.get('dependencies'), dict):
+        workspace['dependencies'] = normalize_dependency_table(workspace['dependencies'])
+    target = document.get('target')
+    if isinstance(target, dict):
+        for section in target.values():
+            if isinstance(section, dict):
+                for key in DEPENDENCY_VERSION_KEYS:
+                    if isinstance(section.get(key), dict):
+                        section[key] = normalize_dependency_table(section[key])
+    for key in CARGO_OVERRIDE_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = override_spec(document[key])
+    return document
+
+
+def normalize_npm_manifest(document):
+    for key in NPM_DEPENDENCY_VERSION_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = normalize_dependency_table(document[key])
+    for key in NPM_OVERRIDE_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = override_spec(document[key])
+    pnpm = document.get('pnpm')
+    if isinstance(pnpm, dict) and isinstance(pnpm.get('overrides'), dict):
+        pnpm['overrides'] = override_spec(pnpm['overrides'])
+    return document
+
+
+def xml_projection(element, dependency=False):
+    full_tag = element.tag
+    tag = full_tag.rsplit('}', 1)[-1]
+    attributes = dict(element.attrib)
+    if tag in DEPENDENCY_XML_TAGS:
+        for key in DEPENDENCY_XML_VERSION_TAGS:
+            if version_provenance(attributes.get(key)):
+                attributes[key] = '<provenance>'
+    text = (element.text or '').strip()
+    if dependency and tag in DEPENDENCY_XML_VERSION_TAGS and version_provenance(text):
+        text = '<provenance>'
+    return {
+        'tag': full_tag,
+        'attributes': sorted(attributes.items()),
+        'text': text,
+        'children': [xml_projection(child, tag in DEPENDENCY_XML_TAGS)
+                     for child in element],
+    }
+
+
+def manifest_settings(name, study=STUDY):
+    """Return a manifest projection that keeps build and execution settings."""
+    path = study / name
+    if path.suffix == '.json':
+        return normalize_npm_manifest(json.loads(path.read_text()))
+    if path.suffix == '.toml':
+        return normalize_cargo_manifest(tomllib.loads(path.read_text()))
+    if path.suffix == '.csproj':
+        return xml_projection(ET.parse(path).getroot())
+    raise ValueError(f'Harness manifest has no settings projection: {name}')
+
+
+def manifest_settings_digest(name, study=STUDY):
+    projection = manifest_settings(name, study)
+    return hashlib.sha256(
+        json.dumps(projection, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def recorded_settings(study=STUDY):
+    return {name: manifest_settings_digest(name, study)
+            for name in sorted(HARNESS_MANIFEST_SOURCES)}
+
+
+def measured_sources(study=STUDY):
+    sources = ['cross_language.py', 'schema/game.proto', 'examples/wire.rs',
+               'Cargo.toml', 'Cargo.lock']
+    for directory in ['typescript', 'csharp', 'godot', 'support', 'generated']:
+        sources.extend(str(p.relative_to(study)) for p in (study / directory).iterdir()
+                       if p.is_file() and not p.name.endswith('.uid'))
+    return sorted(sources)
+
+
+def verify_sources(sources, settings, study=STUDY, required=()):
+    """Return drifted provenance names. Reject changed measured inputs."""
+    require(PROVENANCE_SOURCES.issubset(sources),
+            'Recorded source manifest omits provenance entries')
+    require(HARNESS_MANIFEST_SOURCES.issubset(sources),
+            'Recorded source manifest omits harness manifests')
+    omitted = set(required) - set(sources)
+    require(not omitted,
+            f'Recorded source manifest omits measured entries: {sorted(omitted)}')
+    if settings is not None:
+        missing = HARNESS_MANIFEST_SOURCES - set(settings)
+        require(not missing, f'Recorded harness settings omit: {sorted(missing)}')
+    drifted = []
+    for name, expected in sources.items():
+        actual = hashlib.sha256((study / name).read_bytes()).hexdigest()
+        if name in PROVENANCE_SOURCES:
+            if actual != expected:
+                drifted.append(name)
+            continue
+        if name in HARNESS_MANIFEST_SOURCES and settings is not None:
+            require(manifest_settings_digest(name, study) == settings[name],
+                    f'Recorded harness settings differ: {name}')
+            if actual != expected:
+                drifted.append(name)
+            continue
+        require(actual == expected, f'Recorded source differs: {name}')
+    return drifted
+
+
 def verify_saved(directory):
     rows = json.loads((directory / 'samples.json').read_text())
     rust = json.loads((directory / 'rust-wire.json').read_text())
     environment = json.loads((directory / 'environment.json').read_text())
+    settings_path = directory / SETTINGS_FILE
+    settings = json.loads(settings_path.read_text()) if settings_path.exists() else None
     verify(rows, rust, True)
     self_test(rows, rust)
     self_test_order(rows, rust)
     require(all(row['benchmark']['seed'] == environment['sample_order_seed'] for row in rows
                 if row['language'] != 'csharp'), 'Recorded seed differs')
-    # Replay checks saved samples against the saved Rust wire output.
-    # The live run checks wire agreement with the current dependency graph.
-    # Report lockfile and verifier hash changes as historical provenance.
-    require(PROVENANCE_SOURCES.issubset(environment['sources']),
-            'Recorded source manifest omits provenance entries')
-    for name, expected in environment['sources'].items():
-        actual = hashlib.sha256((STUDY / name).read_bytes()).hexdigest()
-        if name in PROVENANCE_SOURCES:
-            if actual != expected:
-                print(f'Recorded provenance differs from the current tree: {name}')
-            continue
-        require(actual == expected, f'Recorded source differs: {name}')
+    # Replay checks saved samples against the saved Rust wire output. The live
+    # run checks wire agreement with the current dependency graph. Report
+    # lockfile, dependency-declaration, and verifier hash changes as historical
+    # provenance. Any harness build, execution, or source change still fails.
+    for name in verify_sources(environment['sources'], settings, required=measured_sources()):
+        print(f'Recorded provenance differs from the current tree: {name}')
     require(hashlib.sha256((CORPUS / 'manifest.json').read_bytes()).hexdigest() ==
             environment['corpus_manifest_sha256'], 'Recorded corpus manifest differs')
     summaries = list(csv.DictReader((directory / 'summary.csv').open()))
@@ -310,10 +482,7 @@ def main():
                     min(row[operation]['samples_ns']), max(row[operation]['samples_ns']))]
                 writer.writerow([row['language'], row['codec'], row['fixture'], row['bytes'], *times])
         # Fingerprint measured sources and dependency locks; exclude results/build products.
-        sources = ['cross_language.py', 'schema/game.proto', 'examples/wire.rs', 'Cargo.toml', 'Cargo.lock']
-        for directory in ['typescript', 'csharp', 'godot', 'support', 'generated']:
-            sources.extend(str(p.relative_to(STUDY)) for p in (STUDY / directory).iterdir()
-                           if p.is_file() and not p.name.endswith('.uid'))
+        sources = measured_sources()
         environment = {'sample_order_seed': args.seed, 'sample_order_method': 'seeded-alternating', 'utc': datetime.now(timezone.utc).isoformat(), 'host': platform.platform(),
                        'machine': platform.machine(), 'cpu': Path('/proc/cpuinfo').read_text() if Path('/proc/cpuinfo').exists() else None,
                        'node': run(['node', '--version']).strip(), 'dotnet': run([args.dotnet, '--info']),
@@ -323,6 +492,7 @@ def main():
                        'sources': {name: hashlib.sha256((STUDY / name).read_bytes()).hexdigest() for name in sorted(sources)},
                        'corpus_manifest_sha256': hashlib.sha256((CORPUS / 'manifest.json').read_bytes()).hexdigest()}
         (args.output / 'environment.json').write_text(json.dumps(environment, indent=2) + '\n')
+        (args.output / SETTINGS_FILE).write_text(json.dumps(recorded_settings(), indent=2) + '\n')
     print(f'Passed {len(rows)} cells, 8 Rust reference wires, and 15 negative controls.')
 
 

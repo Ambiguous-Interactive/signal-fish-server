@@ -189,7 +189,7 @@ Prefer manual wrapping for nested objects:
 {"type":"Authenticated","data":{"app_name":"game","org":"Acme","rate_limits":{"per_minute":60,"per_hour":3600}}}
 ```
 
-✅ CORRECT: Wrap nested fields to keep each line <= 120
+✅ CORRECT: Wrap nested fields to keep each line <= 180
 ```json
 {"type":"Authenticated","data":{"app_name":"my-game","organization":"Ambiguous Interactive",
 "rate_limits":{"per_minute":60,"per_hour":3600,"per_day":86400}}}

@@ -19,7 +19,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -58,8 +59,38 @@ use crate::websocket_test_helpers::WsStream;
 /// ceiling, same rationale as the shared harness `CONNECT_TIMEOUT`).
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Backstop after the delivery drain and one bounded reconnect. A
+/// room-replacement rejoin must not be aborted by the drain deadline while
+/// its documented dial, upgrade, authentication, or join steps are still live.
+const HARD_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
+
+/// A reconnect can perform the dial, upgrade, authentication, and join steps in
+/// sequence, each with its own `STEP_TIMEOUT`. The hard deadline must admit the
+/// whole sequence, not one step.
+const RECONNECT_STEP_BUDGET: Duration = STEP_TIMEOUT.saturating_mul(4);
+
+/// Leave room to publish the pending reconnect stage before the hard backstop
+/// aborts the peer task.
+const RECONNECT_DEADLINE_MARGIN: Duration = Duration::from_millis(100);
+
 /// WebSocket read chunk carried by each capacity-runner peer.
 const PEER_READ_BUFFER_BYTES: usize = 16 * 1024;
+
+/// A heartbeat wake at least this late is a whole-process pause candidate.
+const HOST_PAUSE_MIN_US: u64 = 10_000;
+
+/// Bound the pause rows written to invalid-run evidence.
+const HOST_PAUSE_EVIDENCE_MAX_GAPS: usize = 64;
+
+/// Bound each heartbeat thread's retained rows; overflow disables a retry.
+const HOST_PAUSE_MAX_ROWS_PER_THREAD: usize = 65_536;
+
+/// Bound pending saturation rows; overflow disables a retry.
+const HOST_PAUSE_MAX_SATURATIONS: usize = 4_096;
+
+/// Two independent threads: a single delayed thread is not a process pause.
+const HOST_HEARTBEAT_INTERVALS: [Duration; 2] =
+    [Duration::from_millis(5), Duration::from_millis(7)];
 
 /// Receive-buffer clamp for the slow-reader control's designated peer (see
 /// `websocket_test_helpers::connect_with_small_recv_buffer`).
@@ -325,6 +356,333 @@ impl Drop for PreparationEvidence<'_> {
     }
 }
 
+/// One whole-process pause observed by the heartbeat thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct HostPauseGap {
+    pub start_us: u64,
+    pub end_us: u64,
+    pub busy_start_us: u64,
+    pub busy_end_us: u64,
+}
+
+impl HostPauseGap {
+    fn observed(start_us: u64, end_us: u64, busy_start_us: u64, busy_end_us: u64) -> Self {
+        Self {
+            start_us,
+            end_us,
+            busy_start_us,
+            busy_end_us,
+        }
+    }
+
+    fn wall(start_us: u64, end_us: u64) -> Self {
+        Self::observed(start_us, end_us, 0, 0)
+    }
+
+    fn duration_us(self) -> u64 {
+        self.end_us.saturating_sub(self.start_us)
+    }
+
+    /// Tokio worker busy time inside this pause interval.
+    fn busy_us(self) -> u64 {
+        self.busy_end_us.saturating_sub(self.busy_start_us)
+    }
+}
+
+/// One saturated send and the pause that covered its own lag window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct HostPauseSaturation {
+    pub lag_us: u64,
+    pub pause_us: u64,
+    pub runtime_busy_us: u64,
+}
+
+/// A saturation window retained until both heartbeat threads have joined.
+#[derive(Debug, Clone, Copy)]
+struct PendingSaturation {
+    lag_us: u64,
+    start_us: u64,
+    end_us: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PendingGaps {
+    rows: Vec<HostPauseGap>,
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PendingSaturations {
+    rows: Vec<PendingSaturation>,
+    truncated: bool,
+}
+
+/// Bounded heartbeat evidence for one run.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub(crate) struct HostPauseEvidence {
+    pub max_gap_us: u64,
+    pub gaps: Vec<HostPauseGap>,
+    pub saturations: Vec<HostPauseSaturation>,
+    pub gaps_truncated: bool,
+    pub saturations_truncated: bool,
+}
+
+/// Cloneable handle used by sender tasks to attribute a late send.
+#[derive(Debug, Clone)]
+pub(crate) struct HostPauseHandle {
+    origin: Instant,
+    gaps: [Arc<Mutex<PendingGaps>>; HOST_HEARTBEAT_INTERVALS.len()],
+    saturations: Arc<Mutex<PendingSaturations>>,
+}
+
+impl Default for HostPauseHandle {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            gaps: std::array::from_fn(|_| Arc::new(Mutex::new(PendingGaps::default()))),
+            saturations: Arc::new(Mutex::new(PendingSaturations::default())),
+        }
+    }
+}
+
+impl HostPauseHandle {
+    fn record(&self, thread: usize, gap: HostPauseGap) {
+        let mut gaps = self.gaps[thread].lock().expect("host pause evidence");
+        if gaps.rows.len() < HOST_PAUSE_MAX_ROWS_PER_THREAD {
+            gaps.rows.push(gap);
+        } else {
+            gaps.truncated = true;
+        }
+    }
+
+    /// Keep the run-epoch window that belongs to one saturated send. The
+    /// covering pause is resolved at finish, after both heartbeat threads
+    /// have recorded their gaps and joined.
+    fn record_saturation_epoch(&self, epoch: Instant, lag_us: u64, start_us: u64, end_us: u64) {
+        let offset_us = micros(epoch.saturating_duration_since(self.origin));
+        let mut saturations = self.saturations.lock().expect("host pause saturations");
+        if saturations.rows.len() >= HOST_PAUSE_MAX_SATURATIONS {
+            saturations.truncated = true;
+            return;
+        }
+        saturations.rows.push(PendingSaturation {
+            lag_us,
+            start_us: start_us.saturating_add(offset_us),
+            end_us: end_us.saturating_add(offset_us),
+        });
+    }
+
+    fn evidence(&self) -> HostPauseEvidence {
+        let gaps: Vec<_> = self
+            .gaps
+            .iter()
+            .map(|gaps| gaps.lock().expect("host pause evidence").clone())
+            .collect();
+        let pending = self
+            .saturations
+            .lock()
+            .expect("host pause saturations")
+            .clone();
+        let rows: Vec<_> = gaps
+            .iter()
+            .flat_map(|thread| thread.rows.iter().copied())
+            .collect();
+        let max_gap_us = rows.iter().map(|gap| gap.duration_us()).max().unwrap_or(0);
+        let unions: Vec<_> = gaps.iter().map(|thread| merge_gaps(&thread.rows)).collect();
+        let saturations = pending
+            .rows
+            .iter()
+            .map(|saturation| {
+                // Both threads must leave one shared pause interval.
+                let (pause_us, runtime_busy_us) = shared_pause(
+                    &unions[0],
+                    &unions[1],
+                    saturation.start_us,
+                    saturation.end_us,
+                );
+                HostPauseSaturation {
+                    lag_us: saturation.lag_us,
+                    pause_us,
+                    runtime_busy_us,
+                }
+            })
+            .collect();
+        HostPauseEvidence {
+            max_gap_us,
+            gaps: rows,
+            saturations,
+            gaps_truncated: gaps.iter().any(|thread| thread.truncated),
+            saturations_truncated: pending.truncated,
+        }
+    }
+}
+
+/// Rebase to the run epoch, drop empty rows, keep the largest visible rows,
+/// then return them in time order.
+fn finalize_gaps(gaps: &mut Vec<HostPauseGap>, offset_us: u64) {
+    for gap in gaps.iter_mut() {
+        gap.start_us = gap.start_us.saturating_sub(offset_us);
+        gap.end_us = gap.end_us.saturating_sub(offset_us);
+    }
+    gaps.retain(|gap| gap.start_us < gap.end_us && gap.end_us > 0);
+    gaps.sort_unstable_by_key(|gap| std::cmp::Reverse(gap.duration_us()));
+    gaps.truncate(HOST_PAUSE_EVIDENCE_MAX_GAPS);
+    gaps.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
+}
+
+/// Merge each thread's gaps into non-overlapping sorted intervals.
+fn merge_gaps(gaps: &[HostPauseGap]) -> Vec<HostPauseGap> {
+    let mut sorted = gaps.to_vec();
+    sorted.sort_unstable_by_key(|gap| (gap.start_us, gap.end_us));
+    let mut merged: Vec<HostPauseGap> = Vec::new();
+    for gap in sorted {
+        if let Some(last) = merged.last_mut() {
+            if gap.start_us <= last.end_us {
+                last.end_us = last.end_us.max(gap.end_us);
+                // Busy time is cumulative: keep the first start and extend the
+                // end so the merged row covers both gaps and the interval
+                // between them.
+                last.busy_end_us = gap.busy_end_us;
+                continue;
+            }
+        }
+        merged.push(gap);
+    }
+    merged
+}
+
+/// Longest interval inside `[start_us, end_us]` covered by one gap from each
+/// sorted, non-overlapping list, and the runtime busy time of that pair.
+fn shared_pause(
+    first: &[HostPauseGap],
+    second: &[HostPauseGap],
+    start_us: u64,
+    end_us: u64,
+) -> (u64, u64) {
+    let mut longest = (0, 0);
+    let mut first_index = 0;
+    let mut second_index = 0;
+    while first_index < first.len() && second_index < second.len() {
+        let first_gap = first[first_index];
+        let second_gap = second[second_index];
+        let overlap_start = first_gap.start_us.max(second_gap.start_us).max(start_us);
+        let overlap_end = first_gap.end_us.min(second_gap.end_us).min(end_us);
+        if overlap_start < overlap_end {
+            let duration = overlap_end - overlap_start;
+            if duration > longest.0 {
+                longest = (duration, first_gap.busy_us().max(second_gap.busy_us()));
+            }
+        }
+        if first_gap.end_us < second_gap.end_us {
+            first_index += 1;
+        } else {
+            second_index += 1;
+        }
+    }
+    longest
+}
+
+/// Two heartbeat OS threads independent of the Tokio runtime.
+///
+/// A Tokio-runtime stall freezes tasks but not these threads. A single
+/// descheduled thread is not a process pause; the evidence keeps the minimum
+/// overlap across both threads, so both must pause over a send window.
+struct HostHeartbeat {
+    handle: HostPauseHandle,
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl HostHeartbeat {
+    fn start(origin: Instant) -> Result<Self, String> {
+        let handle = HostPauseHandle {
+            origin,
+            gaps: std::array::from_fn(|_| Arc::new(Mutex::new(PendingGaps::default()))),
+            saturations: Arc::new(Mutex::new(PendingSaturations::default())),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let mut threads = Vec::new();
+        for (thread, interval) in HOST_HEARTBEAT_INTERVALS.iter().copied().enumerate() {
+            let thread_handle = handle.clone();
+            let thread_stop = Arc::clone(&stop);
+            let thread_metrics = metrics.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("capacity-host-heartbeat-{thread}"))
+                .spawn(move || {
+                    let mut last = Instant::now();
+                    let mut last_busy = runtime_busy_us(&thread_metrics);
+                    while !thread_stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(interval);
+                        let now = Instant::now();
+                        let busy = runtime_busy_us(&thread_metrics);
+                        let gap_us = micros(now.saturating_duration_since(last));
+                        if gap_us >= HOST_PAUSE_MIN_US {
+                            thread_handle.record(
+                                thread,
+                                HostPauseGap::observed(
+                                    micros(last.saturating_duration_since(origin)),
+                                    micros(now.saturating_duration_since(origin)),
+                                    last_busy,
+                                    busy,
+                                ),
+                            );
+                        }
+                        last = now;
+                        last_busy = busy;
+                    }
+                });
+            match spawned {
+                Ok(thread) => threads.push(thread),
+                Err(error) => {
+                    stop.store(true, Ordering::Relaxed);
+                    for thread in threads {
+                        let _ = thread.join();
+                    }
+                    return Err(format!("spawn host heartbeat: {error}"));
+                }
+            }
+        }
+        Ok(Self {
+            handle,
+            stop,
+            threads,
+        })
+    }
+
+    fn handle(&self) -> HostPauseHandle {
+        self.handle.clone()
+    }
+
+    /// Stop the heartbeat and rebase retained gaps onto the run epoch.
+    fn finish(mut self, epoch: Instant) -> HostPauseEvidence {
+        self.stop_and_join();
+        let offset_us = micros(epoch.saturating_duration_since(self.handle.origin));
+        let mut evidence = self.handle.evidence();
+        finalize_gaps(&mut evidence.gaps, offset_us);
+        evidence.max_gap_us = evidence
+            .gaps
+            .iter()
+            .map(|gap| gap.duration_us())
+            .max()
+            .unwrap_or(0);
+        evidence
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for HostHeartbeat {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 /// The result of one completed run.
 #[derive(Debug)]
 pub struct RunOutcome {
@@ -336,6 +694,8 @@ pub struct RunOutcome {
     /// recorded absence, never omission. Failed scrapes stay visible as
     /// explicit samples in `intervals.jsonl`.
     pub final_counters: Option<serde_json::Value>,
+    /// Whole-process pauses observed during the measurement.
+    pub host_pause: HostPauseEvidence,
     pub summary: OutcomeSummary,
 }
 
@@ -619,6 +979,8 @@ pub(super) async fn run_with_capture(
         log
     };
     let log = Arc::new(log);
+    let host_heartbeat = HostHeartbeat::start(Instant::now())?;
+    let host_pause_handle = host_heartbeat.handle();
 
     // Server: spawn the compiled binary or connect to an external endpoint.
     let server_slot: Arc<tokio::sync::Mutex<Option<ServerProcess>>> =
@@ -822,6 +1184,23 @@ pub(super) async fn run_with_capture(
     // drain after that send — never one at the expense of the other.
     let quiescence_us =
         max_intended_us + micros(config.generator_lag_bound) + micros(config.drain_grace);
+    let max_reconnects = plans
+        .iter()
+        .map(|plan| plan.sends.churn_instants().count())
+        .max()
+        .unwrap_or(0);
+    let total_reconnect_delay_us = micros(config.reconnect_delay.unwrap_or_default())
+        .saturating_mul(u64::try_from(max_reconnects).unwrap_or(0));
+    let (deadline_quiescence_us, reconnect_allowance_us) = if config.legacy_reconnect_deadline {
+        (quiescence_us.saturating_sub(total_reconnect_delay_us), 0)
+    } else {
+        (quiescence_us, reconnect_budget_us(max_reconnects))
+    };
+    let hard_deadline_us = peer_deadline_us(
+        deadline_quiescence_us,
+        hook_extra_us,
+        reconnect_allowance_us,
+    );
     let (mut start_tx, start_rx) = tokio::sync::watch::channel(None);
     let mut readiness = Vec::new();
 
@@ -985,6 +1364,7 @@ pub(super) async fn run_with_capture(
                 },
                 game_data_format,
                 progress: Some(progress),
+                host_pause: host_pause_handle.clone(),
             },
             churn_cycles,
             start_rx.clone(),
@@ -993,6 +1373,7 @@ pub(super) async fn run_with_capture(
             (sink, rx, player_id, tails),
             Arc::clone(&log),
             quiescence_us,
+            hard_deadline_us,
             hold_reads_for,
             is_slow_reader,
         );
@@ -1015,8 +1396,9 @@ pub(super) async fn run_with_capture(
         )
         .await?;
     log.set_workload_epoch(epoch.into_std());
-    // This covers schedule, declared hooks, lag allowance, and delivery drain.
-    let hard_deadline = epoch + Duration::from_micros(quiescence_us + hook_extra_us + 5_000_000);
+    // This covers schedule, declared hooks, lag allowance, delivery drain, and
+    // one bounded reconnect step.
+    let hard_deadline = epoch + Duration::from_micros(hard_deadline_us);
 
     // Stop every evidence producer before taking final records or propagating errors.
     let mut interrupted = None;
@@ -1051,6 +1433,7 @@ pub(super) async fn run_with_capture(
         });
     }
     auxiliary_result?;
+    let host_pause = host_heartbeat.finish(epoch);
     let interval_samples = take_interval_samples(&samples);
 
     // The registry is complete only after every peer task is done: record
@@ -1190,6 +1573,7 @@ pub(super) async fn run_with_capture(
         );
         evidence["peer_lifecycle"] =
             serde_json::to_value(&lifecycle).expect("peer progress serializes");
+        evidence["host_pause"] = serde_json::to_value(&host_pause).expect("host pause serializes");
         if let Some(interruption) = &interruption {
             evidence["peer_interruption"] = interruption.clone();
         }
@@ -1225,6 +1609,7 @@ pub(super) async fn run_with_capture(
         run_id,
         output_dir: config.output_dir,
         final_counters,
+        host_pause,
         summary,
     })
 }
@@ -1573,6 +1958,49 @@ async fn connect_and_join(
     // recipient owes no GameData at or below this sequence").
     let tails = collect_join_tails(joined.current_players, retain_tails);
     Ok((sink, rx, joined.player_id, tails))
+}
+
+/// Rejoin inside the run's hard peer deadline. The inner dial, upgrade,
+/// authentication, and join steps keep their individual `STEP_TIMEOUT`; this
+/// outer bound only prevents the whole rejoin from outliving the run.
+#[allow(clippy::too_many_arguments)]
+async fn reconnect_and_join(
+    deadline: Instant,
+    ws_url: &str,
+    encoding: Encoding,
+    room_code: String,
+    players_per_room: u32,
+    plan: &SenderPlan,
+    game_data_format: Option<GameDataEncoding>,
+    progress: Option<&PeerProgress>,
+) -> Result<
+    (
+        WsSink,
+        WsReceiver,
+        signal_fish_server::protocol::PlayerId,
+        crate::snapshot_tails::SnapshotTails,
+    ),
+    String,
+> {
+    match tokio::time::timeout_at(
+        deadline,
+        connect_and_join(
+            ws_url,
+            encoding,
+            room_code,
+            players_per_room,
+            plan,
+            false,
+            game_data_format,
+            progress,
+            true,
+        ),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(reconnect_deadline_detail(progress)),
+    }
 }
 
 fn collect_join_tails(
@@ -2199,6 +2627,7 @@ struct PeerFacts {
     experiment: ExperimentContext,
     game_data_format: Option<GameDataEncoding>,
     progress: Option<PeerProgress>,
+    host_pause: HostPauseHandle,
 }
 
 /// The unsupported-format experiment context one peer's sends and inbound
@@ -2223,6 +2652,45 @@ struct PeerChurnCycle {
     disconnect_us: u64,
     reconnect_us: u64,
     rejoin_room_code: String,
+}
+
+/// Every reconnect a peer can schedule needs its full bounded sequence.
+fn reconnect_budget_us(reconnects: usize) -> u64 {
+    u64::try_from(reconnects)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(micros(RECONNECT_STEP_BUDGET))
+}
+
+/// The hard peer deadline covers the delivery drain, every declared hook, and
+/// every bounded reconnect sequence.
+fn peer_deadline_us(quiescence_us: u64, hook_extra_us: u64, reconnect_budget_us: u64) -> u64 {
+    quiescence_us + hook_extra_us + reconnect_budget_us + micros(HARD_DEADLINE_MARGIN)
+}
+
+/// Describe a reconnect that exhausted its bounded deadline without hiding the
+/// pending stage.
+fn reconnect_deadline_detail(progress: Option<&PeerProgress>) -> String {
+    progress.map(PeerProgress::snapshot).map_or_else(
+        || "reconnect deadline exceeded".to_string(),
+        |snapshot| {
+            format!(
+                "reconnect deadline exceeded in stage {} (last completed {})",
+                snapshot.stage,
+                snapshot.last_completed_stage.unwrap_or("none")
+            )
+        },
+    )
+}
+
+/// Sum of all Tokio worker busy time since the runtime was created.
+///
+/// Tokio measures a poll that spans a process suspension as busy. That can
+/// overstate activity and suppress a host-pause retry; the error is
+/// conservative because the cell then fails instead of hiding a gap.
+fn runtime_busy_us(metrics: &tokio::runtime::RuntimeMetrics) -> u64 {
+    (0..metrics.num_workers()).fold(0_u64, |total, worker| {
+        total.saturating_add(micros(metrics.worker_total_busy_duration(worker)))
+    })
 }
 
 /// One peer's whole session lifecycle.
@@ -2256,6 +2724,7 @@ async fn peer_task(
     ),
     log: Arc<EventLog>,
     quiescence_us: u64,
+    peer_deadline_us: u64,
     hold_reads_for: Option<Duration>,
     never_read: bool,
 ) {
@@ -2294,6 +2763,7 @@ async fn peer_task(
         progress.start(epoch);
     }
     let until = epoch + Duration::from_micros(quiescence_us);
+    let peer_deadline = epoch + Duration::from_micros(peer_deadline_us);
     let hold_reads_until = hold_reads_for.map(|pause| epoch + pause);
 
     'sessions: loop {
@@ -2308,16 +2778,18 @@ async fn peer_task(
                 if let Some(progress) = &facts.progress {
                     progress.enter("reconnecting", incarnation + 1);
                 }
-                match connect_and_join(
+                let reconnect_deadline = peer_deadline
+                    .checked_sub(RECONNECT_DEADLINE_MARGIN)
+                    .unwrap_or(peer_deadline);
+                match reconnect_and_join(
+                    reconnect_deadline,
                     &facts.ws_url,
                     facts.encoding,
                     cycle.rejoin_room_code.clone(),
                     facts.players_per_room,
                     &plan,
-                    false,
                     facts.game_data_format,
                     facts.progress.as_ref(),
-                    true,
                 )
                 .await
                 {
@@ -2400,6 +2872,12 @@ async fn peer_task(
                     let wake_us = micros(epoch.elapsed());
                     let lag = wake_us.saturating_sub(send.intended_us);
                     if lag > facts.generator_lag_bound_us {
+                        facts.host_pause.record_saturation_epoch(
+                            epoch,
+                            lag,
+                            send.intended_us,
+                            wake_us,
+                        );
                         report_send_lag(
                             &log,
                             &send_lag_observation(
@@ -2495,7 +2973,14 @@ async fn peer_task(
                         return failed_transport_write(&log, &plan.name, error.to_string());
                     }
                     let sent_us = micros(epoch.elapsed());
-                    if sent_us.saturating_sub(send.intended_us) > facts.generator_lag_bound_us {
+                    let completed_lag = sent_us.saturating_sub(send.intended_us);
+                    if completed_lag > facts.generator_lag_bound_us {
+                        facts.host_pause.record_saturation_epoch(
+                            epoch,
+                            completed_lag,
+                            send.intended_us,
+                            sent_us,
+                        );
                         report_send_lag(
                             &log,
                             &send_lag_observation(
@@ -4266,6 +4751,228 @@ mod session_poll_tests {
         }
     }
 
+    /// Accept one TCP connection and stall before the WebSocket upgrade.
+    async fn stalled_upgrade_fixture() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+        (format!("ws://{address}"), server)
+    }
+
+    /// #1352: a stalled rejoin reports the pending stage at its own deadline
+    /// instead of letting the peer task outlive the run's hard backstop.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_deadline_reports_the_pending_upgrade_stage() {
+        let (url, server) = stalled_upgrade_fixture().await;
+        let progress = PeerProgress::new();
+        progress.start(Instant::now());
+        progress.enter("reconnecting", 2);
+        let plan = crate::unit_context().plans.remove(0);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let reconnect = reconnect_and_join(
+            deadline,
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must not complete"
+        );
+        let started = Instant::now();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let failure = reconnect.await.unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_millis(250));
+        assert!(failure.contains("websocket_upgrade"), "{failure}");
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.stage, "websocket_upgrade");
+        assert_eq!(snapshot.last_completed_stage, Some("socket_connect"));
+        assert_eq!(snapshot.incarnation, 2);
+        abort_and_join(vec![server]).await.unwrap();
+    }
+
+    /// #1352: a slow but successful rejoin that outlives the old five-second
+    /// drain margin is admitted by the hard peer deadline.
+    #[tokio::test(start_paused = true)]
+    async fn slow_successful_rejoin_outlives_the_old_drain_margin() {
+        use signal_fish_server::protocol::{LobbyState, RoomJoinedPayload};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let server_accepted = std::sync::Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let delay = tokio::time::sleep(Duration::from_secs(6));
+                server_accepted.notify_one();
+                tokio::spawn(async move {
+                    delay.await;
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
+                        return;
+                    };
+                    let Some(Ok(Message::Text(request))) = socket.next().await else {
+                        return;
+                    };
+                    let Ok(ClientMessage::JoinRoom {
+                        room_code: Some(room_code),
+                        ..
+                    }) = serde_json::from_str(&request)
+                    else {
+                        return;
+                    };
+                    let joined = ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
+                        room_id: PlayerId::new_v4(),
+                        room_code,
+                        player_id: PlayerId::new_v4(),
+                        game_name: GAME_NAME.to_string(),
+                        max_players: 2,
+                        supports_authority: false,
+                        current_players: Vec::new(),
+                        is_authority: false,
+                        lobby_state: LobbyState::Lobby,
+                        ready_players: Vec::new(),
+                        relay_type: "WebSocket".to_string(),
+                        current_spectators: Vec::new(),
+                        ice_servers: Vec::new(),
+                        reconnection_token: None,
+                    }));
+                    let _ = socket
+                        .send(Message::Text(
+                            serde_json::to_string(&joined).unwrap().into(),
+                        ))
+                        .await;
+                    while let Some(Ok(_)) = socket.next().await {}
+                });
+            }
+        });
+        let url = format!("ws://{address}");
+        let plan = crate::unit_context().plans.remove(0);
+        let progress = PeerProgress::new();
+        progress.start(Instant::now());
+        progress.enter("reconnecting", 2);
+        let old_deadline = Instant::now() + HARD_DEADLINE_MARGIN;
+        let reconnect = reconnect_and_join(
+            old_deadline,
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must not complete"
+        );
+        accepted.notified().await;
+        tokio::time::advance(HARD_DEADLINE_MARGIN).await;
+        let failure = reconnect.await.unwrap_err();
+        assert!(failure.contains("websocket_upgrade"), "{failure}");
+        let started = Instant::now();
+        let reconnect = reconnect_and_join(
+            Instant::now() + Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1))),
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the delayed upgrade must still be pending"
+        );
+        accepted.notified().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let (_sink, _rx, _player, _tails) = reconnect
+            .await
+            .expect("the hard deadline admits the full reconnect sequence");
+        // The paused clock can auto-advance through unrelated timers while the
+        // real socket work runs, so the exact 6 s advance is not portable. The
+        // contract is the lower boundary: the rejoin must outlive the old
+        // five-second drain margin. A successful reconnect already proves the
+        // hard-deadline upper bound.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed > HARD_DEADLINE_MARGIN,
+            "the rejoin must outlive the old drain margin: {elapsed:?}"
+        );
+        abort_and_join(vec![server]).await.unwrap();
+    }
+
+    /// #1352: the hard peer deadline admits the full reconnect sequence before
+    /// its own backstop fires.
+    #[tokio::test(start_paused = true)]
+    async fn hard_peer_deadline_admits_the_full_reconnect_sequence() {
+        assert_eq!(reconnect_budget_us(0), 0);
+        assert_eq!(
+            reconnect_budget_us(2),
+            2 * micros(RECONNECT_STEP_BUDGET),
+            "every scheduled reconnect needs its own bounded sequence"
+        );
+        assert_eq!(
+            peer_deadline_us(4_169_299, 0, reconnect_budget_us(1)),
+            4_169_299 + reconnect_budget_us(1) + micros(HARD_DEADLINE_MARGIN),
+            "the drain deadline alone must not abort a live reconnect sequence"
+        );
+        let (url, server) = stalled_upgrade_fixture().await;
+        let plan = crate::unit_context().plans.remove(0);
+        let deadline =
+            Instant::now() + Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1)));
+        let progress = PeerProgress::new();
+        progress.start(Instant::now());
+        progress.enter("reconnecting", 2);
+        let reconnect = reconnect_and_join(
+            deadline,
+            &url,
+            Encoding::V2Json,
+            "STAGE1".into(),
+            4,
+            &plan,
+            None,
+            Some(&progress),
+        );
+        tokio::pin!(reconnect);
+        assert!(
+            poll_until_stage(reconnect.as_mut(), &progress, "websocket_upgrade")
+                .await
+                .is_none(),
+            "the stalled upgrade must still be pending"
+        );
+        let started = Instant::now();
+        tokio::time::advance(STEP_TIMEOUT).await;
+        let failure = reconnect.await.unwrap_err();
+        assert_eq!(
+            started.elapsed(),
+            STEP_TIMEOUT,
+            "the outer hard deadline must not cut the inner step short"
+        );
+        assert!(failure.contains("timed out after 30s"), "{failure}");
+        abort_and_join(vec![server]).await.unwrap();
+    }
+
     #[tokio::test]
     /// Exercise repeated incarnations while retaining one fixed-size progress snapshot.
     async fn peer_lifecycle_storage_stays_constant_across_repeated_churn() {
@@ -4715,6 +5422,7 @@ mod session_poll_tests {
                 },
                 game_data_format: None,
                 progress: None,
+                host_pause: HostPauseHandle::default(),
             },
             Vec::new(),
             receiver,
@@ -4723,6 +5431,7 @@ mod session_poll_tests {
             (sink, reader, PlayerId::nil(), Default::default()),
             Arc::clone(&log),
             1_000_000,
+            peer_deadline_us(1_000_000, 0, reconnect_budget_us(1)),
             None,
             false,
         ));
@@ -4959,6 +5668,114 @@ mod session_poll_tests {
             assert_eq!(prefix[field], original[field], "trigger field {field}");
         }
         assert_eq!(prefix["receipt_push"]["count"], 0);
+    }
+
+    #[test]
+    fn host_pause_evidence_keeps_largest_gaps_and_attributes_covering_sends() {
+        let handle = HostPauseHandle::default();
+        for thread in 0..HOST_HEARTBEAT_INTERVALS.len() {
+            handle.record(thread, HostPauseGap::wall(100, 600));
+            handle.record(thread, HostPauseGap::wall(1_000, 1_900));
+        }
+        let evidence = handle.evidence();
+        assert_eq!(evidence.max_gap_us, 900);
+        assert_eq!(evidence.gaps.len(), 4);
+        assert!(evidence.saturations.is_empty());
+
+        let epoch = handle.origin + Duration::from_micros(50);
+        handle.record_saturation_epoch(epoch, 400, 100, 500);
+        let evidence = handle.evidence();
+        assert_eq!(
+            evidence.saturations,
+            vec![HostPauseSaturation {
+                lag_us: 400,
+                pause_us: 400,
+                runtime_busy_us: 0,
+            }]
+        );
+
+        let partial = HostPauseHandle::default();
+        for thread in 0..HOST_HEARTBEAT_INTERVALS.len() {
+            partial.record(thread, HostPauseGap::wall(100, 600));
+        }
+        let partial_epoch = partial.origin + Duration::from_micros(50);
+        partial.record_saturation_epoch(partial_epoch, 600, 100, 700);
+        assert_eq!(
+            partial.evidence().saturations,
+            vec![HostPauseSaturation {
+                lag_us: 600,
+                pause_us: 450,
+                runtime_busy_us: 0,
+            }]
+        );
+
+        let single = HostPauseHandle::default();
+        single.record(0, HostPauseGap::wall(100, 600));
+        single.record_saturation_epoch(single.origin + Duration::from_micros(50), 400, 100, 500);
+        assert_eq!(single.evidence().saturations[0].pause_us, 0);
+
+        let runtime_work = HostPauseHandle::default();
+        for thread in 0..HOST_HEARTBEAT_INTERVALS.len() {
+            runtime_work.record(thread, HostPauseGap::observed(100, 600, 0, 600_000));
+        }
+        runtime_work.record_saturation_epoch(runtime_work.origin, 500, 100, 600);
+        assert_eq!(
+            runtime_work.evidence().saturations,
+            vec![HostPauseSaturation {
+                lag_us: 500,
+                pause_us: 500,
+                runtime_busy_us: 600_000,
+            }]
+        );
+
+        let split = HostPauseHandle::default();
+        split.record(0, HostPauseGap::wall(100, 200));
+        split.record(1, HostPauseGap::wall(200, 300));
+        split.record_saturation_epoch(split.origin, 200, 100, 300);
+        assert_eq!(split.evidence().saturations[0].pause_us, 0);
+
+        let overlap = HostPauseHandle::default();
+        overlap.record(0, HostPauseGap::wall(100, 250));
+        overlap.record(1, HostPauseGap::wall(150, 300));
+        overlap.record_saturation_epoch(overlap.origin, 200, 100, 300);
+        assert_eq!(overlap.evidence().saturations[0].pause_us, 100);
+    }
+
+    #[test]
+    fn host_pause_evidence_retains_only_the_largest_bounded_rows() {
+        let handle = HostPauseHandle::default();
+        for thread in 0..HOST_HEARTBEAT_INTERVALS.len() {
+            for index in 0..(HOST_PAUSE_EVIDENCE_MAX_GAPS + 4) {
+                let start_us = u64::try_from(index).unwrap() * 1_000;
+                handle.record(
+                    thread,
+                    HostPauseGap::wall(start_us, start_us + u64::try_from(index).unwrap()),
+                );
+            }
+        }
+        let evidence = handle.evidence();
+        assert_eq!(evidence.gaps.len(), (HOST_PAUSE_EVIDENCE_MAX_GAPS + 4) * 2);
+        assert!(!evidence.gaps_truncated);
+        assert_eq!(
+            evidence.max_gap_us,
+            u64::try_from(HOST_PAUSE_EVIDENCE_MAX_GAPS + 3).unwrap()
+        );
+        let mut visible = evidence.gaps.clone();
+        finalize_gaps(&mut visible, 0);
+        assert_eq!(visible.len(), HOST_PAUSE_EVIDENCE_MAX_GAPS);
+        assert!(
+            visible.iter().all(|gap| gap.start_us >= 4_000),
+            "the four smallest rows must be omitted from evidence"
+        );
+
+        let mut preparation = Vec::new();
+        for index in 0..HOST_PAUSE_EVIDENCE_MAX_GAPS {
+            let start_us = u64::try_from(index).unwrap() * 1_000;
+            preparation.push(HostPauseGap::wall(start_us, start_us + 100));
+        }
+        preparation.push(HostPauseGap::wall(100_000, 100_060));
+        finalize_gaps(&mut preparation, 100_000);
+        assert_eq!(preparation, vec![HostPauseGap::wall(0, 60)]);
     }
 
     #[test]
@@ -5666,6 +6483,29 @@ mod session_poll_tests {
         }
     }
 
+    /// Poll a reconnect future without letting paused time advance. Return its
+    /// output if it completes, or `None` once `stage` is observed.
+    async fn poll_until_stage<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+        progress: &PeerProgress,
+        stage: &str,
+    ) -> Option<F::Output> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let std::task::Poll::Ready(output) = futures_util::poll!(future.as_mut()) {
+                return Some(output);
+            }
+            if progress.snapshot().stage == stage {
+                return None;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "socket I/O did not reach {stage}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn stopped_generator_preserves_held_and_later_receipts_until_session_end() {
         use signal_fish_server::protocol::{
@@ -5740,6 +6580,7 @@ mod session_poll_tests {
                     },
                     game_data_format: None,
                     progress: Some(progress.clone()),
+                    host_pause: HostPauseHandle::default(),
                 },
                 if churn {
                     vec![PeerChurnCycle {
@@ -5756,6 +6597,7 @@ mod session_poll_tests {
                 (sink, reader, PlayerId::new_v4(), Default::default()),
                 Arc::clone(&log),
                 4_000_000,
+                peer_deadline_us(4_000_000, 0, reconnect_budget_us(1)),
                 Some(Duration::from_secs(2)),
                 false,
             ));

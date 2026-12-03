@@ -53,7 +53,7 @@ fn main() {}
 
 ### MD013: Line Length
 
-**Rule:** Lines should not exceed specified length (often 80 or 120 characters).
+**Rule:** Lines should not exceed the repository's 180-column limit.
 
 **Why:** Improves readability, works better with diff tools.
 

@@ -112,49 +112,31 @@ assert!(
 
 #### Full CI verification on demand
 
-Run the `CI` workflow from the Actions page with `Run workflow` and select
-`main`. A manual run checks Linux, macOS, and Windows lint and tests. It also
-runs the coverage gate, the full MSRV suite, and the live dependency audit.
-The scheduled duplicate-head guard does not skip manual verification.
+Run the `CI` workflow from the Actions page with `Run workflow` and select `main`. A manual run checks Linux, macOS, and Windows lint and tests. It also runs the coverage gate, the
+full MSRV suite, and the live dependency audit. The scheduled duplicate-head guard does not skip manual verification.
 
-Pull requests keep the Linux-only cohort. The daily schedule keeps the macOS
-and Windows cohort, coverage, and the full MSRV suite. Manual documentation
-checks validate the current tree with no historical change set.
+Pull requests keep the Linux-only cohort. The daily schedule keeps the macOS and Windows cohort, coverage, and the full MSRV suite. Manual documentation checks validate the current
+tree with no historical change set.
 
 #### Release Gating
 
-The release workflow (`release.yml`) includes a `preflight` job that runs
-before `publish`. The preflight job uses the GitHub API (via the `gh` CLI) to
-verify that the required CI workflows ("CI" and "Documentation Validation")
-passed on the commit being released. Each required workflow passes one of two
-legs: an exact successful default-branch `push` run at that commit, or the
-merged release pull request's own `pull_request` run at the head that
-squash-produced the commit (identical content). If neither leg passes, the
-release is blocked with actionable error messages.
+The release workflow (`release.yml`) includes a `preflight` job that runs before `publish`. The preflight job uses the GitHub API (via the `gh` CLI) to verify that the required CI
+workflows ("CI" and "Documentation Validation") passed on the commit being released. Each required workflow passes one of two legs: an exact successful default-branch `push` run at
+that commit, or the merged release pull request's own `pull_request` run at the head that squash-produced the commit (identical content). If neither leg passes, the release is
+blocked with actionable error messages.
 
 Key design decisions:
 
-- **Concurrency group with `cancel-in-progress: false`**: Unlike other
-  workflows that cancel superseded runs, the release workflow never cancels
-  in-progress runs because aborting a half-finished publish could leave
-  crates.io in an inconsistent state.
-- **`actions: read` permission**: The preflight job needs read access to
-  workflow run statuses via the Actions API.
-- **Required workflow names match `REQUIRED_WORKFLOW_NAMES`**: The preflight
-  job checks the same workflows listed in the `REQUIRED_WORKFLOW_NAMES`
-  constant in `tests/ci_config_tests.rs`, keeping the source of truth
-  consistent.
-- **Release the verified tag, without retargeting it**: `ensure-tag` creates or
-  verifies the immutable annotated tag before publication. The GitHub Release
-  step therefore supplies only that tag name. Supplying `target_commitish` is
-  redundant for an existing tag and can make a historical retry require
-  workflow-write permission when release workflows have since changed on the
-  default branch; the workflow-scoped token cannot receive that permission.
-  A validated existing Release is never modified during a retry. Before any
-  asset replacement, the workflow fails closed unless the Release is public,
-  has the expected name and notes, and records the exact source revision and
-  image digest. SBOM/binary recovery then uses asset-only uploads with
-  replacement enabled.
+- **Concurrency group with `cancel-in-progress: false`**: Unlike other workflows that cancel superseded runs, the release workflow never cancels in-progress runs because aborting a
+  half-finished publish could leave crates.io in an inconsistent state.
+- **`actions: read` permission**: The preflight job needs read access to workflow run statuses via the Actions API.
+- **Required workflow names match `REQUIRED_WORKFLOW_NAMES`**: The preflight job checks the same workflows listed in the `REQUIRED_WORKFLOW_NAMES` constant in
+  `tests/ci_config_tests.rs`, keeping the source of truth consistent.
+- **Release the verified tag, without retargeting it**: `ensure-tag` creates or verifies the immutable annotated tag before publication. The GitHub Release step therefore supplies
+  only that tag name. Supplying `target_commitish` is redundant for an existing tag and can make a historical retry require workflow-write permission when release workflows have
+  since changed on the default branch; the workflow-scoped token cannot receive that permission. A validated existing Release is never modified during a retry. Before any asset
+  replacement, the workflow fails closed unless the Release is public, has the expected name and notes, and records the exact source revision and image digest. SBOM/binary recovery
+  then uses asset-only uploads with replacement enabled.
 
 | Test | What It Validates |
 |------|-------------------|
@@ -164,29 +146,18 @@ Key design decisions:
 
 #### SBOM (Software Bill of Materials)
 
-The CI workflow (`ci.yml`) generates a CycloneDX v1.5 JSON Software Bill of
-Materials on every push and pull request. Since the #512 supply-chain
-consolidation, the SBOM steps live inside the `Dependency Audit` job (they
-share one runner setup with cargo-deny and cargo-audit) and stay skipped on
-the daily schedule, exactly like the standalone job they absorbed. The SBOM
-captures dependency metadata (components, licenses, versions) in a
-machine-readable format for supply-chain auditing.
+The CI workflow (`ci.yml`) generates a CycloneDX v1.5 JSON Software Bill of Materials on every push and pull request. Since the #512 supply-chain consolidation, the SBOM steps live
+inside the `Dependency Audit` job (they share one runner setup with cargo-deny and cargo-audit) and stay skipped on the daily schedule, exactly like the standalone job they
+absorbed. The SBOM captures dependency metadata (components, licenses, versions) in a machine-readable format for supply-chain auditing.
 
 Key design decisions:
 
-- **CycloneDX v1.5 JSON format**: Industry-standard SBOM format supported
-  by dependency-track, Grype, and other security scanning tools.
-- **90-day artifact retention**: Longer than the default 14-day coverage
-  retention because SBOMs may be needed for post-release security audits.
-- **`if: success()` on upload**: Ensures the SBOM artifact is only
-  uploaded when generation succeeds, avoiding empty or invalid artifacts.
-  Unlike coverage (which uses `if: always()` because partial reports are
-  still useful for debugging), an SBOM from a failed generation has no value.
-- **Non-blocking**: The SBOM steps do not gate other jobs. They generate
-  useful metadata without slowing the pipeline.
-- **Release attachment**: The release workflow (`release.yml`) also
-  generates an SBOM and attaches it to the GitHub release as a
-  downloadable asset (`sbom.cdx.json`).
+- **CycloneDX v1.5 JSON format**: Industry-standard SBOM format supported by dependency-track, Grype, and other security scanning tools.
+- **90-day artifact retention**: Longer than the default 14-day coverage retention because SBOMs may be needed for post-release security audits.
+- **`if: success()` on upload**: Ensures the SBOM artifact is only uploaded when generation succeeds, avoiding empty or invalid artifacts. Unlike coverage (which uses `if:
+  always()` because partial reports are still useful for debugging), an SBOM from a failed generation has no value.
+- **Non-blocking**: The SBOM steps do not gate other jobs. They generate useful metadata without slowing the pipeline.
+- **Release attachment**: The release workflow (`release.yml`) also generates an SBOM and attaches it to the GitHub release as a downloadable asset (`sbom.cdx.json`).
 
 | Test | What It Validates |
 |------|-------------------|
@@ -201,106 +172,64 @@ Key design decisions:
 
 #### Audit (cargo-audit)
 
-The CI workflow (`ci.yml`) runs `cargo audit` as a second-opinion
-vulnerability scanner alongside `cargo-deny`. Since the #512 supply-chain
-consolidation, the audit steps live inside the `Dependency Audit` job, which
-keeps the stable `CI / Dependency Audit` check name. While cargo-deny
-provides broader policy checks (licenses, banned crates, source
-verification), cargo-audit queries the RustSec advisory database directly
-and may catch advisories at different cadences.
+The CI workflow (`ci.yml`) runs `cargo audit` as a second-opinion vulnerability scanner alongside `cargo-deny`. Since the #512 supply-chain consolidation, the audit steps live
+inside the `Dependency Audit` job, which keeps the stable `CI / Dependency Audit` check name. While cargo-deny provides broader policy checks (licenses, banned crates, source
+verification), cargo-audit queries the RustSec advisory database directly and may catch advisories at different cadences.
 
 Key design decisions:
 
-- **Complements cargo-deny**: Two independent scanners reduce the chance
-  of a missed advisory. cargo-deny and cargo-audit use the same RustSec
-  database but different detection logic and update schedules.
-- **Gating workflow job**: Unlike the staged safety jobs, cargo-audit is stable
-  and reliable enough to fail its CI workflow via `continue-on-error: false`.
-  Its steps are part of the repository-owned stable naming contract through
-  the `Dependency Audit` job; external branch policy is configured separately.
-- **Runs on schedule**: Like cargo-deny, the audit steps run on the daily
-  cron schedule to catch newly published advisories.
-- **Simple and focused**: The audit steps run only `cargo audit` with no
-  extra flags, keeping the failure mode easy to diagnose.
+- **Complements cargo-deny**: Two independent scanners reduce the chance of a missed advisory. cargo-deny and cargo-audit use the same RustSec database but different detection
+  logic and update schedules.
+- **Gating workflow job**: Unlike the staged safety jobs, cargo-audit is stable and reliable enough to fail its CI workflow via `continue-on-error: false`. Its steps are part of
+  the repository-owned stable naming contract through the `Dependency Audit` job; external branch policy is configured separately.
+- **Runs on schedule**: Like cargo-deny, the audit steps run on the daily cron schedule to catch newly published advisories.
+- **Simple and focused**: The audit steps run only `cargo audit` with no extra flags, keeping the failure mode easy to diagnose.
 
-**Test that enforces this:** `test_ci_workflow_has_required_jobs`
-(validates the Dependency Audit job exists in ci.yml)
+**Test that enforces this:** `test_ci_workflow_has_required_jobs` (validates the Dependency Audit job exists in ci.yml)
 
 #### Test Build and Nested Cache
 
-The Linux test lane uses both `--profile ci` for nextest timeout settings and
-`--cargo-profile ci` for Cargo compilation. Cargo's existing CI profile removes
-debug data and keeps the development profile's assertions and overflow checks.
-The full suite, non-TLS control, and H14 control use the same Cargo profile.
+The Linux test lane uses both `--profile ci` for nextest timeout settings and `--cargo-profile ci` for Cargo compilation. Cargo's existing CI profile removes debug data and keeps
+the development profile's assertions and overflow checks. The full suite, non-TLS control, and H14 control use the same Cargo profile.
 
-The lane keeps trybuild's dependency artifacts. Before cache save, an
-always-run Bash step creates `target/tests/target` under the effective target
-directory. The pinned cache action walks that directory and `tests/trybuild`.
-Creating its missing sibling prevents the asynchronous missing-directory error
-while the cache action still removes workspace artifacts. Other full-suite
-lanes retain their existing removal policy.
+The lane keeps trybuild's dependency artifacts. Before cache save, an always-run Bash step creates `target/tests/target` under the effective target directory. The pinned cache
+action walks that directory and `tests/trybuild`. Creating its missing sibling prevents the asynchronous missing-directory error while the cache action still removes workspace
+artifacts. Other full-suite lanes retain their existing removal policy.
 
-Six focused controls check the two build profiles, safe cache handling, and
-unset, empty, and space-containing target overrides. A fixture that executes
-the pinned cache cleaner reproduces the old error and passes with preparation.
-Hosted cold and warm timings determine the performance result; a cache hit or
-a green rerun alone does not establish a CI time improvement. See
-[#953](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/953).
+Six focused controls check the two build profiles, safe cache handling, and unset, empty, and space-containing target overrides. A fixture that executes the pinned cache cleaner
+reproduces the old error and passes with preparation. Hosted cold and warm timings determine the performance result; a cache hit or a green rerun alone does not establish a CI time
+improvement. See [#953](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/953).
 
 #### Relay Allocation Ceilings
 
-The CI workflow runs both production relay allocation harnesses on Linux for
-pull requests and manual verification. The harnesses check allocation operations,
-reallocations, and allocated bytes for JSON, direct MessagePack, and mixed relay
-projections at room sizes 2, 8, and 16. The `Relay Allocation Ceilings` job waits
-on Quick Check, then runs both unchanged optimized benchmarks beside Nextest.
-It has its own Rust dependency cache. The optimized build no longer delays
-Nextest, which uses a separate unoptimized build graph.
+The CI workflow runs both production relay allocation harnesses on Linux for pull requests and manual verification. The harnesses check allocation operations, reallocations, and
+allocated bytes for JSON, direct MessagePack, and mixed relay projections at room sizes 2, 8, and 16. The `Relay Allocation Ceilings` job waits on Quick Check, then runs both
+unchanged optimized benchmarks beside Nextest. It has its own Rust dependency cache. The optimized build no longer delays Nextest, which uses a separate unoptimized build graph.
 
-Both ceiling commands block the job on failure. External branch policy is
-configured separately. The daily dependency-audit schedule excludes this job.
-A cold run of the prior combined job spent 224 seconds on the allocation
-builds and checks. This is a single baseline sample; hosted runs must measure
-the new job and the full pipeline before claiming a CI speedup.
+Both ceiling commands block the job on failure. External branch policy is configured separately. The daily dependency-audit schedule excludes this job. A cold run of the prior
+combined job spent 224 seconds on the allocation builds and checks. This is a single baseline sample; hosted runs must measure the new job and the full pipeline before claiming a
+CI speedup.
 
-**Tests that enforce this:** `test_ci_enforces_relay_allocation_ceilings`,
-`test_ci_workflow_has_required_jobs`, and `test_ci_schedule_only_runs_security_jobs`.
+**Tests that enforce this:** `test_ci_enforces_relay_allocation_ceilings`, `test_ci_workflow_has_required_jobs`, and `test_ci_schedule_only_runs_security_jobs`.
 
 #### Platform Cohorts (Lint / Nextest)
 
-The `lint` and `nextest` jobs run a three-OS check-name inventory
-(`ubuntu-latest`, `windows-latest`, `macos-latest`) split into two cost
-cohorts (issues #513 and #512):
+The `lint` and `nextest` jobs run a three-OS check-name inventory (`ubuntu-latest`, `windows-latest`, `macos-latest`) split into two cost cohorts (issues #513 and #512):
 
-- **Per-event cohort (every push and pull request)**: the `ubuntu-latest`
-  leg. Linux bills at 1x and matches the deployment platform.
-- **Daily cron cohort (the noon UTC schedule)**: the `windows-latest` and
-  `macos-latest` legs. Windows bills at 2x and macOS at 10x Linux per minute
-  while the server deploys on Linux containers, so cross-OS lint/nextest
-  signal runs daily against `main` instead of on every event — a Windows or
-  macOS regression surfaces next-day instead of pre-merge. A tick whose head
-  the same workflow already verified successfully skips the duplicate lanes
-  (the fail-open verified-head guard, issue #702); a moved head or an expired
-  freshness window always re-runs.
+- **Per-event cohort (every push and pull request)**: the `ubuntu-latest` leg. Linux bills at 1x and matches the deployment platform.
+- **Daily cron cohort (the noon UTC schedule)**: the `windows-latest` and `macos-latest` legs. Windows bills at 2x and macOS at 10x Linux per minute while the server deploys on
+  Linux containers, so cross-OS lint/nextest signal runs daily against `main` instead of on every event — a Windows or macOS regression surfaces next-day instead of pre-merge. A
+  tick whose head the same workflow already verified successfully skips the duplicate lanes (the fail-open verified-head guard, issue #702); a moved head or an expired freshness
+  window always re-runs.
 
-The cohort is a dynamic matrix: the cheap `ci-matrix` job (runs on every
-event, seconds of Linux time) emits `["ubuntu-latest"]` per push/PR and
-`["macos-latest","windows-latest"]` on the schedule, and the lint/nextest
-matrices consume it via
-`os: ${{ fromJSON(needs.ci-matrix.outputs.os) }}`. A dynamic matrix is
-required because `matrix` is not an available context in a job-level `if:` —
-a per-leg guard there is a workflow startup failure. The
-`CI / Lint (windows-latest)`, `CI / Nextest (windows-latest)`,
-`CI / Lint (macos-latest)`, and `CI / Nextest (macos-latest)` check names keep
-existing (produced by the cron) and stay in the repository-owned stable
-naming contract. The `quick-check` fail-fast gate runs on every event —
-including the schedule — because the cross-OS cron legs depend on its
-fail-closed result.
+The cohort is a dynamic matrix: the cheap `ci-matrix` job (runs on every event, seconds of Linux time) emits `["ubuntu-latest"]` per push/PR and `["macos-latest","windows-latest"]`
+on the schedule, and the lint/nextest matrices consume it via `os: ${{ fromJSON(needs.ci-matrix.outputs.os) }}`. A dynamic matrix is required because `matrix` is not an available
+context in a job-level `if:` — a per-leg guard there is a workflow startup failure. The `CI / Lint (windows-latest)`, `CI / Nextest (windows-latest)`, `CI / Lint (macos-latest)`,
+and `CI / Nextest (macos-latest)` check names keep existing (produced by the cron) and stay in the repository-owned stable naming contract. The `quick-check` fail-fast gate runs on
+every event — including the schedule — because the cross-OS cron legs depend on its fail-closed result.
 
-**Tests that enforce this:**
-`test_ci_windows_and_macos_lanes_run_only_on_the_daily_cron`,
-`test_ci_schedule_only_runs_security_jobs`, `test_ci_workflow_matrix_os_values_match_constant`,
-and `test_ci_quick_check_gate_guards_expensive_jobs`.
+**Tests that enforce this:** `test_ci_windows_and_macos_lanes_run_only_on_the_daily_cron`, `test_ci_schedule_only_runs_security_jobs`,
+`test_ci_workflow_matrix_os_values_match_constant`, and `test_ci_quick_check_gate_guards_expensive_jobs`.
 
 #### 4. Documentation Validation Alignment Tests
 
@@ -344,16 +273,14 @@ Tests that ensure LLM skill files stay in sync with tooling and policy:
 
 ## Pre-commit Hooks
 
-The pre-commit hook (`.githooks/pre-commit`) is a sub-second last-resort guard.
-It checks staged content only and delegates slow semantic validation to agent
-workflow, `scripts/run-local-ci.sh`, and CI.
+The pre-commit hook (`.githooks/pre-commit`) is a sub-second last-resort guard. It checks staged content only and delegates slow semantic validation to agent workflow,
+`scripts/run-local-ci.sh`, and CI.
 
 ### What It Checks
 
 For production Rust commits:
 
-1. **Explicit panic-macro additions** in staged `src/**/*.rs` files, excluding
-   test-only files and staged test-code ranges
+1. **Explicit panic-macro additions** in staged `src/**/*.rs` files, excluding test-only files and staged test-code ranges
 
 For commits without production Rust files staged:
 
@@ -375,8 +302,7 @@ git config core.hooksPath
 
 ### Link Checking
 
-Link checks stay out of git hooks. Run them through local CI or directly when
-working on docs:
+Link checks stay out of git hooks. Run them through local CI or directly when working on docs:
 
 ```bash
 # Check specific file deterministically (repository-owned links only)
@@ -389,9 +315,8 @@ lychee --config .lychee.toml --offline '**/*.md'
 lychee --config .lychee.toml '**/*.md'
 ```
 
-Required CI link checks run offline. A weekly, non-gating workflow audits
-external URLs for link rot without allowing an unowned host's latency or
-availability to make pull-request validation flaky.
+Required CI link checks run offline. A weekly, non-gating workflow audits external URLs for link rot without allowing an unowned host's latency or availability to make pull-request
+validation flaky.
 
 ### Bypassing Hooks (Not Recommended)
 
@@ -511,10 +436,8 @@ Validate and auto-fix markdown files.
 
 ### 4. Panic Policy Checking: `scripts/check-no-panics.sh`
 
-Enforce zero-panic production code by detecting panic-prone patterns.
-Git hooks run only a staged explicit panic-macro guard for production Rust.
-This script is the slower full panic-policy checker used by agent workflow,
-local CI, and CI.
+Enforce zero-panic production code by detecting panic-prone patterns. Git hooks run only a staged explicit panic-macro guard for production Rust. This script is the slower full
+panic-policy checker used by agent workflow, local CI, and CI.
 
 **Usage:**
 
@@ -531,32 +454,25 @@ local CI, and CI.
 
 **What it checks:**
 
-- `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()`, and all
-  `assert!` / `debug_assert!` macro families via a syn-based production-source scan
+- `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()`, and all `assert!` / `debug_assert!` macro families via a syn-based production-source scan
 - `.unwrap()` and `.expect()` calls (via clippy lints)
 - Unchecked array/slice indexing (`vec[i]`) via `clippy::indexing_slicing`
 - Byte-indexed string slicing and unchecked arithmetic/deadline operations
-- Both the server targets and standalone native-client targets, including the
-  independently locked native Cargo graph
+- Both the server targets and standalone native-client targets, including the independently locked native Cargo graph
 - Source-level aliases and lint suppressions that would bypass the policy
 
-The scanner is a fail-closed syntactic baseline for first-party production
-code. Miri and sanitizer jobs provide complementary runtime coverage; the gate
-does not claim that dependencies or allocation failure can never panic.
+The scanner is a fail-closed syntactic baseline for first-party production code. Miri and sanitizer jobs provide complementary runtime coverage; the gate does not claim that
+dependencies or allocation failure can never panic.
 
-**CI integration:** The `lint` job's ubuntu leg in `ci.yml` runs this script
-on every pull request to `main`. Since the #558 job consolidation, the check
-is a step of that job (sharing its runner, toolchain, and cache) instead of a
-standalone `CI / Panic Policy` job.
+**CI integration:** The `lint` job's ubuntu leg in `ci.yml` runs this script on every pull request to `main`. Since the #558 job consolidation, the check is a step of that job
+(sharing its runner, toolchain, and cache) instead of a standalone `CI / Panic Policy` job.
 
-**Tests that enforce this:** `test_ci_lint_job_runs_panic_policy_check` (pins
-the script invocation and its ubuntu-only guard inside the lint job) and
+**Tests that enforce this:** `test_ci_lint_job_runs_panic_policy_check` (pins the script invocation and its ubuntu-only guard inside the lint job) and
 `test_ci_workflow_has_required_jobs` (validates the lint job exists in ci.yml)
 
 ### 5. Outdated Dependency Checking: `scripts/check-outdated.sh`
 
-Report outdated dependencies (compatible and incompatible updates).
-This is an informational tool — it always exits 0 and is not a CI gate.
+Report outdated dependencies (compatible and incompatible updates). This is an informational tool — it always exits 0 and is not a CI gate.
 
 **Usage:**
 
@@ -579,9 +495,8 @@ This is an informational tool — it always exits 0 and is not a CI gate.
 
 ### Narrow Mutation Experiments
 
-Use the scoped runner for name-filtered mutation experiments ([#1481](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1481)).
-Released cargo-mutants 27.1.0 ignores name filters for struct-field deletions.
-The runner uses upstream repair
+Use the scoped runner for name-filtered mutation experiments ([#1481](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1481)). Released cargo-mutants 27.1.0
+ignores name filters for struct-field deletions. The runner uses upstream repair
 [`b00aff0c`](https://github.com/sourcefrog/cargo-mutants/commit/b00aff0c6ca0670bccdf4eb2ece9e15c4c35c8b9).
 
 ```bash
@@ -593,16 +508,12 @@ python3 scripts/run-narrow-mutants.py -- --list --re '^src/session_capability\.r
 python3 scripts/run-narrow-mutants.py -- --re '^src/session_capability\.rs:'
 ```
 
-Every invocation checks the installed source revision. It then checks struct-field
-inclusion, exclusion and nonmatching filters before forwarding any arguments.
-Use `--tool-root PATH` for another isolated installation. The runner does not
-change `PATH`, the global tool, the CI tool pin, or the configured full oracle.
-The first install builds the pinned source and needs network access.
+Every invocation checks the installed source revision. It then checks struct-field inclusion, exclusion and nonmatching filters before forwarding any arguments. Use `--tool-root
+PATH` for another isolated installation. The runner does not change `PATH`, the global tool, the CI tool pin, or the configured full oracle. The first install builds the pinned
+source and needs network access.
 
-Configuration file globs and command-line file globs combine. Use an anchored
-name filter to narrow the configured scope. If an experiment supplies its own
-test filter, report its results only for that experiment. An unrelated mutant
-missed by a narrow test is not evidence about the full production oracle.
+Configuration file globs and command-line file globs combine. Use an anchored name filter to narrow the configured scope. If an experiment supplies its own test filter, report its
+results only for that experiment. An unrelated mutant missed by a narrow test is not evidence about the full production oracle.
 
 ### Run All CI Config Tests
 
@@ -741,10 +652,8 @@ awk '/^```rust$/ { ... }'
 awk '/^```+[Rr]ust([[:space:],]|$)/ { ... }'
 ```
 
-**Why it happens:** Different AWK implementations (gawk vs mawk), plus CommonMark
-fences can have attributes separated by commas or spaces. Bare prefixes such as
-`/^```[Rr]ust/` are also unsafe because they match non-canonical languages like
-`rustic` and `rusty`.
+**Why it happens:** Different AWK implementations (gawk vs mawk), plus CommonMark fences can have attributes separated by commas or spaces. Bare prefixes such as `/^```[Rr]ust/`
+are also unsafe because they match non-canonical languages like `rustic` and `rusty`.
 
 **Test that prevents this:** `test_doc_validation_workflow_has_shellcheck`
 
@@ -819,46 +728,33 @@ let item = vec.get(index).ok_or(MyError::IndexOutOfBounds)?;
 - `.unwrap()` and `.expect()` calls
 - Unchecked array/slice indexing (`vec[i]`)
 
-**Test that enforces this:** `test_ci_lint_job_runs_panic_policy_check`
-(validates the lint job runs the check)
+**Test that enforces this:** `test_ci_lint_job_runs_panic_policy_check` (validates the lint job runs the check)
 
 **Local check:** `./scripts/check-no-panics.sh`
 
 ## Fuzz Supervision
 
-The hosted fuzz job runs its shared build and every target through
-[`scripts/run-bounded-command.py`](../scripts/run-bounded-command.py). The
-helper starts the command in a new process group, retains its complete log, and
-retires the whole group after the deadline.
+The hosted fuzz job runs its shared build and every target through [`scripts/run-bounded-command.py`](../scripts/run-bounded-command.py). The helper starts the command in a new
+process group, retains its complete log, and retires the whole group after the deadline.
 
-GNU `timeout` signals the command's process group when it is not in foreground
-mode, but it can return as soon as the direct child exits, before
-`--kill-after` removes a `SIGTERM`-ignoring descendant. A compiler descendant
-that inherits the step's stdout can then keep the step output pipe open after
-the wrapper returns. The step appears to run until the job limit, and the
-retained job log may be missing. The helper signals the group, reaps the direct
-child, then waits for every remaining member before escalating to `SIGKILL`.
+GNU `timeout` signals the command's process group when it is not in foreground mode, but it can return as soon as the direct child exits, before `--kill-after` removes a
+`SIGTERM`-ignoring descendant. A compiler descendant that inherits the step's stdout can then keep the step output pipe open after the wrapper returns. The step appears to run
+until the job limit, and the retained job log may be missing. The helper signals the group, reaps the direct child, then waits for every remaining member before escalating to
+`SIGKILL`.
 
-The original PR #1607 attempt-1 job still has no recoverable internal log:
-GitHub returns BlobNotFound and the attempt archive is empty. Its source
-identity and timeout evidence remain in
-[issue #1608](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1608).
-The helper and its focused controls cover the recoverable supervision boundary;
-they do not claim the exact historical event. The same-head retry from attempt 2
-passes all four targets with their unchanged budgets.
+The original PR #1607 attempt-1 job still has no recoverable internal log: GitHub returns BlobNotFound and the attempt archive is empty. Its source identity and timeout evidence
+remain in [issue #1608](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1608). The helper and its focused controls cover the recoverable supervision boundary;
+they do not claim the exact historical event. The same-head retry from attempt 2 passes all four targets with their unchanged budgets.
 
 ## Advanced Safety Workflow
 
-The repository includes an advanced safety analysis workflow
-(`.github/workflows/ci-safety.yml`) that runs Miri and AddressSanitizer
-to detect undefined behavior and memory errors that standard tests
-cannot catch.
+The repository includes an advanced safety analysis workflow (`.github/workflows/ci-safety.yml`) that runs Miri and AddressSanitizer to detect undefined behavior and memory errors
+that standard tests cannot catch.
 
 ### Failure and Branch-Protection Status
 
-Miri and AddressSanitizer both propagate failures to the workflow. Neither job
-is currently a branch-protection required check, but a finding makes the
-Advanced Safety workflow red. Both upload actionable diagnostic artifacts.
+Miri and AddressSanitizer both propagate failures to the workflow. Neither job is currently a branch-protection required check, but a finding makes the Advanced Safety workflow
+red. Both upload actionable diagnostic artifacts.
 
 ### Jobs
 
@@ -869,60 +765,45 @@ Advanced Safety workflow red. Both upload actionable diagnostic artifacts.
 
 ### AddressSanitizer Budget
 
-The ASan job runs the root suite and the native library suite under
-AddressSanitizer. It needs more than 30 minutes on a cold cache.
+The ASan job runs the root suite and the native library suite under AddressSanitizer. It needs more than 30 minutes on a cold cache.
 
-The 2026-11-27 scheduled [run 45926929392](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45926929392)
-completed in 32m01s:
+The 2026-11-27 scheduled [run 45926929392](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45926929392) completed in 32m01s:
 
 - Root compile: 6m08s.
 - Root suite: 22m40s.
 - Native suite: 2m15s, 368 passed.
 
-The old 30-minute limit cancelled the 2026-11-02 [run 41376479803](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/41376479803)
-at 30m16s. The log shows no failed test or sanitizer finding. The native suite
-had started but did not finish. The 45-minute budget leaves about 13 minutes
-for runner variance. `test_ci_safety_asan_timeout_covers_measured_job_budget`
-fails if the budget drops below 40 minutes.
+The old 30-minute limit cancelled the 2026-11-02 [run 41376479803](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/41376479803) at 30m16s. The log shows no
+failed test or sanitizer finding. The native suite had started but did not finish. The 45-minute budget leaves about 13 minutes for runner variance.
+`test_ci_safety_asan_timeout_covers_measured_job_budget` fails if the budget drops below 40 minutes.
 
 ### Triggers
 
-- **Daily schedule** (02:00 UTC): heavy analysis against main (issue #512 —
-  the #513 cohort pattern; next-day signal)
+- **Daily schedule** (02:00 UTC): heavy analysis against main (issue #512 — the #513 cohort pattern; next-day signal)
 - **Manual dispatch**: on-demand diagnostics and debugging
 
-Per-event push/pull-request triggers were removed: both analyzers re-run the
-library suite the per-event nextest lane already covers, measured at roughly
-38 Linux runner-minutes per eligible change (two Miri lanes plus ASan). The
-same trade-off applies to the macOS/Windows lint/nextest lanes, the
-instrumented coverage gate, and the MSRV full suite.
+Per-event push/pull-request triggers were removed: both analyzers re-run the library suite the per-event nextest lane already covers, measured at roughly 38 Linux runner-minutes
+per eligible change (two Miri lanes plus ASan). The same trade-off applies to the macOS/Windows lint/nextest lanes, the instrumented coverage gate, and the MSRV full suite.
 
 ### Nightly Toolchain
 
-Both jobs require nightly Rust (pinned to `nightly-2026-08-01` for
-reproducibility). The nightly pin follows the same strategy as
-`unused-deps.yml` — see the workflow header comment for update criteria.
+Both jobs require nightly Rust (pinned to `nightly-2026-08-01` for reproducibility). The nightly pin follows the same strategy as `unused-deps.yml` — see the workflow header
+comment for update criteria.
 
 ### Miri Scope
 
-Miri runs on server library unit tests (`--lib`). This workflow excludes
-integration tests. Real networking and unsupported OS calls need separate
-runtime controls. Interpreting async unit tests does not qualify OS behavior.
+Miri runs on server library unit tests (`--lib`). This workflow excludes integration tests. Real networking and unsupported OS calls need separate runtime controls. Interpreting
+async unit tests does not qualify OS behavior.
 
-The workflow matrix partitions the library suite by module. Its current lane
-names and exclusions live in `.github/workflows/ci-safety.yml`.
-`scripts/run-miri-lane.py` lists the compiled tests, selects complete module
-paths, and runs exact test names. Each lane retains its selected-test manifest.
-The scope checks reject gaps and overlap; a passing lane covers only its
-selected tests and interpreted schedules.
+The workflow matrix partitions the library suite by module. Its current lane names and exclusions live in `.github/workflows/ci-safety.yml`. `scripts/run-miri-lane.py` lists the
+compiled tests, selects complete module paths, and runs exact test names. Each lane retains its selected-test manifest. The scope checks reject gaps and overlap; a passing lane
+covers only its selected tests and interpreted schedules.
 
 ### Miri Lane Budget
 
-The first scheduled cohort with per-test timing was
-[run 45926929392](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45926929392)
-on head `5b05750ab15cfead8a2f8b4266e173d2b23561b5` (2026-11-27). All twelve
-lanes passed. This cohort replaces the unrecoverable per-test split from the
-canceled historical runs; those logs predate `--report-time`.
+The first scheduled cohort with per-test timing was [run 45926929392](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45926929392) on head
+`5b05750ab15cfead8a2f8b4266e173d2b23561b5` (2026-11-27). All twelve lanes passed. This cohort replaces the unrecoverable per-test split from the canceled historical runs; those
+logs predate `--report-time`.
 
 | Lane | Test step | Longest test |
 | --- | ---: | ---: |
@@ -939,11 +820,9 @@ canceled historical runs; those logs predate `--report-time`.
 | `coordination` | 28m38s | 736.2s |
 | `remaining` | 37m33s | 330.4s |
 
-The `remaining` lane was the longest: 37m33s of tests in a 41m50s job,
-leaving 3m10s under the 45-minute limit. The prior cohort
-([run 45740799990](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45740799990),
-head `df203a1e6544f3529289f3a2c6cc6107bfd78d81`) used 39m16s for the same
-lane. Its five slowest tests were:
+The `remaining` lane was the longest: 37m33s of tests in a 41m50s job, leaving 3m10s under the 45-minute limit. The prior cohort ([run
+45740799990](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45740799990), head `df203a1e6544f3529289f3a2c6cc6107bfd78d81`) used 39m16s for the same lane.
+Its five slowest tests were:
 
 | Test | Elapsed |
 | --- | ---: |
@@ -953,98 +832,62 @@ lane. Its five slowest tests were:
 | `config::validation::tests::token_binding_subprotocol_admission_covers_every_byte_class` | 144.5s |
 | `security::connect_token::tests::token_at_the_size_cap_boundary_verifies` | 122.6s |
 
-The 14 `metrics` tests used 10.1 minutes of that lane. They now own a separate
-`metrics` lane. With the same measurements, `remaining` should use about
-27.5 minutes of test step and 31.8 minutes of job wall, leaving about 13
-minutes. Split a lane before its measured test step exceeds 35 minutes;
-setup and runner variance use the rest of the 45-minute job limit.
+The 14 `metrics` tests used 10.1 minutes of that lane. They now own a separate `metrics` lane. With the same measurements, `remaining` should use about 27.5 minutes of test step
+and 31.8 minutes of job wall, leaving about 13 minutes. Split a lane before its measured test step exceeds 35 minutes; setup and runner variance use the rest of the 45-minute job
+limit.
 
 ### Miri Provenance Limit
 
-Existing [#1501](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1501)
-tracks a warning in `parking_lot_core` 0.9.12. Its WordLock
-`LockState::queue_head` helper converts an integer to a pointer. Miri warns
-that this exposed provenance can hide pointer bugs.
+Existing [#1501](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1501) tracks a warning in `parking_lot_core` 0.9.12. Its WordLock `LockState::queue_head` helper
+converts an integer to a pointer. Miri warns that this exposed provenance can hide pointer bugs.
 
-A fresh replay used the historical source
-`5a356611d34506d4973859501a33dd404efc4c44`, test binary SHA-256
-`d069cdc16aa665c677240d156ff9e3ec181403f6da2da72dfc62b5b6513b6ecf`,
-lockfile SHA-256
-`091accdd9b53cb401cbe1a0c7c4c5bdd2299886734127eb5848a1ec09ac13958`,
-`nightly-2026-08-01`, the `x86_64-unknown-linux-gnu` interpreter target, and
-all 475 exact historical test names. The replay used
-`-Zmiri-disable-isolation -Zmiri-seed=43 -Zmiri-preemption-rate=0.1`. The named
-race test emitted the warning at `word_lock.rs:320`, through
-`WordLock::unlock`, `parking_lot.rs:607` (the hosted sample used 624),
-`DashMap::retain`, and `InMemoryRateLimiter::cleanup`. The selection completed
-459 passed, 16 ignored, and zero failed. Seeds 50 and 60/71/25/42, plus
-shuffle-first controls, did not reach the cast. The schedule values are local
-diagnostics, not CI settings.
+A fresh replay used the historical source `5a356611d34506d4973859501a33dd404efc4c44`, test binary SHA-256 `d069cdc16aa665c677240d156ff9e3ec181403f6da2da72dfc62b5b6513b6ecf`,
+lockfile SHA-256 `091accdd9b53cb401cbe1a0c7c4c5bdd2299886734127eb5848a1ec09ac13958`, `nightly-2026-08-01`, the `x86_64-unknown-linux-gnu` interpreter target, and all 475 exact
+historical test names. The replay used `-Zmiri-disable-isolation -Zmiri-seed=43 -Zmiri-preemption-rate=0.1`. The named race test emitted the warning at `word_lock.rs:320`, through
+`WordLock::unlock`, `parking_lot.rs:607` (the hosted sample used 624), `DashMap::retain`, and `InMemoryRateLimiter::cleanup`. The selection completed 459 passed, 16 ignored, and
+zero failed. Seeds 50 and 60/71/25/42, plus shuffle-first controls, did not reach the cast. The schedule values are local diagnostics, not CI settings.
 
-The focused strict-provenance run rejected the same cast and exited 1. The
-standard run passed with the warning and exited 0. A warning-bearing pass
-therefore does not establish strict provenance or absence of undefined
-behavior in untested paths. A warning-free seed does not qualify the path
-either; it only missed the cast.
+The focused strict-provenance run rejected the same cast and exited 1. The standard run passed with the warning and exited 0. A warning-bearing pass therefore does not establish
+strict provenance or absence of undefined behavior in untested paths. A warning-free seed does not qualify the path either; it only missed the cast.
 
-Keep the real lock/race test and its assertions. Keep the current
-`-Zmiri-disable-isolation` flag, which permits host operations and does not
-silence this diagnostic. Do not add `-Zmiri-permissive-provenance` to hide it.
-The [Miri flag reference](https://github.com/rust-lang/miri/blob/master/README.md)
-explains the difference between warning-bearing and strict provenance modes.
+Keep the real lock/race test and its assertions. Keep the current `-Zmiri-disable-isolation` flag, which permits host operations and does not silence this diagnostic. Do not add
+`-Zmiri-permissive-provenance` to hide it. The [Miri flag reference](https://github.com/rust-lang/miri/blob/master/README.md) explains the difference between warning-bearing and
+strict provenance modes.
 
-Upstream [#541](https://github.com/Amanieu/parking_lot/issues/541) links the
-repair. Published [`parking_lot_core` 0.10.0](https://github.com/Amanieu/parking_lot/blob/1a5c3dd5c328b574234082e3ae4d8de078090d87/core/src/word_lock.rs)
-uses pointer-preserving operations but requires Rust 1.95. This project pins
-Rust 1.94; DashMap 6.2.1 and
-parking_lot 0.12.5 also require the 0.9 series. The release is not a compatible
-lockfile update. Reassess after both caller constraints and the toolchain
-support the replacement; then rerun the same test with strict provenance.
-Existing [#1111](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1111)
-tracks this dependency watch. This records an analyzer limit, not a demonstrated runtime defect.
+Upstream [#541](https://github.com/Amanieu/parking_lot/issues/541) links the repair. Published [`parking_lot_core`
+0.10.0](https://github.com/Amanieu/parking_lot/blob/1a5c3dd5c328b574234082e3ae4d8de078090d87/core/src/word_lock.rs) uses pointer-preserving operations but requires Rust 1.95. This
+project pins Rust 1.94; DashMap 6.2.1 and parking_lot 0.12.5 also require the 0.9 series. The release is not a compatible lockfile update. Reassess after both caller constraints
+and the toolchain support the replacement; then rerun the same test with strict provenance. Existing
+[#1111](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1111) tracks this dependency watch. This records an analyzer limit, not a demonstrated runtime defect.
 
 ### ASAN Capacity Test Isolation
 
-The two-player lossy capacity cell is sensitive to a 500 ms generator wake
-bound. Under AddressSanitizer, the full `cargo test` target runs four tests at
-once. One sort-and-serialize unit test takes about nine seconds under ASAN.
-When that test runs with the capacity cell, the generator task can wake more
-than 500 ms late even though every owed delivery is exact.
+The two-player lossy capacity cell is sensitive to a 500 ms generator wake bound. Under AddressSanitizer, the full `cargo test` target runs four tests at once. One
+sort-and-serialize unit test takes about nine seconds under ASAN. When that test runs with the capacity cell, the generator task can wake more than 500 ms late even though every
+owed delivery is exact.
 
-The retained failing job (40805116912/123222146507) records 960 ms of runqueue
-wait and a 500 ms late wake. A matched run on an unloaded host passes the
-unchanged cell. Eight CPU-bound processes on one CPU reproduce the same
-`generator_saturated` verdict with 846-1272 ms of runqueue wait. No server or
-generator defect was observed in any matched control. The exact hosted
-scheduler state is not recoverable. The physical cause remains unproven, and a
-server or generator defect is not ruled out. Host starvation is the supported
-explanation, not a proved single-event cause.
+The retained failing job (40805116912/123222146507) records 960 ms of runqueue wait and a 500 ms late wake. A matched run on an unloaded host passes the unchanged cell. Eight
+CPU-bound processes on one CPU reproduce the same `generator_saturated` verdict with 846-1272 ms of runqueue wait. No server or generator defect was observed in any matched
+control. The exact hosted scheduler state is not recoverable. The physical cause remains unproven, and a server or generator defect is not ruled out. Host starvation is the
+supported explanation, not a proved single-event cause.
 
-Keep the workload, 500 ms bound, and delivery assertions unchanged. The heavy
-sort test shares `serial_test`'s lock with the live capacity cells so
-`cargo test` cannot overlap them. Do not treat a starved-host failure as a
-product regression. Re-run the cell on an unloaded host and retain the
-runqueue evidence. This removes the known in-process overlap; external host
-starvation can still invalidate a run.
+Keep the workload, 500 ms bound, and delivery assertions unchanged. The heavy sort test shares `serial_test`'s lock with the live capacity cells so `cargo test` cannot overlap
+them. Do not treat a starved-host failure as a product regression. Re-run the cell on an unloaded host and retain the runqueue evidence. This removes the known in-process overlap;
+external host starvation can still invalidate a run.
 
 ### Viewing Results
 
-Output artifacts are uploaded even when either gating analyzer reports a
-finding:
+Output artifacts are uploaded even when either gating analyzer reports a finding:
 
-- `miri-output-<lane>` — Miri analysis output, per-test elapsed time, and the
-  selected-test manifest for each workflow lane
+- `miri-output-<lane>` — Miri analysis output, per-test elapsed time, and the selected-test manifest for each workflow lane
 - `asan-output` — AddressSanitizer analysis output
 
 Download these from the workflow run's Artifacts section in GitHub Actions.
 
 ### Promotion to Required Branch Protection
 
-These checks are not promoted to required branch-protection checks, and the
-earlier promotion plan is retired by the #512 cohort decision: a check that
-only runs on the daily cron cannot gate per-PR merges. The workflow still
-propagates both analyzers' failures and reports red, so a finding on main is
-always visible.
+These checks are not promoted to required branch-protection checks, and the earlier promotion plan is retired by the #512 cohort decision: a check that only runs on the daily cron
+cannot gate per-PR merges. The workflow still propagates both analyzers' failures and reports red, so a finding on main is always visible.
 
 ### Tests That Enforce This
 
@@ -1106,16 +949,13 @@ Pre-commit hooks catch issues before they reach CI:
 - Saves CI resources
 - Encourages good practices
 
-**Design principle:** Hooks target <1 second and stop at the first concrete
-failure. They only run staged-file guards that are cheap and deterministic;
-link checks, markdown linting, Rust formatting, clippy, and tests stay in agent
-workflow, local CI, and GitHub CI.
+**Design principle:** Hooks target <1 second and stop at the first concrete failure. They only run staged-file guards that are cheap and deterministic; link checks, markdown
+linting, Rust formatting, clippy, and tests stay in agent workflow, local CI, and GitHub CI.
 
 ### Why Keep Link Checking Out of Pre-commit?
 
-Link checks need broader repository context, optional external tools, and
-sometimes network access. Keeping them out of hooks preserves native
-Linux/macOS/Windows hook speed and avoids dependency repair during commit.
+Link checks need broader repository context, optional external tools, and sometimes network access. Keeping them out of hooks preserves native Linux/macOS/Windows hook speed and
+avoids dependency repair during commit.
 
 **Benefits:**
 
@@ -1139,8 +979,7 @@ total=$((total + 1))
 echo "$total $validated $skipped $failed" > "$COUNTER_FILE"
 ```
 
-**Reason:** Bash subshells (from pipes and while loops) cannot modify parent shell variables.
-Files persist state across subshells.
+**Reason:** Bash subshells (from pipes and while loops) cannot modify parent shell variables. Files persist state across subshells.
 
 **Alternative considered:** Using process substitution (`< <(command)`), but file-based approach is more portable and debuggable.
 
@@ -1239,15 +1078,14 @@ This testing infrastructure provides defense in depth against CI/CD issues:
 
 ### Root timing evidence
 
-The Linux root job records processor count, affinity, available cgroup CPU
-limits and counters, load, and CPU pressure before and after the root suite.
-The collector walks visible cgroup v2 ancestors. A cgroup namespace can hide
-outer limits; the snapshots do not prove that no outer quota exists.
-The after-test step also runs on failure. Missing optional kernel files are
-reported as unavailable. These snapshots do not measure per-test CPU usage.
+The Linux root job records processor count, affinity, available cgroup CPU limits and counters, load, and CPU pressure before and after the root suite. The collector walks visible
+cgroup v2 ancestors. A cgroup namespace can hide outer limits; the snapshots do not prove that no outer quota exists. The after-test step also runs on failure. Missing optional
+kernel files are reported as unavailable. These snapshots do not measure per-test CPU usage.
 
-The relay matrix prints each completed cell's full observation before checking
-its p99 limit. A failed limit therefore retains throughput, completion time,
-latency percentiles, backpressure, and RSS. The limit and delivery checks stay
-the same. See [#956](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/956)
-for the unresolved hosted latency failure and the controlled overlap results.
+The relay matrix prints each completed cell's full observation before checking its p99 limit. A failed limit therefore retains throughput, completion time, latency percentiles,
+backpressure, and RSS. The limit and delivery checks stay the same. [#956](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/956) retains the historical hosted
+latency observation and the controlled overlap results. The confirmed scheduling exposure was the separate `Package and API Validation` job's cold nested build running during the
+`Nextest` job's clean matrix. `package-validation` now waits for `nextest`, so the two jobs cannot overlap. Within one nextest invocation the matrix also shares the
+`process-spawning` group with the package verifier; both the group and the job edge are pinned. Five hosted clean-grid samples per OS on 2026-12-01 keep the 16-player p99 between
+4,267 and 22,978 us (maximum sample 25,369 us) with zero backpressure. The historical 422,623 us observation remains unreproduced and is retained, not claimed as a current
+regression.

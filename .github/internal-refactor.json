@@ -1,11 +1,16 @@
 {
-  "base": "1653d7c4c79c46498f96fdcf190bb1f5352398b2",
-  "reason": "Extract the Godot exchange-probe replacement loop into a closure-driven helper so a focused regression can drive the confirmed-expiry and no-expiry paths. The send sequence, retry delay, abandonment predicate, logging, and final fallback are unchanged, so the client runtime behavior is identical.",
+  "base": "43cc57a59496a1294d6739b0a03eb0efb5476c6f",
+  "reason": "Update the browser reference client's pinned Playwright patch release. The client's test-only browser tooling behavior is unchanged; no server or SDK runtime behavior changes.",
   "files": [
     {
-      "path": "clients/native/src/client.rs",
-      "before": "e52bfad965963cf4e4b83033da554552e06e15f8",
-      "after": "c8baae8fdf757adc0fe2a507ec3555cf45965d11"
+      "path": "clients/browser/package.json",
+      "before": "3d0958fd683ed63c5e2e0e9aa716b737adf7b674",
+      "after": "ca1f85f6672a70db586060913ba9128c833bf35c"
+    },
+    {
+      "path": "clients/browser/package-lock.json",
+      "before": "6da742295a70ac70439febac4f9a6e6f1023c25b",
+      "after": "33013a9f8e5e40573bdf96509f3f956292f8d0be"
     }
   ]
 }

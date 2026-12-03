@@ -77,7 +77,9 @@ in both physical generations. Add `--service-url` and `--service-rejoin` for
 same-room service recovery. Set `SIGNAL_FISH_GODOT_PROFILE=stable` for stable
 Godot engines; leave it unset for the intended one-millisecond profile. Keep
 isolated and loaded attempts separate.
-These controls do not explain the historical #1244 prefix loss or #1264 event.
+The historical #1244 prefix loss is attributed to the pinned-source connection
+marker ordering gap recorded in `third_party/rtc/PATCH.md`. These controls do
+not explain the #1264 event.
 
 Check blocked stdout separately from a Godot runtime:
 
@@ -139,10 +141,11 @@ and a fresh room and physical generation. Snapshot bodies retain the original
 
 This fixture qualifies two-seat local sessions. It refuses `--service-rejoin`:
 reference-host departure changes host selection and needs a separate role-history
-control. Remote networks, larger meshes, stable Godot lifetime behavior, and
-the historical Godot 4.3 missing prefix remain tracked in server #1244 and
+control. Remote networks, larger meshes, and stable Godot lifetime behavior
+remain tracked in server #1240 and
 [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355).
-The general driver and host-departure follow-up is
+The historical Godot 4.3 missing prefix is attributed in server #1244. The
+general driver and host-departure follow-up is
 [Godot #444](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/444).
 
 ## Negotiated profile acceptance
@@ -219,12 +222,12 @@ Service evidence is in
 and [#1634](https://github.com/Ambiguous-Interactive/signal-fish-server/pull/1634).
 
 Godot-offer host departure/rejoin, larger meshes, repaired-engine lifetime
-runtime qualification, remote networks, and the historical Godot 4.3 missing
-prefix remain outside this acceptance. They stay tracked in
-[server #1244](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1244)
+runtime qualification, and remote networks remain outside this acceptance. They
+stay tracked in [server #1240](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1240)
 and [Godot #355](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/355),
 [#433](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/433),
 and [#444](https://github.com/Ambiguous-Interactive/signal-fish-client-godot/issues/444).
+The historical Godot 4.3 missing prefix is attributed in server #1244.
 Remote-network qualification is not claimed.
 
 ## Observed UDP loss
@@ -311,9 +314,10 @@ All six final cases use the final wrapper. Eight socket and verdict controls
 pass. Disabling reordering or suppressing its fallback error makes them fail.
 
 These results qualify the observed local encrypted-datagram fault boundary.
-They do not identify reliable SCTP DATA inside the encrypted records, explain the
-historical 4.3 missing prefix, or qualify remote networks or corrected Godot
-lifetimes. Keep server #1244 and Godot #355/#433 open.
+They do not identify reliable SCTP DATA inside the encrypted records or qualify
+remote networks or corrected Godot lifetimes. The historical 4.3 missing prefix
+is attributed in server #1244; Godot #355/#433 remain open for runtime
+qualification.
 
 ## Sender expiry evidence
 
@@ -330,8 +334,8 @@ cannot exclude an intermediate abandonment. No message payload is retained.
 prove neither UDP delivery nor per-message receipt. `messages_abandoned` counts
 partial-reliability retirement once per message. A send row remains an enqueue
 result. The extra samples can affect scheduling; retain source and binary hashes
-and keep strict gameplay failures visible. This evidence does not attribute the
-historical #1244, #1264, or Godot #458 failures.
+and keep strict gameplay failures visible. This evidence does not attribute
+issue #1264 or Godot #458; historical #1244 is attributed separately.
 
 `transmission_selected=false` on an abandonment means no fragment was selected
 for send before retirement. A true value also covers acknowledged fragment
@@ -376,8 +380,10 @@ including project import, not a performance comparison. No case was retried.
 Godot is `4.3.stable.official.77dcf97d8`; the extension is the retained 1.2.2-stable fixture.
 Chromium is `156.0.8078.4`, which differs from the historical Chromium 154.
 No packet lifetime, receipt requirement, timeout, or production behavior changed.
-This does not reproduce the historical failure, prove its cause, or qualify Web Godot or remote networks.
-The issue remains open. The next experiment needs pinned historical inputs or a correlated failing history.
+This trial did not reproduce the historical failure or prove its cause, and it
+does not qualify Web Godot or remote networks. A later pinned-source control
+reproduced the captured eleven-packet prefix gap and attributed the mechanism
+to the connection-marker ordering repair.
 
 Issue #1244 retains the binary and assessment hashes. Raw attempts, manifest, and audit remain locally
 under `progress/backlog-trial/slot-1/`. The trial roadmap links this bounded result separately from closure.
