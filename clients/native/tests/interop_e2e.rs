@@ -107,6 +107,12 @@
 //!     restores a native active room and rebuilds both live WebRTC channels.
 //! 14. `room_restore_during_server_drain_fails_closed_with_bounded_exit`
 //!     proves a real Unix shutdown drain refuses a held restore promptly.
+//! 15. `relay_room_promotes_to_mesh_and_exchanges_on_live_webrtc` — the #1889
+//!     acceptance cell: a v3 pair plus a pure-v2 member finalizes on the relay
+//!     floor, the original sockets exchange relay inputs, the v2 member leaves,
+//!     the surviving pair sends `PromoteToMesh`, both receive one fresh mesh
+//!     generation with reciprocal offerers, and the new inputs cross real
+//!     WebRTC data channels. Room and player identities stay unchanged.
 //!
 //! Scenarios are serialized behind a mutex (each spawns 3+ OS processes and
 //! up to three concurrent WebRTC stacks; running them in parallel on small CI
@@ -352,6 +358,61 @@ async fn await_event_count(
     while events_named(&client.events, event_name).len() < expected {
         client.await_event(event_name, timeout).await;
     }
+}
+
+/// Await a named event that satisfies `predicate`, including one already
+/// recorded by an earlier await. Keeps multi-plan cells independent of the
+/// order in which unrelated events were consumed.
+async fn await_event_matching(
+    client: &mut ClientProcess,
+    event_name: &str,
+    mut predicate: impl FnMut(&Value) -> bool,
+    timeout: Duration,
+) -> Value {
+    if let Some(event) = client
+        .events
+        .iter()
+        .find(|event| {
+            event.get("event").and_then(Value::as_str) == Some(event_name) && predicate(event)
+        })
+        .cloned()
+    {
+        return event;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{event_name}: predicate wait timed out"
+        );
+        let event = client.await_event(event_name, remaining).await;
+        if predicate(&event) {
+            return event;
+        }
+    }
+}
+
+/// Wait until `client` recorded one relay payload from every expected sender.
+async fn await_relay_receipts(client: &mut ClientProcess, expected: &BTreeSet<String>, who: &str) {
+    let mut seen: BTreeSet<String> = client
+        .events
+        .iter()
+        .filter(|event| event["event"] == "game_data_received")
+        .filter_map(|event| event["from"].as_str().map(str::to_string))
+        .filter(|from| expected.contains(from))
+        .collect();
+    while seen.len() < expected.len() {
+        let event = client
+            .await_event("game_data_received", EVENT_TIMEOUT)
+            .await;
+        if let Some(from) = event["from"].as_str() {
+            if expected.contains(from) {
+                seen.insert(from.to_string());
+            }
+        }
+    }
+    assert_eq!(&seen, expected, "{who}: relay receipt set");
 }
 
 /// Spawn the server with the given default topology, run the 3-client flow
@@ -2187,6 +2248,340 @@ async fn seat_fill_join_into_open_capacity_finalized_room_v2_relay_floor() {
     // The joiner waived pre-join receptions (nothing is replayed); whether
     // the incumbents' payloads landed before or after its entry is a spawn
     // race, so no reception assertion is made for it (mirroring scenario 4).
+}
+
+/// #1889 acceptance: a finalized relay room promotes to a fresh mesh
+/// generation over the original sockets, then exchanges new inputs on real
+/// WebRTC data channels while every player and room identity stays fixed.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_room_promotes_to_mesh_and_exchanges_on_live_webrtc() {
+    let _serial = acquire_serial().await;
+    let server = spawn_server("mesh").await;
+    let workdir = tempfile::tempdir().expect("create promotion workdir");
+    let release_file = workdir.path().join("release-successful-clients");
+    let release_path = release_file
+        .to_str()
+        .expect("temporary success-release path is UTF-8");
+    let v3_url = server.v3_ws_url();
+    let v2_url = server.v2_ws_url();
+    let game_name = "interop-promotion";
+    let a_payload = relay_payload_for("promote-a");
+    let b_payload = relay_payload_for("promote-b");
+    let legacy_payload = relay_payload_for("promote-legacy");
+    let a_args = [
+        "--promote-mesh-on-peer-leave",
+        "--success-release-file",
+        release_path,
+    ];
+    let b_args = ["--success-release-file", release_path];
+    let legacy_args = [
+        "--protocol-version",
+        "2",
+        "--success-release-file",
+        release_path,
+    ];
+
+    let mut a = spawn_client(
+        &ClientSpec {
+            name: "promote-a",
+            server_url: &v3_url,
+            game_name,
+            join_code: None,
+            peers: 3,
+            exchange: true,
+            relay_payload: Some(&a_payload),
+            extra_args: &a_args,
+        },
+        workdir.path(),
+    );
+    let created = a.await_event("room_created", EVENT_TIMEOUT).await;
+    let room_code = str_field(&created, "room_code").to_string();
+    let mut b = spawn_client(
+        &ClientSpec {
+            name: "promote-b",
+            server_url: &v3_url,
+            game_name,
+            join_code: Some(&room_code),
+            peers: 3,
+            exchange: true,
+            relay_payload: Some(&b_payload),
+            extra_args: &b_args,
+        },
+        workdir.path(),
+    );
+    let mut legacy = spawn_client(
+        &ClientSpec {
+            name: "promote-legacy",
+            server_url: &v2_url,
+            game_name,
+            join_code: Some(&room_code),
+            peers: 3,
+            exchange: false,
+            relay_payload: Some(&legacy_payload),
+            extra_args: &legacy_args,
+        },
+        workdir.path(),
+    );
+
+    let a_joined = a
+        .await_event_or_recorded("room_joined", EVENT_TIMEOUT)
+        .await;
+    let b_joined = b
+        .await_event_or_recorded("room_joined", EVENT_TIMEOUT)
+        .await;
+    let legacy_joined = legacy
+        .await_event_or_recorded("room_joined", EVENT_TIMEOUT)
+        .await;
+    let a_id = str_field(&a_joined, "player_id").to_string();
+    let b_id = str_field(&b_joined, "player_id").to_string();
+    let legacy_id = str_field(&legacy_joined, "player_id").to_string();
+    assert_eq!(
+        str_field(&a_joined, "room_id"),
+        str_field(&b_joined, "room_id"),
+        "the promoted pair must keep the original room id"
+    );
+
+    let mut relay_generations = Vec::new();
+    for (client, who) in [(&mut a, "promote-a"), (&mut b, "promote-b")] {
+        client
+            .await_event_or_recorded("game_starting", EVENT_TIMEOUT)
+            .await;
+        let relay_plan = await_event_matching(
+            client,
+            "session_plan",
+            |event| event["topology"] == "relay",
+            EVENT_TIMEOUT,
+        )
+        .await;
+        relay_session_plan(&client.events, who);
+        assert_eq!(str_field(&relay_plan, "transport"), "relay");
+        relay_generations.push(str_field(&relay_plan, "generation").to_string());
+    }
+    assert_eq!(
+        relay_generations[0], relay_generations[1],
+        "both relay plans share one authoritative generation"
+    );
+    let relay_generation = relay_generations[0].clone();
+    legacy
+        .await_event_or_recorded("game_starting", EVENT_TIMEOUT)
+        .await;
+
+    let expected_a: BTreeSet<String> = BTreeSet::from([b_id.clone(), legacy_id.clone()]);
+    let expected_b: BTreeSet<String> = BTreeSet::from([a_id.clone(), legacy_id.clone()]);
+    let expected_legacy: BTreeSet<String> = BTreeSet::from([a_id.clone(), b_id.clone()]);
+    await_relay_receipts(&mut a, &expected_a, "promote-a").await;
+    await_relay_receipts(&mut b, &expected_b, "promote-b").await;
+    await_relay_receipts(&mut legacy, &expected_legacy, "promote-legacy").await;
+    assert_relay_floor_traffic(
+        &a.events,
+        "promote-a",
+        &BTreeMap::from([
+            (b_id.as_str(), b_payload.as_str()),
+            (legacy_id.as_str(), legacy_payload.as_str()),
+        ]),
+    );
+    assert_relay_floor_traffic(
+        &b.events,
+        "promote-b",
+        &BTreeMap::from([
+            (a_id.as_str(), a_payload.as_str()),
+            (legacy_id.as_str(), legacy_payload.as_str()),
+        ]),
+    );
+    assert_relay_floor_traffic(
+        &legacy.events,
+        "promote-legacy",
+        &BTreeMap::from([
+            (a_id.as_str(), a_payload.as_str()),
+            (b_id.as_str(), b_payload.as_str()),
+        ]),
+    );
+    // Capture each survivor's authoritative v3 epoch before promotion. No
+    // join, rejoin, or departure event for that UUID follows the promotion,
+    // so the incarnation cannot change.
+    let epoch_a = events_named(&b.events, "game_data_received")
+        .into_iter()
+        .find(|event| event["from"] == a_id)
+        .and_then(|event| event["epoch"].as_u64())
+        .expect("promote-b must observe promote-a's v3 relay epoch");
+    let epoch_b = events_named(&a.events, "game_data_received")
+        .into_iter()
+        .find(|event| event["from"] == b_id)
+        .and_then(|event| event["epoch"].as_u64())
+        .expect("promote-a must observe promote-b's v3 relay epoch");
+    assert_ne!(epoch_a, 0);
+    assert_ne!(epoch_b, 0);
+
+    legacy.terminate().await;
+    for client in [&mut a, &mut b] {
+        await_event_matching(
+            client,
+            "player_left",
+            |event| event["player_id"] == legacy_id,
+            EVENT_TIMEOUT,
+        )
+        .await;
+    }
+    let requested =
+        await_event_matching(&mut a, "mesh_promotion_requested", |_| true, EVENT_TIMEOUT).await;
+    let operation_id = str_field(&requested, "operation_id").to_string();
+    let mesh_plan_a = await_event_matching(
+        &mut a,
+        "session_plan",
+        |event| event["topology"] == "mesh",
+        EVENT_TIMEOUT,
+    )
+    .await;
+    let mesh_plan_b = await_event_matching(
+        &mut b,
+        "session_plan",
+        |event| event["topology"] == "mesh",
+        EVENT_TIMEOUT,
+    )
+    .await;
+    let accepted =
+        await_event_matching(&mut a, "mesh_promotion_accepted", |_| true, EVENT_TIMEOUT).await;
+    let accepted_generation = str_field(&accepted, "generation").to_string();
+    assert!(
+        !accepted_generation.is_empty()
+            && accepted_generation != "00000000-0000-0000-0000-000000000000",
+        "the accepted promotion must carry a fresh non-nil generation"
+    );
+    assert_eq!(
+        str_field(&mesh_plan_a, "generation"),
+        accepted_generation,
+        "promote-a mesh plan must use the accepted generation"
+    );
+    assert_eq!(
+        str_field(&mesh_plan_b, "generation"),
+        accepted_generation,
+        "promote-b mesh plan must use the accepted generation"
+    );
+    assert_ne!(
+        accepted_generation, relay_generation,
+        "the promoted generation must differ from the relay generation"
+    );
+    assert_ne!(operation_id, "", "promotion operation id");
+    assert!(
+        events_named(&b.events, "mesh_promotion_requested").is_empty(),
+        "only the requester sends a promotion request"
+    );
+    assert!(
+        events_named(&a.events, "mesh_promotion_refused").is_empty(),
+        "a capable pair must not receive a refusal"
+    );
+
+    let mesh_peers_a = plan_peers(&mesh_plan_a, "promote-a");
+    let mesh_peers_b = plan_peers(&mesh_plan_b, "promote-b");
+    assert_eq!(
+        mesh_peers_a
+            .iter()
+            .map(|(peer, _)| peer.as_str())
+            .collect::<Vec<_>>(),
+        vec![b_id.as_str()]
+    );
+    assert_eq!(
+        mesh_peers_b
+            .iter()
+            .map(|(peer, _)| peer.as_str())
+            .collect::<Vec<_>>(),
+        vec![a_id.as_str()]
+    );
+    assert_ne!(
+        mesh_peers_a[0].1, mesh_peers_b[0].1,
+        "exactly one side of the mesh pair must offer"
+    );
+    for (plan, who) in [(&mesh_plan_a, "promote-a"), (&mesh_plan_b, "promote-b")] {
+        assert_eq!(str_field(plan, "transport"), "webrtc", "{who} transport");
+        assert_eq!(str_field(plan, "fallback"), "relay", "{who} fallback");
+        assert!(
+            plan.get("host").is_some_and(Value::is_null),
+            "{who}: promoted mesh plan must not name a host"
+        );
+        assert_eq!(
+            plan.get("ice_servers_count").and_then(Value::as_u64),
+            Some(0),
+            "{who}: the no-STUN server yields no ICE servers"
+        );
+    }
+
+    // The legacy input must have reached the original sockets over relay
+    // before the promotion request; the later exchange must use the new
+    // direct channels.
+    let before_promotion = before_nth_event(&a.events, "mesh_promotion_requested", 1);
+    let legacy_relay = events_named(before_promotion, "game_data_received")
+        .into_iter()
+        .find(|event| event["from"] == legacy_id)
+        .unwrap_or_else(|| panic!("promote-a: missing the pre-promotion legacy relay input"));
+    assert_eq!(
+        legacy_relay["payload"]["relay_msg"], legacy_payload,
+        "the original relay input must arrive unchanged"
+    );
+
+    for (client, peer) in [(&mut a, &b_id), (&mut b, &a_id)] {
+        await_event_matching(
+            client,
+            "p2p_pair_connected",
+            |event| event["peer"] == *peer,
+            EVENT_TIMEOUT,
+        )
+        .await;
+        await_event_matching(
+            client,
+            "peer_transport_status",
+            |event| event["peer"] == *peer && event["connected"] == true,
+            EVENT_TIMEOUT,
+        )
+        .await;
+        for label in [RELIABLE, UNRELIABLE] {
+            await_event_matching(
+                client,
+                "channel_message",
+                |event| event["peer"] == *peer && event["label"] == label,
+                EVENT_TIMEOUT,
+            )
+            .await;
+            await_event_matching(
+                client,
+                "channel_message_sent",
+                |event| event["peer"] == *peer && event["label"] == label,
+                EVENT_TIMEOUT,
+            )
+            .await;
+        }
+    }
+
+    for (client, who, peer) in [(&a, "promote-a", &b_id), (&b, "promote-b", &a_id)] {
+        let peers = BTreeSet::from([peer.as_str()]);
+        assert_pair_connected_exactly(&client.events, who, &peers);
+        assert_exchange_received_from(&client.events, who, &peers);
+        assert_exchange_sent_to(&client.events, who, &peers);
+        assert_transport_status_true(&client.events, who);
+        assert_peer_status_fan_out(
+            &client.events,
+            who,
+            &BTreeMap::from([(peer.as_str(), true)]),
+        );
+        assert!(
+            events_named(&client.events, "error").is_empty(),
+            "{who}: promotion/exchange produced no error event"
+        );
+        assert_eq!(
+            events_named(&client.events, "room_joined").len(),
+            1,
+            "{who}: the original room membership must not be rebuilt"
+        );
+        assert!(
+            events_named(&client.events, "player_left")
+                .iter()
+                .all(|event| event["player_id"] != *peer),
+            "{who}: the surviving peer must keep its original incarnation"
+        );
+    }
+
+    std::fs::write(&release_file, b"release").expect("release successful clients");
+    drain_expect_success(&mut a).await;
+    drain_expect_success(&mut b).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

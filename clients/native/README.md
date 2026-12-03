@@ -251,6 +251,7 @@ Exactly one of `--create-room` / `--join-code` is required; everything else has 
 | `--max-players <N>` | `--peers` | Creator-only room capacity; conflicts with `--join-code`. Values above `--peers` leave open seats after the room finalizes, so a late joiner can seat-fill the running session without any prior departure. Must not sit below `--peers` (the ready barrier could never be reached) |
 | `--expect-total-peers <N>` | `--peers` | Distinct members (incl. self, cumulative across departures) that must have been OBSERVED before a successful exit. Late-join incumbents set this above `--peers` so they outlive the session until the joiner arrives; room capacity is `--peers` unless `--max-players` raises it |
 | `--leave-on-game-start` | off | Exit 0 after `GameStarting` and its authoritative `SessionPlan` WITHOUT pairing (the plan is logged, not acted on). Used to vacate a seat in a finalized room so a late joiner can seat-fill the running session |
+| `--promote-mesh-on-peer-leave` | off | Requires v3. After finalization on the relay floor, send one `PromoteToMesh` room operation when a peer leaves, then apply the fresh mesh generation. Requests the `room_operation_ids` capability and emits `mesh_promotion_requested` / `mesh_promotion_accepted` / `mesh_promotion_refused`. Harness acceptance for server issue #1889 |
 | `--game-name <NAME>` | `reference-native` | Game name for room create/join |
 | `--player-name <NAME>` | `RefNative` | Display name |
 | `--app-id <ID>` | `reference-native-app` | Public `Authenticate.app_id` (interop servers use an open app-ID policy) |
@@ -355,6 +356,9 @@ system write can retain one bounded writer thread until the pipe drains, closes,
 | `game_starting` | `is_authority` | Lobby finalized (this client's own authority flag); never re-broadcast to late joiners |
 | `session_plan` | `topology`, `transport`, `host`, `peers[{player_id, initiate}]`, `ice_servers_count`, `fallback` | The full authoritative per-recipient v3 directive; Relay/Relay carries no peers. This WebRTC reference client explicitly rejects Direct plans, reports `connected: false`, and uses the relay fallback |
 | `new_peer` | `peer_id`, `you_initiate` | Compatible incremental pairing directive (the universal server uses full plans) |
+| `mesh_promotion_requested` | `operation_id` | `--promote-mesh-on-peer-leave` sent one `PromoteToMesh` room operation |
+| `mesh_promotion_accepted` | `generation` | The server accepted the promotion. A fresh `session_plan` with the same generation is published; a consumer matching the two must also scan events it has already read |
+| `mesh_promotion_refused` | `reason`, `error_code` | The server refused the promotion; the request did not change the plan. Do not infer the current topology from the refusal |
 | `p2p_gate_released` | `pending_pairs` | Native-only harness proof that the release-file barrier opened and released the expected planned pairs |
 | `signal_sent` | `to`, `kind` | Outbound `Signal` relayed (`kind` ∈ `offer`/`answer`/`ice_candidate`/`pair_retry`/`other`) |
 | `signal_received` | `from`, `kind` | Inbound `Signal` arrived (emitted even when `--cripple-ice` then drops it) |

@@ -8,8 +8,8 @@
 
 use serde::Serialize;
 use signal_fish_server::protocol::{
-    DeliveryClass, DeliveryReportPayload, LobbyState, PlayerId, ReplayStatus, RoomId,
-    SenderWatermark, Topology, Transport,
+    DeliveryClass, DeliveryReportPayload, ErrorCode, LobbyState, PlayerId, ReplayStatus, RoomId,
+    RoomOperationId, SenderWatermark, SessionGeneration, Topology, Transport,
 };
 
 /// One JSONL stdout event. Variant names serialize as the snake_case `event`
@@ -68,6 +68,8 @@ pub enum Event {
     GameStarting { is_authority: bool },
     /// The per-recipient v3 session directive (peers list this recipient's pairings).
     SessionPlan {
+        /// Opaque wire generation shared by this authoritative publication.
+        generation: SessionGeneration,
         topology: Topology,
         transport: Transport,
         host: Option<PlayerId>,
@@ -79,6 +81,17 @@ pub enum Event {
     NewPeer {
         peer_id: PlayerId,
         you_initiate: bool,
+    },
+    /// A harness-triggered relay-to-mesh promotion request was sent.
+    MeshPromotionRequested { operation_id: RoomOperationId },
+    /// The server accepted the promotion with a fresh signaling generation.
+    /// A matching `SessionPlan` may already be recorded before this event.
+    MeshPromotionAccepted { generation: SessionGeneration },
+    /// The server refused the promotion; the request did not change the plan.
+    /// Do not infer the current topology from this event.
+    MeshPromotionRefused {
+        reason: String,
+        error_code: Option<ErrorCode>,
     },
     /// A harness-controlled P2P gate opened and released this many planned
     /// pair directives. Production runs omit the gate and this event.
@@ -605,6 +618,7 @@ mod tests {
     #[test]
     fn session_plan_event_carries_wire_tokens() {
         let event = Event::SessionPlan {
+            generation: SessionGeneration::new_v4(),
             topology: Topology::Mesh,
             transport: Transport::WebRtc,
             host: None,

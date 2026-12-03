@@ -52,7 +52,8 @@ use rtc::peer_connection::transport::RTCSctpAssociationStats;
 use serde_json::json;
 use signal_fish_server::protocol::{
     ClientMessage, DeliveryReportPayload, DirectEndpoint, ErrorCode, GameDataEncoding, IceServer,
-    LobbyState, PlayerId, PlayerInfo, RoomId, ServerMessage, SessionGeneration, Transport,
+    LobbyState, PlayerId, PlayerInfo, RoomId, RoomOperationId, RoomOperationRequest,
+    RoomOperationResult, ServerMessage, SessionGeneration, Topology, Transport,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
@@ -641,6 +642,11 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
             "room restore requires --protocol-version 3",
         ));
     }
+    if cli.promote_mesh_on_peer_leave && !cli.is_v3() {
+        return Err(FatalError::protocol(
+            "mesh promotion requires --protocol-version 3",
+        ));
+    }
     if !cli.reconnect_resume_file.is_empty()
         && cli.reconnect_resume_file.len() != cli.reconnect_release_file.len()
     {
@@ -679,6 +685,11 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
     });
 
     let (negotiated_version, game_data_encoding) = authenticate(&mut ws, cli).await?;
+    if cli.promote_mesh_on_peer_leave && negotiated_version < 3 {
+        return Err(FatalError::protocol(
+            "mesh promotion requires the server to negotiate protocol version 3 or higher",
+        ));
+    }
     let (
         my_id,
         mut present,
@@ -734,6 +745,12 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
         pending_membership_plans: BTreeMap::new(),
         webrtc_plan_seen: false,
         current_session_generation: None,
+        current_session_topology: None,
+        current_session_transport: None,
+        promotion_requested: false,
+        promotion_operation_id: None,
+        promotion_result_seen: false,
+        promotion_refused: None,
         expected_peers: BTreeSet::new(),
         pair_roles: BTreeMap::new(),
         pair_retry_attempts: BTreeMap::new(),
@@ -855,7 +872,9 @@ async fn authenticate(ws: &mut WsStream, cli: &Cli) -> Result<(u16, GameDataEnco
         protocol_version: cli.is_v3().then_some(cli.protocol_version),
         supported_transports: cli.is_v3().then(|| cli.transports()),
         supported_topologies: cli.is_v3().then(|| cli.topologies()),
-        requested_capabilities: None,
+        requested_capabilities: cli
+            .promote_mesh_on_peer_leave
+            .then(|| vec!["room_operation_ids".to_string()]),
     };
     send_handshake_message(ws, &message, deadline).await?;
 
@@ -1497,6 +1516,19 @@ struct Orchestrator<'a> {
     /// Opaque generation from the latest authoritative `SessionPlan`. Every
     /// inbound/outbound signal must match it.
     current_session_generation: Option<SessionGeneration>,
+    /// Topology from the latest authoritative `SessionPlan`. The harness
+    /// promotion trigger acts only on a finalized relay-floor plan.
+    current_session_topology: Option<Topology>,
+    /// Transport from the latest authoritative `SessionPlan`.
+    current_session_transport: Option<Transport>,
+    /// Whether this run already sent its one mesh-promotion request.
+    promotion_requested: bool,
+    /// Correlation id of the mesh-promotion request, when sent.
+    promotion_operation_id: Option<RoomOperationId>,
+    /// Whether the correlated promotion result arrived.
+    promotion_result_seen: bool,
+    /// Terminal refusal text from the correlated promotion result.
+    promotion_refused: Option<String>,
     /// Peers the authoritative plan names (plus compatible `NewPeer` deltas).
     expected_peers: BTreeSet<PlayerId>,
     /// Server-authored glare role for each planned peer; retained so a
@@ -1946,6 +1978,12 @@ impl Orchestrator<'_> {
         }
         self.reset_peer_engine()?;
         self.current_session_generation = None;
+        self.current_session_topology = None;
+        self.current_session_transport = None;
+        self.promotion_requested = false;
+        self.promotion_operation_id = None;
+        self.promotion_result_seen = false;
+        self.promotion_refused = None;
         self.pending_signals.clear();
         self.pending_signal_deadlines.clear();
         self.pending_pair_directives.clear();
@@ -2926,6 +2964,12 @@ impl Orchestrator<'_> {
                 self.pending_membership_plans.clear();
                 self.lobby_state = None;
                 self.current_session_generation = None;
+                self.current_session_topology = None;
+                self.current_session_transport = None;
+                self.promotion_requested = false;
+                self.promotion_operation_id = None;
+                self.promotion_result_seen = false;
+                self.promotion_refused = None;
                 self.pending_signals.clear();
                 self.pending_signal_deadlines.clear();
                 self.start_game_gate = StartGameGate::default();
@@ -3010,11 +3054,30 @@ impl Orchestrator<'_> {
                     epoch,
                     final_seq,
                 });
+                // Harness trigger for issue #1889: once a departure leaves only
+                // capable seats on a relay floor, send one promotion request.
+                self.maybe_promote_mesh().await?;
                 // The departure may have made the remaining membership
                 // all-ready again with no readiness broadcast; recompute and
                 // re-issue if so (post-finalize departures are blocked by the
                 // gate's `game_started` guard).
                 self.maybe_send_start_game().await?;
+            }
+            ServerMessage::RoomOperationResult {
+                operation_id,
+                result,
+            } if self.promotion_operation_id == Some(operation_id) => {
+                self.promotion_result_seen = true;
+                match *result {
+                    RoomOperationResult::SessionPromoted { generation } => {
+                        emit(&Event::MeshPromotionAccepted { generation });
+                    }
+                    RoomOperationResult::OperationFailed { reason, error_code } => {
+                        self.promotion_refused = Some(reason.clone());
+                        emit(&Event::MeshPromotionRefused { reason, error_code });
+                    }
+                    _ => {}
+                }
             }
             ServerMessage::GameStarting { peer_connections } => {
                 self.game_started = true;
@@ -3038,6 +3101,8 @@ impl Orchestrator<'_> {
                 self.pending_membership_plans.clear();
                 let generation_changed = self.current_session_generation != Some(plan.generation);
                 self.current_session_generation = Some(plan.generation);
+                self.current_session_topology = Some(plan.topology);
+                self.current_session_transport = Some(plan.transport);
                 if generation_changed {
                     self.pending_signals.clear();
                     self.pending_signal_deadlines.clear();
@@ -3046,6 +3111,7 @@ impl Orchestrator<'_> {
                     resolve_drop_ice_from(self.cli.drop_ice_from, self.my_id, &plan.peers)
                         .map_err(FatalError::protocol)?;
                 emit(&Event::SessionPlan {
+                    generation: plan.generation,
                     topology: plan.topology,
                     transport: plan.transport,
                     host: plan.host,
@@ -4380,6 +4446,33 @@ impl Orchestrator<'_> {
         Ok(())
     }
 
+    /// Send the one relay-to-mesh promotion request this harness run allows.
+    ///
+    /// The trigger is a departure after finalization while the room is still on
+    /// the relay floor and at least one peer remains. The server revalidates
+    /// the full routed roster and publishes a fresh mesh generation.
+    async fn maybe_promote_mesh(&mut self) -> Result<(), FatalError> {
+        if !self.cli.promote_mesh_on_peer_leave
+            || self.promotion_requested
+            || !self.game_started
+            || self.current_session_topology != Some(Topology::Relay)
+            || self.current_session_transport != Some(Transport::Relay)
+            || self.present.len() < 2
+        {
+            return Ok(());
+        }
+        let operation_id = PlayerId::new_v4();
+        self.send_message(&ClientMessage::RoomOperation {
+            operation_id,
+            operation: Box::new(RoomOperationRequest::PromoteToMesh),
+        })
+        .await?;
+        self.promotion_requested = true;
+        self.promotion_operation_id = Some(operation_id);
+        emit(&Event::MeshPromotionRequested { operation_id });
+        Ok(())
+    }
+
     /// Send the `--relay-payload` GameData over the relay floor.
     ///
     /// Opaque probes carry an application sender header inside their raw
@@ -4633,6 +4726,16 @@ impl Orchestrator<'_> {
                     self.relay_received_from.len(),
                     self.cli.peers.saturating_sub(1)
                 ));
+            }
+        }
+        if self.cli.promote_mesh_on_peer_leave {
+            if !self.promotion_requested {
+                unmet.push("mesh promotion trigger not observed".to_string());
+            } else if !self.promotion_result_seen {
+                unmet.push("mesh promotion result not received".to_string());
+            }
+            if let Some(reason) = &self.promotion_refused {
+                unmet.push(format!("mesh promotion refused: {reason}"));
             }
         }
         unmet
@@ -5546,6 +5649,12 @@ mod tests {
             pending_membership_plans: BTreeMap::new(),
             webrtc_plan_seen: false,
             current_session_generation: None,
+            current_session_topology: None,
+            current_session_transport: None,
+            promotion_requested: false,
+            promotion_operation_id: None,
+            promotion_result_seen: false,
+            promotion_refused: None,
             expected_peers: BTreeSet::new(),
             pair_roles: BTreeMap::new(),
             pair_retry_attempts: BTreeMap::new(),
@@ -5634,6 +5743,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn promotion_flag_holds_success_until_trigger_and_result() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _server_ws = server.await.unwrap();
+        let cli = Cli::parse_from([
+            "reference-native",
+            "--server-url",
+            &url,
+            "--create-room",
+            "--protocol-version",
+            "3",
+            "--promote-mesh-on-peer-leave",
+        ]);
+        let me = PlayerId::from_u128(1);
+        let peer = PlayerId::from_u128(2);
+        let mut state = fixture_orchestrator(&cli, ws, me);
+        state.game_started = true;
+        state.present.insert(peer);
+        state.members_seen.insert(peer);
+
+        let unmet = state.unmet_criteria();
+        assert!(
+            unmet
+                .iter()
+                .any(|criterion| criterion.contains("promotion trigger")),
+            "promotion-enabled runs must wait for the trigger: {unmet:?}"
+        );
+
+        state.promotion_requested = true;
+        let unmet = state.unmet_criteria();
+        assert!(
+            unmet
+                .iter()
+                .any(|criterion| criterion.contains("promotion result")),
+            "promotion-enabled runs must wait for the correlated result: {unmet:?}"
+        );
+
+        state.promotion_result_seen = true;
+        let unmet = state.unmet_criteria();
+        assert!(
+            !unmet
+                .iter()
+                .any(|criterion| criterion.contains("promotion")),
+            "a completed promotion must not leave a promotion criterion: {unmet:?}"
+        );
+
+        state.promotion_refused = Some("seat lost mesh support".to_string());
+        let unmet = state.unmet_criteria();
+        assert!(
+            unmet
+                .iter()
+                .any(|criterion| criterion.contains("mesh promotion refused")),
+            "a refusal must stay terminal: {unmet:?}"
+        );
     }
 
     #[tokio::test]

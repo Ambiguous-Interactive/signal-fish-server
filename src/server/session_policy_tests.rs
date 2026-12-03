@@ -7331,6 +7331,66 @@ async fn concurrent_departure_repairs_publish_one_current_generation() {
     assert_plan_queue_empty(&mut successor_rx);
 }
 
+/// #1889: an incomplete promotion (concurrent leave or capability-downgrading
+/// reconnect after the roster snapshot) publishes nothing and stores nothing.
+#[tokio::test(start_paused = true)]
+async fn incomplete_mesh_promotion_publishes_and_stores_nothing() {
+    for disruption in ["leave", "downgrade"] {
+        let server = create_server_with_session(mesh_config()).await;
+        let (a, mut a_rx) = register_client(&server).await;
+        let (b, mut b_rx) = register_client(&server).await;
+        for player in [a, b] {
+            server.set_client_protocol(&player, v3_webrtc());
+        }
+        let room = finalized_db_room_with(&server, a, &[(b, "B")]).await;
+        publish_room_members(&server, &room, &[a, b]).await;
+        let snapshot = server
+            .database
+            .get_room_session_selection_snapshot(&room)
+            .await
+            .expect("room snapshot")
+            .expect("finalized room exists");
+        let members = server.session_members_from_selection(snapshot.players);
+
+        match disruption {
+            "leave" => unpublish_room_member(&server, &b).await,
+            "downgrade" => server.set_client_protocol(&b, v3_relay_only()),
+            other => panic!("unknown disruption {other}"),
+        }
+
+        let guard = server
+            .message_coordinator
+            .lock_room_event_mutation(&room)
+            .await;
+        let result = server.publish_mesh_promotion(&room, members, guard).await;
+
+        let expected = match disruption {
+            "leave" => super::session_policy::MeshPromotionError::RoutingChanged,
+            "downgrade" => super::session_policy::MeshPromotionError::Incompatible,
+            other => panic!("unknown disruption {other}"),
+        };
+        assert_eq!(
+            result,
+            Err(expected),
+            "{disruption}: incomplete publication must keep its rejection cause"
+        );
+        assert!(
+            server.active_session_plan(&room).is_none(),
+            "{disruption}: incomplete publication must not store a mesh plan"
+        );
+        assert_plan_queue_empty(&mut a_rx);
+        assert_plan_queue_empty(&mut b_rx);
+        assert_eq!(
+            server
+                .metrics
+                .session_replans_emitted
+                .load(Ordering::Relaxed),
+            0,
+            "{disruption}: an incomplete publication must not count a replan"
+        );
+    }
+}
+
 /// Keep a blocked room from holding maintenance or a healthy room's failover.
 #[tokio::test(start_paused = true)]
 async fn maintenance_host_repairs_bound_waits_and_preserve_other_rooms() {

@@ -72,6 +72,13 @@ pub struct Cli {
     #[arg(long)]
     pub leave_on_game_start: bool,
 
+    /// After finalization on the relay floor, request one `PromoteToMesh`
+    /// operation when a peer leaves. The client requests the
+    /// `room_operation_ids` capability and acts only on an authoritative relay
+    /// plan. Harness trigger for the relay-to-mesh acceptance cell (issue #1889).
+    #[arg(long)]
+    pub promote_mesh_on_peer_leave: bool,
+
     /// Game name used when creating/joining the room.
     #[arg(long, default_value = "reference-native")]
     pub game_name: String,
