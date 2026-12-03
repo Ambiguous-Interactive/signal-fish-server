@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reject game names that contain only whitespace (#1847).
 - Reference clients in exchange mode retry a lost unreliable probe for up to eight 50 ms attempts and acknowledge delivery on the reliable channel (#889).
 
+### Changed
+
+- Refresh compatible dependency graphs: rustls 0.23.47, the anstyle family,
+  futures-lite 2.7.0 in the WebRTC fixture, and Jiff 1.1.0 in the Lean proof
+  harness. The qualified RTC 0.21.1 and exact Godot 0.5.5 pins are unchanged.
+
 ## [0.14.0] - 2026-11-29
 
 ### Changed
