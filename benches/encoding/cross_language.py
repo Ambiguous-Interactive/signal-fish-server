@@ -13,6 +13,8 @@ import statistics
 import struct
 import subprocess
 import tempfile
+import tomllib
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,18 +22,36 @@ STUDY = ROOT / 'benches/encoding'
 CORPUS = ROOT / 'test-fixtures/encoding'
 # Recorded for provenance, but excluded from historical replay equality: patch
 # dependency updates and verifier fixes must not invalidate recorded cohorts.
-# Dependency manifests and lockfiles select the toolchain and libraries; they
-# are not measured harness code. Harness sources, generated code, the schema,
-# and the corpus manifest remain exact.
-DEPENDENCY_SOURCES = frozenset({
-    'Cargo.toml',
+# Lockfiles and this verifier are provenance only. Dependency manifests keep
+# every build and execution setting exact; only their dependency declarations
+# are provenance. Harness sources, generated code, the schema, and the corpus
+# manifest remain exact.
+DEPENDENCY_LOCK_SOURCES = frozenset({
     'Cargo.lock',
-    'csharp/EncodingStudy.csproj',
     'csharp/packages.lock.json',
-    'typescript/package.json',
     'typescript/package-lock.json',
 })
-PROVENANCE_SOURCES = DEPENDENCY_SOURCES | {'cross_language.py'}
+HARNESS_MANIFEST_SOURCES = frozenset({
+    'Cargo.toml',
+    'csharp/EncodingStudy.csproj',
+    'typescript/package.json',
+})
+PROVENANCE_SOURCES = DEPENDENCY_LOCK_SOURCES | {'cross_language.py'}
+SETTINGS_FILE = 'harness-settings.json'
+DEPENDENCY_KEYS = frozenset({
+    'dependencies',
+    'dev-dependencies',
+    'build-dependencies',
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'bundleDependencies',
+    'bundledDependencies',
+    'overrides',
+    'patch',
+    'replace',
+})
+DEPENDENCY_XML_TAGS = frozenset({'PackageDownload', 'PackageReference', 'PackageVersion'})
 MODES = {'typescript': ['msgpack-all-f64', 'protobuf'],
          'csharp': ['protobuf'], 'gdscript': ['msgpack-f32', 'schema-varint']}
 
@@ -228,14 +248,68 @@ def self_test(rows, rust):
         raise ValueError(f'Independent oracle accepted {mutate} mutation')
 
 
-def verify_sources(sources, study=STUDY):
-    """Return drifted provenance names. Reject changed measured sources."""
+def without_dependency_keys(value):
+    if isinstance(value, dict):
+        return {key: without_dependency_keys(item) for key, item in value.items()
+                if key not in DEPENDENCY_KEYS}
+    if isinstance(value, list):
+        return [without_dependency_keys(item) for item in value]
+    return value
+
+
+def xml_projection(element):
+    tag = element.tag.rsplit('}', 1)[-1]
+    return {
+        'tag': tag,
+        'attributes': sorted(element.attrib.items()),
+        'text': (element.text or '').strip(),
+        'children': [xml_projection(child) for child in element
+                     if child.tag.rsplit('}', 1)[-1] not in DEPENDENCY_XML_TAGS],
+    }
+
+
+def manifest_settings(name, study=STUDY):
+    """Return a manifest projection that keeps build and execution settings."""
+    path = study / name
+    if path.suffix == '.json':
+        return without_dependency_keys(json.loads(path.read_text()))
+    if path.suffix == '.toml':
+        return without_dependency_keys(tomllib.loads(path.read_text()))
+    if path.suffix == '.csproj':
+        return xml_projection(ET.parse(path).getroot())
+    raise ValueError(f'Harness manifest has no settings projection: {name}')
+
+
+def manifest_settings_digest(name, study=STUDY):
+    projection = manifest_settings(name, study)
+    return hashlib.sha256(
+        json.dumps(projection, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def recorded_settings(study=STUDY):
+    return {name: manifest_settings_digest(name, study)
+            for name in sorted(HARNESS_MANIFEST_SOURCES)}
+
+
+def verify_sources(sources, settings, study=STUDY):
+    """Return drifted provenance names. Reject changed measured inputs."""
     require(PROVENANCE_SOURCES.issubset(sources),
             'Recorded source manifest omits provenance entries')
+    require(HARNESS_MANIFEST_SOURCES.issubset(sources),
+            'Recorded source manifest omits harness manifests')
+    if settings is not None:
+        missing = HARNESS_MANIFEST_SOURCES - set(settings)
+        require(not missing, f'Recorded harness settings omit: {sorted(missing)}')
     drifted = []
     for name, expected in sources.items():
         actual = hashlib.sha256((study / name).read_bytes()).hexdigest()
         if name in PROVENANCE_SOURCES:
+            if actual != expected:
+                drifted.append(name)
+            continue
+        if name in HARNESS_MANIFEST_SOURCES and settings is not None:
+            require(manifest_settings_digest(name, study) == settings[name],
+                    f'Recorded harness settings differ: {name}')
             if actual != expected:
                 drifted.append(name)
             continue
@@ -247,6 +321,8 @@ def verify_saved(directory):
     rows = json.loads((directory / 'samples.json').read_text())
     rust = json.loads((directory / 'rust-wire.json').read_text())
     environment = json.loads((directory / 'environment.json').read_text())
+    settings_path = directory / SETTINGS_FILE
+    settings = json.loads(settings_path.read_text()) if settings_path.exists() else None
     verify(rows, rust, True)
     self_test(rows, rust)
     self_test_order(rows, rust)
@@ -254,9 +330,9 @@ def verify_saved(directory):
                 if row['language'] != 'csharp'), 'Recorded seed differs')
     # Replay checks saved samples against the saved Rust wire output. The live
     # run checks wire agreement with the current dependency graph. Report
-    # dependency-manifest, lockfile, and verifier hash changes as historical
-    # provenance. Any measured harness source change still fails.
-    for name in verify_sources(environment['sources']):
+    # lockfile, dependency-declaration, and verifier hash changes as historical
+    # provenance. Any harness build, execution, or source change still fails.
+    for name in verify_sources(environment['sources'], settings):
         print(f'Recorded provenance differs from the current tree: {name}')
     require(hashlib.sha256((CORPUS / 'manifest.json').read_bytes()).hexdigest() ==
             environment['corpus_manifest_sha256'], 'Recorded corpus manifest differs')
@@ -343,6 +419,7 @@ def main():
                        'sources': {name: hashlib.sha256((STUDY / name).read_bytes()).hexdigest() for name in sorted(sources)},
                        'corpus_manifest_sha256': hashlib.sha256((CORPUS / 'manifest.json').read_bytes()).hexdigest()}
         (args.output / 'environment.json').write_text(json.dumps(environment, indent=2) + '\n')
+        (args.output / SETTINGS_FILE).write_text(json.dumps(recorded_settings(), indent=2) + '\n')
     print(f'Passed {len(rows)} cells, 8 Rust reference wires, and 15 negative controls.')
 
 
