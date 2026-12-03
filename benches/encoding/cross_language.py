@@ -20,7 +20,18 @@ STUDY = ROOT / 'benches/encoding'
 CORPUS = ROOT / 'test-fixtures/encoding'
 # Recorded for provenance, but excluded from historical replay equality: patch
 # dependency updates and verifier fixes must not invalidate recorded cohorts.
-PROVENANCE_SOURCES = frozenset({'Cargo.lock', 'cross_language.py'})
+# Dependency manifests and lockfiles select the toolchain and libraries; they
+# are not measured harness code. Harness sources, generated code, the schema,
+# and the corpus manifest remain exact.
+DEPENDENCY_SOURCES = frozenset({
+    'Cargo.toml',
+    'Cargo.lock',
+    'csharp/EncodingStudy.csproj',
+    'csharp/packages.lock.json',
+    'typescript/package.json',
+    'typescript/package-lock.json',
+})
+PROVENANCE_SOURCES = DEPENDENCY_SOURCES | {'cross_language.py'}
 MODES = {'typescript': ['msgpack-all-f64', 'protobuf'],
          'csharp': ['protobuf'], 'gdscript': ['msgpack-f32', 'schema-varint']}
 
@@ -217,6 +228,21 @@ def self_test(rows, rust):
         raise ValueError(f'Independent oracle accepted {mutate} mutation')
 
 
+def verify_sources(sources, study=STUDY):
+    """Return drifted provenance names. Reject changed measured sources."""
+    require(PROVENANCE_SOURCES.issubset(sources),
+            'Recorded source manifest omits provenance entries')
+    drifted = []
+    for name, expected in sources.items():
+        actual = hashlib.sha256((study / name).read_bytes()).hexdigest()
+        if name in PROVENANCE_SOURCES:
+            if actual != expected:
+                drifted.append(name)
+            continue
+        require(actual == expected, f'Recorded source differs: {name}')
+    return drifted
+
+
 def verify_saved(directory):
     rows = json.loads((directory / 'samples.json').read_text())
     rust = json.loads((directory / 'rust-wire.json').read_text())
@@ -226,18 +252,12 @@ def verify_saved(directory):
     self_test_order(rows, rust)
     require(all(row['benchmark']['seed'] == environment['sample_order_seed'] for row in rows
                 if row['language'] != 'csharp'), 'Recorded seed differs')
-    # Replay checks saved samples against the saved Rust wire output.
-    # The live run checks wire agreement with the current dependency graph.
-    # Report lockfile and verifier hash changes as historical provenance.
-    require(PROVENANCE_SOURCES.issubset(environment['sources']),
-            'Recorded source manifest omits provenance entries')
-    for name, expected in environment['sources'].items():
-        actual = hashlib.sha256((STUDY / name).read_bytes()).hexdigest()
-        if name in PROVENANCE_SOURCES:
-            if actual != expected:
-                print(f'Recorded provenance differs from the current tree: {name}')
-            continue
-        require(actual == expected, f'Recorded source differs: {name}')
+    # Replay checks saved samples against the saved Rust wire output. The live
+    # run checks wire agreement with the current dependency graph. Report
+    # dependency-manifest, lockfile, and verifier hash changes as historical
+    # provenance. Any measured harness source change still fails.
+    for name in verify_sources(environment['sources']):
+        print(f'Recorded provenance differs from the current tree: {name}')
     require(hashlib.sha256((CORPUS / 'manifest.json').read_bytes()).hexdigest() ==
             environment['corpus_manifest_sha256'], 'Recorded corpus manifest differs')
     summaries = list(csv.DictReader((directory / 'summary.csv').open()))

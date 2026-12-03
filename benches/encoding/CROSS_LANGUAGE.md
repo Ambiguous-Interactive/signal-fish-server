@@ -28,9 +28,9 @@ measurements.
 
 ## Contracts and controls
 
-The recorded source manifest pins every harness input. `Cargo.lock` and `cross_language.py` are provenance only: a dependency patch update or a verifier fix records a new hash
-without failing historical replay. Replay compares saved samples with the saved `rust-wire.json`. The live `--check` run builds the Rust wire oracle with the current lockfile and
-checks wire agreement.
+The recorded source manifest pins every harness input. Dependency manifests and lockfiles (`Cargo.toml`, `Cargo.lock`, the TypeScript package files, and the C# project
+and lockfile) and `cross_language.py` are provenance only: a dependency patch update or a verifier fix records a new hash without failing historical replay. Replay
+compares saved samples with the saved `rust-wire.json`. The live `--check` run builds the Rust wire oracle with the current lockfile and checks wire agreement.
 
 The runner checks source lengths and hashes against the corpus manifest. Each language checks logical values and coordinate/velocity float64 bits, including negative zero. The
 independent Python oracle checks all twenty cells and their samples. Recorded-source hashes and CSV summaries must agree with the raw samples. Its six value controls reject changed
