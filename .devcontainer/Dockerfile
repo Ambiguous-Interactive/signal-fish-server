@@ -18,18 +18,18 @@ ARG LYCHEE_AARCH64_MUSL_SHA256=5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e
 # builds. Wired into every agent harness via .vscode/mcp.json, .mcp.json,
 # opencode.json, and ~/.codex/config.toml (see .devcontainer/post-create.sh).
 # SHA256s are the Linux x86_64/arm64 lines of the release's checksums.txt
-# (github-mcp-server_2.0.3_checksums.txt), cross-checked against the release
+# (github-mcp-server_2.3.0_checksums.txt), cross-checked against the release
 # asset digests.
-ARG GITHUB_MCP_VERSION=2.0.3
-ARG GITHUB_MCP_X86_64_SHA256=f797c20fe02a755865d0e2d46184ab47e31bf1619b0855b8d89c531e45a651c2
-ARG GITHUB_MCP_ARM64_SHA256=5d2ddc71273fec8917e8f42cf19f26a6bd7acbb679b3a57de2917018b2eadf82
-ARG POWERSHELL_VERSION=7.6.7
-ARG POWERSHELL_X64_SHA256=6896f9e3a6b0a354bf470835a96da76d2f801cd50dcf047ad7c4563bf93bf431
-ARG POWERSHELL_ARM64_SHA256=ba465efdfb0984c1c5dc5ed9eb0b79a7e91a1b52c45f99377058c0659b84d3f1
+ARG GITHUB_MCP_VERSION=2.3.0
+ARG GITHUB_MCP_X86_64_SHA256=c420926e6a59bf29b18eb80c36f0f48fafb733c3c008bb1d487c294f4d3c6fd7
+ARG GITHUB_MCP_ARM64_SHA256=6f79d97406ab6ac5a19f418f25ad5eca2a739f8d651d3b59595cbb90c0b8b648
+ARG POWERSHELL_VERSION=7.7.0
+ARG POWERSHELL_X64_SHA256=c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb
+ARG POWERSHELL_ARM64_SHA256=e59c89776eaa59790d44b3edd14277435225ab08b6e7603763101b89de83d935
 # Keep YQ/TAPLO versions in sync with .github/workflows/doc-validation.yml.
-ARG YQ_VERSION=v4.54.1
-ARG YQ_AMD64_SHA256=8e34fc298390875de416e6a4afcb8cabeceb25d9aa8506c1a2f9353cf702ea5f
-ARG YQ_ARM64_SHA256=189088da0c6429ec5178dfaab1a114805f6cab0b61b165ab236efedf1d57a71b
+ARG YQ_VERSION=v4.54.3
+ARG YQ_AMD64_SHA256=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
+ARG YQ_ARM64_SHA256=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
 ARG TAPLO_CLI_VERSION=0.10.0
 
 # System dependencies for building with mold linker, TLS, validation tooling,
@@ -219,7 +219,7 @@ RUN --mount=type=cache,id=signal-fish-cargo-registry-v2,target=/usr/local/cargo/
     cargo-watch \
     cargo-expand \
     cargo-llvm-cov \
-    cargo-nextest@0.9.149 \
+    cargo-nextest@0.9.152 \
     cargo-mutants@27.1.0 \
     cargo-fuzz \
     && cargo install --locked taplo-cli --version "$TAPLO_CLI_VERSION" \

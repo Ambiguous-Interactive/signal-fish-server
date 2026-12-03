@@ -364,14 +364,14 @@ jobs:
         continue-on-error: true
         uses: taiki-e/install-action@v2.90.11
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.152
       - name: Install cargo-nextest (retry on transient runner failure)
         # Only runs when attempt 1 failed (e.g., the Windows bash-startup flake).
         # No continue-on-error here, so a second failure correctly fails the job.
         if: steps.install_nextest.outcome == 'failure'
         uses: taiki-e/install-action@v2.90.11
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.152
       - name: Install Node.js for browser installer fixtures
         uses: actions/setup-node@v7.1.0
         with:
@@ -1267,7 +1267,7 @@ jobs:
           workspaces: tools/repo-checks
       - uses: taiki-e/install-action@v2.90.11
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.152
       - name: Install mutation inventory tool (deep verification)
         if: github.event_name != 'pull_request'
         uses: taiki-e/install-action@v2.90.11
@@ -1331,7 +1331,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: taiki-e/install-action@v2.90.11
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.152
       - name: Verify published crate and API boundaries once
         run: >-
           cargo nextest run --locked --all-features --profile ci --cargo-profile ci
@@ -1361,7 +1361,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: taiki-e/install-action@v2.90.11
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.152
       - name: Record CPU budget before capacity qualification
         run: bash scripts/record-test-cpu-evidence.sh
       - name: Run complete affected capacity qualification
