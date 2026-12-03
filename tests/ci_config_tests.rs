@@ -22181,6 +22181,51 @@ fn dependabot_npm_directories() -> BTreeSet<String> {
     unique
 }
 
+fn dependabot_pip_directories_from_yaml(content: &str) -> BTreeSet<String> {
+    let documents = Yaml::load_from_str(content).expect("dependabot.yml must parse as YAML");
+    let directories = documents
+        .first()
+        .and_then(|document| document.as_mapping_get("updates"))
+        .and_then(Yaml::as_sequence)
+        .unwrap_or_else(|| panic!("dependabot.yml must define an updates sequence"))
+        .iter()
+        .filter(|entry| {
+            entry
+                .as_mapping_get("package-ecosystem")
+                .and_then(Yaml::as_str)
+                == Some("pip")
+        })
+        .map(|entry| {
+            let directory = entry
+                .as_mapping_get("directory")
+                .and_then(Yaml::as_str)
+                .unwrap_or_else(|| panic!("every Dependabot pip entry must define a directory"));
+            assert!(
+                directory == "/"
+                    || (directory.starts_with('/')
+                        && !directory.ends_with('/')
+                        && !directory.contains("//")),
+                "Dependabot pip directory `{directory}` must be a canonical absolute repository \
+                 path (exactly `/` or `/path` with no trailing slash)"
+            );
+            directory.to_owned()
+        })
+        .collect::<Vec<_>>();
+    let unique = directories.iter().cloned().collect::<BTreeSet<_>>();
+    assert_eq!(
+        directories.len(),
+        unique.len(),
+        "Dependabot pip directories must be unique; configured {directories:?}"
+    );
+    unique
+}
+
+fn dependabot_pip_directories() -> BTreeSet<String> {
+    let path = repo_root().join(".github/dependabot.yml");
+    let content = read_live_file(&path);
+    dependabot_pip_directories_from_yaml(&content)
+}
+
 fn dependabot_cargo_holds_by_directory() -> BTreeMap<String, BTreeSet<(String, String)>> {
     let path = repo_root().join(".github/dependabot.yml");
     let content = read_live_file(&path);
@@ -22633,6 +22678,48 @@ fn test_dependabot_npm_directories_cover_every_locked_package() {
          Expected directories: {expected:?}\n\
          Configured directories: {configured:?}\n\
          Fix: add one canonical npm update entry per locked package to \
+         .github/dependabot.yml and remove stale entries."
+    );
+}
+
+#[test]
+fn test_dependabot_pip_directories_cover_every_requirements_file() {
+    let root = repo_root();
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["ls-files", "-z"])
+        .output()
+        .expect("`git ls-files` must be available to inventory pip requirements files");
+    assert!(
+        output.status.success(),
+        "`git ls-files` must succeed to inventory pip requirements files"
+    );
+    let expected = String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            (name.starts_with("requirements") && name.ends_with(".txt")).then(|| {
+                match path.rsplit_once('/') {
+                    Some((directory, _)) => format!("/{directory}"),
+                    None => "/".to_owned(),
+                }
+            })
+        })
+        .collect::<BTreeSet<_>>();
+    assert!(
+        !expected.is_empty(),
+        "This guard requires at least one tracked requirements*.txt file."
+    );
+    let configured = dependabot_pip_directories();
+
+    assert_eq!(
+        configured, expected,
+        "Dependabot pip coverage must equal the tracked requirements*.txt inventory.\n\
+         Expected directories: {expected:?}\n\
+         Configured directories: {configured:?}\n\
+         Fix: add one canonical pip update entry per requirements directory to \
          .github/dependabot.yml and remove stale entries."
     );
 }

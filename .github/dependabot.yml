@@ -449,6 +449,32 @@ updates:
           - "*"
 
   # ============================================================================
+  # Python Documentation Dependencies
+  # ============================================================================
+  # Documentation Validation and Docs Deploy install requirements-docs.txt.
+  # Dependabot reads any pip .txt file. Without this job, the docs stack drifts
+  # silently: pymdown-extensions stayed on 12.x after 13.1 shipped.
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    assignees:
+      - "wallstop"
+    rebase-strategy: "auto"
+    commit-message:
+      prefix: "chore(docs)"
+      include: "scope"
+    open-pull-requests-limit: 1
+    labels:
+      - "dependencies"
+      - "documentation"
+      - "automated"
+    groups:
+      pip-docs-updates:
+        patterns:
+          - "*"
+
+  # ============================================================================
   # GitHub Actions Dependencies
   # ============================================================================
   # Includes CI, documentation validation, linting workflows
