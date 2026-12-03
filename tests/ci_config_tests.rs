@@ -22469,11 +22469,7 @@ fn test_dependabot_cargo_directories_cover_every_automated_package() {
     let expected_update_type_holds = BTreeMap::from([
         (
             "/clients/native".to_owned(),
-            BTreeSet::from([
-                "rtc".to_owned(),
-                "rtc-*".to_owned(),
-                "webrtc".to_owned(),
-            ]),
+            BTreeSet::from(["rtc".to_owned(), "rtc-*".to_owned(), "webrtc".to_owned()]),
         ),
         (
             "/third_party/rtc".to_owned(),
