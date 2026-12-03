@@ -22,9 +22,13 @@ serde = "1"
     'csharp/EncodingStudy.csproj': '''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Google.Protobuf.Tools">
+      <Version>3.36.2</Version>
+    </PackageReference>
   </ItemGroup>
 </Project>
 ''',
@@ -61,10 +65,9 @@ class RecordedSourceTest(unittest.TestCase):
         path = self.study / name
         self.change(name, path.read_text().replace(old, new))
 
-    def test_dependency_declarations_are_provenance(self):
+    def test_dependency_versions_are_provenance(self):
         self.replace('Cargo.toml', 'serde = "1"', 'serde = "2"')
-        self.replace('csharp/EncodingStudy.csproj', 'Version="3.36.2"',
-                     'Version="3.37.0"')
+        self.replace('csharp/EncodingStudy.csproj', '3.36.2', '3.37.0')
         package = json.loads((self.study / 'typescript/package.json').read_text())
         package['devDependencies']['@types/node'] = '26.6.11'
         self.change('typescript/package.json', json.dumps(package))
@@ -86,6 +89,35 @@ class RecordedSourceTest(unittest.TestCase):
                 ValueError,
                 'Recorded harness settings differ: csharp/EncodingStudy.csproj'):
             cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_dependency_name_change_fails(self):
+        self.replace('Cargo.toml', 'serde = "1"', 'renamed = "1"')
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded harness settings differ: Cargo.toml'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_dependency_features_change_fails(self):
+        self.replace('Cargo.toml', 'serde = "1"',
+                     'serde = { version = "1", features = ["derive"] }')
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded harness settings differ: Cargo.toml'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_csharp_package_metadata_change_fails(self):
+        self.replace('csharp/EncodingStudy.csproj',
+                     '<PackageReference Include="Google.Protobuf"',
+                     '<PackageReference Include="Google.Protobuf" PrivateAssets="all"')
+        with self.assertRaisesRegex(
+                ValueError,
+                'Recorded harness settings differ: csharp/EncodingStudy.csproj'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_csharp_child_version_is_provenance(self):
+        self.replace('csharp/EncodingStudy.csproj',
+                     '<Version>3.36.2</Version>', '<Version>3.37.0</Version>')
+        self.assertEqual(
+            ['csharp/EncodingStudy.csproj'],
+            cross_language.verify_sources(self.sources, self.settings, self.study))
 
     def test_execution_setting_change_fails(self):
         package = json.loads((self.study / 'typescript/package.json').read_text())

@@ -38,7 +38,7 @@ HARNESS_MANIFEST_SOURCES = frozenset({
 })
 PROVENANCE_SOURCES = DEPENDENCY_LOCK_SOURCES | {'cross_language.py'}
 SETTINGS_FILE = 'harness-settings.json'
-DEPENDENCY_KEYS = frozenset({
+DEPENDENCY_VERSION_KEYS = frozenset({
     'dependencies',
     'dev-dependencies',
     'build-dependencies',
@@ -47,11 +47,9 @@ DEPENDENCY_KEYS = frozenset({
     'peerDependencies',
     'bundleDependencies',
     'bundledDependencies',
-    'overrides',
-    'patch',
-    'replace',
 })
 DEPENDENCY_XML_TAGS = frozenset({'PackageDownload', 'PackageReference', 'PackageVersion'})
+DEPENDENCY_XML_VERSION_TAGS = frozenset({'Version', 'VersionOverride'})
 MODES = {'typescript': ['msgpack-all-f64', 'protobuf'],
          'csharp': ['protobuf'], 'gdscript': ['msgpack-f32', 'schema-varint']}
 
@@ -248,23 +246,42 @@ def self_test(rows, rust):
         raise ValueError(f'Independent oracle accepted {mutate} mutation')
 
 
-def without_dependency_keys(value):
+def dependency_spec(spec):
+    if isinstance(spec, str):
+        return '<provenance>'
+    if isinstance(spec, dict) and 'version' in spec:
+        return {**spec, 'version': '<provenance>'}
+    return spec
+
+
+def without_dependency_versions(value):
     if isinstance(value, dict):
-        return {key: without_dependency_keys(item) for key, item in value.items()
-                if key not in DEPENDENCY_KEYS}
+        result = {}
+        for key, item in value.items():
+            if key in DEPENDENCY_VERSION_KEYS and isinstance(item, dict):
+                result[key] = {name: dependency_spec(spec) for name, spec in item.items()}
+            else:
+                result[key] = without_dependency_versions(item)
+        return result
     if isinstance(value, list):
-        return [without_dependency_keys(item) for item in value]
+        return [without_dependency_versions(item) for item in value]
     return value
 
 
 def xml_projection(element):
     tag = element.tag.rsplit('}', 1)[-1]
+    attributes = dict(element.attrib)
+    if tag in DEPENDENCY_XML_TAGS:
+        for key in DEPENDENCY_XML_VERSION_TAGS:
+            if key in attributes:
+                attributes[key] = '<provenance>'
     return {
         'tag': tag,
-        'attributes': sorted(element.attrib.items()),
+        'attributes': sorted(attributes.items()),
         'text': (element.text or '').strip(),
         'children': [xml_projection(child) for child in element
-                     if child.tag.rsplit('}', 1)[-1] not in DEPENDENCY_XML_TAGS],
+                     if not (tag in DEPENDENCY_XML_TAGS
+                             and child.tag.rsplit('}', 1)[-1] in DEPENDENCY_XML_VERSION_TAGS)],
     }
 
 
@@ -272,9 +289,9 @@ def manifest_settings(name, study=STUDY):
     """Return a manifest projection that keeps build and execution settings."""
     path = study / name
     if path.suffix == '.json':
-        return without_dependency_keys(json.loads(path.read_text()))
+        return without_dependency_versions(json.loads(path.read_text()))
     if path.suffix == '.toml':
-        return without_dependency_keys(tomllib.loads(path.read_text()))
+        return without_dependency_versions(tomllib.loads(path.read_text()))
     if path.suffix == '.csproj':
         return xml_projection(ET.parse(path).getroot())
     raise ValueError(f'Harness manifest has no settings projection: {name}')
