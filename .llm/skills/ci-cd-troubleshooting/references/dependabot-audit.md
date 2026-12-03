@@ -50,6 +50,9 @@ crate and version.
    requalified.
 4. Replay saved encoding samples against their recorded Rust wire output. Run
    the live encoding check to verify wire agreement with current dependencies.
+5. Cover every Python requirements directory with a `pip` job. The docs
+   workflows install `requirements-docs.txt`; without this job the docs stack
+   drifts while every Cargo, npm, and Actions job reports "nothing to update".
 
 ## Verify
 
@@ -69,8 +72,26 @@ with `python3 benches/encoding/cross_language.py --check` and replay a saved
 cohort with `python3 benches/encoding/cross_language.py --verify-recorded <cohort>`.
 
 Tests: `test_dependabot_cargo_directories_cover_every_automated_package`,
-`test_qualified_rtc_fixture_locks_stay_on_the_held_release_line`, and
+`test_qualified_rtc_fixture_locks_stay_on_the_held_release_line`,
+`test_dependabot_pip_directories_cover_every_requirements_file`, and
 `python3 benches/encoding/test_cross_language.py`.
+
+## Live check — 2026-12-03
+
+All 15 Dependabot update jobs ran at 04:07 UTC on `main` `d9791142`. Every job
+succeeded. The Cargo and npm jobs logged "Nothing to update" or "No update
+needed"; the three RTC fixture jobs logged `All updates for rtc-* were
+ignored`, so the holds apply. Logs: run `47032852743` (`/third_party/rtc`),
+run `47032850948` (`/clients/native`), run `47032851340` (`/`).
+
+No update PR appeared because the tracked Cargo and npm graphs were current at
+that commit. Silence alone does not mean Dependabot is broken. Check the update
+job logs and `cargo outdated` before changing configuration.
+
+The one uncovered graph was `requirements-docs.txt`. No pip job existed, so
+`pymdown-extensions` stayed at 12.3 while 13.1.2 was current. The pip job below
+and the inventory test close that gap. The docs workflows use Python `3.x`, so
+the 13.1 release's `>=3.11.5` floor is satisfied in CI.
 
 ## Verified
 
