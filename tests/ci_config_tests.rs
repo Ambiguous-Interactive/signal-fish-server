@@ -18783,38 +18783,47 @@ fn test_internal_link_validators_check_tracked_targets() {
     let root = repo_root();
     let script_content = read_file(&root.join("scripts/check-internal-links.sh"));
     let script_content_live = strip_comment_lines(&script_content);
+    let checker_content = read_file(&root.join("scripts/check_internal_links.py"));
     let fast_link_content = read_live_file(&root.join("scripts/check-links-fast.sh"));
     let validate_ci_content = read_live_file(&root.join("scripts/validate-ci.sh"));
 
     assert!(
-        script_content_live.contains("git ls-files"),
-        "scripts/check-internal-links.sh must verify that local link targets are tracked by git.\n\
+        checker_content.contains("git") && checker_content.contains("ls-files"),
+        "scripts/check_internal_links.py must verify that local link targets \
+         are tracked by git.\n\
          This prevents links from passing locally because an untracked file exists while \
          failing in CI after a clean checkout."
     );
 
     assert!(
-        script_content_live.contains("TRACKED_FILE_LIST")
-            && script_content_live.contains("path_in_null_list")
-            && script_content_live.contains("load_tracked_paths"),
-        "scripts/check-internal-links.sh must preload tracked Git paths once \
-         into Bash 3.2-compatible null-delimited files instead of spawning \
-         `git ls-files` for every link target. This keeps all-file validation \
+        checker_content.contains("class TrackedPaths")
+            && checker_content.contains("_load_tracked")
+            && checker_content.contains("markdown_files"),
+        "scripts/check_internal_links.py must preload tracked Git paths once \
+         and reuse them for every link target instead of spawning \
+         `git ls-files` for each target. This keeps all-file validation \
          fast enough for CI and portable on macOS runners."
     );
 
     assert!(
-        script_content_live.contains("git ls-files -z -- '*.md'"),
-        "scripts/check-internal-links.sh --all should discover tracked Markdown \
+        checker_content.contains("\"*.md\""),
+        "scripts/check_internal_links.py --all should discover tracked Markdown \
          files from git instead of scanning ignored local artifacts. CI checks \
          tracked files only, while explicit file arguments still allow local \
          one-off validation."
     );
 
     assert!(
-        script_content_live.contains("target resolves outside the repository"),
-        "scripts/check-internal-links.sh must reject relative links that escape \
+        checker_content.contains("target resolves outside the repository"),
+        "scripts/check_internal_links.py must reject relative links that escape \
          the repository, even when the target exists on the local filesystem."
+    );
+
+    assert!(
+        script_content_live.contains("check_internal_links.py")
+            && !script_content_live.contains("perl"),
+        "scripts/check-internal-links.sh must delegate to the typed Python \
+         checker and must not keep the embedded Perl parser."
     );
 
     assert!(

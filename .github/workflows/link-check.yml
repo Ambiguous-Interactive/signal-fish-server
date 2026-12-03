@@ -33,6 +33,8 @@ on:
       - 'scripts/download-verified.sh'
       - 'scripts/run-lychee.sh'
       - 'scripts/check-internal-links.sh'
+      - 'scripts/check_internal_links.py'
+      - 'scripts/markdown_code_spans.py'
       - 'docs/**'
       - '.github/test-fixtures/**'
       - '.github/workflows/link-check.yml'

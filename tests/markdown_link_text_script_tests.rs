@@ -9,16 +9,18 @@ use tempfile::TempDir;
 fn run_checker_with_fixture_root(files: &[(&str, &str)], args: &[&str]) -> (i32, String, TempDir) {
     let temp_root = unique_temp_dir("md-link-text");
     let script_src = repo_root().join("scripts/check-markdown-link-text.sh");
-    let module_src = repo_root().join("scripts/check_markdown_link_text.py");
     let script_dst = temp_root.path().join("scripts/check-markdown-link-text.sh");
-    let module_dst = temp_root.path().join("scripts/check_markdown_link_text.py");
-
     let script = fs::read_to_string(&script_src)
         .unwrap_or_else(|e| panic!("Failed to read {}: {e}", script_src.display()));
-    let module = fs::read_to_string(&module_src)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", module_src.display()));
     write_file(&script_dst, &script);
-    write_file(&module_dst, &module);
+
+    for module_name in ["check_markdown_link_text.py", "markdown_code_spans.py"] {
+        let module_src = repo_root().join("scripts").join(module_name);
+        let module_dst = temp_root.path().join("scripts").join(module_name);
+        let module = fs::read_to_string(&module_src)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", module_src.display()));
+        write_file(&module_dst, &module);
+    }
 
     // Script discovers files through git ls-files by default.
     // Initialize a local repo for deterministic fixture discovery.
