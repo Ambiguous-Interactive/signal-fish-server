@@ -1396,13 +1396,16 @@ impl EnhancedGameServer {
             resolved.is_replan,
             room_event_guard,
             metadata_update,
+            None,
         )
         .await
     }
 
     /// Publish one already-resolved per-recipient session plan under the room
     /// event guard. `active_plan_update` is the exact sticky-state change to
-    /// commit with the frames; `is_replan` counts one mid-session re-plan event.
+    /// commit with the frames; `is_replan` counts one mid-session re-plan event;
+    /// `revalidate` runs inside the exact-membership transaction so a concurrent
+    /// capability change can reject the publication before any frame or state.
     async fn publish_resolved_session(
         &self,
         room_id: &RoomId,
@@ -1411,6 +1414,7 @@ impl EnhancedGameServer {
         is_replan: bool,
         room_event_guard: RoomEventMutationGuard,
         metadata_update: Option<(PlayerId, ConnectionInfo)>,
+        revalidate: Option<Box<dyn FnOnce() -> bool + Send>>,
     ) -> bool {
         tracing::info!(
             %room_id,
@@ -1483,6 +1487,11 @@ impl EnhancedGameServer {
                             vec![],
                             Box::new(move || {
                                 Box::pin(async move {
+                                    if let Some(revalidate) = revalidate {
+                                        if !revalidate() {
+                                            return Ok(false);
+                                        }
+                                    }
                                     if let Some((player_id, info)) = metadata_update {
                                         if !database.update_player_connection_info(&room_id, &player_id, info).await? {
                                             return Ok(false);
@@ -1843,13 +1852,28 @@ impl EnhancedGameServer {
     }
 
     /// Publish a fresh Mesh + WebRTC generation and store it as the sticky plan.
-    async fn publish_mesh_promotion(
+    pub(super) async fn publish_mesh_promotion(
         &self,
         room_id: &RoomId,
         members: Vec<SessionMember>,
         room_event_guard: RoomEventMutationGuard,
     ) -> Option<SessionGeneration> {
         let generation = SessionGeneration::new_v4();
+        let member_ids: Vec<PlayerId> = members.iter().map(|member| member.player_id).collect();
+        let connection_manager = Arc::clone(&self.connection_manager);
+        let revalidate = Box::new(move || {
+            member_ids.iter().all(|player_id| {
+                connection_manager
+                    .project_protocol(player_id, |protocol| {
+                        crate::session_capability::supports_session(
+                            SessionCapabilities::from(protocol),
+                            Topology::Mesh,
+                            Transport::WebRtc,
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+        });
         let decision = SessionPlanDecision {
             generation,
             topology: Topology::Mesh,
@@ -1869,6 +1893,7 @@ impl EnhancedGameServer {
             true,
             room_event_guard,
             None,
+            Some(revalidate),
         )
         .await
         .then_some(generation)

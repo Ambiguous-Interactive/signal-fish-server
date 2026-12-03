@@ -8,8 +8,8 @@
 
 use serde::Serialize;
 use signal_fish_server::protocol::{
-    DeliveryClass, DeliveryReportPayload, LobbyState, PlayerId, ReplayStatus, RoomId,
-    SenderWatermark, Topology, Transport,
+    DeliveryClass, DeliveryReportPayload, ErrorCode, LobbyState, PlayerId, ReplayStatus, RoomId,
+    RoomOperationId, SenderWatermark, SessionGeneration, Topology, Transport,
 };
 
 /// One JSONL stdout event. Variant names serialize as the snake_case `event`
@@ -79,6 +79,15 @@ pub enum Event {
     NewPeer {
         peer_id: PlayerId,
         you_initiate: bool,
+    },
+    /// A harness-triggered relay-to-mesh promotion request was sent.
+    MeshPromotionRequested { operation_id: RoomOperationId },
+    /// The server accepted the promotion with a fresh signaling generation.
+    MeshPromotionAccepted { generation: SessionGeneration },
+    /// The server refused the promotion; the relay session stays active.
+    MeshPromotionRefused {
+        reason: String,
+        error_code: Option<ErrorCode>,
     },
     /// A harness-controlled P2P gate opened and released this many planned
     /// pair directives. Production runs omit the gate and this event.
