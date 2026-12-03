@@ -309,7 +309,8 @@ def normalize_npm_manifest(document):
 
 
 def xml_projection(element, dependency=False):
-    tag = element.tag.rsplit('}', 1)[-1]
+    full_tag = element.tag
+    tag = full_tag.rsplit('}', 1)[-1]
     attributes = dict(element.attrib)
     if tag in DEPENDENCY_XML_TAGS:
         for key in DEPENDENCY_XML_VERSION_TAGS:
@@ -319,7 +320,7 @@ def xml_projection(element, dependency=False):
     if dependency and tag in DEPENDENCY_XML_VERSION_TAGS and version_provenance(text):
         text = '<provenance>'
     return {
-        'tag': tag,
+        'tag': full_tag,
         'attributes': sorted(attributes.items()),
         'text': text,
         'children': [xml_projection(child, tag in DEPENDENCY_XML_TAGS)
@@ -350,12 +351,24 @@ def recorded_settings(study=STUDY):
             for name in sorted(HARNESS_MANIFEST_SOURCES)}
 
 
-def verify_sources(sources, settings, study=STUDY):
+def measured_sources(study=STUDY):
+    sources = ['cross_language.py', 'schema/game.proto', 'examples/wire.rs',
+               'Cargo.toml', 'Cargo.lock']
+    for directory in ['typescript', 'csharp', 'godot', 'support', 'generated']:
+        sources.extend(str(p.relative_to(study)) for p in (study / directory).iterdir()
+                       if p.is_file() and not p.name.endswith('.uid'))
+    return sorted(sources)
+
+
+def verify_sources(sources, settings, study=STUDY, required=()):
     """Return drifted provenance names. Reject changed measured inputs."""
     require(PROVENANCE_SOURCES.issubset(sources),
             'Recorded source manifest omits provenance entries')
     require(HARNESS_MANIFEST_SOURCES.issubset(sources),
             'Recorded source manifest omits harness manifests')
+    omitted = set(required) - set(sources)
+    require(not omitted,
+            f'Recorded source manifest omits measured entries: {sorted(omitted)}')
     if settings is not None:
         missing = HARNESS_MANIFEST_SOURCES - set(settings)
         require(not missing, f'Recorded harness settings omit: {sorted(missing)}')
@@ -391,7 +404,7 @@ def verify_saved(directory):
     # run checks wire agreement with the current dependency graph. Report
     # lockfile, dependency-declaration, and verifier hash changes as historical
     # provenance. Any harness build, execution, or source change still fails.
-    for name in verify_sources(environment['sources'], settings):
+    for name in verify_sources(environment['sources'], settings, required=measured_sources()):
         print(f'Recorded provenance differs from the current tree: {name}')
     require(hashlib.sha256((CORPUS / 'manifest.json').read_bytes()).hexdigest() ==
             environment['corpus_manifest_sha256'], 'Recorded corpus manifest differs')
@@ -465,10 +478,7 @@ def main():
                     min(row[operation]['samples_ns']), max(row[operation]['samples_ns']))]
                 writer.writerow([row['language'], row['codec'], row['fixture'], row['bytes'], *times])
         # Fingerprint measured sources and dependency locks; exclude results/build products.
-        sources = ['cross_language.py', 'schema/game.proto', 'examples/wire.rs', 'Cargo.toml', 'Cargo.lock']
-        for directory in ['typescript', 'csharp', 'godot', 'support', 'generated']:
-            sources.extend(str(p.relative_to(STUDY)) for p in (STUDY / directory).iterdir()
-                           if p.is_file() and not p.name.endswith('.uid'))
+        sources = measured_sources()
         environment = {'sample_order_seed': args.seed, 'sample_order_method': 'seeded-alternating', 'utc': datetime.now(timezone.utc).isoformat(), 'host': platform.platform(),
                        'machine': platform.machine(), 'cpu': Path('/proc/cpuinfo').read_text() if Path('/proc/cpuinfo').exists() else None,
                        'node': run(['node', '--version']).strip(), 'dotnet': run([args.dotnet, '--info']),

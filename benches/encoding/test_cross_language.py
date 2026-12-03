@@ -194,6 +194,24 @@ class RecordedSourceTest(unittest.TestCase):
                 ValueError, 'Recorded source differs: typescript/harness.ts'):
             cross_language.verify_sources(self.sources, self.settings, self.study)
 
+    def test_xml_namespace_change_fails(self):
+        self.replace(
+            'csharp/EncodingStudy.csproj', '<Project Sdk="Microsoft.NET.Sdk">',
+            '<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" Sdk="Microsoft.NET.Sdk">')
+        with self.assertRaisesRegex(
+                ValueError,
+                'Recorded harness settings differ: csharp/EncodingStudy.csproj'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_missing_measured_source_fails(self):
+        sources = dict(self.sources)
+        del sources['typescript/harness.ts']
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded source manifest omits measured entries'):
+            cross_language.verify_sources(
+                sources, self.settings, self.study,
+                required=['typescript/harness.ts'])
+
     def test_missing_provenance_entry_fails(self):
         sources = dict(self.sources)
         del sources['Cargo.lock']
