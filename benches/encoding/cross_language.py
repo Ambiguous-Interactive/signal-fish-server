@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import struct
 import subprocess
@@ -51,6 +52,7 @@ DEPENDENCY_VERSION_KEYS = frozenset({
 DEPENDENCY_OVERRIDE_KEYS = frozenset({'overrides', 'resolutions'})
 DEPENDENCY_XML_TAGS = frozenset({'PackageDownload', 'PackageReference', 'PackageVersion'})
 DEPENDENCY_XML_VERSION_TAGS = frozenset({'Version', 'VersionOverride'})
+VERSION_SPEC = re.compile(r'\d+(?:\.\d+){0,2}(?:[-+][0-9A-Za-z.-]+)?\Z')
 MODES = {'typescript': ['msgpack-all-f64', 'protobuf'],
          'csharp': ['protobuf'], 'gdscript': ['msgpack-f32', 'schema-varint']}
 
@@ -248,7 +250,7 @@ def self_test(rows, rust):
 
 
 def dependency_spec(spec):
-    if isinstance(spec, str):
+    if isinstance(spec, str) and VERSION_SPEC.match(spec.strip()):
         return '<provenance>'
     if isinstance(spec, dict) and 'version' in spec:
         return {**spec, 'version': '<provenance>'}
@@ -256,7 +258,7 @@ def dependency_spec(spec):
 
 
 def override_spec(spec):
-    if isinstance(spec, str):
+    if isinstance(spec, str) and VERSION_SPEC.match(spec.strip()):
         return '<provenance>'
     if isinstance(spec, dict):
         return {name: override_spec(item) for name, item in spec.items()}

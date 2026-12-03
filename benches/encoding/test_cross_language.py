@@ -36,7 +36,10 @@ serde = "1"
         'name': 'study',
         'private': True,
         'type': 'module',
-        'devDependencies': {'@types/node': '26.6.6'},
+        'devDependencies': {
+            '@types/node': '26.6.6',
+            'from-git': 'git+https://example.invalid/repo#commit1',
+        },
         'overrides': {'left-pad': '1.0.0'},
     }),
 }
@@ -120,6 +123,15 @@ class RecordedSourceTest(unittest.TestCase):
         self.assertEqual(
             ['csharp/EncodingStudy.csproj'],
             cross_language.verify_sources(self.sources, self.settings, self.study))
+
+    def test_dependency_source_change_fails(self):
+        package = json.loads((self.study / 'typescript/package.json').read_text())
+        package['devDependencies']['from-git'] = (
+            'git+https://example.invalid/repo#commit2')
+        self.change('typescript/package.json', json.dumps(package))
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded harness settings differ: typescript/package.json'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
 
     def test_dependency_override_structure_change_fails(self):
         package = json.loads((self.study / 'typescript/package.json').read_text())

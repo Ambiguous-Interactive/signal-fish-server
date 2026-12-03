@@ -38,7 +38,7 @@ The runner checks source lengths and hashes against the corpus manifest. Each la
 independent Python oracle checks all twenty cells and their samples. Recorded-source hashes and CSV summaries must agree with the raw samples. Its six value controls reject changed
 values, negative-zero loss, missing cells, duplicate cells, changed boolean types, and changed protobuf bytes. Nine order controls also reject missing order evidence, fixed order,
 wrong or inconsistent seeds, wrong warmup order, wrong positions, incomplete warmup counts or duration, and missing samples. The saved-record check enforces the requested seed,
-the same source hashes, and the recorded build and execution settings. Fifteen source controls accept dependency versions, lockfiles, and verifier updates. They reject changes
+the same source hashes, and the recorded build and execution settings. Sixteen source controls accept dependency versions, lockfiles, and verifier updates. They reject changes
 to harness sources, build settings, execution settings, and missing manifest entries. Historical records keep their original format and sources.
 
 The checked-in protobuf schema matches Rust `prost` field tags, integer types, packed repeated doubles, and tile fields. C# and TypeScript protobuf output and GDScript
