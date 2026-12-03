@@ -48,6 +48,7 @@ DEPENDENCY_VERSION_KEYS = frozenset({
     'bundleDependencies',
     'bundledDependencies',
 })
+DEPENDENCY_OVERRIDE_KEYS = frozenset({'overrides', 'resolutions'})
 DEPENDENCY_XML_TAGS = frozenset({'PackageDownload', 'PackageReference', 'PackageVersion'})
 DEPENDENCY_XML_VERSION_TAGS = frozenset({'Version', 'VersionOverride'})
 MODES = {'typescript': ['msgpack-all-f64', 'protobuf'],
@@ -254,12 +255,24 @@ def dependency_spec(spec):
     return spec
 
 
+def override_spec(spec):
+    if isinstance(spec, str):
+        return '<provenance>'
+    if isinstance(spec, dict):
+        return {name: override_spec(item) for name, item in spec.items()}
+    if isinstance(spec, list):
+        return [override_spec(item) for item in spec]
+    return spec
+
+
 def without_dependency_versions(value):
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
             if key in DEPENDENCY_VERSION_KEYS and isinstance(item, dict):
                 result[key] = {name: dependency_spec(spec) for name, spec in item.items()}
+            elif key in DEPENDENCY_OVERRIDE_KEYS and isinstance(item, dict):
+                result[key] = override_spec(item)
             else:
                 result[key] = without_dependency_versions(item)
         return result

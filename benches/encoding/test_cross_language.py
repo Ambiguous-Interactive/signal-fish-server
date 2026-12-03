@@ -37,6 +37,7 @@ serde = "1"
         'private': True,
         'type': 'module',
         'devDependencies': {'@types/node': '26.6.6'},
+        'overrides': {'left-pad': '1.0.0'},
     }),
 }
 
@@ -70,6 +71,7 @@ class RecordedSourceTest(unittest.TestCase):
         self.replace('csharp/EncodingStudy.csproj', '3.36.2', '3.37.0')
         package = json.loads((self.study / 'typescript/package.json').read_text())
         package['devDependencies']['@types/node'] = '26.6.11'
+        package['overrides']['left-pad'] = '2.0.0'
         self.change('typescript/package.json', json.dumps(package))
         self.assertEqual(
             sorted(cross_language.HARNESS_MANIFEST_SOURCES),
@@ -118,6 +120,14 @@ class RecordedSourceTest(unittest.TestCase):
         self.assertEqual(
             ['csharp/EncodingStudy.csproj'],
             cross_language.verify_sources(self.sources, self.settings, self.study))
+
+    def test_dependency_override_structure_change_fails(self):
+        package = json.loads((self.study / 'typescript/package.json').read_text())
+        package['overrides']['new-package'] = '1.0.0'
+        self.change('typescript/package.json', json.dumps(package))
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded harness settings differ: typescript/package.json'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
 
     def test_execution_setting_change_fails(self):
         package = json.loads((self.study / 'typescript/package.json').read_text())
