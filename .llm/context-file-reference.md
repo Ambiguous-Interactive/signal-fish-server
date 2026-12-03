@@ -82,6 +82,7 @@
 | File/Directory                         | Purpose                                      | When to Modify              |
 | -------------------------------------- | -------------------------------------------- | --------------------------- |
 | `.llm/context.md`                      | Central assistant policy and quick reference | Updating agent guidance     |
+| `.llm/context-github-and-credentials.md`| GitHub auth and secret-file handling policy | Updating remote-write rules |
 | `.llm/skills/*/SKILL.md`               | Discoverable skill entrypoints                | Adding/updating workflows   |
 | `.llm/skills/*/references/`            | Skill-specific on-demand detail               | Updating conditional detail |
 | `.llm/skills/*/scripts/`               | Skill-specific deterministic tooling          | Updating repeated workflows |
