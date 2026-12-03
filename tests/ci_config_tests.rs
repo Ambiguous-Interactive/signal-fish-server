@@ -22363,6 +22363,7 @@ fn test_dependabot_cargo_directories_cover_every_automated_package() {
 
     let mut configured_set: BTreeSet<String> = BTreeSet::new();
     let mut lockfile_only_set: BTreeSet<String> = BTreeSet::new();
+    let mut update_type_holds_by_directory: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in updates.iter().filter(|entry| {
         entry
             .as_mapping_get("package-ecosystem")
@@ -22385,14 +22386,65 @@ fn test_dependabot_cargo_directories_cover_every_automated_package() {
             configured_set.insert(directory.to_string()),
             "Dependabot Cargo directories must be unique; configured {configured_set:?}"
         );
-        let holds = entry
+        let mut version_holds = Vec::new();
+        for ignore in entry
             .as_mapping_get("ignore")
             .and_then(Yaml::as_sequence)
-            .map_or(0, Vec::len);
-        assert_eq!(
-            holds, 0,
-            "Dependabot Cargo directory `{directory}` must not hold dependency versions; a \
-             pinned fixture keeps its manifest fixed through `versioning-strategy: lockfile-only`"
+            .into_iter()
+            .flatten()
+        {
+            let name = ignore
+                .as_mapping_get("dependency-name")
+                .and_then(Yaml::as_str)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Dependabot Cargo directory `{directory}` ignore entries must define \
+                         `dependency-name`"
+                    )
+                });
+            if let Some(versions) = ignore
+                .as_mapping_get("versions")
+                .and_then(Yaml::as_sequence)
+            {
+                version_holds.push((name.to_owned(), versions.len()));
+            }
+            let update_types = ignore
+                .as_mapping_get("update-types")
+                .and_then(Yaml::as_sequence)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Dependabot Cargo directory `{directory}` ignore entry for `{name}` must \
+                         define `update-types`; `versions` holds also suppress security updates"
+                    )
+                });
+            let update_types = update_types
+                .iter()
+                .filter_map(Yaml::as_str)
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                update_types,
+                BTreeSet::from([
+                    "version-update:semver-major".to_owned(),
+                    "version-update:semver-minor".to_owned(),
+                    "version-update:semver-patch".to_owned(),
+                ]),
+                "Dependabot Cargo directory `{directory}` must hold every version-update level \
+                 for `{name}`. Keep security updates enabled by holding only update types."
+            );
+            assert!(
+                update_type_holds_by_directory
+                    .entry(directory.to_string())
+                    .or_default()
+                    .insert(name.to_owned()),
+                "Dependabot Cargo directory `{directory}` must not repeat the `{name}` hold"
+            );
+        }
+        assert!(
+            version_holds.is_empty(),
+            "Dependabot Cargo directory `{directory}` must not use `versions` holds; those also \
+             suppress security updates. Use `update-types` for a qualified release line. \
+             Configured version holds: {version_holds:?}"
         );
         if entry
             .as_mapping_get("versioning-strategy")
@@ -22416,6 +22468,32 @@ fn test_dependabot_cargo_directories_cover_every_automated_package() {
             lockfile_only_set.insert(directory.to_string());
         }
     }
+
+    let expected_update_type_holds = BTreeMap::from([
+        (
+            "/clients/native".to_owned(),
+            BTreeSet::from(["rtc".to_owned(), "rtc-*".to_owned(), "webrtc".to_owned()]),
+        ),
+        (
+            "/third_party/rtc".to_owned(),
+            BTreeSet::from(["rtc".to_owned(), "rtc-*".to_owned(), "webrtc".to_owned()]),
+        ),
+        (
+            "/third_party/rtc-sctp".to_owned(),
+            BTreeSet::from(["rtc".to_owned(), "rtc-*".to_owned(), "webrtc".to_owned()]),
+        ),
+        (
+            "/third_party/webrtc".to_owned(),
+            BTreeSet::from(["rtc".to_owned(), "rtc-*".to_owned(), "webrtc".to_owned()]),
+        ),
+    ]);
+    assert_eq!(
+        update_type_holds_by_directory, expected_update_type_holds,
+        "The qualified RTC fixtures and the native client patch the 0.21.1 WebRTC/RTC sources. \
+         Dependabot must hold those release lines for version updates wherever they are \
+         consumed; otherwise the weekly job recreates unmergeable 0.21.2 pull requests that \
+         bypass the local patches (issue #912)."
+    );
 
     let manifests: BTreeSet<String> = tracked_package_manifests(&root)
         .into_iter()
@@ -22470,6 +22548,53 @@ fn test_dependabot_cargo_directories_cover_every_automated_package() {
          Fix: remove stale entries and add one Cargo update entry for every newly evolving \
          standalone package in .github/dependabot.yml."
     );
+}
+
+#[test]
+fn test_qualified_rtc_fixture_locks_stay_on_the_held_release_line() {
+    // The fixture manifests are published 0.21.1 sources with local 0.21.1
+    // patches. If a lock moves ahead of that line, the Dependabot update-type
+    // hold is stale and the qualification no longer describes the graph.
+    const QUALIFIED_RTC_VERSION: &str = "0.21.1";
+    for lockfile in [
+        "clients/native/Cargo.lock",
+        "third_party/rtc/Cargo.lock",
+        "third_party/rtc-sctp/Cargo.lock",
+        "third_party/webrtc/Cargo.lock",
+    ] {
+        let content = read_live_file(&repo_root().join(lockfile));
+        let parsed: toml::Value =
+            toml::from_str(&content).expect("fixture Cargo.lock must parse as TOML");
+        let packages = parsed
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .unwrap_or_else(|| panic!("{lockfile} must define a package array"));
+        let mut checked = 0;
+        for package in packages {
+            let name = package
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| panic!("{lockfile} package entries must define a name"));
+            if name != "rtc" && !name.starts_with("rtc-") && name != "webrtc" {
+                continue;
+            }
+            let version = package
+                .get("version")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| panic!("{lockfile} package `{name}` must define a version"));
+            assert_eq!(
+                version, QUALIFIED_RTC_VERSION,
+                "{lockfile} package `{name}` must stay on the qualified {QUALIFIED_RTC_VERSION} \
+                 line. Moving it requires requalifying the fixture and updating the Dependabot \
+                 update-type hold together (issue #912)."
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "{lockfile} must contain at least one qualified RTC/WebRTC package"
+        );
+    }
 }
 
 #[test]

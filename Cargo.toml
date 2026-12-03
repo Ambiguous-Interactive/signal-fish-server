@@ -192,7 +192,7 @@ axum-server = { version = "0.9.0", default-features = false, features = [
 # Pin the ring provider for official cross-platform artifacts. Its pre-generated
 # cross-target sources cover linux/arm/v7; the axum-server default selects
 # aws-lc-sys, whose bindgen fallback does not cover that published target.
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.47", default-features = false, features = [
     "ring",
     "std",
     "tls12",

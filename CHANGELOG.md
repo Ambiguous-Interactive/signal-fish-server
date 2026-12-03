@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reject game names that contain only whitespace (#1847).
 - Reference clients in exchange mode retry a lost unreliable probe for up to eight 50 ms attempts and acknowledge delivery on the reliable channel (#889).
 
+### Security
+
+- Upgrade rustls to 0.23.47 for the additional TLS 1.3 early-data record-boundary fix (GHSA-2mjx-qc3c-rqvc).
+
 ## [0.14.0] - 2026-11-29
 
 ### Changed
