@@ -698,7 +698,7 @@ impl EnhancedGameServer {
     }
 
     /// Keep source order while open and finish delivery accounting after close.
-    async fn send_room_setting_reply(
+    pub(super) async fn send_room_setting_reply(
         &self,
         player_id: &PlayerId,
         close: &ConnectionCloseSignal,

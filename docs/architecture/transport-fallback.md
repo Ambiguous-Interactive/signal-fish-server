@@ -24,9 +24,10 @@ that negotiated the session's topology and transport. A **new** joiner that cann
 `ROOM_SESSION_INCOMPATIBLE` — admitting it would silently split the data path, because its WebSocket-relayed traffic reaches the room while P2P traffic between capable members
 never reaches it. What can remain is an incumbent reconnecting with downgraded capabilities: it receives its plan with an **empty** `peers` list — truthful, it has no P2P peers;
 the relay floor is its data path — and never appears in other members' `peers`; every publication observes this mixed-path shape (`mixed_path_members_observed` + a warn log). (At
-finalization this filter is vacuous: a plan is only selected when every member supports it.) Topology and transport never change across re-issues — they are sticky for the session
-lifetime — so the client rule is simple: **the latest `SessionPlan` wins**. When its `generation` changes, tear down and rebuild even retained WebRTC pairs against the new `peers`
-/ `host` / `ice_servers`, reject signals carrying any other generation, and connect per the new `initiate` flags.
+finalization this filter is vacuous: a plan is only selected when every member supports it.) Topology and transport stay sticky across re-issues — with one explicit exception:
+a `PromoteToMesh` request can upgrade a finalized relay-floor room to mesh + WebRTC when every routed seat supports it. The client rule stays simple: **the latest `SessionPlan`
+wins**. When its `generation` changes, tear down and rebuild even retained WebRTC pairs against the new `peers` / `host` / `ice_servers`, reject signals carrying any other
+generation, and connect per the new `initiate` flags.
 
 ```text
 on SessionPlan(plan):
@@ -140,7 +141,8 @@ The server exposes Prometheus counters for the v3 transport surface so dashboard
 
 - `signal_fish_transport_session_plans_emitted_total` — finalization-time v3 plan publications, including explicit relay-floor plans (one per finalized room with at least one v3
   recipient; later refreshes are counted separately).
-- `signal_fish_transport_session_replans_emitted_total` — mid-session host re-plan events (departure failover or late-join self-heal; one per event, not per recipient).
+- `signal_fish_transport_session_replans_emitted_total` — mid-session re-plan events (departure failover, late-join self-heal, or explicit
+  relay-to-mesh promotion; one per event, not per recipient).
 - `signal_fish_transport_session_plans_late_join_total` — finalized-room join / reconnect plan-refresh publications (one per joining actor, not per recipient).
 - `signal_fish_transport_topology_mesh_selected_total`, `signal_fish_transport_topology_host_selected_total`, `signal_fish_transport_topology_relay_selected_total` — chosen
   topology per finalized room (including the relay floor).

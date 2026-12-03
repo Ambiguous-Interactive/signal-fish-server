@@ -38,7 +38,8 @@ sequence per recipient is strictly `GameStarting` **then** `SessionPlan`:
    and ICE servers only when the selected transport is WebRTC. A Direct plan instead repeats the elected host's validated `direct_endpoint`. A relay-floor plan has no host,
    endpoint, peers, or ICE and explicitly resets stale P2P state.
 5. **Record the decision.** A non-relay decision is stored as the room's _active session plan_ (topology, transport, host) — the single source of truth for the session the room is
-   running. Late joins, reconnects, and departures consult this stored decision; the ladder is never re-run mid-session.
+   running. Late joins, reconnects, and departures consult this stored decision; the ladder is never re-run for membership changes. Only an explicit, fully capable
+   `PromoteToMesh` request can replace a finalized relay floor with a mesh + WebRTC plan.
 
 ```text
 all ready
@@ -90,8 +91,10 @@ room never pre-gather — their fresh ICE is the late-join `SessionPlan`'s job, 
 
 ## Mid-session re-planning (host failover and self-heal)
 
-Topology and transport are **sticky for the session lifetime**: the ladder runs once at finalization and is never re-run mid-session, even though the capability intersection can
-only widen as members depart — a mid-game data-path migration would disrupt gameplay for zero correctness gain. Only an invalidated plan _parameter_ triggers a re-emission: a
+Topology and transport are **sticky for the session lifetime**: the ladder runs once at finalization and is never re-run for membership changes, even though the capability
+intersection can only widen as members depart — an automatic mid-game data-path migration would disrupt gameplay for zero correctness gain. The single exception is an explicit
+`PromoteToMesh` request on a finalized relay-floor room whose every routed seat supports mesh + WebRTC; that publishes a fresh mesh generation and never downgrades or switches a
+non-relay session. Otherwise, only an invalidated plan _parameter_ triggers a re-emission: a
 `host`-topology session whose **stored host can no longer anchor the session** — no longer a member, or (after a reconnect that downgraded its negotiated capabilities) seated but
 no longer capable of the session's topology/transport. Both membership-touching events check for it:
 

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Let a finalized relay-floor room promote to mesh with one fresh reciprocal WebRTC generation when every routed seat supports it (#1889).
+
 ### Fixed
 
 - Reject game names that contain only whitespace (#1847).

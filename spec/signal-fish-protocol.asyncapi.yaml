@@ -1330,6 +1330,24 @@ components:
           properties:
             player_id: { type: string, format: uuid }
       required: [type, data]
+    PromoteToMesh:
+      type: object
+      description: >-
+        Any routed seated member may request one promotion of a finalized
+        relay-floor room to a fresh mesh + webrtc generation. The room must
+        still be finalized; every current routed seat must have negotiated v3,
+        mesh, and webrtc; and the game's topology ceiling must allow mesh. The
+        server keeps the room id, code, authority, and player identities. It
+        publishes one fresh per-recipient SessionPlan generation with reciprocal
+        offerers, stores the mesh plan as the sticky decision, and keeps relay
+        delivery available. Success responses use the SessionPromoted result;
+        refusals use OperationFailed and leave the relay session unchanged.
+        Concurrent or duplicate requests serialize on the room event gate; after
+        one succeeds, the stored mesh plan makes every later request fail with
+        INVALID_ROOM_STATE.
+      properties:
+        type: { const: PromoteToMesh }
+      required: [type]
     RoomOperation:
       type: object
       description: >-
@@ -1341,8 +1359,8 @@ components:
         duplicate operations MAY re-execute and re-apply their effects.
         Senders SHOULD correlate operation_id values and deduplicate on their
         side, and every new operation added to this surface MUST establish
-        its own server-side replay guard (today: `ALREADY_IN_ROOM` and the
-        seat-fill gate).
+        its own server-side replay guard (today: `ALREADY_IN_ROOM`, the
+        seat-fill gate, and the relay-floor check for `PromoteToMesh`).
       properties:
         type: { const: RoomOperation }
         data:
@@ -1363,6 +1381,7 @@ components:
                 - { $ref: '#/components/schemas/BanPlayer' }
                 - { $ref: '#/components/schemas/UnbanPlayer' }
                 - { $ref: '#/components/schemas/TransferAuthority' }
+                - { $ref: '#/components/schemas/PromoteToMesh' }
       required: [type, data]
     TransportStatus:
       type: object
@@ -2509,6 +2528,21 @@ components:
           properties:
             player_id: { type: string, format: uuid }
       required: [type, data]
+    SessionPromoted:
+      type: object
+      description: >-
+        The requested PromoteToMesh operation succeeded. Every routed v3 member
+        received a fresh mesh + webrtc SessionPlan with this generation. Relay
+        delivery remains available during and after negotiation.
+      properties:
+        type: { const: SessionPromoted }
+        data:
+          type: object
+          additionalProperties: false
+          required: [generation]
+          properties:
+            generation: { $ref: '#/components/schemas/SessionGeneration' }
+      required: [type, data]
     RoomOperationResult:
       type: object
       description: >-
@@ -2543,6 +2577,7 @@ components:
                 - { $ref: '#/components/schemas/PlayerBanned' }
                 - { $ref: '#/components/schemas/PlayerUnbanned' }
                 - { $ref: '#/components/schemas/AuthorityTransferred' }
+                - { $ref: '#/components/schemas/SessionPromoted' }
       required: [type, data]
     NewSpectatorJoined:
       type: object

@@ -24,10 +24,11 @@ mod test_helpers;
 mod websocket_test_helpers;
 
 use futures_util::SinkExt;
+use serde_json::json;
 use signal_fish_server::config::{AppRegistrationEntry, SessionConfig, TurnConfig};
 use signal_fish_server::protocol::{
-    ClientMessage, IceServer, LobbyState, PlayerId, RoomJoinedPayload, ServerMessage, Topology,
-    Transport,
+    ClientMessage, IceServer, LobbyState, PlayerId, RoomJoinedPayload, RoomOperationRequest,
+    RoomOperationResult, ServerMessage, SessionGeneration, Topology, Transport,
 };
 use signal_fish_server::server::{EnhancedGameServer, ServerConfig};
 use signal_fish_server::websocket::{create_router, websocket_route_v3};
@@ -161,6 +162,7 @@ async fn authenticate(
     protocol_version: Option<u16>,
     transports: Option<Vec<Transport>>,
     topologies: Option<Vec<Topology>>,
+    requested_capabilities: Option<Vec<String>>,
 ) {
     send(
         ws,
@@ -173,7 +175,7 @@ async fn authenticate(
             protocol_version,
             supported_transports: transports,
             supported_topologies: topologies,
-            requested_capabilities: None,
+            requested_capabilities,
         },
     )
     .await;
@@ -195,13 +197,26 @@ async fn authenticate_v3_full(ws: &mut WsStream) {
         Some(3),
         Some(vec![Transport::Relay, Transport::WebRtc]),
         Some(vec![Topology::Relay, Topology::Host, Topology::Mesh]),
+        None,
+    )
+    .await;
+}
+
+/// Authenticate as a v3 client that also requests correlated room operations.
+async fn authenticate_v3_full_room_ops(ws: &mut WsStream) {
+    authenticate(
+        ws,
+        Some(3),
+        Some(vec![Transport::Relay, Transport::WebRtc]),
+        Some(vec![Topology::Relay, Topology::Host, Topology::Mesh]),
+        Some(vec!["room_operation_ids".to_string()]),
     )
     .await;
 }
 
 /// Authenticate as a pure v2 client on the v3 endpoint (relay-only).
 async fn authenticate_v2(ws: &mut WsStream) {
-    authenticate(ws, Some(2), None, None).await;
+    authenticate(ws, Some(2), None, None, None).await;
 }
 
 /// Join (or create) a room, returning the full `RoomJoined` payload so tests
@@ -300,6 +315,85 @@ async fn expect_finalize_plan(ws: &mut WsStream, who: &str) -> SessionPlan {
         },
     )
     .await
+}
+
+async fn send_room_operation(
+    ws: &mut WsStream,
+    operation_id: PlayerId,
+    operation: RoomOperationRequest,
+) {
+    send(
+        ws,
+        &ClientMessage::RoomOperation {
+            operation_id,
+            operation: Box::new(operation),
+        },
+    )
+    .await;
+}
+
+/// Await one successful mesh promotion. The server queues every plan before
+/// the correlated result, so the last plan seen before the result is this
+/// publication's plan.
+async fn expect_mesh_promotion(
+    ws: &mut WsStream,
+    operation_id: PlayerId,
+) -> (SessionGeneration, SessionPlan) {
+    let mut plan = None;
+    next_matching_server_message_within(
+        ws,
+        SERVER_MESSAGE_TIMEOUT,
+        "mesh promotion result",
+        |message| match message {
+            ServerMessage::SessionPlan(payload) => {
+                plan = Some(payload);
+                None
+            }
+            ServerMessage::RoomOperationResult {
+                operation_id: actual,
+                result,
+            } if actual == operation_id => match *result {
+                RoomOperationResult::SessionPromoted { generation } => Some((
+                    generation,
+                    plan.take()
+                        .expect("promotion plan must precede its correlated result"),
+                )),
+                other => panic!("mesh promotion failed: {other:?}"),
+            },
+            other => panic!("unexpected message while awaiting mesh promotion: {other:?}"),
+        },
+    )
+    .await
+}
+
+/// Await one correlated refusal and prove no plan was published.
+async fn expect_mesh_promotion_refused(
+    ws: &mut WsStream,
+    operation_id: PlayerId,
+) -> RoomOperationResult {
+    let mut plan_seen = false;
+    let result = next_matching_server_message_within(
+        ws,
+        SERVER_MESSAGE_TIMEOUT,
+        "mesh promotion refusal",
+        |message| match message {
+            ServerMessage::SessionPlan(_) => {
+                plan_seen = true;
+                None
+            }
+            ServerMessage::RoomOperationResult {
+                operation_id: actual,
+                result,
+            } if actual == operation_id => Some(*result),
+            _ => None,
+        },
+    )
+    .await;
+    assert!(
+        !plan_seen,
+        "a refused promotion must not publish a SessionPlan"
+    );
+    result
 }
 
 /// Expect the exact next message to be `PlayerLeft(left)`.
@@ -674,5 +768,409 @@ async fn mesh_late_join_refreshes_joiner_and_existing_member_plans() {
 
     expect_no_server_message_within(&mut joiner, SILENCE_WINDOW, "joiner after its plan").await;
     expect_no_server_message_within(&mut peer_a, SILENCE_WINDOW, "peer_a after its refresh").await;
+    running_server.shutdown().await;
+}
+
+struct RelayRoomFixture {
+    peer_a: WsStream,
+    legacy: WsStream,
+    room_code: String,
+    peer_a_id: PlayerId,
+    legacy_id: PlayerId,
+    floor_generation: SessionGeneration,
+}
+
+/// Finalize a two-seat room to the relay floor with one v3 WebRTC-capable
+/// member and one v2 member. The v2 member keeps the room on relay and provides
+/// the incompatible seat for refusal tests; closing it opens a capable seat.
+async fn finalize_relay_room(addr: std::net::SocketAddr) -> RelayRoomFixture {
+    let mut peer_a = connect(addr).await;
+    authenticate_v3_full_room_ops(&mut peer_a).await;
+    let joined = join_room(&mut peer_a, None, "PeerA", 2).await;
+    let (room_code, peer_a_id) = (joined.room_code, joined.player_id);
+
+    let mut legacy = connect(addr).await;
+    authenticate_v2(&mut legacy).await;
+    let legacy_id = join_room(&mut legacy, Some(room_code.clone()), "Legacy", 2)
+        .await
+        .player_id;
+
+    ready(&mut peer_a).await;
+    await_ready_count(&mut peer_a, 1).await;
+    await_ready_count(&mut legacy, 1).await;
+    ready(&mut legacy).await;
+    await_ready_count(&mut peer_a, 2).await;
+    await_ready_count(&mut legacy, 2).await;
+
+    send(&mut peer_a, &ClientMessage::StartGame).await;
+    let floor_plan = expect_finalize_plan(&mut peer_a, "peer_a").await;
+    assert_relay_floor_plan(&floor_plan, "peer_a initial floor");
+    next_matching_server_message_within(
+        &mut legacy,
+        SERVER_MESSAGE_TIMEOUT,
+        "legacy finalization GameStarting",
+        |message| matches!(message, ServerMessage::GameStarting { .. }).then_some(()),
+    )
+    .await;
+
+    RelayRoomFixture {
+        peer_a,
+        legacy,
+        room_code,
+        peer_a_id,
+        legacy_id,
+        floor_generation: floor_plan.generation,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_relay_room_to_mesh_publishes_fresh_reciprocal_generation() {
+    let running_server = start_server_with_session(mesh_session_config()).await;
+    let addr = running_server.addr();
+    let mut room = finalize_relay_room(addr).await;
+
+    // The only incompatible seat leaves. A capable v3 joiner fills the open
+    // seat; the room remains on the sticky relay floor until an explicit
+    // promotion.
+    room.legacy.close(None).await.expect("close legacy socket");
+    expect_player_left(&mut room.peer_a, room.legacy_id, "peer_a").await;
+
+    let mut joiner = connect(addr).await;
+    authenticate_v3_full_room_ops(&mut joiner).await;
+    let joiner_joined = join_room(&mut joiner, Some(room.room_code.clone()), "Joiner", 2).await;
+    let joiner_id = joiner_joined.player_id;
+    assert_eq!(joiner_joined.lobby_state, LobbyState::Finalized);
+
+    next_matching_server_message_within(
+        &mut room.peer_a,
+        SERVER_MESSAGE_TIMEOUT,
+        "peer_a PlayerJoined",
+        |message| match message {
+            ServerMessage::PlayerJoined { player } => {
+                assert_eq!(player.id, joiner_id);
+                Some(())
+            }
+            other => panic!("peer_a expected PlayerJoined, got {other:?}"),
+        },
+    )
+    .await;
+    let incumbent_floor = next_matching_server_message_within(
+        &mut room.peer_a,
+        SERVER_MESSAGE_TIMEOUT,
+        "incumbent relay refresh",
+        |message| match message {
+            ServerMessage::SessionPlan(plan) => Some(plan),
+            other => panic!("peer_a expected relay refresh, got {other:?}"),
+        },
+    )
+    .await;
+    let joiner_floor = next_matching_server_message_within(
+        &mut joiner,
+        SERVER_MESSAGE_TIMEOUT,
+        "joiner relay plan",
+        |message| match message {
+            ServerMessage::SessionPlan(plan) => Some(plan),
+            other => panic!("joiner expected relay plan, got {other:?}"),
+        },
+    )
+    .await;
+    assert_relay_floor_plan(&incumbent_floor, "incumbent refresh");
+    assert_relay_floor_plan(&joiner_floor, "joiner floor");
+    expect_no_server_message_within(&mut room.peer_a, SILENCE_WINDOW, "peer_a before promotion")
+        .await;
+    expect_no_server_message_within(&mut joiner, SILENCE_WINDOW, "joiner before promotion").await;
+
+    // Original inputs still travel over relay before the transition.
+    send(
+        &mut room.peer_a,
+        &ClientMessage::GameData {
+            data: json!({"phase": "relay-before"}),
+            class: None,
+            key: None,
+        },
+    )
+    .await;
+    next_matching_server_message_within(
+        &mut joiner,
+        SERVER_MESSAGE_TIMEOUT,
+        "relay input before promotion",
+        |message| match message {
+            ServerMessage::GameData {
+                from_player, data, ..
+            } if from_player == room.peer_a_id && data == json!({"phase": "relay-before"}) => {
+                Some(())
+            }
+            other => panic!("joiner expected the pre-promotion relay input, got {other:?}"),
+        },
+    )
+    .await;
+
+    let operation_id = PlayerId::new_v4();
+    let mut request = room.peer_a;
+    send_room_operation(
+        &mut request,
+        operation_id,
+        RoomOperationRequest::PromoteToMesh,
+    )
+    .await;
+    let (generation, peer_a_plan) = expect_mesh_promotion(&mut request, operation_id).await;
+    let joiner_plan = next_matching_server_message_within(
+        &mut joiner,
+        SERVER_MESSAGE_TIMEOUT,
+        "joiner promoted SessionPlan",
+        |message| match message {
+            ServerMessage::SessionPlan(plan) => Some(plan),
+            other => panic!("joiner expected promoted SessionPlan, got {other:?}"),
+        },
+    )
+    .await;
+    room.peer_a = request;
+
+    assert_ne!(
+        generation, room.floor_generation,
+        "promotion must publish a fresh signaling generation"
+    );
+    assert_eq!(peer_a_plan.generation, generation);
+    assert_eq!(joiner_plan.generation, generation);
+    for plan in [&peer_a_plan, &joiner_plan] {
+        assert_eq!(plan.topology, Topology::Mesh);
+        assert_eq!(plan.transport, Transport::WebRtc);
+        assert_eq!(plan.host, None);
+        assert_eq!(plan.fallback, Transport::Relay);
+        assert_eq!(plan.peers.len(), 1);
+        assert_static_then_default_stun_ice(&plan.ice_servers);
+    }
+    assert_eq!(peer_a_plan.peers[0].player_id, joiner_id);
+    assert_eq!(joiner_plan.peers[0].player_id, room.peer_a_id);
+    assert_ne!(
+        peer_a_plan.peers[0].initiate, joiner_plan.peers[0].initiate,
+        "exactly one side of the promoted mesh pair must offer"
+    );
+    assert_eq!(
+        peer_a_plan.peers[0].initiate,
+        room.peer_a_id < joiner_id,
+        "the offerer follows the deterministic UUID rule"
+    );
+
+    // Relay stays available after the promotion.
+    send(
+        &mut room.peer_a,
+        &ClientMessage::GameData {
+            data: json!({"phase": "relay-after"}),
+            class: None,
+            key: None,
+        },
+    )
+    .await;
+    next_matching_server_message_within(
+        &mut joiner,
+        SERVER_MESSAGE_TIMEOUT,
+        "relay input after promotion",
+        |message| match message {
+            ServerMessage::GameData {
+                from_player, data, ..
+            } if from_player == room.peer_a_id && data == json!({"phase": "relay-after"}) => {
+                Some(())
+            }
+            other => panic!("joiner expected the post-promotion relay input, got {other:?}"),
+        },
+    )
+    .await;
+
+    // Signaling is carried on the promoted generation in both directions. The
+    // full browser/native WebRTC exchange remains a separate acceptance layer.
+    send(
+        &mut room.peer_a,
+        &ClientMessage::Signal {
+            to: joiner_id,
+            generation,
+            signal: json!({"Offer": "v=0\r\ns=promotion\r\n"}),
+        },
+    )
+    .await;
+    next_matching_server_message_within(
+        &mut joiner,
+        SERVER_MESSAGE_TIMEOUT,
+        "promoted offer",
+        |message| match message {
+            ServerMessage::Signal {
+                from,
+                generation: actual,
+                signal,
+            } if from == room.peer_a_id
+                && actual == generation
+                && signal == json!({"Offer": "v=0\r\ns=promotion\r\n"}) =>
+            {
+                Some(())
+            }
+            other => panic!("joiner expected the promoted offer, got {other:?}"),
+        },
+    )
+    .await;
+    send(
+        &mut joiner,
+        &ClientMessage::Signal {
+            to: room.peer_a_id,
+            generation,
+            signal: json!({"Answer": "v=0\r\ns=promotion-answer\r\n"}),
+        },
+    )
+    .await;
+    next_matching_server_message_within(
+        &mut room.peer_a,
+        SERVER_MESSAGE_TIMEOUT,
+        "promoted answer",
+        |message| match message {
+            ServerMessage::Signal {
+                from,
+                generation: actual,
+                signal,
+            } if from == joiner_id
+                && actual == generation
+                && signal == json!({"Answer": "v=0\r\ns=promotion-answer\r\n"}) =>
+            {
+                Some(())
+            }
+            other => panic!("peer_a expected the promoted answer, got {other:?}"),
+        },
+    )
+    .await;
+
+    // The promoted plan is the stored decision: a later capable joiner gets a
+    // mesh plan, not a relay refresh, and the incumbent receives the matching
+    // complete generation.
+    joiner.close(None).await.expect("close joiner socket");
+    expect_player_left(&mut room.peer_a, joiner_id, "peer_a").await;
+    let mut late_joiner = connect(addr).await;
+    authenticate_v3_full(&mut late_joiner).await;
+    let late_joined = join_room(
+        &mut late_joiner,
+        Some(room.room_code.clone()),
+        "LateJoiner",
+        2,
+    )
+    .await;
+    let late_id = late_joined.player_id;
+    assert_eq!(
+        late_joined.lobby_state,
+        LobbyState::Finalized,
+        "the promoted room stays finalized"
+    );
+    let late_plan = next_matching_server_message_within(
+        &mut late_joiner,
+        SERVER_MESSAGE_TIMEOUT,
+        "late joiner promoted plan",
+        |message| match message {
+            ServerMessage::SessionPlan(plan) => Some(plan),
+            other => panic!("late joiner expected the stored mesh plan, got {other:?}"),
+        },
+    )
+    .await;
+    next_matching_server_message_within(
+        &mut room.peer_a,
+        SERVER_MESSAGE_TIMEOUT,
+        "peer_a late PlayerJoined",
+        |message| match message {
+            ServerMessage::PlayerJoined { player } => {
+                assert_eq!(player.id, late_id);
+                Some(())
+            }
+            other => panic!("peer_a expected the late PlayerJoined, got {other:?}"),
+        },
+    )
+    .await;
+    let late_incumbent_plan = next_matching_server_message_within(
+        &mut room.peer_a,
+        SERVER_MESSAGE_TIMEOUT,
+        "peer_a late mesh refresh",
+        |message| match message {
+            ServerMessage::SessionPlan(plan) => Some(plan),
+            other => panic!("peer_a expected the late mesh refresh, got {other:?}"),
+        },
+    )
+    .await;
+    assert_eq!(late_plan.generation, late_incumbent_plan.generation);
+    assert_ne!(
+        late_plan.generation, generation,
+        "the late join publishes a fresh generation from the stored mesh plan"
+    );
+    for plan in [&late_plan, &late_incumbent_plan] {
+        assert_eq!(plan.topology, Topology::Mesh);
+        assert_eq!(plan.transport, Transport::WebRtc);
+        assert_eq!(plan.peers.len(), 1);
+    }
+    assert_eq!(late_plan.peers[0].player_id, room.peer_a_id);
+    assert_eq!(late_incumbent_plan.peers[0].player_id, late_id);
+    assert_ne!(
+        late_plan.peers[0].initiate, late_incumbent_plan.peers[0].initiate,
+        "the late-join refresh keeps one offerer per pair"
+    );
+
+    room.peer_a.close(None).await.expect("close peer_a socket");
+    late_joiner
+        .close(None)
+        .await
+        .expect("close late joiner socket");
+    running_server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_to_mesh_refuses_an_incompatible_seat_without_publishing() {
+    let running_server = start_server_with_session(mesh_session_config()).await;
+    let addr = running_server.addr();
+    let mut room = finalize_relay_room(addr).await;
+
+    let operation_id = PlayerId::new_v4();
+    send_room_operation(
+        &mut room.peer_a,
+        operation_id,
+        RoomOperationRequest::PromoteToMesh,
+    )
+    .await;
+    let refusal = expect_mesh_promotion_refused(&mut room.peer_a, operation_id).await;
+    match refusal {
+        RoomOperationResult::OperationFailed { reason, error_code } => {
+            assert_eq!(
+                error_code,
+                Some(signal_fish_server::protocol::ErrorCode::RoomSessionIncompatible)
+            );
+            assert!(
+                reason.contains("Legacy"),
+                "the refusal must name the incompatible seat: {reason}"
+            );
+        }
+        other => panic!("expected an incompatible-seat refusal, got {other:?}"),
+    }
+    expect_no_server_message_within(&mut room.peer_a, SILENCE_WINDOW, "peer_a after refusal").await;
+
+    // The relay session is unchanged: original inputs still reach the v2 seat.
+    send(
+        &mut room.peer_a,
+        &ClientMessage::GameData {
+            data: json!({"phase": "relay-after-refusal"}),
+            class: None,
+            key: None,
+        },
+    )
+    .await;
+    next_matching_server_message_within(
+        &mut room.legacy,
+        SERVER_MESSAGE_TIMEOUT,
+        "relay input after refusal",
+        |message| match message {
+            ServerMessage::GameData {
+                from_player, data, ..
+            } if from_player == room.peer_a_id
+                && data == json!({"phase": "relay-after-refusal"}) =>
+            {
+                Some(())
+            }
+            other => panic!("legacy expected the relay input after refusal, got {other:?}"),
+        },
+    )
+    .await;
+
+    room.peer_a.close(None).await.expect("close peer_a socket");
+    room.legacy.close(None).await.expect("close legacy socket");
     running_server.shutdown().await;
 }

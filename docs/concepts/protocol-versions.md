@@ -25,7 +25,7 @@ v3 server observes pure v2 behavior.
 | Endpoint | `/v2/ws` (default protocol version 2) | `/v3/ws` (default protocol version 3); same handler as `/v2/ws` |
 | `Authenticate` fields | `app_id` (+ optional `sdk_version`, `platform`, `game_data_format`) | v2 fields **plus** optional `protocol_version`, `supported_transports`, `supported_topologies`, `requested_capabilities` |
 | Message set | v2 messages (incl. `StartGame` to finalize the lobby) | v2 messages **plus** `SessionPlan`, `Signal`, `NewPeer`, `TransportStatus`, `PeerTransportStatus`, `DeliveryReport`, `GoingAway`, opt-in `RelayStats`, and opt-in `RoomOperation` / `RoomOperationResult` |
-| Topologies | `relay` only | `relay`, `host`, `mesh` (room-wide, chosen at finalization) |
+| Topologies | `relay` only | `relay`, `host`, `mesh` (room-wide, chosen at finalization; a relay room may promote to mesh) |
 | Transports | `relay` only | `relay`, `direct`, `webrtc` |
 | Relay delivery | Reliable FIFO; raw binary is reliable | Default/reliable unchanged; JSON also supports keyed `latest` and `volatile`; raw binary remains reliable |
 | Gap accountability | No sequence metadata | The union of prior exact `DeliveryReport` ranges authorizes continuing-connection gaps; aggregate `RelayStats` never does |
@@ -62,7 +62,9 @@ host + direct
 relay (floor)      ← always available
 ```
 
-The chosen topology and transport are **sticky for the session lifetime** — the ladder is never re-run mid-session, even when departures widen the capability intersection.
+The chosen topology and transport are **sticky for the session lifetime** — the ladder is never re-run mid-session, even when departures widen the capability intersection. The one
+exception is an explicit `PromoteToMesh` room operation: a finalized relay-floor room whose every routed seat supports mesh + WebRTC can promote to a fresh mesh generation. It never
+downgrades or switches a non-relay session.
 
 ## Migrating a v2 client to v3
 

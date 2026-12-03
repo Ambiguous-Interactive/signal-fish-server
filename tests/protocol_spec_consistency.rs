@@ -2295,6 +2295,9 @@ fn nested_result_schema_accepts_all_wire_variants_and_rejects_invalid_results() 
     for protected in [false, true] {
         results.push(json!({"type":"RoomAccessUpdated", "data":{"requires_password":protected}}));
     }
+    results.push(json!({"type":"SessionPromoted", "data":{
+        "generation":"cccccccc-cccc-cccc-cccc-cccccccccccc"
+    }}));
     let mut covered = BTreeSet::new();
     for result in results {
         let tag = result["type"].as_str().expect("result tag");
@@ -2763,6 +2766,7 @@ fn inbound_schema_accepts_wire_samples_and_only_supported_nested_commands() {
         json!({"type":"BanPlayer", "data":{"player_id":player}}),
         json!({"type":"UnbanPlayer", "data":{"player_id":player}}),
         json!({"type":"TransferAuthority", "data":{"player_id":player}}),
+        json!({"type":"PromoteToMesh"}),
     ] {
         let kind = operation["type"].as_str().expect("operation type");
         check(&wrap(operation.clone()));

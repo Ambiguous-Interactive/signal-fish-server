@@ -1368,7 +1368,7 @@ These messages exist only on a negotiated v3 connection (and the correlated pair
 | `RelayStats` | server → client | Optional per-connection relay delivery counters when `websocket.delivery_stats_interval_secs` is enabled |
 | `DeliveryReport` | server → client | Cumulative per-class outcomes plus exact sequence ranges omitted for this connection |
 | `GoingAway` | server → client | Shutdown-drain advisory sent before the server closes the socket with `4000 server_shutdown` |
-| `RoomOperation` | client → server | Wrap one join, leave, reconnect, spectator-join, or spectator-leave command with a client UUID |
+| `RoomOperation` | client → server | Wrap one join, leave, reconnect, spectator, moderation, authority-transfer, or promotion command with a client UUID |
 | `RoomOperationResult` | server → client | Echo that UUID on the command's terminal result |
 
 #### Correlated room operations
@@ -1405,9 +1405,9 @@ While the physical connection remains deliverable, the server attempts one termi
 ```
 
 The nested request types are `JoinRoom`, `LeaveRoom`, `Reconnect`, `JoinAsSpectator`, `LeaveSpectator`, `KickPlayer`, `RegenerateRoomCode`, `SetRoomAccess`, `BanPlayer`,
-`UnbanPlayer`, and `TransferAuthority`. Their success/failure result types retain the legacy payloads; `OperationFailed` covers a valid correlated command that cannot produce its
-operation-specific success result. A malformed top-level frame may still receive an uncorrelated top-level `Error`, because the server cannot safely trust an operation ID from
-undecodable input.
+`UnbanPlayer`, `TransferAuthority`, and `PromoteToMesh`. Their success/failure result types retain the legacy payloads; `OperationFailed` covers a valid correlated command that
+cannot produce its operation-specific success result. A malformed top-level frame may still receive an uncorrelated top-level `Error`, because the server cannot safely trust an
+operation ID from undecodable input.
 
 The moderation operations are authority-only (v3 only):
 
@@ -1441,6 +1441,15 @@ The moderation operations are authority-only (v3 only):
   carries no room code: after a rotation, the successor knows only their join-time code (issue #566). Refusals use `NOT_ROOM_AUTHORITY`, `TRANSFER_TARGET_NOT_FOUND` (target is not
   a seated member), or `INVALID_INPUT` (self-transfer).
 
+The session-transition operation is available to any routed seated member (v3 only):
+
+- `PromoteToMesh` promotes a finalized relay-floor room to a fresh mesh + WebRTC generation (issue #1889). The room must still be finalized;
+  every current routed seat must have negotiated v3, mesh, and WebRTC; and the game's topology ceiling must allow mesh. The room id, code, authority, and player identities stay
+  unchanged. The server publishes one fresh per-recipient `SessionPlan` generation with reciprocal offerers, stores the mesh plan as the sticky decision, and keeps relay delivery
+  available during negotiation. The requester receives `SessionPromoted { generation }`. A refusal leaves the relay session unchanged and uses `ROOM_SESSION_INCOMPATIBLE` for an
+  incapable seat, `INVALID_ROOM_STATE` for a non-finalized, already-upgraded, or mesh-forbidden room, or `UNSUPPORTED_TRANSPORT` when WebRTC is disabled. Concurrent or duplicate
+  requests serialize on the room event gate; after one succeeds, the stored mesh plan makes every later request fail with `INVALID_ROOM_STATE`.
+
 Join-password fields also exist outside the capability envelope: `JoinRoom.password` and `JoinAsSpectator.password` are optional on both the legacy top-level commands and their
 correlated forms, so a pre-capability client can still present the password of a room an authority sealed. A password presented to an open room is refused with `PASSWORD_REQUIRED`
 (issue #546): the join states the intent to enter a sealed room, and an open room under that code was created by someone else.
@@ -1449,7 +1458,8 @@ Generate a UUID that is unique among live and recently completed operations on t
 form; any other encoding is rejected as a malformed frame. The scope continues across a successful `Reconnect` on that socket, while a new physical connection starts a new scope.
 The server echoes IDs but does not deduplicate requests or make them idempotent: duplicate operations MAY re-execute and re-apply their effects, so senders SHOULD correlate
 `operation_id` values and deduplicate on their side, and every new operation added to `RoomOperationRequest` MUST establish its own server-side replay guard (today:
-`ALREADY_IN_ROOM` and the seat-fill gate). Autonomous lifecycle events (for example, disconnect-driven `SpectatorLeft`) remain top-level and never impersonate an operation result.
+`ALREADY_IN_ROOM`, the seat-fill gate, and the relay-floor check for `PromoteToMesh`). Autonomous lifecycle events (for example, disconnect-driven `SpectatorLeft`) remain
+top-level and never impersonate an operation result.
 As with every WebSocket response, a connection close, shutdown drain, or terminal slow-consumer eviction can prevent the envelope from reaching the client; a missing result is not
 permission to reuse the UUID or assume the command did not commit.
 
@@ -1530,9 +1540,13 @@ it as a network identity, or prove it reachable.
 - **Late join / reconnect into a finalized room.** Every current v3 member receives a complete, tailored plan. The joining actor and incumbents therefore cross the same lifecycle
   boundary with one authoritative peer set; stale links are removed without depending on an additive delta. A room with no sticky non-relay entry derives an explicit
   `relay`/`relay` refresh from that absence.
+- **Explicit relay-to-mesh promotion.** A `PromoteToMesh` room operation on a finalized relay-floor room checks every routed seat, then publishes one fresh mesh + WebRTC generation
+  with reciprocal offerers and stores it as the sticky decision. This is the only mid-session topology/transport change: it upgrades from the relay floor to mesh + WebRTC and never
+  downgrades or switches a non-relay session. A refused request leaves the relay plan and generation unchanged.
 
 The topology and transport of a session are **sticky for its lifetime**: the selection ladder runs once at finalization and is never re-run mid-session, even when departures widen
-the capability intersection. A re-issued plan changes derived fields (`peers`, `host`, `direct_endpoint`, `ice_servers`) and its generation. Re-issued and late-join plan peer lists
+the capability intersection. The single exception is an explicit, fully capable `PromoteToMesh` request. A re-issued plan changes derived fields (`peers`, `host`,
+`direct_endpoint`, `ice_servers`) and its generation. Re-issued and late-join plan peer lists
 contain only peers that can run the session — that negotiated v3 plus the session's topology **and** transport. A joiner that cannot run the session is rejected at admission with
 `ROOM_SESSION_INCOMPATIBLE` (see below), so a live non-relay session's membership stays uniformly capable; what can remain is an incumbent that **reconnected** with downgraded
 capabilities (a reconnect owns its seat and is never rejected for capability reasons; lifecycle refusals such as `SERVER_DRAINING` shutdown-drain admission, or a refusal because
@@ -1690,8 +1704,8 @@ This ladder is the single source of truth in `src/server/session_policy.rs` (`UP
 ### Late-join decision table
 
 A peer joining or reconnecting _after_ finalization is brought up to date from the room's running decision (the ladder is _not_ re-run over the current members, so a session that
-finalized to the relay floor stays relay even if every remaining member could now do better). The server refreshes the complete `SessionPlan` for every current v3 member; v2
-members receive only their frozen lifecycle traffic:
+finalized to the relay floor stays relay even if every remaining member could now do better, unless the room explicitly succeeds at `PromoteToMesh`). The server refreshes the
+complete `SessionPlan` for every current v3 member; v2 members receive only their frozen lifecycle traffic:
 
 | `room.lobby_state` | Stored (running) plan | Joiner receives | Existing members receive |
 |---|---|---|---|
@@ -1701,7 +1715,8 @@ members receive only their frozen lifecycle traffic:
 | `Finalized` | `host + webrtc` | capable: `SessionPlan` (star view: client targets the stored host; a rejoining host targets all clients); incapable: rejected with `ROOM_SESSION_INCOMPATIBLE` | every v3 incumbent: complete refreshed `SessionPlan` |
 | `Finalized` | `host + direct` | capable: `SessionPlan` (empty `ice_servers`); incapable: rejected with `ROOM_SESSION_INCOMPATIBLE` | every v3 incumbent: complete refreshed `SessionPlan` |
 
-"Capable" means the joiner negotiated v3 plus the stored session's topology and transport — exactly the membership shape selection required at finalize.
+"Capable" means the joiner negotiated v3 plus the stored session's topology and transport — exactly the membership shape selection required at finalize. After a successful
+`PromoteToMesh`, the stored plan becomes `mesh + webrtc`, so later joins use the mesh row; the room id, code, authority, and player identities are unchanged.
 
 Every plan is v3-gated. A **new** joiner that cannot run the stored non-relay session — one that did not negotiate v3 plus the session's topology **and** transport (a relay-only
 client, a pure-v2 client, or one that negotiated the `webrtc` transport but not the session's topology) — is rejected at admission with `ROOM_SESSION_INCOMPATIBLE`: admitting it

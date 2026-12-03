@@ -569,6 +569,15 @@ impl EnhancedGameServer {
                         )
                         .await;
                     }
+                    RoomOperationRequest::PromoteToMesh => {
+                        drop(_guard);
+                        self.handle_promote_to_mesh_from_lifecycle(
+                            player_id,
+                            operation_id,
+                            source_lifecycle,
+                        )
+                        .await;
+                    }
                 }
             }
             ClientMessage::TransportStatus {

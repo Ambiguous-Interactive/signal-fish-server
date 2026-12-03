@@ -300,9 +300,11 @@ pub struct ServerMetrics {
     /// re-plan **event**, NOT per recipient. Counted whenever an invalid
     /// stored host (absent from the room, or seated but no longer capable of
     /// the session) is replaced via re-election and fresh plans are emitted —
-    /// after a departure, or healing a wedged entry during a late join. NOT
-    /// counted when no remaining member can host the session (the stored plan
-    /// is dropped and nothing is emitted — no re-plan happened).
+    /// after a departure, or healing a wedged entry during a late join — or a
+    /// finalized relay-floor room is explicitly promoted to mesh + WebRTC
+    /// (issue #1889). NOT counted when no remaining member can host the
+    /// session (the stored plan is dropped and nothing is emitted — no re-plan
+    /// happened).
     pub session_replans_emitted: AtomicU64,
     /// Late-join / reconnect plan publications: one per joining actor that
     /// received a plan for an already-active session. A reconnect refreshes all
