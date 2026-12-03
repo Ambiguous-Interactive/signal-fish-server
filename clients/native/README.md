@@ -357,8 +357,8 @@ system write can retain one bounded writer thread until the pipe drains, closes,
 | `session_plan` | `topology`, `transport`, `host`, `peers[{player_id, initiate}]`, `ice_servers_count`, `fallback` | The full authoritative per-recipient v3 directive; Relay/Relay carries no peers. This WebRTC reference client explicitly rejects Direct plans, reports `connected: false`, and uses the relay fallback |
 | `new_peer` | `peer_id`, `you_initiate` | Compatible incremental pairing directive (the universal server uses full plans) |
 | `mesh_promotion_requested` | `operation_id` | `--promote-mesh-on-peer-leave` sent one `PromoteToMesh` room operation |
-| `mesh_promotion_accepted` | `generation` | The server accepted the promotion; the matching fresh `session_plan` follows |
-| `mesh_promotion_refused` | `reason`, `error_code` | The server refused the promotion; the relay session stays active |
+| `mesh_promotion_accepted` | `generation` | The server accepted the promotion. A fresh `session_plan` with the same generation is published; a consumer matching the two must also scan events it has already read |
+| `mesh_promotion_refused` | `reason`, `error_code` | The server refused the promotion; the request did not change the plan. Do not infer the current topology from the refusal |
 | `p2p_gate_released` | `pending_pairs` | Native-only harness proof that the release-file barrier opened and released the expected planned pairs |
 | `signal_sent` | `to`, `kind` | Outbound `Signal` relayed (`kind` ∈ `offer`/`answer`/`ice_candidate`/`pair_retry`/`other`) |
 | `signal_received` | `from`, `kind` | Inbound `Signal` arrived (emitted even when `--cripple-ice` then drops it) |

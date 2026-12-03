@@ -37,6 +37,7 @@
 //! `RoomJoined` / `Reconnected` so v3 WebRTC-capable clients can gather
 //! candidates during the lobby wait. The `SessionPlan` ICE list supersedes it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::config::SessionConfig;
@@ -597,6 +598,15 @@ impl SessionPlanProjection<'_> {
             self.host.and_then(peer_for).into_iter().collect()
         }
     }
+}
+
+/// Why an incomplete promotion did not publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MeshPromotionError {
+    /// The routed roster changed after the validation snapshot.
+    RoutingChanged,
+    /// A captured seat lost v3, Mesh, or WebRTC before the commit.
+    Incompatible,
 }
 
 impl EnhancedGameServer {
@@ -1823,20 +1833,35 @@ impl EnhancedGameServer {
             return;
         }
 
-        let Some(generation) = self
+        let generation = match self
             .publish_mesh_promotion(&room_id, members, room_event_guard)
             .await
-        else {
-            self.fail_mesh_promotion(
-                &player_id,
-                operation_id,
-                &close,
-                "The room roster changed before the mesh plan published; retry",
-                ErrorCode::InvalidRoomState,
-                lifecycle_guard,
-            )
-            .await;
-            return;
+        {
+            Ok(generation) => generation,
+            Err(MeshPromotionError::Incompatible) => {
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "Every routed seat must still support mesh over WebRTC",
+                    ErrorCode::RoomSessionIncompatible,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
+            Err(MeshPromotionError::RoutingChanged) => {
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "The room roster changed before the mesh plan published; retry",
+                    ErrorCode::InvalidRoomState,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
         };
 
         let message = ServerMessage::RoomOperationResult {
@@ -1857,12 +1882,14 @@ impl EnhancedGameServer {
         room_id: &RoomId,
         members: Vec<SessionMember>,
         room_event_guard: RoomEventMutationGuard,
-    ) -> Option<SessionGeneration> {
+    ) -> Result<SessionGeneration, MeshPromotionError> {
         let generation = SessionGeneration::new_v4();
         let member_ids: Vec<PlayerId> = members.iter().map(|member| member.player_id).collect();
         let connection_manager = Arc::clone(&self.connection_manager);
+        let incompatible = Arc::new(AtomicBool::new(false));
+        let incompatible_for_hook = Arc::clone(&incompatible);
         let revalidate = Box::new(move || {
-            member_ids.iter().all(|player_id| {
+            let capable = member_ids.iter().all(|player_id| {
                 connection_manager
                     .project_protocol(player_id, |protocol| {
                         crate::session_capability::supports_session(
@@ -1872,7 +1899,11 @@ impl EnhancedGameServer {
                         )
                     })
                     .unwrap_or(false)
-            })
+            });
+            if !capable {
+                incompatible_for_hook.store(true, Ordering::Release);
+            }
+            capable
         });
         let decision = SessionPlanDecision {
             generation,
@@ -1886,17 +1917,24 @@ impl EnhancedGameServer {
             transport: Transport::WebRtc,
             host: None,
         };
-        self.publish_resolved_session(
-            room_id,
-            decision,
-            Some(Some(active)),
-            true,
-            room_event_guard,
-            None,
-            Some(revalidate),
-        )
-        .await
-        .then_some(generation)
+        let committed = self
+            .publish_resolved_session(
+                room_id,
+                decision,
+                Some(Some(active)),
+                true,
+                room_event_guard,
+                None,
+                Some(revalidate),
+            )
+            .await;
+        if committed {
+            Ok(generation)
+        } else if incompatible.load(Ordering::Acquire) {
+            Err(MeshPromotionError::Incompatible)
+        } else {
+            Err(MeshPromotionError::RoutingChanged)
+        }
     }
 
     /// Charge the error budget and send one correlated promotion refusal.

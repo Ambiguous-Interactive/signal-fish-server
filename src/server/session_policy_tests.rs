@@ -7362,11 +7362,17 @@ async fn incomplete_mesh_promotion_publishes_and_stores_nothing() {
             .message_coordinator
             .lock_room_event_mutation(&room)
             .await;
-        let generation = server.publish_mesh_promotion(&room, members, guard).await;
+        let result = server.publish_mesh_promotion(&room, members, guard).await;
 
-        assert!(
-            generation.is_none(),
-            "{disruption}: incomplete publication must not report success"
+        let expected = match disruption {
+            "leave" => super::session_policy::MeshPromotionError::RoutingChanged,
+            "downgrade" => super::session_policy::MeshPromotionError::Incompatible,
+            other => panic!("unknown disruption {other}"),
+        };
+        assert_eq!(
+            result,
+            Err(expected),
+            "{disruption}: incomplete publication must keep its rejection cause"
         );
         assert!(
             server.active_session_plan(&room).is_none(),

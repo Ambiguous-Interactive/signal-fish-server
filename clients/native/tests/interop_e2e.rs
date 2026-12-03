@@ -379,8 +379,14 @@ async fn await_event_matching(
     {
         return event;
     }
+    let deadline = std::time::Instant::now() + timeout;
     loop {
-        let event = client.await_event(event_name, timeout).await;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{event_name}: predicate wait timed out"
+        );
+        let event = client.await_event(event_name, remaining).await;
         if predicate(&event) {
             return event;
         }
@@ -2335,6 +2341,7 @@ async fn relay_room_promotes_to_mesh_and_exchanges_on_live_webrtc() {
         "the promoted pair must keep the original room id"
     );
 
+    let mut relay_generations = Vec::new();
     for (client, who) in [(&mut a, "promote-a"), (&mut b, "promote-b")] {
         client
             .await_event_or_recorded("game_starting", EVENT_TIMEOUT)
@@ -2348,7 +2355,13 @@ async fn relay_room_promotes_to_mesh_and_exchanges_on_live_webrtc() {
         .await;
         relay_session_plan(&client.events, who);
         assert_eq!(str_field(&relay_plan, "transport"), "relay");
+        relay_generations.push(str_field(&relay_plan, "generation").to_string());
     }
+    assert_eq!(
+        relay_generations[0], relay_generations[1],
+        "both relay plans share one authoritative generation"
+    );
+    let relay_generation = relay_generations[0].clone();
     legacy
         .await_event_or_recorded("game_starting", EVENT_TIMEOUT)
         .await;
@@ -2359,6 +2372,45 @@ async fn relay_room_promotes_to_mesh_and_exchanges_on_live_webrtc() {
     await_relay_receipts(&mut a, &expected_a, "promote-a").await;
     await_relay_receipts(&mut b, &expected_b, "promote-b").await;
     await_relay_receipts(&mut legacy, &expected_legacy, "promote-legacy").await;
+    assert_relay_floor_traffic(
+        &a.events,
+        "promote-a",
+        &BTreeMap::from([
+            (b_id.as_str(), b_payload.as_str()),
+            (legacy_id.as_str(), legacy_payload.as_str()),
+        ]),
+    );
+    assert_relay_floor_traffic(
+        &b.events,
+        "promote-b",
+        &BTreeMap::from([
+            (a_id.as_str(), a_payload.as_str()),
+            (legacy_id.as_str(), legacy_payload.as_str()),
+        ]),
+    );
+    assert_relay_floor_traffic(
+        &legacy.events,
+        "promote-legacy",
+        &BTreeMap::from([
+            (a_id.as_str(), a_payload.as_str()),
+            (b_id.as_str(), b_payload.as_str()),
+        ]),
+    );
+    // Capture each survivor's authoritative v3 epoch before promotion. No
+    // join, rejoin, or departure event for that UUID follows the promotion,
+    // so the incarnation cannot change.
+    let epoch_a = events_named(&b.events, "game_data_received")
+        .into_iter()
+        .find(|event| event["from"] == a_id)
+        .and_then(|event| event["epoch"].as_u64())
+        .expect("promote-b must observe promote-a's v3 relay epoch");
+    let epoch_b = events_named(&a.events, "game_data_received")
+        .into_iter()
+        .find(|event| event["from"] == b_id)
+        .and_then(|event| event["epoch"].as_u64())
+        .expect("promote-a must observe promote-b's v3 relay epoch");
+    assert_ne!(epoch_a, 0);
+    assert_ne!(epoch_b, 0);
 
     legacy.terminate().await;
     for client in [&mut a, &mut b] {
@@ -2389,11 +2441,25 @@ async fn relay_room_promotes_to_mesh_and_exchanges_on_live_webrtc() {
     .await;
     let accepted =
         await_event_matching(&mut a, "mesh_promotion_accepted", |_| true, EVENT_TIMEOUT).await;
-    let accepted_generation = str_field(&accepted, "generation");
+    let accepted_generation = str_field(&accepted, "generation").to_string();
     assert!(
         !accepted_generation.is_empty()
             && accepted_generation != "00000000-0000-0000-0000-000000000000",
         "the accepted promotion must carry a fresh non-nil generation"
+    );
+    assert_eq!(
+        str_field(&mesh_plan_a, "generation"),
+        accepted_generation,
+        "promote-a mesh plan must use the accepted generation"
+    );
+    assert_eq!(
+        str_field(&mesh_plan_b, "generation"),
+        accepted_generation,
+        "promote-b mesh plan must use the accepted generation"
+    );
+    assert_ne!(
+        accepted_generation, relay_generation,
+        "the promoted generation must differ from the relay generation"
     );
     assert_ne!(operation_id, "", "promotion operation id");
     assert!(
@@ -2504,6 +2570,12 @@ async fn relay_room_promotes_to_mesh_and_exchanges_on_live_webrtc() {
             events_named(&client.events, "room_joined").len(),
             1,
             "{who}: the original room membership must not be rebuilt"
+        );
+        assert!(
+            events_named(&client.events, "player_left")
+                .iter()
+                .all(|event| event["player_id"] != *peer),
+            "{who}: the surviving peer must keep its original incarnation"
         );
     }
 

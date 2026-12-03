@@ -685,6 +685,11 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
     });
 
     let (negotiated_version, game_data_encoding) = authenticate(&mut ws, cli).await?;
+    if cli.promote_mesh_on_peer_leave && negotiated_version < 3 {
+        return Err(FatalError::protocol(
+            "mesh promotion requires the server to negotiate protocol version 3 or higher",
+        ));
+    }
     let (
         my_id,
         mut present,
@@ -744,6 +749,8 @@ async fn run_inner(cli: &Cli) -> Result<i32, FatalError> {
         current_session_transport: None,
         promotion_requested: false,
         promotion_operation_id: None,
+        promotion_result_seen: false,
+        promotion_refused: None,
         expected_peers: BTreeSet::new(),
         pair_roles: BTreeMap::new(),
         pair_retry_attempts: BTreeMap::new(),
@@ -1518,6 +1525,10 @@ struct Orchestrator<'a> {
     promotion_requested: bool,
     /// Correlation id of the mesh-promotion request, when sent.
     promotion_operation_id: Option<RoomOperationId>,
+    /// Whether the correlated promotion result arrived.
+    promotion_result_seen: bool,
+    /// Terminal refusal text from the correlated promotion result.
+    promotion_refused: Option<String>,
     /// Peers the authoritative plan names (plus compatible `NewPeer` deltas).
     expected_peers: BTreeSet<PlayerId>,
     /// Server-authored glare role for each planned peer; retained so a
@@ -1967,6 +1978,12 @@ impl Orchestrator<'_> {
         }
         self.reset_peer_engine()?;
         self.current_session_generation = None;
+        self.current_session_topology = None;
+        self.current_session_transport = None;
+        self.promotion_requested = false;
+        self.promotion_operation_id = None;
+        self.promotion_result_seen = false;
+        self.promotion_refused = None;
         self.pending_signals.clear();
         self.pending_signal_deadlines.clear();
         self.pending_pair_directives.clear();
@@ -2947,6 +2964,12 @@ impl Orchestrator<'_> {
                 self.pending_membership_plans.clear();
                 self.lobby_state = None;
                 self.current_session_generation = None;
+                self.current_session_topology = None;
+                self.current_session_transport = None;
+                self.promotion_requested = false;
+                self.promotion_operation_id = None;
+                self.promotion_result_seen = false;
+                self.promotion_refused = None;
                 self.pending_signals.clear();
                 self.pending_signal_deadlines.clear();
                 self.start_game_gate = StartGameGate::default();
@@ -3043,15 +3066,19 @@ impl Orchestrator<'_> {
             ServerMessage::RoomOperationResult {
                 operation_id,
                 result,
-            } if self.promotion_operation_id == Some(operation_id) => match *result {
-                RoomOperationResult::SessionPromoted { generation } => {
-                    emit(&Event::MeshPromotionAccepted { generation });
+            } if self.promotion_operation_id == Some(operation_id) => {
+                self.promotion_result_seen = true;
+                match *result {
+                    RoomOperationResult::SessionPromoted { generation } => {
+                        emit(&Event::MeshPromotionAccepted { generation });
+                    }
+                    RoomOperationResult::OperationFailed { reason, error_code } => {
+                        self.promotion_refused = Some(reason.clone());
+                        emit(&Event::MeshPromotionRefused { reason, error_code });
+                    }
+                    _ => {}
                 }
-                RoomOperationResult::OperationFailed { reason, error_code } => {
-                    emit(&Event::MeshPromotionRefused { reason, error_code });
-                }
-                _ => {}
-            },
+            }
             ServerMessage::GameStarting { peer_connections } => {
                 self.game_started = true;
                 self.lobby_state = Some(LobbyState::Finalized);
@@ -3084,6 +3111,7 @@ impl Orchestrator<'_> {
                     resolve_drop_ice_from(self.cli.drop_ice_from, self.my_id, &plan.peers)
                         .map_err(FatalError::protocol)?;
                 emit(&Event::SessionPlan {
+                    generation: plan.generation,
                     topology: plan.topology,
                     transport: plan.transport,
                     host: plan.host,
@@ -4700,6 +4728,16 @@ impl Orchestrator<'_> {
                 ));
             }
         }
+        if self.cli.promote_mesh_on_peer_leave {
+            if !self.promotion_requested {
+                unmet.push("mesh promotion trigger not observed".to_string());
+            } else if !self.promotion_result_seen {
+                unmet.push("mesh promotion result not received".to_string());
+            }
+            if let Some(reason) = &self.promotion_refused {
+                unmet.push(format!("mesh promotion refused: {reason}"));
+            }
+        }
         unmet
     }
 
@@ -5615,6 +5653,8 @@ mod tests {
             current_session_transport: None,
             promotion_requested: false,
             promotion_operation_id: None,
+            promotion_result_seen: false,
+            promotion_refused: None,
             expected_peers: BTreeSet::new(),
             pair_roles: BTreeMap::new(),
             pair_retry_attempts: BTreeMap::new(),
@@ -5703,6 +5743,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn promotion_flag_holds_success_until_trigger_and_result() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _server_ws = server.await.unwrap();
+        let cli = Cli::parse_from([
+            "reference-native",
+            "--server-url",
+            &url,
+            "--create-room",
+            "--protocol-version",
+            "3",
+            "--promote-mesh-on-peer-leave",
+        ]);
+        let me = PlayerId::from_u128(1);
+        let peer = PlayerId::from_u128(2);
+        let mut state = fixture_orchestrator(&cli, ws, me);
+        state.game_started = true;
+        state.present.insert(peer);
+        state.members_seen.insert(peer);
+
+        let unmet = state.unmet_criteria();
+        assert!(
+            unmet
+                .iter()
+                .any(|criterion| criterion.contains("promotion trigger")),
+            "promotion-enabled runs must wait for the trigger: {unmet:?}"
+        );
+
+        state.promotion_requested = true;
+        let unmet = state.unmet_criteria();
+        assert!(
+            unmet
+                .iter()
+                .any(|criterion| criterion.contains("promotion result")),
+            "promotion-enabled runs must wait for the correlated result: {unmet:?}"
+        );
+
+        state.promotion_result_seen = true;
+        let unmet = state.unmet_criteria();
+        assert!(
+            !unmet
+                .iter()
+                .any(|criterion| criterion.contains("promotion")),
+            "a completed promotion must not leave a promotion criterion: {unmet:?}"
+        );
+
+        state.promotion_refused = Some("seat lost mesh support".to_string());
+        let unmet = state.unmet_criteria();
+        assert!(
+            unmet
+                .iter()
+                .any(|criterion| criterion.contains("mesh promotion refused")),
+            "a refusal must stay terminal: {unmet:?}"
+        );
     }
 
     #[tokio::test]

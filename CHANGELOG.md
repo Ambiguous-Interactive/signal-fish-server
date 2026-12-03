@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Reject a relay-to-mesh promotion when a seat changes capability or leaves before the new plan publishes (#1889).
+- Reject a relay-to-mesh promotion if the captured roster changes or a seat loses required Mesh/WebRTC support before commit (#1889).
 - Reject game names that contain only whitespace (#1847).
 - Reference clients in exchange mode retry a lost unreliable probe for up to eight 50 ms attempts and acknowledge delivery on the reliable channel (#889).
 
