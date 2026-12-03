@@ -15,12 +15,17 @@ FROM debian:bookworm-slim AS runtime
 EXPOSE 3536
 ";
 
+const VALID_HEALTHCHECK_3536: &str = "HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:3536/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:3536/v2/health || exit 1\n";
+const VALID_HEALTHCHECK_9000: &str = "HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:9000/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:9000/v2/health || exit 1\n";
+
 fn copy_validator_script(temp_root: &Path) {
-    let source = repo_root().join("scripts/check-ci-config.sh");
-    let destination = temp_root.join("scripts/check-ci-config.sh");
-    let script = fs::read_to_string(&source)
-        .unwrap_or_else(|error| panic!("Failed to read {}: {error}", source.display()));
-    write_file(&destination, &script);
+    for name in ["check-ci-config.sh", "check_ci_config.py"] {
+        let source = repo_root().join("scripts").join(name);
+        let destination = temp_root.join("scripts").join(name);
+        let script = fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("Failed to read {}: {error}", source.display()));
+        write_file(&destination, &script);
+    }
 }
 
 #[cfg(unix)]
@@ -42,6 +47,11 @@ fn install_fake_cargo_tools(temp_root: &Path) -> PathBuf {
         let path = fake_bin.join(name);
         write_file(&path, "#!/usr/bin/env bash\nexit 0\n");
         make_executable(&path);
+        #[cfg(windows)]
+        write_file(
+            &fake_bin.join(format!("{name}.cmd")),
+            "@echo off\r\nexit /b 0\r\n",
+        );
     }
     fake_bin
 }
@@ -94,28 +104,28 @@ fn tla_runner_resolves_longest_module_prefix_fail_closed() {
     );
 }
 
-fn run_validator_with_dockerfile(dockerfile_tail: &str) -> (i32, String) {
-    let temp_root = unique_temp_dir("ci-config");
-    copy_validator_script(temp_root.path());
-    write_file(
-        &temp_root.path().join("Cargo.lock"),
-        "# synthetic lockfile\nversion = 4\n",
-    );
-    write_file(&temp_root.path().join("deny.toml"), "");
-    write_file(
-        &temp_root.path().join(".github/workflows/ci.yml"),
-        "\
+const DEFAULT_CARGO_LOCK: &str = "# synthetic lockfile\nversion = 4\n";
+const DEFAULT_CI_WORKFLOW: &str = "\
 tool: cargo-deny@0.20.2
 - name: Smoke test
   run: |
     for i in $(seq 1 3); do retry=true; done
     docker logs signal-fish
-",
-    );
-    write_file(
-        &temp_root.path().join("Dockerfile"),
-        &format!("{REQUIRED_DOCKERFILE_PREFIX}{dockerfile_tail}"),
-    );
+";
+
+fn run_validator_fixture(
+    dockerfile: &str,
+    cargo_lock: Option<&str>,
+    workflow: &str,
+) -> (i32, String) {
+    let temp_root = unique_temp_dir("ci-config");
+    copy_validator_script(temp_root.path());
+    if let Some(content) = cargo_lock {
+        write_file(&temp_root.path().join("Cargo.lock"), content);
+    }
+    write_file(&temp_root.path().join("deny.toml"), "");
+    write_file(&temp_root.path().join(".github/workflows/ci.yml"), workflow);
+    write_file(&temp_root.path().join("Dockerfile"), dockerfile);
 
     let fake_bin = install_fake_cargo_tools(temp_root.path());
     let original_path = env::var_os("PATH").unwrap_or_default();
@@ -134,6 +144,14 @@ tool: cargo-deny@0.20.2
         output.status.code().unwrap_or(-1),
         combined.replace("\r\n", "\n"),
     )
+}
+
+fn run_validator_with_dockerfile_content(dockerfile: &str) -> (i32, String) {
+    run_validator_fixture(dockerfile, Some(DEFAULT_CARGO_LOCK), DEFAULT_CI_WORKFLOW)
+}
+
+fn run_validator_with_dockerfile(dockerfile_tail: &str) -> (i32, String) {
+    run_validator_with_dockerfile_content(&format!("{REQUIRED_DOCKERFILE_PREFIX}{dockerfile_tail}"))
 }
 
 #[test]
@@ -298,6 +316,289 @@ fn test_ci_config_healthcheck_parser_rejects_inactive_or_unsafe_shapes() {
             "{name} heredoc body must not impersonate FROM or HEALTHCHECK.\nOutput:\n{output}"
         );
     }
+}
+
+#[test]
+fn test_ci_config_checks_only_active_dockerfile_instructions() {
+    let commented_expose = "\
+FROM debian:bookworm-slim AS runtime
+# EXPOSE 3536
+EXPOSE 9000
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:9000/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:9000/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(commented_expose);
+    assert_eq!(
+        exit_code, 1,
+        "a commented EXPOSE must not satisfy the port policy.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile does not contain 'EXPOSE 3536'."),
+        "the missing active EXPOSE must be reported.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("HEALTHCHECK port (9000) matches EXPOSE port (9000)."),
+        "the active healthcheck must still be checked.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Dockerfile exposes port 3536."),
+        "a comment must not report an active exposure.\nOutput:\n{output}"
+    );
+
+    let commented_env = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 3536
+# Never add ENV SIGNAL_FISH__FOO here; runtime configuration is external.
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:3536/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:3536/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(commented_env);
+    assert_eq!(
+        exit_code, 0,
+        "a comment that mentions ENV SIGNAL_FISH__ must not fail the check.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile ships no SIGNAL_FISH__ ENV configuration."),
+        "only active ENV instructions must count.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("All CI config checks passed."),
+        "the valid Dockerfile must pass.\nOutput:\n{output}"
+    );
+
+    let env_value_mention = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 3536
+ENV DOCS=\"SIGNAL_FISH__ values are external\"
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:3536/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:3536/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(env_value_mention);
+    assert_eq!(
+        exit_code, 0,
+        "an ENV value that mentions the prefix is not a server key.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile ships no SIGNAL_FISH__ ENV configuration."),
+        "only server-prefixed ENV keys must fail.\nOutput:\n{output}"
+    );
+
+    let quoted_env_value = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 3536
+ENV DOCS=\"notes SIGNAL_FISH__FOO=bar\"
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:3536/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:3536/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(quoted_env_value);
+    assert_eq!(
+        exit_code, 0,
+        "a quoted ENV value must not be split into a key.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile ships no SIGNAL_FISH__ ENV configuration."),
+        "quoted values must stay with their key.\nOutput:\n{output}"
+    );
+
+    let inline_comment_expose = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 9000 # 3536
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:9000/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:9000/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(inline_comment_expose);
+    assert_eq!(
+        exit_code, 1,
+        "an inline comment must not satisfy the port policy.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile does not contain 'EXPOSE 3536'."),
+        "text after an EXPOSE argument must not count as a port.\nOutput:\n{output}"
+    );
+
+    let active_env = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 3536
+ENV RUST_LOG=info SIGNAL_FISH__SECURITY__ENFORCE_APP_ID_ALLOWLIST=true
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:3536/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:3536/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(active_env);
+    assert_eq!(
+        exit_code, 1,
+        "an active ENV with a later server key must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile sets server configuration via ENV"),
+        "the active server ENV must be reported.\nOutput:\n{output}"
+    );
+
+    let legacy_env = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 3536
+ENV SIGNAL_FISH__FOO value=bar
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:3536/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:3536/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(legacy_env);
+    assert_eq!(
+        exit_code, 1,
+        "legacy ENV keys must be checked even when the value contains '='.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile sets server configuration via ENV"),
+        "the legacy server ENV must be reported.\nOutput:\n{output}"
+    );
+
+    let multiple_ports = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 3536 9000
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:9000/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:9000/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(multiple_ports);
+    assert_eq!(
+        exit_code, 1,
+        "the healthcheck must match the first exposed port.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("HEALTHCHECK port (9000) does not match EXPOSE port (3536)."),
+        "a later exposed port must not satisfy the healthcheck.\nOutput:\n{output}"
+    );
+
+    let multiple_ports_first_match = "\
+FROM debian:bookworm-slim AS runtime
+EXPOSE 3536 9000
+HEALTHCHECK CMD curl -fsS --max-time 2 http://localhost:3536/v2/health || curl -fkSs --max-time 2 --config \"${SF_HEALTHCHECK_CURL_CONFIG:-/dev/null}\" https://localhost:3536/v2/health || exit 1
+";
+    let (exit_code, output) = run_validator_with_dockerfile_content(multiple_ports_first_match);
+    assert_eq!(
+        exit_code, 0,
+        "the first exposed port must satisfy the healthcheck.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("HEALTHCHECK port (3536) matches EXPOSE port (3536)."),
+        "the first port match must be reported.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_ci_config_rejects_unsafe_dockerfile_shapes() {
+    let unicode_separator = format!(
+        "FROM debian:bookworm-slim AS runtime\n\
+         RUN echo \"not an instruction\u{2028}EXPOSE 3536\"\n\
+         EXPOSE 9000\n{VALID_HEALTHCHECK_9000}"
+    );
+    let (exit_code, output) = run_validator_with_dockerfile_content(&unicode_separator);
+    assert_eq!(
+        exit_code, 1,
+        "a Unicode separator must not create an EXPOSE instruction.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile does not contain 'EXPOSE 3536'."),
+        "only physical Dockerfile lines may form instructions.\nOutput:\n{output}"
+    );
+
+    let empty_continuation =
+        format!("RUN \\\n\n<<EOF\nFROM scratch\n{VALID_HEALTHCHECK_3536}EOF\n");
+    let (exit_code, output) = run_validator_with_dockerfile(&empty_continuation);
+    assert_eq!(
+        exit_code, 1,
+        "an empty line must not close a continued heredoc opener.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile healthcheck audit cannot safely inspect heredoc instructions."),
+        "the joined RUN heredoc must fail closed.\nOutput:\n{output}"
+    );
+
+    let non_default_escape = format!(
+        "# escape=`\nFROM debian:bookworm-slim AS runtime\nEXPOSE 3536\n\
+         ENV DOCS=notes\nSIGNAL_FISH__FOO=bar\n{VALID_HEALTHCHECK_3536}"
+    );
+    let (exit_code, output) = run_validator_with_dockerfile_content(&non_default_escape);
+    assert_eq!(
+        exit_code, 1,
+        "a non-default escape directive must fail closed.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile uses a non-default escape directive"),
+        "the unsupported escape directive must be reported.\nOutput:\n{output}"
+    );
+
+    let escape_after_comment = format!(
+        "# documentation\n# escape=`\nFROM debian:bookworm-slim AS runtime\n\
+         EXPOSE 3536\n{VALID_HEALTHCHECK_3536}"
+    );
+    let (exit_code, output) = run_validator_with_dockerfile_content(&escape_after_comment);
+    assert_eq!(
+        exit_code, 0,
+        "an escape-looking line after an ordinary comment is not a directive.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Dockerfile uses a non-default escape directive"),
+        "ordinary comments must end the parser-directive section.\nOutput:\n{output}"
+    );
+
+    let invalid_expose = "EXPOSE 3536 # note\n".to_string() + VALID_HEALTHCHECK_3536;
+    let (exit_code, output) = run_validator_with_dockerfile(&invalid_expose);
+    assert_eq!(
+        exit_code, 1,
+        "trailing EXPOSE text is not a comment.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Dockerfile EXPOSE has invalid argument(s)"),
+        "invalid EXPOSE arguments must be reported.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_ci_config_lockfile_and_tool_pin_variants() {
+    let dockerfile = format!("{REQUIRED_DOCKERFILE_PREFIX}{VALID_HEALTHCHECK_3536}");
+    let spaced_tool_pin = DEFAULT_CI_WORKFLOW.replace("tool: cargo-deny", "tool:  cargo-deny");
+    let (exit_code, output) = run_validator_fixture(
+        &dockerfile,
+        Some("# synthetic lockfile\nversion=4\n"),
+        &spaced_tool_pin,
+    );
+    assert_eq!(
+        exit_code, 0,
+        "a valid TOML version assignment with no spaces must parse.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("CI installs pinned cargo-deny natively."),
+        "the spaced tool pin must be recognized.\nOutput:\n{output}"
+    );
+
+    let (exit_code, output) = run_validator_fixture(
+        &dockerfile,
+        Some("# synthetic lockfile without a version\n"),
+        DEFAULT_CI_WORKFLOW,
+    );
+    assert_eq!(
+        exit_code, 0,
+        "an existing lockfile without a version is unknown, not missing.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Cargo.lock version: unknown")
+            && output.contains("Cargo.lock version unknown is compatible."),
+        "the unknown version must be reported separately from a missing file.\nOutput:\n{output}"
+    );
+
+    let (exit_code, output) = run_validator_fixture(
+        &dockerfile,
+        Some("[[package]]\nname = \"fixture\"\nversion = \"1.2.3\"\n"),
+        DEFAULT_CI_WORKFLOW,
+    );
+    assert_eq!(
+        exit_code, 0,
+        "a package version must not become the format version.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Cargo.lock version: unknown"),
+        "only the top-level format version may be reported.\nOutput:\n{output}"
+    );
+
+    let (exit_code, output) = run_validator_fixture(&dockerfile, None, DEFAULT_CI_WORKFLOW);
+    assert_eq!(
+        exit_code, 1,
+        "a missing Cargo.lock must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Cargo.lock not found"),
+        "the missing-file diagnostic must be retained.\nOutput:\n{output}"
+    );
 }
 
 #[test]
