@@ -1647,7 +1647,8 @@ fn room_operation_result_needs_v3_projection(result: &RoomOperationResult) -> bo
         | RoomOperationResult::RoomAccessUpdated { .. }
         | RoomOperationResult::PlayerBanned { .. }
         | RoomOperationResult::PlayerUnbanned { .. }
-        | RoomOperationResult::AuthorityTransferred { .. } => false,
+        | RoomOperationResult::AuthorityTransferred { .. }
+        | RoomOperationResult::SessionPromoted { .. } => false,
     }
 }
 
@@ -1689,7 +1690,8 @@ fn project_room_operation_result_for_v3(result: &mut RoomOperationResult) {
         | RoomOperationResult::RoomAccessUpdated { .. }
         | RoomOperationResult::PlayerBanned { .. }
         | RoomOperationResult::PlayerUnbanned { .. }
-        | RoomOperationResult::AuthorityTransferred { .. } => {}
+        | RoomOperationResult::AuthorityTransferred { .. }
+        | RoomOperationResult::SessionPromoted { .. } => {}
     }
 }
 

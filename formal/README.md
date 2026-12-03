@@ -215,7 +215,7 @@ Function names are the stable anchors; line numbers are as of the commit that in
 | `EmissionMatchesSessionState` | Fresh plans match the stored decision, or explicitly reset to relay when no plan is stored     |
 | `NoEmissionWithoutQualifier`  | A replan emission implies a capable elected host; the no-qualifier arm drops + stays silent   |
 | `PublicationCoverage`         | Every publication covers exactly every current v3 member, including incumbents after a join   |
-| `StickyPairProperty` (action) | Topology/transport never change while stored; failover rewrites only `host`                   |
+| `StickyPairProperty` (action) | Topology/transport never change across the modeled membership transitions; failover rewrites only `host` |
 | `HostDepartureHealedSameStep` (action) | A departing stored host is re-elected (qualifier survives) or the entry dropped — same step |
 | `RelayFloorOnly` (`Floor` model only) | With both upgrade transports disabled, no plan is stored; every v3 delivery is an explicit relay plan |
 | `CapabilityReconnectPublishesCompleteSnapshot` | The ordinary disconnect/reconnect composition ends with a complete current-v3 publication |
@@ -226,6 +226,9 @@ Function names are the stable anchors; line numbers are as of the commit that in
 | `ReconnectV2WireGating` | The fresh v2 connection generation receives no v3-only `SessionPlan` |
 | `ReconnectV2ExcludesActorFromPeers` | Fresh incumbent plans do not name the member whose replacement socket negotiated v2 |
 | `ReconnectV2PreservesHistoricalV3Delivery` | A plan delivered to the old v3 socket remains tagged to that historical generation instead of being misclassified as a v2 delivery |
+
+The model covers finalization, membership, host-failover, and reconnect publications. The explicit `PromoteToMesh` transition (issue #1889) is not modeled yet; it reuses the
+same exact-membership publication and is covered by real-socket tests. Extending the model is tracked in #1889.
 
 ## Model configurations
 

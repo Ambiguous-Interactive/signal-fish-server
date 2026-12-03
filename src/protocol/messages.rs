@@ -431,6 +431,18 @@ pub enum RoomOperationRequest {
         /// Seated member that becomes the room's authority.
         player_id: PlayerId,
     },
+    /// Promote a finalized relay-floor room to a fresh Mesh + WebRTC generation
+    /// (v3 only, issue #1889).
+    ///
+    /// The room must still be finalized, the sender must be a routed seated
+    /// member, and every current routed seat must have negotiated v3, Mesh, and
+    /// WebRTC. The server keeps the room id, code, authority, and player
+    /// identities unchanged. It publishes one fresh per-recipient
+    /// [`ServerMessage::SessionPlan`] generation with reciprocal offerers and
+    /// stores the Mesh plan as the room's sticky decision. Relay delivery stays
+    /// available throughout negotiation. A refusal leaves the relay session
+    /// unchanged and returns [`RoomOperationResult::OperationFailed`].
+    PromoteToMesh,
 }
 
 // Debug omits command bodies, which can carry credentials. Serde retains the wire fields.
@@ -448,6 +460,7 @@ impl std::fmt::Debug for RoomOperationRequest {
             Self::BanPlayer { .. } => "BanPlayer",
             Self::UnbanPlayer { .. } => "UnbanPlayer",
             Self::TransferAuthority { .. } => "TransferAuthority",
+            Self::PromoteToMesh => "PromoteToMesh",
         };
         let mut debug = f.debug_struct(name);
         match self {
@@ -550,6 +563,14 @@ pub enum RoomOperationResult {
     AuthorityTransferred {
         /// The member that now holds the authority role.
         player_id: PlayerId,
+    },
+    /// The requested [`RoomOperationRequest::PromoteToMesh`] succeeded.
+    /// Every routed v3 member received a fresh Mesh + WebRTC `SessionPlan`
+    /// with this generation. The relay floor remains available during and
+    /// after negotiation.
+    SessionPromoted {
+        /// The fresh signaling generation shared by the published plans.
+        generation: SessionGeneration,
     },
 }
 

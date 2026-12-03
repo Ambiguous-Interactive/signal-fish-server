@@ -48,14 +48,14 @@ use crate::coordination::{
     RoomRecipientMessages, StartGamePublication, StartGamePublicationBuilder,
 };
 use crate::protocol::{
-    AddressedBinaryPeer, ConnectionInfo, DirectEndpoint, GameDataEncoding, IceServer, LobbyState,
-    PlayerId, PlayerInfo, Room, RoomId, ServerMessage, SessionGeneration, SessionPeer,
-    SessionPlanPayload, Topology, Transport,
+    AddressedBinaryPeer, ConnectionInfo, DirectEndpoint, ErrorCode, GameDataEncoding, IceServer,
+    LobbyState, PlayerId, PlayerInfo, Room, RoomId, RoomOperationId, RoomOperationResult,
+    ServerMessage, SessionGeneration, SessionPeer, SessionPlanPayload, Topology, Transport,
 };
 
 use super::connection_manager::ConnectionManager;
 use super::signaling::sorted_routed_player_ids;
-use super::{EnhancedGameServer, NegotiatedProtocol};
+use super::{ClientLifecycle, EnhancedGameServer, NegotiatedProtocol};
 
 pub(crate) use crate::session_admission::{joiner_supports_sticky_plan, ActiveSessionPlan};
 
@@ -1389,15 +1389,35 @@ impl EnhancedGameServer {
         metadata_update: Option<(PlayerId, ConnectionInfo)>,
     ) -> bool {
         let resolved = membership_session_decision(Some(stored), authority, members);
-        let decision = resolved.decision;
-        let updated = resolved.active_plan_update;
-        let is_replan = resolved.is_replan;
+        self.publish_resolved_session(
+            room_id,
+            resolved.decision,
+            resolved.active_plan_update,
+            resolved.is_replan,
+            room_event_guard,
+            metadata_update,
+        )
+        .await
+    }
+
+    /// Publish one already-resolved per-recipient session plan under the room
+    /// event guard. `active_plan_update` is the exact sticky-state change to
+    /// commit with the frames; `is_replan` counts one mid-session re-plan event.
+    async fn publish_resolved_session(
+        &self,
+        room_id: &RoomId,
+        decision: SessionPlanDecision,
+        active_plan_update: Option<Option<ActiveSessionPlan>>,
+        is_replan: bool,
+        room_event_guard: RoomEventMutationGuard,
+        metadata_update: Option<(PlayerId, ConnectionInfo)>,
+    ) -> bool {
         tracing::info!(
             %room_id,
             host = ?decision.host,
             topology = ?decision.topology,
             transport = ?decision.transport,
-            "Publishing the repaired session plan"
+            "Publishing the session plan"
         );
 
         self.observe_mixed_path_members(room_id, &decision);
@@ -1433,7 +1453,7 @@ impl EnhancedGameServer {
             if metadata_update.is_some() {
                 return false;
             }
-            if updated == Some(None) {
+            if active_plan_update == Some(None) {
                 self.active_session_plans.remove(room_id);
             }
             return true;
@@ -1468,7 +1488,7 @@ impl EnhancedGameServer {
                                             return Ok(false);
                                         }
                                     }
-                                    if let Some(updated) = updated {
+                                    if let Some(updated) = active_plan_update {
                                         if let Some(plan) = updated {
                                             active_session_plans.insert(room_id, plan);
                                         } else {
@@ -1503,12 +1523,12 @@ impl EnhancedGameServer {
                             tracing::warn!(
                                 %room_id,
                                 failed_frames,
-                                "Host re-plan committed with degraded frame delivery"
+                                "Session plan committed with degraded frame delivery"
                             );
                             Ok(true)
                         }
                         RoomMessageTransactionOutcome::RoutingChanged => {
-                            tracing::debug!(%room_id, "Host re-plan canceled after routing changed");
+                            tracing::debug!(%room_id, "Session plan canceled after routing changed");
                             Ok(false)
                         }
                         RoomMessageTransactionOutcome::HookRejected => Ok(false),
@@ -1519,10 +1539,362 @@ impl EnhancedGameServer {
         match completion.await {
             Ok(committed) => committed,
             Err(error) => {
-                tracing::warn!(%room_id, %error, "Host re-plan publication failed");
+                tracing::warn!(%room_id, %error, "Session plan publication failed");
                 false
             }
         }
+    }
+
+    /// Handle a `PromoteToMesh` room operation (v3 only, issue #1889).
+    ///
+    /// Any routed seated member may request the promotion. The handler keeps the
+    /// source lifecycle, room event gate, and exact roster snapshot through one
+    /// publication. Validation refusals leave the relay session untouched.
+    pub(super) async fn handle_promote_to_mesh_from_lifecycle(
+        self: &Arc<Self>,
+        player_id: &PlayerId,
+        operation_id: RoomOperationId,
+        source_lifecycle: Option<Arc<ClientLifecycle>>,
+    ) {
+        let Some(lifecycle) =
+            source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id))
+        else {
+            return;
+        };
+        let Some(close) = self
+            .connection_manager
+            .close_signal_for_lifecycle(player_id, &lifecycle)
+        else {
+            return;
+        };
+        let server = Arc::clone(self);
+        let player_id = *player_id;
+        let task_close = close.clone();
+        let task = tokio::spawn(async move {
+            server
+                .promote_to_mesh_owned(player_id, operation_id, lifecycle, task_close)
+                .await;
+        });
+        if let Some(Err(error)) = close.while_open(task).await {
+            tracing::error!(%player_id, %error, "Mesh promotion transaction failed");
+        }
+    }
+
+    /// Validate and publish one relay-to-mesh transition under the room gate.
+    async fn promote_to_mesh_owned(
+        &self,
+        player_id: PlayerId,
+        operation_id: RoomOperationId,
+        lifecycle: Arc<ClientLifecycle>,
+        close: ConnectionCloseSignal,
+    ) {
+        let Some(lifecycle_guard) = close.while_open(lifecycle.lock()).await else {
+            return;
+        };
+        if lifecycle.player_id() != player_id
+            || !self
+                .connection_manager
+                .lifecycle_matches(&player_id, &lifecycle)
+        {
+            return;
+        }
+
+        let room_id = match close.while_open(self.get_client_room(&player_id)).await {
+            Some(Some(room_id)) => room_id,
+            Some(None) => {
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "Not currently in a room",
+                    ErrorCode::NotInRoom,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
+            None => return,
+        };
+
+        // Admission, publication, and reply share one room-event ordering.
+        let Some(room_event_guard) = close
+            .while_open(self.message_coordinator.lock_room_event_mutation(&room_id))
+            .await
+        else {
+            return;
+        };
+
+        let room = match close
+            .while_open(
+                self.database
+                    .get_room_session_selection_snapshot_for_transport(&room_id, false),
+            )
+            .await
+        {
+            Some(Ok(Some(room))) => room,
+            Some(Ok(None)) => {
+                drop(room_event_guard);
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "Room no longer exists",
+                    ErrorCode::RoomNotFound,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
+            Some(Err(error)) => {
+                tracing::error!(%player_id, %room_id, %error, "Mesh promotion failed to load room");
+                drop(room_event_guard);
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "Failed to load room",
+                    ErrorCode::StorageError,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
+            None => return,
+        };
+
+        if room.lobby_state != LobbyState::Finalized {
+            drop(room_event_guard);
+            self.fail_mesh_promotion(
+                &player_id,
+                operation_id,
+                &close,
+                "The room must be finalized before it can be promoted",
+                ErrorCode::InvalidRoomState,
+                lifecycle_guard,
+            )
+            .await;
+            return;
+        }
+        let game_name = match close
+            .while_open(self.database.get_room_start_snapshot(&room_id))
+            .await
+        {
+            Some(Ok(Some(start))) => start.game_name,
+            Some(Ok(None)) => {
+                drop(room_event_guard);
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "Room no longer exists",
+                    ErrorCode::RoomNotFound,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
+            Some(Err(error)) => {
+                tracing::error!(%player_id, %room_id, %error, "Mesh promotion failed to load game identity");
+                drop(room_event_guard);
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "Failed to load room",
+                    ErrorCode::StorageError,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
+            None => return,
+        };
+        if self
+            .active_session_plan(&room_id)
+            .is_some_and(|plan| plan.topology != Topology::Relay)
+        {
+            drop(room_event_guard);
+            self.fail_mesh_promotion(
+                &player_id,
+                operation_id,
+                &close,
+                "The room already runs a peer-to-peer session",
+                ErrorCode::InvalidRoomState,
+                lifecycle_guard,
+            )
+            .await;
+            return;
+        }
+        if desired_topology_for(&game_name, &self.session_config) != Topology::Mesh {
+            drop(room_event_guard);
+            self.fail_mesh_promotion(
+                &player_id,
+                operation_id,
+                &close,
+                "This game's session ceiling does not allow mesh",
+                ErrorCode::InvalidRoomState,
+                lifecycle_guard,
+            )
+            .await;
+            return;
+        }
+        if !self.session_config.enable_webrtc {
+            drop(room_event_guard);
+            self.fail_mesh_promotion(
+                &player_id,
+                operation_id,
+                &close,
+                "WebRTC is disabled for this server",
+                ErrorCode::UnsupportedTransport,
+                lifecycle_guard,
+            )
+            .await;
+            return;
+        }
+
+        let routed = match close
+            .while_open(self.message_coordinator.routed_player_ids(&room_id))
+            .await
+        {
+            Some(Ok(ids)) => ids.map(sorted_routed_player_ids),
+            Some(Err(error)) => {
+                tracing::warn!(%player_id, %room_id, %error, "Mesh promotion failed to resolve routing");
+                drop(room_event_guard);
+                self.fail_mesh_promotion(
+                    &player_id,
+                    operation_id,
+                    &close,
+                    "Failed to verify the published room roster",
+                    ErrorCode::InternalError,
+                    lifecycle_guard,
+                )
+                .await;
+                return;
+            }
+            None => return,
+        };
+        let members =
+            self.session_members_from_selection(room.players.into_iter().filter(|member| {
+                routed
+                    .as_ref()
+                    .is_none_or(|ids| ids.binary_search(&member.id).is_ok())
+            }));
+        if !members.iter().any(|member| member.player_id == player_id) {
+            drop(room_event_guard);
+            self.fail_mesh_promotion(
+                &player_id,
+                operation_id,
+                &close,
+                "Not currently routed in the room",
+                ErrorCode::NotInRoom,
+                lifecycle_guard,
+            )
+            .await;
+            return;
+        }
+        let incompatible: Vec<&str> = members
+            .iter()
+            .filter(|member| !member.supports_session(Topology::Mesh, Transport::WebRtc))
+            .map(|member| member.player_name.as_str())
+            .collect();
+        if !incompatible.is_empty() {
+            drop(room_event_guard);
+            self.fail_mesh_promotion(
+                &player_id,
+                operation_id,
+                &close,
+                format!(
+                    "Every seated player must support mesh over WebRTC; incompatible: {}",
+                    incompatible.join(", ")
+                ),
+                ErrorCode::RoomSessionIncompatible,
+                lifecycle_guard,
+            )
+            .await;
+            return;
+        }
+
+        let Some(generation) = self
+            .publish_mesh_promotion(&room_id, members, room_event_guard)
+            .await
+        else {
+            self.fail_mesh_promotion(
+                &player_id,
+                operation_id,
+                &close,
+                "The room roster changed before the mesh plan published; retry",
+                ErrorCode::InvalidRoomState,
+                lifecycle_guard,
+            )
+            .await;
+            return;
+        };
+
+        let message = ServerMessage::RoomOperationResult {
+            operation_id,
+            result: Box::new(RoomOperationResult::SessionPromoted { generation }),
+        };
+        if let Err(error) = self
+            .send_room_setting_reply(&player_id, &close, message, lifecycle_guard)
+            .await
+        {
+            tracing::warn!(%player_id, %error, "Mesh promotion reply delivery failed");
+        }
+    }
+
+    /// Publish a fresh Mesh + WebRTC generation and store it as the sticky plan.
+    async fn publish_mesh_promotion(
+        &self,
+        room_id: &RoomId,
+        members: Vec<SessionMember>,
+        room_event_guard: RoomEventMutationGuard,
+    ) -> Option<SessionGeneration> {
+        let generation = SessionGeneration::new_v4();
+        let decision = SessionPlanDecision {
+            generation,
+            topology: Topology::Mesh,
+            transport: Transport::WebRtc,
+            host: None,
+            members,
+        };
+        let active = ActiveSessionPlan {
+            topology: Topology::Mesh,
+            transport: Transport::WebRtc,
+            host: None,
+        };
+        self.publish_resolved_session(
+            room_id,
+            decision,
+            Some(Some(active)),
+            true,
+            room_event_guard,
+            None,
+        )
+        .await
+        .then_some(generation)
+    }
+
+    /// Charge the error budget and send one correlated promotion refusal.
+    async fn fail_mesh_promotion(
+        &self,
+        player_id: &PlayerId,
+        operation_id: RoomOperationId,
+        close: &ConnectionCloseSignal,
+        reason: impl Into<String>,
+        error_code: ErrorCode,
+        lifecycle_guard: tokio::sync::MutexGuard<'_, ()>,
+    ) {
+        if close
+            .while_open(self.connection_manager.charge_error_reply(player_id))
+            .await
+            != Some(true)
+        {
+            return;
+        }
+        let message = ServerMessage::room_operation_failed(operation_id, reason, Some(error_code));
+        let _ = self
+            .send_room_setting_reply(player_id, close, message, lifecycle_guard)
+            .await;
     }
 
     /// Deliver `decision` to every member as per-recipient `SessionPlan`s,
