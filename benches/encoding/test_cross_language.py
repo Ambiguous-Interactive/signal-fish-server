@@ -22,6 +22,9 @@ codegen-units = 1
 [dev-dependencies]
 serde = "1"
 serde_json = { version = "1", features = ["std"] }
+
+[patch.crates-io]
+serde = "1"
 ''',
     'csharp/EncodingStudy.csproj': '''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -93,6 +96,14 @@ class RecordedSourceTest(unittest.TestCase):
 
     def test_cargo_metadata_change_fails(self):
         self.replace('Cargo.toml', 'format = "1"', 'format = "2"')
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded harness settings differ: Cargo.toml'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_cargo_patch_source_change_fails(self):
+        self.replace(
+            'Cargo.toml', '[patch.crates-io]\nserde = "1"',
+            '[patch.crates-io]\nserde = { git = "https://example.invalid/repo" }')
         with self.assertRaisesRegex(
                 ValueError, 'Recorded harness settings differ: Cargo.toml'):
             cross_language.verify_sources(self.sources, self.settings, self.study)

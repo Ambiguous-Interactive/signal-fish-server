@@ -52,7 +52,8 @@ NPM_DEPENDENCY_VERSION_KEYS = frozenset({
     'bundleDependencies',
     'bundledDependencies',
 })
-DEPENDENCY_OVERRIDE_KEYS = frozenset({'overrides', 'resolutions'})
+NPM_OVERRIDE_KEYS = frozenset({'overrides', 'resolutions'})
+CARGO_OVERRIDE_KEYS = frozenset({'patch', 'replace'})
 DEPENDENCY_XML_TAGS = frozenset({'PackageDownload', 'PackageReference', 'PackageVersion'})
 DEPENDENCY_XML_VERSION_TAGS = frozenset({'Version', 'VersionOverride'})
 VERSION_SPEC = re.compile(r'\d+(?:\.\d+){0,2}(?:[-+][0-9A-Za-z.-]+)?\Z')
@@ -292,6 +293,9 @@ def normalize_cargo_manifest(document):
                 for key in DEPENDENCY_VERSION_KEYS:
                     if isinstance(section.get(key), dict):
                         section[key] = normalize_dependency_table(section[key])
+    for key in CARGO_OVERRIDE_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = override_spec(document[key])
     return document
 
 
@@ -299,7 +303,7 @@ def normalize_npm_manifest(document):
     for key in NPM_DEPENDENCY_VERSION_KEYS:
         if isinstance(document.get(key), dict):
             document[key] = normalize_dependency_table(document[key])
-    for key in DEPENDENCY_OVERRIDE_KEYS:
+    for key in NPM_OVERRIDE_KEYS:
         if isinstance(document.get(key), dict):
             document[key] = override_spec(document[key])
     pnpm = document.get('pnpm')
