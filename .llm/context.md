@@ -133,23 +133,14 @@ and the [changelog flow](skills/classify-user-visible-changes/SKILL.md).
   10 seconds for warm scoped edit-test and 10 minutes for routine required PR CI;
   report measurements before claiming success.
 
-### GitHub Access (Required for All Agents)
+### GitHub Access and Credentials (Required)
 
-- This policy applies to every repository agent entrypoint (Codex, Claude, and
-  GitHub Copilot). Authentication comes from the connected VS Code GitHub
-  connector/extension session: `.vscode/mcp.json` signs the pinned
-  `github-mcp-server` with `GITHUB_PERSONAL_ACCESS_TOKEN` injected through
-  `remoteEnv`. If an MCP call surfaces the device-authorization fallback,
-  retry through the connector's session rather than treating the prompt as a
-  blocker or downgrading to unauthenticated REST reads for write operations.
-- Use local `git` for branches, staging, commits, and pushes. Use the
-  connected VS Code GitHub extension / GitHub app for pull requests, comments,
-  reviewers, review inspection, and every other operation it supports. Fall
-  back to `gh` only for a capability the extension/app cannot supply (notably
-  detailed Actions logs or GraphQL review-thread operations), and only when an
-  authenticated CLI session exists. Never block delivery solely because
-  `gh auth status` is unauthenticated while the extension/app and the Git
-  remote work.
+Follow [GitHub access and credential handling](context-github-and-credentials.md)
+before remote reads, writes, or credential use. Use local `git` for branches,
+commits, and pushes. Use the connected VS Code GitHub extension / GitHub app
+for pull requests and review operations. Fall back to an authenticated `gh`
+only when the extension/app cannot perform the operation. Never print or
+inspect credential-bearing config files, including `.env.local`.
 
 ### Writing Style for User-Facing Text (Required)
 
@@ -288,6 +279,7 @@ Detailed guidance was moved out of this core file. Use these companion reference
 Also see:
 
 - [Detailed Context File Reference](context-file-reference.md)
+- [GitHub access and credential handling](context-github-and-credentials.md)
 - [Config and Wire-Format Drift](config-wire-format-drift.md)
 
 Canonical protocol samples:
