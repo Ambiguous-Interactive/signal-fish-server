@@ -43,6 +43,9 @@ DEPENDENCY_VERSION_KEYS = frozenset({
     'dependencies',
     'dev-dependencies',
     'build-dependencies',
+})
+NPM_DEPENDENCY_VERSION_KEYS = frozenset({
+    'dependencies',
     'devDependencies',
     'optionalDependencies',
     'peerDependencies',
@@ -249,16 +252,20 @@ def self_test(rows, rust):
         raise ValueError(f'Independent oracle accepted {mutate} mutation')
 
 
+def version_provenance(value):
+    return isinstance(value, str) and VERSION_SPEC.match(value.strip()) is not None
+
+
 def dependency_spec(spec):
-    if isinstance(spec, str) and VERSION_SPEC.match(spec.strip()):
+    if version_provenance(spec):
         return '<provenance>'
-    if isinstance(spec, dict) and 'version' in spec:
+    if isinstance(spec, dict) and version_provenance(spec.get('version')):
         return {**spec, 'version': '<provenance>'}
     return spec
 
 
 def override_spec(spec):
-    if isinstance(spec, str) and VERSION_SPEC.match(spec.strip()):
+    if version_provenance(spec):
         return '<provenance>'
     if isinstance(spec, dict):
         return {name: override_spec(item) for name, item in spec.items()}
@@ -267,36 +274,56 @@ def override_spec(spec):
     return spec
 
 
-def without_dependency_versions(value):
-    if isinstance(value, dict):
-        result = {}
-        for key, item in value.items():
-            if key in DEPENDENCY_VERSION_KEYS and isinstance(item, dict):
-                result[key] = {name: dependency_spec(spec) for name, spec in item.items()}
-            elif key in DEPENDENCY_OVERRIDE_KEYS and isinstance(item, dict):
-                result[key] = override_spec(item)
-            else:
-                result[key] = without_dependency_versions(item)
-        return result
-    if isinstance(value, list):
-        return [without_dependency_versions(item) for item in value]
-    return value
+def normalize_dependency_table(table):
+    return {name: dependency_spec(spec) for name, spec in table.items()}
 
 
-def xml_projection(element):
+def normalize_cargo_manifest(document):
+    for key in DEPENDENCY_VERSION_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = normalize_dependency_table(document[key])
+    workspace = document.get('workspace')
+    if isinstance(workspace, dict) and isinstance(workspace.get('dependencies'), dict):
+        workspace['dependencies'] = normalize_dependency_table(workspace['dependencies'])
+    target = document.get('target')
+    if isinstance(target, dict):
+        for section in target.values():
+            if isinstance(section, dict):
+                for key in DEPENDENCY_VERSION_KEYS:
+                    if isinstance(section.get(key), dict):
+                        section[key] = normalize_dependency_table(section[key])
+    return document
+
+
+def normalize_npm_manifest(document):
+    for key in NPM_DEPENDENCY_VERSION_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = normalize_dependency_table(document[key])
+    for key in DEPENDENCY_OVERRIDE_KEYS:
+        if isinstance(document.get(key), dict):
+            document[key] = override_spec(document[key])
+    pnpm = document.get('pnpm')
+    if isinstance(pnpm, dict) and isinstance(pnpm.get('overrides'), dict):
+        pnpm['overrides'] = override_spec(pnpm['overrides'])
+    return document
+
+
+def xml_projection(element, dependency=False):
     tag = element.tag.rsplit('}', 1)[-1]
     attributes = dict(element.attrib)
     if tag in DEPENDENCY_XML_TAGS:
         for key in DEPENDENCY_XML_VERSION_TAGS:
-            if key in attributes:
+            if version_provenance(attributes.get(key)):
                 attributes[key] = '<provenance>'
+    text = (element.text or '').strip()
+    if dependency and tag in DEPENDENCY_XML_VERSION_TAGS and version_provenance(text):
+        text = '<provenance>'
     return {
         'tag': tag,
         'attributes': sorted(attributes.items()),
-        'text': (element.text or '').strip(),
-        'children': [xml_projection(child) for child in element
-                     if not (tag in DEPENDENCY_XML_TAGS
-                             and child.tag.rsplit('}', 1)[-1] in DEPENDENCY_XML_VERSION_TAGS)],
+        'text': text,
+        'children': [xml_projection(child, tag in DEPENDENCY_XML_TAGS)
+                     for child in element],
     }
 
 
@@ -304,9 +331,9 @@ def manifest_settings(name, study=STUDY):
     """Return a manifest projection that keeps build and execution settings."""
     path = study / name
     if path.suffix == '.json':
-        return without_dependency_versions(json.loads(path.read_text()))
+        return normalize_npm_manifest(json.loads(path.read_text()))
     if path.suffix == '.toml':
-        return without_dependency_versions(tomllib.loads(path.read_text()))
+        return normalize_cargo_manifest(tomllib.loads(path.read_text()))
     if path.suffix == '.csproj':
         return xml_projection(ET.parse(path).getroot())
     raise ValueError(f'Harness manifest has no settings projection: {name}')

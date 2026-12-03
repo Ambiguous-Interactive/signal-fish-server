@@ -13,11 +13,15 @@ MANIFEST_FIXTURES = {
 name = "study"
 version = "0.1.0"
 
+[package.metadata.dependencies]
+format = "1"
+
 [profile.release]
 codegen-units = 1
 
 [dev-dependencies]
 serde = "1"
+serde_json = { version = "1", features = ["std"] }
 ''',
     'csharp/EncodingStudy.csproj': '''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -71,6 +75,7 @@ class RecordedSourceTest(unittest.TestCase):
 
     def test_dependency_versions_are_provenance(self):
         self.replace('Cargo.toml', 'serde = "1"', 'serde = "2"')
+        self.replace('Cargo.toml', 'version = "1"', 'version = "2"')
         self.replace('csharp/EncodingStudy.csproj', '3.36.2', '3.37.0')
         package = json.loads((self.study / 'typescript/package.json').read_text())
         package['devDependencies']['@types/node'] = '26.6.11'
@@ -79,6 +84,34 @@ class RecordedSourceTest(unittest.TestCase):
         self.assertEqual(
             sorted(cross_language.HARNESS_MANIFEST_SOURCES),
             sorted(cross_language.verify_sources(self.sources, self.settings, self.study)))
+
+    def test_table_version_range_change_fails(self):
+        self.replace('Cargo.toml', 'version = "1"', 'version = ">=2"')
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded harness settings differ: Cargo.toml'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_cargo_metadata_change_fails(self):
+        self.replace('Cargo.toml', 'format = "1"', 'format = "2"')
+        with self.assertRaisesRegex(
+                ValueError, 'Recorded harness settings differ: Cargo.toml'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_csharp_version_range_change_fails(self):
+        self.replace('csharp/EncodingStudy.csproj', 'Version="3.36.2"',
+                     'Version="[3.36.2,4.0.0)"')
+        with self.assertRaisesRegex(
+                ValueError,
+                'Recorded harness settings differ: csharp/EncodingStudy.csproj'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
+
+    def test_csharp_child_version_condition_change_fails(self):
+        self.replace('csharp/EncodingStudy.csproj', '<Version>3.36.2</Version>',
+                     '<Version Condition="false">3.36.2</Version>')
+        with self.assertRaisesRegex(
+                ValueError,
+                'Recorded harness settings differ: csharp/EncodingStudy.csproj'):
+            cross_language.verify_sources(self.sources, self.settings, self.study)
 
     def test_lockfiles_and_verifier_are_provenance(self):
         changed = cross_language.DEPENDENCY_LOCK_SOURCES | {'cross_language.py'}
