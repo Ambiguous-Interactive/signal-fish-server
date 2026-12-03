@@ -229,9 +229,10 @@ updates:
   # The RTC fixtures carry the published 0.21.1 manifests plus local 0.21.1
   # qualification patches. A lockfile-only bump to the 0.21.2 line bypasses
   # those patches and cannot be merged (issue #912 owns requalification), so
-  # version updates hold every `rtc-*` package. `update-types` holds only
-  # version updates; security updates still run. Do not replace these with
-  # `versions` holds, which would also suppress security updates.
+  # version updates hold the `rtc`, `rtc-*`, and `webrtc` names in every
+  # fixture. `update-types` holds only version updates; security updates still
+  # run. Do not replace these with `versions` holds, which would also suppress
+  # security updates.
   - package-ecosystem: "cargo"
     directory: "/third_party/webrtc"
     schedule:
@@ -243,7 +244,17 @@ updates:
     allow:
       - dependency-type: "all"
     ignore:
+      - dependency-name: "rtc"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
       - dependency-name: "rtc-*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "webrtc"
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"
@@ -272,7 +283,17 @@ updates:
     allow:
       - dependency-type: "all"
     ignore:
+      - dependency-name: "rtc"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
       - dependency-name: "rtc-*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "webrtc"
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"
@@ -301,7 +322,17 @@ updates:
     allow:
       - dependency-type: "all"
     ignore:
+      - dependency-name: "rtc"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
       - dependency-name: "rtc-*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "webrtc"
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"

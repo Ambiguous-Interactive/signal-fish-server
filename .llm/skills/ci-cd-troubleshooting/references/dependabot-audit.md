@@ -43,11 +43,11 @@ crate and version.
    on exact-release fixtures. This lets Dependabot update transitive lock
    entries and keeps the manifests pinned.
 3. Hold a qualified release line with `ignore` + `update-types` for the
-   patched packages (currently `rtc`, `rtc-*`, and `webrtc` in
-   `/clients/native`, `/third_party/rtc`, `/third_party/rtc-sctp`, and
-   `/third_party/webrtc`). Do not use `versions` holds; `update-types` holds
-   only version updates, so security updates still run. Remove the hold only
-   when the fixture is requalified.
+   patched packages (`rtc`, `rtc-*`, and `webrtc` in `/clients/native`,
+   `/third_party/rtc`, `/third_party/rtc-sctp`, and `/third_party/webrtc`).
+   Do not use `versions` holds; `update-types` holds only version updates, so
+   security updates still run. Remove the hold only when the fixture is
+   requalified.
 4. Replay saved encoding samples against their recorded Rust wire output. Run
    the live encoding check to verify wire agreement with current dependencies.
 
