@@ -22408,34 +22408,37 @@ fn test_dependabot_cargo_directories_cover_every_automated_package() {
             {
                 version_holds.push((name.to_owned(), versions.len()));
             }
-            if let Some(update_types) = ignore
+            let update_types = ignore
                 .as_mapping_get("update-types")
                 .and_then(Yaml::as_sequence)
-            {
-                let update_types = update_types
-                    .iter()
-                    .filter_map(Yaml::as_str)
-                    .map(str::to_owned)
-                    .collect::<BTreeSet<_>>();
-                assert_eq!(
-                    update_types,
-                    BTreeSet::from([
-                        "version-update:semver-major".to_owned(),
-                        "version-update:semver-minor".to_owned(),
-                        "version-update:semver-patch".to_owned(),
-                    ]),
-                    "Dependabot Cargo directory `{directory}` must hold every version-update \
-                     level for `{name}`. Keep security updates enabled by holding only update \
-                     types."
-                );
-                assert!(
-                    update_type_holds_by_directory
-                        .entry(directory.to_string())
-                        .or_default()
-                        .insert(name.to_owned()),
-                    "Dependabot Cargo directory `{directory}` must not repeat the `{name}` hold"
-                );
-            }
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Dependabot Cargo directory `{directory}` ignore entry for `{name}` must \
+                         define `update-types`; `versions` holds also suppress security updates"
+                    )
+                });
+            let update_types = update_types
+                .iter()
+                .filter_map(Yaml::as_str)
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                update_types,
+                BTreeSet::from([
+                    "version-update:semver-major".to_owned(),
+                    "version-update:semver-minor".to_owned(),
+                    "version-update:semver-patch".to_owned(),
+                ]),
+                "Dependabot Cargo directory `{directory}` must hold every version-update level \
+                 for `{name}`. Keep security updates enabled by holding only update types."
+            );
+            assert!(
+                update_type_holds_by_directory
+                    .entry(directory.to_string())
+                    .or_default()
+                    .insert(name.to_owned()),
+                "Dependabot Cargo directory `{directory}` must not repeat the `{name}` hold"
+            );
         }
         assert!(
             version_holds.is_empty(),
