@@ -78,6 +78,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+      - name: Check recorded-source provenance controls
+        run: python3 -m unittest discover -s benches/encoding -p 'test_*.py'
       - name: Install Node.js
         uses: actions/setup-node@v7.1.0
         with:

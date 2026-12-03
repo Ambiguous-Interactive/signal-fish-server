@@ -28,15 +28,18 @@ measurements.
 
 ## Contracts and controls
 
-The recorded source manifest pins every harness input. `Cargo.lock` and `cross_language.py` are provenance only: a dependency patch update or a verifier fix records a new hash
-without failing historical replay. Replay compares saved samples with the saved `rust-wire.json`. The live `--check` run builds the Rust wire oracle with the current lockfile and
-checks wire agreement.
+The recorded source manifest pins every harness input. Lockfiles and `cross_language.py` are provenance only: a dependency update or a verifier fix records a new hash
+without failing historical replay. Dependency manifests (`Cargo.toml`, the C# project, and the TypeScript package file) keep every build, package-metadata, and execution
+setting exact; only declared dependency versions are provenance. Each cohort stores the normalized settings in `harness-settings.json`. Replay compares saved samples with
+the saved `rust-wire.json`. Cohorts recorded before `harness-settings.json` existed keep exact manifest hashes. The live `--check` run builds the Rust wire oracle with the
+current lockfile and checks wire agreement.
 
 The runner checks source lengths and hashes against the corpus manifest. Each language checks logical values and coordinate/velocity float64 bits, including negative zero. The
 independent Python oracle checks all twenty cells and their samples. Recorded-source hashes and CSV summaries must agree with the raw samples. Its six value controls reject changed
 values, negative-zero loss, missing cells, duplicate cells, changed boolean types, and changed protobuf bytes. Nine order controls also reject missing order evidence, fixed order,
-wrong or inconsistent seeds, wrong warmup order, wrong positions, incomplete warmup counts or duration, and missing samples. The saved-record check enforces the requested seed and
-the same source hashes. Historical records keep their original format and sources.
+wrong or inconsistent seeds, wrong warmup order, wrong positions, incomplete warmup counts or duration, and missing samples. The saved-record check enforces the requested seed,
+the same source hashes, and the recorded build and execution settings. Twenty-three source controls accept dependency versions, lockfiles, and verifier updates. They reject changes
+to harness sources, build settings, execution settings, and missing manifest entries. Historical records keep their original format and sources.
 
 The checked-in protobuf schema matches Rust `prost` field tags, integer types, packed repeated doubles, and tile fields. C# and TypeScript protobuf output and GDScript
 schema-varint output must equal the Rust export byte for byte for all four shapes. Each language decodes those same bytes in its roundtrip control. Godot's JSON parser produces
