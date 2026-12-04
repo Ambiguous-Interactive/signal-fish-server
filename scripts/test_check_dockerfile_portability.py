@@ -1,5 +1,6 @@
 """Behavioral controls for the Dockerfile portability checker."""
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -140,6 +141,59 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: Brace expansion detected",
         )
 
+    def test_exec_form_ignores_the_stage_shell(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            SHELL ["/bin/bash", "-c"]
+            RUN ["sh", "-c", "echo {a,b}"]
+            """,
+            "Dockerfile:3: Brace expansion detected",
+        )
+
+    def test_shell_form_bash_payload_does_not_excuse_outer_syntax(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'echo ok' && source /etc/profile
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_shell_form_bash_payload_alone_is_still_valid(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'echo {a,b}'
+            """
+        )
+
+    def test_run_flags_do_not_hide_the_bash_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN --mount=type=cache,target=/tmp bash -c 'echo {a,b}'
+            """
+        )
+
+    def test_env_split_string_preserves_quoted_arguments(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN env -S 'bash -c' 'echo {a,b}'
+            """
+        )
+
+    def test_named_parent_stage_keeps_its_shell(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm AS base
+            SHELL ["/bin/bash", "-c"]
+            FROM base AS child
+            RUN echo {a,b}
+            """
+        )
+
     def test_exec_form_without_a_shell_has_no_shell_expansion(self):
         self.assert_passes(
             """
@@ -253,6 +307,44 @@ class DockerfilePortabilityTests(unittest.TestCase):
         result = self.run_checker("--quiet", "--files", str(path))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_symlinked_entrypoint_finds_the_python_module(self):
+        link = self.directory / "check-portability"
+        os.symlink(CHECKER, link)
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN echo hello
+            """
+        )
+        result = subprocess.run(
+            [BASH, str(link), "--quiet", "--files", str(path)],
+            cwd=self.directory,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_help_works_without_python(self):
+        bin_directory = self.directory / "bin"
+        bin_directory.mkdir()
+        for tool in ("dirname", "readlink", "cat"):
+            source = shutil.which(tool)
+            self.assertIsNotNone(source, f"{tool} must exist for this control")
+            os.symlink(source, bin_directory / tool)
+        result = subprocess.run(
+            [BASH, str(CHECKER), "--help"],
+            cwd=self.directory,
+            env={"PATH": str(bin_directory), "HOME": str(self.directory)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Usage:", result.stdout)
 
     def test_python_module_is_typed_standard_library_only(self):
         source = (REPO_ROOT / "scripts" / "check_dockerfile_portability.py").read_text(

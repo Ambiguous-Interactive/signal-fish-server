@@ -29,11 +29,47 @@
 
 set -euo pipefail
 
-SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+CHECKER_NAME=${BASH_SOURCE[0]}
+SOURCE_PATH=$CHECKER_NAME
+while [ -L "$SOURCE_PATH" ]; do
+    SOURCE_DIR=$(CDPATH='' cd -- "$(dirname -- "$SOURCE_PATH")" && pwd -P)
+    SOURCE_PATH=$(readlink "$SOURCE_PATH")
+    case "$SOURCE_PATH" in
+        /*) ;;
+        *) SOURCE_PATH="$SOURCE_DIR/$SOURCE_PATH" ;;
+    esac
+done
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$SOURCE_PATH")" && pwd -P)
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
 cd "$REPO_ROOT"
 
-export SIGNAL_FISH_CHECKER_NAME="${BASH_SOURCE[0]}"
+export SIGNAL_FISH_CHECKER_NAME="$CHECKER_NAME"
+
+usage() {
+    cat <<EOF
+Usage: $CHECKER_NAME [--quiet] [--files FILE...]
+
+Options:
+  --quiet         Suppress success messages
+  --files FILE... Check only the specified files (must be last option)
+  --help          Show this help
+
+Checks Dockerfiles in the repository for shell portability
+issues in RUN commands.
+EOF
+}
+
+for argument in "$@"; do
+    case "$argument" in
+        --files) break ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        --quiet|-q) ;;
+        *) break ;;
+    esac
+done
 
 for python in python3 python; do
     if command -v "$python" >/dev/null 2>&1 &&

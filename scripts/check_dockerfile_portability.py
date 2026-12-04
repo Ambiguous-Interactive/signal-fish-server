@@ -127,7 +127,74 @@ def parse_shell(value: str) -> Tuple[str, ...]:
     parsed = parse_json_arguments(value)
     if parsed is not None and parsed:
         return parsed
-    return tuple(value.split())
+    return shell_form_arguments(value)
+
+
+def shell_form_arguments(value: str) -> Tuple[str, ...]:
+    """Split shell-form text while preserving quoted arguments."""
+    try:
+        return tuple(shlex.split(value))
+    except ValueError:
+        return tuple(value.split())
+
+
+def strip_run_flags(value: str) -> str:
+    """Remove leading Docker RUN flags before inspecting the command."""
+    text = value.lstrip()
+    while text.startswith("--"):
+        match = re.match(r"--\S+\s*", text)
+        if match is None:
+            break
+        text = text[match.end() :]
+    return text
+
+
+def parse_stage(value: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return the base image and optional stage alias from FROM."""
+    tokens = value.split()
+    index = 0
+    while index < len(tokens) and tokens[index].startswith("--"):
+        index += 1
+    if index >= len(tokens):
+        return None, None
+    image = tokens[index].lower()
+    alias = None
+    if index + 2 < len(tokens) and tokens[index + 1].lower() == "as":
+        alias = tokens[index + 2].lower()
+    return image, alias
+
+
+def has_unquoted_control_operator(value: str) -> bool:
+    """Return true when the outer shell parses a control operator."""
+    in_single = False
+    in_double = False
+    escaped = False
+    index = 0
+    while index < len(value):
+        character = value[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if character == "\\" and not in_single:
+            escaped = True
+            index += 1
+            continue
+        if character == "'" and not in_double:
+            in_single = not in_single
+            index += 1
+            continue
+        if character == '"' and not in_single:
+            in_double = not in_double
+            index += 1
+            continue
+        if not in_single and not in_double:
+            if value.startswith("&&", index) or value.startswith("||", index):
+                return True
+            if character in {";", "|", "&"}:
+                return True
+        index += 1
+    return False
 
 
 def strip_env_wrapper(arguments: Sequence[str]) -> Tuple[str, ...]:
@@ -171,7 +238,7 @@ def run_uses_bash(command: RunCommand) -> bool:
     """Return true when a RUN command itself invokes bash."""
     arguments = command.exec_args
     if arguments is None:
-        arguments = tuple(command.value.lstrip().split())
+        arguments = shell_form_arguments(command.value)
     return command_program(arguments) == "bash"
 
 
@@ -240,9 +307,19 @@ def iter_run_commands(text: str) -> Iterable[RunCommand]:
     """Yield RUN commands with the effective SHELL at their position."""
     active_shell = DEFAULT_SHELL
     active_shell_line: Optional[int] = None
+    current_stage: Optional[str] = None
+    stage_shells: dict[str, Tuple[str, ...]] = {}
+
     for instruction in parse_instructions(text):
         if instruction.keyword == "FROM":
-            active_shell = DEFAULT_SHELL
+            if current_stage is not None:
+                stage_shells[current_stage] = active_shell
+            image, current_stage = parse_stage(instruction.value)
+            active_shell = (
+                stage_shells.get(image, DEFAULT_SHELL)
+                if image is not None
+                else DEFAULT_SHELL
+            )
             active_shell_line = None
             continue
         if instruction.keyword == "SHELL":
@@ -251,24 +328,39 @@ def iter_run_commands(text: str) -> Iterable[RunCommand]:
             continue
         if instruction.keyword != "RUN":
             continue
+        value = strip_run_flags(instruction.value)
+        if not value:
+            continue
         yield RunCommand(
             line=instruction.line,
-            value=instruction.value,
+            value=value,
             shell=active_shell,
             shell_line=active_shell_line,
-            exec_args=parse_json_arguments(instruction.value),
+            exec_args=parse_json_arguments(value),
         )
+
+    if current_stage is not None:
+        stage_shells[current_stage] = active_shell
+
+
+def bash_checks_apply(command: RunCommand) -> bool:
+    """Return true when the outer shell must parse POSIX-only syntax."""
+    if command.exec_args is not None:
+        return not run_uses_bash(command)
+    if shell_is_bash(command.shell):
+        return False
+    if run_uses_bash(command):
+        return has_unquoted_control_operator(command.value)
+    return True
 
 
 def find_run_findings(command: RunCommand) -> List[Finding]:
     """Return every portability finding for one RUN command."""
     findings: List[Finding] = []
     text = shell_command_text(command)
-    bash_checks_apply = not (
-        shell_is_bash(command.shell) or run_uses_bash(command)
-    )
+    checks_apply = bash_checks_apply(command)
 
-    if bash_checks_apply and text:
+    if checks_apply and text:
         stripped = VARIABLE_EXPANSION.sub("", text)
         match = BRACE_EXPANSION.search(stripped)
         if match:
@@ -443,7 +535,7 @@ def check_dockerfile(path: Path, name: str, reporter: Reporter) -> None:
                 print(f"         Found: {finding.detail}")
             reporter.suggest(finding.suggestion)
             file_errors += 1
-            if not (shell_is_bash(command.shell) or run_uses_bash(command)):
+            if command.exec_args is None and bash_checks_apply(command):
                 bash_features_without_shell = True
 
     if bash_features_without_shell:
@@ -468,23 +560,23 @@ def check_dockerfile(path: Path, name: str, reporter: Reporter) -> None:
 def discover_dockerfiles(root: Path) -> List[Path]:
     """Find Dockerfiles in the repository, excluding generated trees."""
     dockerfiles: List[Path] = []
-    for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
-        if not path.is_file():
-            continue
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            continue
-        if relative.parts and relative.parts[0] in EXCLUDED_ROOT_DIRECTORIES:
-            continue
-        name = path.name
-        if (
-            name == "Dockerfile"
-            or name.startswith("Dockerfile.")
-            or name.endswith(".Dockerfile")
-        ):
-            dockerfiles.append(path)
-    return dockerfiles
+    for directory, subdirectories, filenames in os.walk(root):
+        current = Path(directory)
+        if current == root:
+            subdirectories[:] = [
+                name
+                for name in subdirectories
+                if name not in EXCLUDED_ROOT_DIRECTORIES
+            ]
+        subdirectories.sort()
+        for filename in filenames:
+            if (
+                filename == "Dockerfile"
+                or filename.startswith("Dockerfile.")
+                or filename.endswith(".Dockerfile")
+            ):
+                dockerfiles.append(current / filename)
+    return sorted(dockerfiles, key=lambda path: path.as_posix())
 
 
 def print_start(reporter: Reporter, root: Path) -> None:
