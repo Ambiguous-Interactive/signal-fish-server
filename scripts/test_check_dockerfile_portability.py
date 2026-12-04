@@ -176,6 +176,22 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_bash_options_before_the_c_payload(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -e -c 'echo {a,b}'
+            """
+        )
+
+    def test_combined_bash_options_that_include_c(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -ec 'echo {a,b}'
+            """
+        )
+
     def test_outer_syntax_after_bash_payload_still_fails(self):
         self.assert_fails(
             """

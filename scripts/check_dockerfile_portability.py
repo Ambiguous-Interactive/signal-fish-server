@@ -44,7 +44,9 @@ FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
 FIND_FILE_EXTENSION = re.compile(r"-name\s+['\"]?\*\.")
 BASH_C_PAYLOAD = re.compile(
-    r"""(?<![\w./-])(?:(?:/usr)?/bin/|/usr/local/bin/)?bash\s+-c\s+"""
+    r"""(?<![\w./-])(?:(?:/usr)?/bin/|/usr/local/bin/)?bash"""
+    r"""(?:\s+(?:--?[A-Za-z][A-Za-z0-9-]*(?:=\S+)?|[A-Za-z_][A-Za-z0-9_]*=\S+))*"""
+    r"""\s+-[A-Za-z]*c[A-Za-z]*\s+"""
     r"""(?P<payload>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)"""
 )
 ENV_SPLIT_BASH_PAYLOAD = re.compile(
