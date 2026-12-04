@@ -265,6 +265,28 @@ class DockerfilePortabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("find command with -name", result.stdout)
 
+    def test_exec_form_find_still_warns(self):
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN ["find", "/usr", "-name", "*.so"]
+            """
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("find command with -name", result.stdout)
+
+    def test_exec_form_find_with_type_file_does_not_warn(self):
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN ["find", "/usr", "-type", "f", "-name", "*.so"]
+            """
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("find command with -name", result.stdout)
+
     def test_find_with_type_file_does_not_warn(self):
         path = self.write_dockerfile(
             """

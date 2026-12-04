@@ -372,6 +372,9 @@ def find_run_findings(command: RunCommand) -> List[Finding]:
     """Return every portability finding for one RUN command."""
     findings: List[Finding] = []
     text = shell_command_text(command)
+    find_text = text
+    if not find_text and command.exec_args is not None:
+        find_text = " ".join(command.exec_args)
     checks_apply = bash_checks_apply(command)
     if checks_apply and command.exec_args is None:
         text = mask_bash_payloads(text)
@@ -430,9 +433,9 @@ def find_run_findings(command: RunCommand) -> List[Finding]:
             )
 
     if (
-        FIND_COMMAND.search(text)
-        and not FIND_TYPE_FILE.search(text)
-        and FIND_FILE_EXTENSION.search(text)
+        FIND_COMMAND.search(find_text)
+        and not FIND_TYPE_FILE.search(find_text)
+        and FIND_FILE_EXTENSION.search(find_text)
     ):
         findings.append(
             Finding(
