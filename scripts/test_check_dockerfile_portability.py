@@ -305,6 +305,14 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: Brace expansion detected",
         )
 
+    def test_bash_after_an_environment_assignment_is_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN FOO=bar bash -c 'echo {a,b}'
+            """
+        )
+
     def test_bash_after_an_argument_is_not_a_command(self):
         self.assert_fails(
             """

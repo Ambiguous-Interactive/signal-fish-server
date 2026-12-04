@@ -48,6 +48,7 @@ FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
 FIND_FILE_EXTENSION = re.compile(r"-name\s+['\"]?\*\.")
 SHELL_OPTION = re.compile(r"--?[A-Za-z][A-Za-z0-9-]*")
+SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 CHECKER_NAME = os.environ.get(
     "SIGNAL_FISH_CHECKER_NAME", "scripts/check-dockerfile-portability.sh"
 )
@@ -155,7 +156,10 @@ def mask_arguments(value: str) -> Tuple[str, ...]:
 
 def at_command_position(tokens: Sequence[str], index: int) -> bool:
     """Return true when a token starts a shell command."""
-    return index == 0 or tokens[index - 1] in COMMAND_SEPARATORS
+    position = index - 1
+    while position >= 0 and SHELL_ASSIGNMENT.fullmatch(tokens[position]):
+        position -= 1
+    return position < 0 or tokens[position] in COMMAND_SEPARATORS
 
 
 def is_shell_option(token: str) -> bool:
