@@ -630,6 +630,19 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: Brace expansion detected",
         )
 
+    def test_backslash_newline_continuation_joins_words(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            "echo '{a,b}' && sou\\\n"
+            "rce /etc/profile\n"
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("'source' command detected", result.stdout)
+        self.assertNotIn("Brace expansion", result.stdout)
+
     def test_bare_heredoc_body_is_shell_source(self):
         self.assert_fails(
             """

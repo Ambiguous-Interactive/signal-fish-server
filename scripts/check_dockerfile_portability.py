@@ -858,6 +858,15 @@ def mask_nested_bash_payloads(source: str) -> str:
     return masked
 
 
+def escaped_fragment(text: str, index: int) -> Tuple[str, int]:
+    """Return the masked source fragment and next index for one escape."""
+    if text.startswith("\\\r\n", index):
+        return "", index + 3
+    if text.startswith("\\\n", index):
+        return "", index + 2
+    return "  ", index + 2
+
+
 def mask_substitution(span: str) -> str:
     """Mask quoted literal text inside one command substitution."""
     if span.startswith("$("):
@@ -892,8 +901,8 @@ def mask_quoted_shell_source(text: str) -> str:
             while index < len(text):
                 character = text[index]
                 if character == "\\" and index + 1 < len(text):
-                    masked.append("  ")
-                    index += 2
+                    fragment, index = escaped_fragment(text, index)
+                    masked.append(fragment)
                     continue
                 if character == '"':
                     masked.append(" ")
@@ -908,8 +917,8 @@ def mask_quoted_shell_source(text: str) -> str:
                 index += 1
             continue
         if character == "\\" and index + 1 < len(text):
-            masked.append("  ")
-            index += 2
+            fragment, index = escaped_fragment(text, index)
+            masked.append(fragment)
             continue
         if character == "#" and (index == 0 or text[index - 1] in " \t\r\n;|&("):
             end = text.find("\n", index)
