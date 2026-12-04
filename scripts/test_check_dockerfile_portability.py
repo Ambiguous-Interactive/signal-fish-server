@@ -113,6 +113,24 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_env_split_string_bash_shell_allows_brace_expansion(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            SHELL ["/usr/bin/env", "-S", "bash -c"]
+            RUN echo {a,b}
+            """
+        )
+
+    def test_env_unset_option_is_not_the_program(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            SHELL ["/usr/bin/env", "-u", "REMOVE_ME", "bash", "-c"]
+            RUN echo {a,b}
+            """
+        )
+
     def test_exec_form_sh_still_rejects_brace_expansion(self):
         self.assert_fails(
             """

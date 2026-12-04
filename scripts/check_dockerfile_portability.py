@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -129,28 +130,41 @@ def parse_shell(value: str) -> Tuple[str, ...]:
     return tuple(value.split())
 
 
-def program_index(arguments: Sequence[str]) -> Optional[int]:
-    """Return the launchable program index, skipping an env wrapper."""
-    if not arguments:
-        return None
-    index = 0
-    if executable_name(arguments[0]) == "env":
-        index = 1
-        while index < len(arguments):
-            argument = arguments[index]
-            if argument.startswith("-") or "=" in argument:
-                index += 1
-                continue
-            break
-    if index >= len(arguments):
-        return None
-    return index
+def strip_env_wrapper(arguments: Sequence[str]) -> Tuple[str, ...]:
+    """Return the argv after removing an env wrapper and its own arguments."""
+    values = list(arguments)
+    if not values or executable_name(values[0]) != "env":
+        return tuple(values)
+    index = 1
+    while index < len(values):
+        argument = values[index]
+        if argument in {"-u", "--unset", "-C", "--chdir"}:
+            index += 2
+            continue
+        if argument in {"-S", "--split-string"}:
+            if index + 1 >= len(values):
+                return ()
+            try:
+                split = shlex.split(values[index + 1])
+            except ValueError:
+                return ()
+            return strip_env_wrapper(tuple(split) + tuple(values[index + 2 :]))
+        if argument.startswith("-") or "=" in argument:
+            index += 1
+            continue
+        return tuple(values[index:])
+    return ()
+
+
+def command_program(arguments: Sequence[str]) -> Optional[str]:
+    """Return the executable name after removing an env wrapper."""
+    normalized = strip_env_wrapper(arguments)
+    return executable_name(normalized[0]) if normalized else None
 
 
 def shell_is_bash(shell: Sequence[str]) -> bool:
     """Return true when the active shell executable is bash."""
-    index = program_index(shell)
-    return index is not None and executable_name(shell[index]) == "bash"
+    return command_program(shell) == "bash"
 
 
 def run_uses_bash(command: RunCommand) -> bool:
@@ -158,20 +172,17 @@ def run_uses_bash(command: RunCommand) -> bool:
     arguments = command.exec_args
     if arguments is None:
         arguments = tuple(command.value.lstrip().split())
-    index = program_index(arguments)
-    return index is not None and executable_name(arguments[index]) == "bash"
+    return command_program(arguments) == "bash"
 
 
 def shell_command_text(command: RunCommand) -> str:
     """Return the text a shell interprets, or an empty string for exec form."""
     if command.exec_args is None:
         return command.value
-    index = program_index(command.exec_args)
-    if index is None:
+    normalized = strip_env_wrapper(command.exec_args)
+    if not normalized or executable_name(normalized[0]) not in {"sh", "dash", "bash"}:
         return ""
-    if executable_name(command.exec_args[index]) not in {"sh", "dash", "bash"}:
-        return ""
-    arguments = list(command.exec_args[index + 1 :])
+    arguments = list(normalized[1:])
     for argument_index, argument in enumerate(arguments):
         if argument == "-c" and argument_index + 1 < len(arguments):
             return arguments[argument_index + 1]
