@@ -308,6 +308,7 @@ class DockerfilePortabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
 
+    @unittest.skipIf(os.name == "nt", "symlink creation needs extra privileges")
     def test_symlinked_entrypoint_finds_the_python_module(self):
         link = self.directory / "check-portability"
         os.symlink(CHECKER, link)
@@ -327,6 +328,7 @@ class DockerfilePortabilityTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX shell tools are required")
     def test_help_works_without_python(self):
         bin_directory = self.directory / "bin"
         bin_directory.mkdir()
