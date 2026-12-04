@@ -244,6 +244,16 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_numeric_parent_stage_keeps_its_shell(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm AS base
+            SHELL ["/bin/bash", "-c"]
+            FROM 0 AS child
+            RUN echo {a,b}
+            """
+        )
+
     def test_exec_form_ash_is_checked(self):
         self.assert_fails(
             """
