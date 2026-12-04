@@ -220,6 +220,23 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_exec_form_shell_options_before_the_command_string(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN ["sh", "-c", "-e", "source /etc/profile"]
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_exec_form_sh_masks_a_nested_bash_payload(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN ["sh", "-c", "bash -c 'echo {a,b}'"]
+            """
+        )
+
     def test_exec_form_without_a_shell_has_no_shell_expansion(self):
         self.assert_passes(
             """
@@ -322,6 +339,18 @@ class DockerfilePortabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("./Dockerfile.one:2:", result.stdout)
         self.assertIn("./app.Dockerfile:2:", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "symlink creation needs extra privileges")
+    def test_discovery_skips_a_dangling_symlink(self):
+        self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN echo hello
+            """
+        )
+        os.symlink(self.directory / "missing", self.directory / "Dockerfile.link")
+        result = self.run_checker("--quiet")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_help_exits_zero(self):
         result = self.run_checker("--help")

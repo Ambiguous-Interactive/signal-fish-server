@@ -238,8 +238,14 @@ def shell_command_text(command: RunCommand) -> str:
         return ""
     arguments = list(normalized[1:])
     for argument_index, argument in enumerate(arguments):
-        if argument == "-c" and argument_index + 1 < len(arguments):
-            return arguments[argument_index + 1]
+        if argument != "-c":
+            continue
+        script_index = argument_index + 1
+        while script_index < len(arguments) and arguments[script_index].startswith("-"):
+            script_index += 1
+        if script_index < len(arguments):
+            return arguments[script_index]
+        return ""
     return " ".join(arguments)
 
 
@@ -345,7 +351,7 @@ def find_run_findings(command: RunCommand) -> List[Finding]:
     if not find_text and command.exec_args is not None:
         find_text = " ".join(command.exec_args)
     checks_apply = bash_checks_apply(command)
-    if checks_apply and command.exec_args is None:
+    if checks_apply:
         text = mask_bash_payloads(text)
 
     if checks_apply and text:
@@ -563,7 +569,9 @@ def discover_dockerfiles(root: Path) -> List[Path]:
                 or filename.startswith("Dockerfile.")
                 or filename.endswith(".Dockerfile")
             ):
-                dockerfiles.append(current / filename)
+                path = current / filename
+                if path.is_file():
+                    dockerfiles.append(path)
     return sorted(dockerfiles, key=lambda path: path.as_posix())
 
 
