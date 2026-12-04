@@ -271,6 +271,14 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: 'source' command detected",
         )
 
+    def test_exec_form_command_string_can_look_like_an_option(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN ["sh", "-c", "-e; true", "source /etc/profile"]
+            """
+        )
+
     def test_exec_form_sh_masks_a_nested_bash_payload(self):
         self.assert_passes(
             """

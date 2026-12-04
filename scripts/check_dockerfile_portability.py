@@ -44,6 +44,7 @@ PROCESS_SUBSTITUTION = re.compile(r"[<>]\(")
 FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
 FIND_FILE_EXTENSION = re.compile(r"-name\s+['\"]?\*\.")
+SHELL_OPTION = re.compile(r"--?[A-Za-z][A-Za-z0-9-]*")
 BASH_C_PAYLOAD = re.compile(
     r"""(?<![\w./-])(?:(?:/usr)?/bin/|/usr/local/bin/)?bash"""
     r"""(?:\s+(?:--?[A-Za-z][A-Za-z0-9-]*(?:=\S+)?|[A-Za-z_][A-Za-z0-9_]*=\S+))*"""
@@ -275,7 +276,10 @@ def shell_command_text(command: RunCommand) -> str:
         if argument != "-c":
             continue
         script_index = argument_index + 1
-        while script_index < len(arguments) and arguments[script_index].startswith("-"):
+        while script_index < len(arguments):
+            candidate = arguments[script_index]
+            if candidate != "--" and SHELL_OPTION.fullmatch(candidate) is None:
+                break
             script_index += 1
         if script_index < len(arguments):
             return arguments[script_index]
