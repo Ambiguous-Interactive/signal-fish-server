@@ -185,6 +185,15 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: Bash-style array assignment detected",
         )
 
+    def test_bash_payload_does_not_hide_outer_process_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'cat' <(echo hi)
+            """,
+            "Dockerfile:2: Process substitution",
+        )
+
     def test_run_flags_do_not_hide_the_bash_command(self):
         self.assert_passes(
             """

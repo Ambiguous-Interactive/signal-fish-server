@@ -47,6 +47,11 @@ BASH_C_PAYLOAD = re.compile(
     r"""(?<![\w./-])(?:(?:/usr)?/bin/|/usr/local/bin/)?bash\s+-c\s+"""
     r"""(?P<payload>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)"""
 )
+ENV_SPLIT_BASH_PAYLOAD = re.compile(
+    r"""(?<![\w./-])env\s+(?:-\S+\s+)*?(?:-S|--split-string)\s+"""
+    r"""(?:'bash\s+-c'|"bash\s+-c"|bash\s+-c)\s+"""
+    r"""(?P<payload>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)"""
+)
 CHECKER_NAME = os.environ.get(
     "SIGNAL_FISH_CHECKER_NAME", "scripts/check-dockerfile-portability.sh"
 )
@@ -168,39 +173,6 @@ def parse_stage(value: str) -> Tuple[Optional[str], Optional[str]]:
     return image, alias
 
 
-def has_unquoted_control_operator(value: str) -> bool:
-    """Return true when the outer shell parses a control operator."""
-    in_single = False
-    in_double = False
-    escaped = False
-    index = 0
-    while index < len(value):
-        character = value[index]
-        if escaped:
-            escaped = False
-            index += 1
-            continue
-        if character == "\\" and not in_single:
-            escaped = True
-            index += 1
-            continue
-        if character == "'" and not in_double:
-            in_single = not in_single
-            index += 1
-            continue
-        if character == '"' and not in_single:
-            in_double = not in_double
-            index += 1
-            continue
-        if not in_single and not in_double:
-            if value.startswith("&&", index) or value.startswith("||", index):
-                return True
-            if character in {";", "|", "&"}:
-                return True
-        index += 1
-    return False
-
-
 def mask_bash_payloads(value: str) -> str:
     """Blank bash -c scripts so outer-shell checks ignore their syntax."""
 
@@ -208,7 +180,8 @@ def mask_bash_payloads(value: str) -> str:
         payload = match.group("payload")
         return match.group(0).replace(payload, " " * len(payload))
 
-    return BASH_C_PAYLOAD.sub(replace, value)
+    masked = ENV_SPLIT_BASH_PAYLOAD.sub(replace, value)
+    return BASH_C_PAYLOAD.sub(replace, masked)
 
 
 def strip_env_wrapper(arguments: Sequence[str]) -> Tuple[str, ...]:
@@ -361,11 +334,7 @@ def bash_checks_apply(command: RunCommand) -> bool:
     """Return true when the outer shell must parse POSIX-only syntax."""
     if command.exec_args is not None:
         return not run_uses_bash(command)
-    if shell_is_bash(command.shell):
-        return False
-    if run_uses_bash(command):
-        return has_unquoted_control_operator(command.value)
-    return True
+    return not shell_is_bash(command.shell)
 
 
 def find_run_findings(command: RunCommand) -> List[Finding]:
