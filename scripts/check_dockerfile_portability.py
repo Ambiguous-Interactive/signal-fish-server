@@ -42,10 +42,6 @@ PROCESS_SUBSTITUTION = re.compile(r"[<>]\(")
 FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
 FIND_FILE_EXTENSION = re.compile(r"-name\s+['\"]?\*\.")
-BASH_SHELL_FORM = re.compile(
-    r"^(?:(?:/usr)?/bin/|/usr/local/bin/)?bash(?:\s|$)"
-)
-
 CHECKER_NAME = os.environ.get(
     "SIGNAL_FISH_CHECKER_NAME", "scripts/check-dockerfile-portability.sh"
 )
@@ -133,30 +129,52 @@ def parse_shell(value: str) -> Tuple[str, ...]:
     return tuple(value.split())
 
 
+def program_index(arguments: Sequence[str]) -> Optional[int]:
+    """Return the launchable program index, skipping an env wrapper."""
+    if not arguments:
+        return None
+    index = 0
+    if executable_name(arguments[0]) == "env":
+        index = 1
+        while index < len(arguments):
+            argument = arguments[index]
+            if argument.startswith("-") or "=" in argument:
+                index += 1
+                continue
+            break
+    if index >= len(arguments):
+        return None
+    return index
+
+
 def shell_is_bash(shell: Sequence[str]) -> bool:
     """Return true when the active shell executable is bash."""
-    return bool(shell) and executable_name(shell[0]) == "bash"
+    index = program_index(shell)
+    return index is not None and executable_name(shell[index]) == "bash"
 
 
 def run_uses_bash(command: RunCommand) -> bool:
     """Return true when a RUN command itself invokes bash."""
-    if command.exec_args is not None:
-        return bool(command.exec_args) and executable_name(command.exec_args[0]) == "bash"
-    return BASH_SHELL_FORM.match(command.value.lstrip()) is not None
+    arguments = command.exec_args
+    if arguments is None:
+        arguments = tuple(command.value.lstrip().split())
+    index = program_index(arguments)
+    return index is not None and executable_name(arguments[index]) == "bash"
 
 
 def shell_command_text(command: RunCommand) -> str:
     """Return the text a shell interprets, or an empty string for exec form."""
     if command.exec_args is None:
         return command.value
-    if not command.exec_args:
+    index = program_index(command.exec_args)
+    if index is None:
         return ""
-    if executable_name(command.exec_args[0]) not in {"sh", "dash", "bash"}:
+    if executable_name(command.exec_args[index]) not in {"sh", "dash", "bash"}:
         return ""
-    arguments = list(command.exec_args[1:])
-    for index, argument in enumerate(arguments):
-        if argument == "-c" and index + 1 < len(arguments):
-            return arguments[index + 1]
+    arguments = list(command.exec_args[index + 1 :])
+    for argument_index, argument in enumerate(arguments):
+        if argument == "-c" and argument_index + 1 < len(arguments):
+            return arguments[argument_index + 1]
     return " ".join(arguments)
 
 
