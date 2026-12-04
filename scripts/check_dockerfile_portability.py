@@ -33,6 +33,7 @@ EXIT_USAGE = 2
 
 DEFAULT_SHELL: Tuple[str, ...] = ("/bin/sh", "-c")
 EXCLUDED_ROOT_DIRECTORIES = frozenset({"target", "third_party", ".git"})
+POSIX_SHELLS = frozenset({"ash", "bash", "dash", "sh"})
 
 BRACE_EXPANSION = re.compile(r"\{[^}]*,[^}]*\}")
 VARIABLE_EXPANSION = re.compile(r"\$\{[^}]*\}")
@@ -236,9 +237,16 @@ def shell_command_text(command: RunCommand) -> str:
     if command.exec_args is None:
         return command.value
     normalized = strip_env_wrapper(command.exec_args)
-    if not normalized or executable_name(normalized[0]) not in {"sh", "dash", "bash"}:
+    if not normalized:
         return ""
+    program = executable_name(normalized[0])
     arguments = list(normalized[1:])
+    if program == "busybox":
+        if not arguments or executable_name(arguments[0]) != "sh":
+            return ""
+        arguments = arguments[1:]
+    elif program not in POSIX_SHELLS:
+        return ""
     for argument_index, argument in enumerate(arguments):
         if argument != "-c":
             continue

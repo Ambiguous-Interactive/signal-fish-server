@@ -236,6 +236,24 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_exec_form_ash_is_checked(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN ["ash", "-c", "echo {a,b}"]
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_exec_form_busybox_sh_is_checked(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN ["busybox", "sh", "-c", "echo {a,b}"]
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
     def test_exec_form_shell_options_before_the_command_string(self):
         self.assert_fails(
             """
