@@ -279,6 +279,41 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_exec_form_combined_shell_options_are_recognized(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN ["sh", "-ec", "source /etc/profile"]
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_exec_form_script_filename_is_not_shell_source(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN ["ash", "/tmp/{a,b}.sh"]
+            """
+        )
+
+    def test_bash_payload_is_masked_at_its_source_position(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo {a,b} && bash -c 'echo {a,b}'
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_bash_after_an_argument_is_not_a_command(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN printf '%s\\n' bash -ec && source /etc/profile
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
     def test_exec_form_sh_masks_a_nested_bash_payload(self):
         self.assert_passes(
             """

@@ -34,6 +34,9 @@ EXIT_USAGE = 2
 DEFAULT_SHELL: Tuple[str, ...] = ("/bin/sh", "-c")
 EXCLUDED_ROOT_DIRECTORIES = frozenset({"target", "third_party", ".git"})
 POSIX_SHELLS = frozenset({"ash", "bash", "dash", "sh"})
+COMMAND_SEPARATORS = frozenset(
+    {"&&", "||", ";", "|", "&", "(", "{", "then", "do", "else", "elif"}
+)
 
 BRACE_EXPANSION = re.compile(r"\{[^}]*,[^}]*\}")
 VARIABLE_EXPANSION = re.compile(r"\$\{[^}]*\}")
@@ -45,17 +48,6 @@ FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
 FIND_FILE_EXTENSION = re.compile(r"-name\s+['\"]?\*\.")
 SHELL_OPTION = re.compile(r"--?[A-Za-z][A-Za-z0-9-]*")
-BASH_C_PAYLOAD = re.compile(
-    r"""(?<![\w./-])(?:(?:/usr)?/bin/|/usr/local/bin/)?bash"""
-    r"""(?:\s+(?:--?[A-Za-z][A-Za-z0-9-]*(?:=\S+)?|[A-Za-z_][A-Za-z0-9_]*=\S+))*"""
-    r"""\s+-[A-Za-z]*c[A-Za-z]*\s+"""
-    r"""(?P<payload>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)"""
-)
-ENV_SPLIT_BASH_PAYLOAD = re.compile(
-    r"""(?<![\w./-])env\s+(?:-\S+\s+)*?(?:-S|--split-string)\s+"""
-    r"""(?:'bash\s+-c'|"bash\s+-c"|bash\s+-c)\s+"""
-    r"""(?P<payload>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)"""
-)
 CHECKER_NAME = os.environ.get(
     "SIGNAL_FISH_CHECKER_NAME", "scripts/check-dockerfile-portability.sh"
 )
@@ -151,6 +143,26 @@ def shell_form_arguments(value: str) -> Tuple[str, ...]:
         return tuple(value.split())
 
 
+def mask_arguments(value: str) -> Tuple[str, ...]:
+    """Split shell text while keeping control operators as tokens."""
+    try:
+        lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        return tuple(lexer)
+    except ValueError:
+        return shell_form_arguments(value)
+
+
+def at_command_position(tokens: Sequence[str], index: int) -> bool:
+    """Return true when a token starts a shell command."""
+    return index == 0 or tokens[index - 1] in COMMAND_SEPARATORS
+
+
+def is_shell_option(token: str) -> bool:
+    """Return true when a token is a valid shell option or option terminator."""
+    return token == "--" or SHELL_OPTION.fullmatch(token) is not None
+
+
 def strip_run_flags(value: str) -> str:
     """Remove leading Docker RUN flags before inspecting the command."""
     text = value.lstrip()
@@ -179,37 +191,47 @@ def parse_stage(value: str) -> Tuple[Optional[str], Optional[str]]:
 
 def mask_bash_payloads(value: str) -> str:
     """Blank bash -c scripts so outer-shell checks ignore their syntax."""
-    masked = value
-    tokens = list(strip_env_wrapper(shell_form_arguments(value)))
-    bash_index = next(
-        (
-            index
-            for index, token in enumerate(tokens)
-            if executable_name(token) == "bash"
-        ),
-        None,
-    )
-    if bash_index is not None:
-        for index in range(bash_index + 1, len(tokens)):
-            token = tokens[index]
-            if token.startswith("-") and not token.startswith("--") and "c" in token[1:]:
-                payload_index = index + 1
-                while (
-                    payload_index < len(tokens)
-                    and tokens[payload_index].startswith("-")
-                ):
-                    payload_index += 1
-                if payload_index < len(tokens):
-                    payload = tokens[payload_index]
-                    masked = masked.replace(payload, " " * len(payload), 1)
+    tokens = list(mask_arguments(value))
+    normalized: Optional[List[str]] = None
+    for index, token in enumerate(tokens):
+        if not at_command_position(tokens, index):
+            continue
+        name = executable_name(token)
+        if name == "bash":
+            normalized = tokens[index:]
+            break
+        if name == "env":
+            candidate = list(strip_env_wrapper(tokens[index:]))
+            if candidate and executable_name(candidate[0]) == "bash":
+                normalized = candidate
                 break
+    if normalized is None:
+        return value
 
-    def replace(match: re.Match[str]) -> str:
-        payload = match.group("payload")
-        return match.group(0).replace(payload, " " * len(payload))
-
-    masked = ENV_SPLIT_BASH_PAYLOAD.sub(replace, masked)
-    return BASH_C_PAYLOAD.sub(replace, masked)
+    for index in range(1, len(normalized)):
+        token = normalized[index]
+        if token.startswith("-") and not token.startswith("--") and "c" in token[1:]:
+            payload_index = index + 1
+            while (
+                payload_index < len(normalized)
+                and is_shell_option(normalized[payload_index])
+            ):
+                payload_index += 1
+            if payload_index >= len(normalized):
+                return value
+            payload = normalized[payload_index]
+            bash_position = value.find("bash")
+            payload_position = value.find(
+                payload, bash_position if bash_position >= 0 else 0
+            )
+            if payload_position < 0:
+                return value
+            return (
+                value[:payload_position]
+                + " " * len(payload)
+                + value[payload_position + len(payload) :]
+            )
+    return value
 
 
 def strip_env_wrapper(arguments: Sequence[str]) -> Tuple[str, ...]:
@@ -273,18 +295,22 @@ def shell_command_text(command: RunCommand) -> str:
     elif program not in POSIX_SHELLS:
         return ""
     for argument_index, argument in enumerate(arguments):
-        if argument != "-c":
+        if not (
+            argument.startswith("-")
+            and not argument.startswith("--")
+            and "c" in argument[1:]
+        ):
             continue
         script_index = argument_index + 1
-        while script_index < len(arguments):
-            candidate = arguments[script_index]
-            if candidate != "--" and SHELL_OPTION.fullmatch(candidate) is None:
-                break
+        while (
+            script_index < len(arguments)
+            and is_shell_option(arguments[script_index])
+        ):
             script_index += 1
         if script_index < len(arguments):
             return arguments[script_index]
         return ""
-    return " ".join(arguments)
+    return ""
 
 
 def parse_instructions(text: str) -> List[Instruction]:
