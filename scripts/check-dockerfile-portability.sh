@@ -16,6 +16,7 @@
 #   5. Process substitution <() or >()
 #   6. find commands missing -type f when targeting files by extension
 #   7. Active SHELL scope for each RUN command
+#   8. Shell source in bare RUN heredoc bodies
 #
 # Usage:
 #   ./scripts/check-dockerfile-portability.sh                    # Check all Dockerfiles
