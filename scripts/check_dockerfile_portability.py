@@ -6,8 +6,10 @@ directive changes the active shell. This module parses each instruction in
 order, so a bash directive applies only to the RUN commands that follow it and
 a later sh directive restores the portable checks. Heredoc bodies stay attached
 to their instruction. A bare RUN heredoc body is shell source and is checked;
-a data heredoc body is not. Command substitutions that the outer shell evaluates
-inside a double-quoted ``bash -c`` payload stay visible to the checks.
+a data heredoc body is not. Literal text inside single or double quotes and
+shell comments is not checked. Command substitutions that the outer shell
+evaluates, including those inside double-quoted ``bash -c`` payloads, stay
+visible to the checks.
 
 The shell entrypoint ``scripts/check-dockerfile-portability.sh`` keeps the
 public command-line contract. This module owns discovery, parsing, checks,
@@ -856,6 +858,76 @@ def mask_nested_bash_payloads(source: str) -> str:
     return masked
 
 
+def mask_substitution(span: str) -> str:
+    """Mask quoted literal text inside one command substitution."""
+    if span.startswith("$("):
+        prefix = "$("
+        suffix = ")" if span.endswith(")") else ""
+    else:
+        prefix = "`"
+        suffix = "`" if len(span) > 1 and span.endswith("`") else ""
+    inner_start = len(prefix)
+    inner_end = len(span) - len(suffix)
+    if inner_end <= inner_start:
+        return prefix + suffix
+    return prefix + mask_quoted_shell_source(span[inner_start:inner_end]) + suffix
+
+
+def mask_quoted_shell_source(text: str) -> str:
+    """Blank quoted literal text while keeping command substitutions visible."""
+    masked: List[str] = []
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if character == "'":
+            end = text.find("'", index + 1)
+            if end < 0:
+                end = len(text) - 1
+            masked.append(" " * (end + 1 - index))
+            index = end + 1
+            continue
+        if character == '"':
+            masked.append(" ")
+            index += 1
+            while index < len(text):
+                character = text[index]
+                if character == "\\" and index + 1 < len(text):
+                    masked.append("  ")
+                    index += 2
+                    continue
+                if character == '"':
+                    masked.append(" ")
+                    index += 1
+                    break
+                if character == "`" or text.startswith("$(", index):
+                    end = substitution_end(text, index)
+                    masked.append(mask_substitution(text[index:end]))
+                    index = end
+                    continue
+                masked.append(" ")
+                index += 1
+            continue
+        if character == "\\" and index + 1 < len(text):
+            masked.append("  ")
+            index += 2
+            continue
+        if character == "#" and (index == 0 or text[index - 1] in " \t\r\n;|&("):
+            end = text.find("\n", index)
+            if end < 0:
+                end = len(text)
+            masked.append(" " * (end - index))
+            index = end
+            continue
+        if character == "`" or text.startswith("$(", index):
+            end = substitution_end(text, index)
+            masked.append(mask_substitution(text[index:end]))
+            index = end
+            continue
+        masked.append(character)
+        index += 1
+    return "".join(masked)
+
+
 def raw_word_command_position(
     text: str, words: Sequence[RawWord], word_index: int
 ) -> bool:
@@ -1343,9 +1415,8 @@ def find_run_findings(command: RunCommand) -> List[Finding]:
 
     for text, checks_apply in check_texts:
         if checks_apply:
-            findings.extend(
-                bash_findings_for_text(mask_bash_payloads(text), command.line)
-            )
+            masked_text = mask_quoted_shell_source(mask_bash_payloads(text))
+            findings.extend(bash_findings_for_text(masked_text, command.line))
     for text, policy in find_texts:
         if policy is not None:
             findings.extend(find_findings_for_text(text, command.line))
