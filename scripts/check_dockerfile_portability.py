@@ -196,46 +196,55 @@ def parse_stage(value: str) -> Tuple[Optional[str], Optional[str]]:
 def mask_bash_payloads(value: str) -> str:
     """Blank bash -c scripts so outer-shell checks ignore their syntax."""
     tokens = list(mask_arguments(value))
-    normalized: Optional[List[str]] = None
+    masked = value
+    cursor = 0
     for index, token in enumerate(tokens):
         if not at_command_position(tokens, index):
             continue
         name = executable_name(token)
+        normalized: Optional[List[str]] = None
         if name == "bash":
             normalized = tokens[index:]
-            break
-        if name == "env":
+        elif name == "env":
             candidate = list(strip_env_wrapper(tokens[index:]))
             if candidate and executable_name(candidate[0]) == "bash":
                 normalized = candidate
-                break
-    if normalized is None:
-        return value
+        if normalized is None:
+            continue
 
-    for index in range(1, len(normalized)):
-        token = normalized[index]
-        if token.startswith("-") and not token.startswith("--") and "c" in token[1:]:
-            payload_index = index + 1
-            while (
-                payload_index < len(normalized)
-                and is_shell_option(normalized[payload_index])
+        payload: Optional[str] = None
+        for normalized_index in range(1, len(normalized)):
+            option = normalized[normalized_index]
+            if (
+                option.startswith("-")
+                and not option.startswith("--")
+                and "c" in option[1:]
             ):
-                payload_index += 1
-            if payload_index >= len(normalized):
-                return value
-            payload = normalized[payload_index]
-            bash_position = value.find("bash")
-            payload_position = value.find(
-                payload, bash_position if bash_position >= 0 else 0
-            )
-            if payload_position < 0:
-                return value
-            return (
-                value[:payload_position]
-                + " " * len(payload)
-                + value[payload_position + len(payload) :]
-            )
-    return value
+                payload_index = normalized_index + 1
+                while (
+                    payload_index < len(normalized)
+                    and is_shell_option(normalized[payload_index])
+                ):
+                    payload_index += 1
+                if payload_index < len(normalized):
+                    payload = normalized[payload_index]
+                break
+        if payload is None:
+            continue
+
+        bash_position = masked.find("bash", cursor)
+        if bash_position < 0:
+            bash_position = cursor
+        payload_position = masked.find(payload, bash_position)
+        if payload_position < 0:
+            continue
+        masked = (
+            masked[:payload_position]
+            + " " * len(payload)
+            + masked[payload_position + len(payload) :]
+        )
+        cursor = payload_position + len(payload)
+    return masked
 
 
 def strip_env_wrapper(arguments: Sequence[str]) -> Tuple[str, ...]:
