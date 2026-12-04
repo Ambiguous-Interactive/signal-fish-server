@@ -29732,32 +29732,46 @@ fn test_scripts_pass_basic_syntax_check() {
 fn test_check_workflow_toolchain_fix_guidance_uses_pinned_version_not_stable_alias() {
     let root = repo_root();
     let script_path = root.join("scripts/check-workflow-toolchain.sh");
-    let content = read_file(&script_path);
+    let script_content = read_live_file(&script_path);
+    let checker_path = root.join("scripts/check_workflow_toolchain.py");
+    let checker_content = read_file(&checker_path);
 
-    let guidance_lines: Vec<&str> = content
+    assert!(
+        script_content.contains("check_workflow_toolchain.py"),
+        "scripts/check-workflow-toolchain.sh must delegate to the typed Python checker."
+    );
+    assert!(
+        !script_content.contains("toolchain: $PINNED_TOOLCHAIN"),
+        "The shell entrypoint must not keep the old remediation implementation."
+    );
+
+    let guidance_lines: Vec<&str> = checker_content
         .lines()
-        .filter(|line| line.contains("echo \"      toolchain:"))
+        .filter(|line| line.contains("toolchain:"))
         .collect();
 
     assert!(
-        !guidance_lines.is_empty(),
-        "check-workflow-toolchain.sh must print remediation guidance with a `toolchain:` example."
+        guidance_lines
+            .iter()
+            .any(|line| line.contains("toolchain: {pinned}")),
+        "scripts/check_workflow_toolchain.py must print remediation guidance \
+         with a pinned `toolchain:` example."
     );
 
     for line in &guidance_lines {
         assert!(
             !line.contains("toolchain: stable"),
-            "check-workflow-toolchain.sh remediation must not suggest moving aliases like `stable`.\n\
-             Found guidance line: {line}"
+            "check_workflow_toolchain.py remediation must not suggest moving \
+             aliases like `stable`.\nFound guidance line: {line}"
         );
     }
 
     assert!(
         guidance_lines
             .iter()
-            .any(|line| line.contains("toolchain: $PINNED_TOOLCHAIN")),
-        "check-workflow-toolchain.sh remediation should suggest a pinned toolchain example.\n\
-         Expected guidance to use `$PINNED_TOOLCHAIN` derived from rust-toolchain.toml."
+            .any(|line| line.contains("exact pinned version")),
+        "The Python checker remediation should use the pinned channel derived \
+         from rust-toolchain.toml."
     );
 }
 
