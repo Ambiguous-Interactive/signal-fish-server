@@ -313,6 +313,14 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_bash_after_if_is_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN if bash -c 'echo {a,b}'; then echo done; fi
+            """
+        )
+
     def test_bash_after_an_environment_assignment_is_a_command(self):
         self.assert_passes(
             """

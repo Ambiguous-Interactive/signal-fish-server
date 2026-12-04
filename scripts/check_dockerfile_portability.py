@@ -35,7 +35,24 @@ DEFAULT_SHELL: Tuple[str, ...] = ("/bin/sh", "-c")
 EXCLUDED_ROOT_DIRECTORIES = frozenset({"target", "third_party", ".git"})
 POSIX_SHELLS = frozenset({"ash", "bash", "dash", "sh"})
 COMMAND_SEPARATORS = frozenset(
-    {"&&", "||", ";", "|", "&", "(", "{", "then", "do", "else", "elif"}
+    {
+        "&&",
+        "||",
+        ";",
+        "|",
+        "&",
+        "(",
+        "{",
+        "!",
+        "do",
+        "elif",
+        "else",
+        "if",
+        "then",
+        "time",
+        "until",
+        "while",
+    }
 )
 
 BRACE_EXPANSION = re.compile(r"\{[^}]*,[^}]*\}")
