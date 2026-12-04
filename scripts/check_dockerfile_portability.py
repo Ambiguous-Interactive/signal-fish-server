@@ -178,12 +178,36 @@ def parse_stage(value: str) -> Tuple[Optional[str], Optional[str]]:
 
 def mask_bash_payloads(value: str) -> str:
     """Blank bash -c scripts so outer-shell checks ignore their syntax."""
+    masked = value
+    tokens = list(strip_env_wrapper(shell_form_arguments(value)))
+    bash_index = next(
+        (
+            index
+            for index, token in enumerate(tokens)
+            if executable_name(token) == "bash"
+        ),
+        None,
+    )
+    if bash_index is not None:
+        for index in range(bash_index + 1, len(tokens)):
+            token = tokens[index]
+            if token.startswith("-") and not token.startswith("--") and "c" in token[1:]:
+                payload_index = index + 1
+                while (
+                    payload_index < len(tokens)
+                    and tokens[payload_index].startswith("-")
+                ):
+                    payload_index += 1
+                if payload_index < len(tokens):
+                    payload = tokens[payload_index]
+                    masked = masked.replace(payload, " " * len(payload), 1)
+                break
 
     def replace(match: re.Match[str]) -> str:
         payload = match.group("payload")
         return match.group(0).replace(payload, " " * len(payload))
 
-    masked = ENV_SPLIT_BASH_PAYLOAD.sub(replace, value)
+    masked = ENV_SPLIT_BASH_PAYLOAD.sub(replace, masked)
     return BASH_C_PAYLOAD.sub(replace, masked)
 
 
