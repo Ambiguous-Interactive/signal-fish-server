@@ -316,6 +316,535 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: Brace expansion detected",
         )
 
+    def test_double_quoted_bash_payload_keeps_outer_array_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN /bin/bash -c "echo $(values=(one two); echo ok)"
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_double_quoted_bash_payload_keeps_outer_brace_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(echo {a,b})"
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_double_quoted_bash_payload_keeps_multiple_substitutions(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(echo one) $(values=(one two))"
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_double_quoted_bash_payload_keeps_escaped_nested_quotes(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo \\"$(values=(one two); echo ok)\\""
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_double_quoted_bash_payload_keeps_nested_quotes_in_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(echo "a b"; values=(one two))"
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_double_quoted_bash_payload_does_not_hide_outer_source(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(echo "a b")" && source /etc/profile
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_double_quoted_bash_payload_keeps_backtick_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo `values=(one two)`"
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_double_quoted_bash_payload_checks_source_in_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(source /etc/profile)"
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_backtick_substitution_checks_source(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo `source /etc/profile`"
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_env_split_string_payload_keeps_outer_substitutions(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN env -S 'bash -c' "echo $(values=(one two); echo ok)"
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_mixed_quoted_bash_payload_keeps_double_quoted_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'echo '"$(source /etc/profile)"
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_nested_bash_payload_in_substitution_is_masked(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(bash -c 'echo {a,b}')"
+            """
+        )
+
+    def test_outer_array_after_nested_bash_payload_still_fails(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(bash -c 'echo {a,b}'; values=(one two))"
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_argument_named_bash_does_not_hide_the_real_payload(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo bash -c hello && bash -c 'echo {a,b}'
+            """
+        )
+
+    def test_two_bash_commands_with_same_payload_are_masked(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'echo {a,b}' && bash -c 'echo {a,b}'
+            """
+        )
+
+    def test_argument_named_bash_does_not_hide_outer_syntax(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo bash -c {a,b} && bash -c 'echo ok'
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_arithmetic_expansion_in_payload_is_not_an_array(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $((x=(1+2)))"
+            """
+        )
+
+    def test_arithmetic_expansion_keeps_nested_substitution_visible(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo $(( $(values=(one two)) + 1 ))"
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_single_quoted_bash_payload_hides_outer_substitution_syntax(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'echo $(values=(one two); echo ok)'
+            """
+        )
+
+    def test_double_quoted_bash_payload_without_substitution_is_masked(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -c "echo {a,b}"
+            """
+        )
+
+    def test_bare_heredoc_body_is_shell_source(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            values=(one two)
+            EOF
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_arithmetic_shift_is_not_a_heredoc(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo $((1<<2))
+            RUN echo {a,b}
+            """,
+            "Dockerfile:3: Brace expansion detected",
+        )
+
+    def test_non_heredoc_instruction_does_not_consume_lines(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            ENV MARKER=<<EOF
+            RUN echo {a,b}
+            """,
+            "Dockerfile:3: Brace expansion detected",
+        )
+
+    def test_partially_quoted_heredoc_delimiter(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EO"F"
+            echo ok
+            EOF
+            RUN source /etc/profile
+            """,
+            "Dockerfile:5: 'source' command detected",
+        )
+
+    def test_bare_heredoc_python_shebang_is_not_shell_source(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            #!/usr/bin/env python3
+            print({1, 2})
+            EOF
+            """
+        )
+
+    def test_bare_heredoc_bash_shebang_allows_bash_features(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            #!/bin/bash
+            echo {a,b}
+            EOF
+            """
+        )
+
+    def test_bare_heredoc_sh_shebang_rejects_bash_features(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            #!/bin/sh
+            echo {a,b}
+            EOF
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_env_split_string_equals_form_hides_python_syntax(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            #!/usr/bin/env --split-string=python3
+            print({1, 2})
+            EOF
+            """
+        )
+
+    def test_env_split_string_attached_form_hides_python_syntax(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            #!/usr/bin/env -Spython3
+            print({1, 2})
+            EOF
+            """
+        )
+
+    def test_onbuild_heredoc_body_is_not_an_instruction(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            ONBUILD RUN <<EOF
+            SHELL ["/bin/bash", "-c"]
+            source /etc/profile
+            EOF
+            RUN echo {a,b}
+            """,
+            "Dockerfile:6: Brace expansion detected",
+        )
+
+    def test_onbuild_non_heredoc_instruction_does_not_consume_lines(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            ONBUILD ENV MARKER=<<EOF
+            RUN echo {a,b}
+            """,
+            "Dockerfile:3: Brace expansion detected",
+        )
+
+    def test_escaped_non_special_character_in_heredoc_delimiter(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            'RUN <<"E\\OF"\n'
+            "echo hi\n"
+            "E\\OF\n"
+            "RUN source /etc/profile\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dockerfile:5: 'source' command detected", result.stdout)
+
+    def test_escaped_dollar_in_heredoc_delimiter(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            'RUN <<"E\\$OF"\n'
+            "echo hi\n"
+            "E$OF\n"
+            "RUN source /etc/profile\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dockerfile:5: 'source' command detected", result.stdout)
+
+    def test_shell_stdin_heredoc_is_script_source(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<OUTER
+            sh <<INNER
+            source /etc/profile
+            INNER
+            OUTER
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_shell_stdin_heredoc_with_options_and_redirection(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<OUTER
+            sh -o errexit 2>&1 <<INNER
+            source /etc/profile
+            INNER
+            OUTER
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_nested_bare_heredoc_is_not_shell_source(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<OUTER
+            <<INNER
+            values=(one two)
+            INNER
+            OUTER
+            """
+        )
+
+    def test_data_heredoc_inside_command_substitution_is_not_shell_source(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<OUTER
+            echo "$(cat <<INNER
+            values=(one two)
+            INNER
+            )"
+            OUTER
+            """
+        )
+
+    def test_data_heredoc_does_not_shift_later_substitution_offsets(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<OUTER
+            echo "$(cat <<INNER
+            values=(one two)
+            INNER
+            )" "$(source /etc/profile)"
+            OUTER
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_hash_after_parameter_expansion_is_not_a_comment(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            echo ${PATH}#note; cat <<INNER
+            values=(one two)
+            INNER
+            EOF
+            """
+        )
+
+    def test_nested_data_heredoc_is_not_shell_source(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            cat <<INNER
+            values=(one two)
+            INNER
+            EOF
+            """
+        )
+
+    def test_comment_inside_heredoc_does_not_start_a_data_heredoc(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            # cat <<INNER
+            echo {a,b}
+            EOF
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_comment_before_heredoc_operator_is_ignored(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo ok # <<EOF
+            RUN echo {a,b}
+            """,
+            "Dockerfile:3: Brace expansion detected",
+        )
+
+    def test_trailing_comment_after_bare_heredoc_is_ignored(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF # script
+            values=(one two)
+            EOF
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
+    def test_bare_heredoc_body_checks_source_on_its_own_line(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            echo before
+            source /etc/profile
+            EOF
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_data_heredoc_body_is_not_shell_source(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN cat <<EOF
+            values=(one two)
+            EOF
+            """
+        )
+
+    def test_quoted_heredoc_delimiter_body_is_shell_source(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<'EOF'
+            echo {a,b}
+            EOF
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_tab_stripped_heredoc_body_is_shell_source(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<-EOF\n"
+            "\techo {a,b}\n"
+            "\tEOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dockerfile:2: Brace expansion detected", result.stdout)
+
+    def test_unterminated_heredoc_is_reported(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            "echo hello\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Unterminated RUN heredoc 'EOF'", result.stdout)
+
+    def test_instruction_after_a_heredoc_is_still_parsed(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN cat <<EOF
+            data
+            EOF
+            RUN echo {a,b}
+            """,
+            "Dockerfile:5: Brace expansion detected",
+        )
+
+    def test_non_run_heredoc_body_is_not_an_instruction(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            COPY <<EOF /tmp/data
+            RUN echo {a,b}
+            EOF
+            """
+        )
+
+    def test_bare_heredoc_uses_the_active_bash_shell(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            SHELL ["/bin/bash", "-c"]
+            RUN <<EOF
+            echo {a,b}
+            EOF
+            """
+        )
+
     def test_multiple_bash_payloads_are_masked(self):
         self.assert_passes(
             """
