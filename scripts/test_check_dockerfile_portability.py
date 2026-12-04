@@ -1,0 +1,221 @@
+"""Behavioral controls for the Dockerfile portability checker."""
+
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHECKER = REPO_ROOT / "scripts" / "check-dockerfile-portability.sh"
+BASH = shutil.which("bash") or "bash"
+
+
+class DockerfilePortabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+
+    def write_dockerfile(self, content, name="Dockerfile"):
+        path = self.directory / name
+        path.write_text(textwrap.dedent(content).lstrip(), encoding="utf-8")
+        return path
+
+    def run_checker(self, *arguments, cwd=None):
+        return subprocess.run(
+            [BASH, str(CHECKER), *arguments],
+            cwd=cwd or self.directory,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    def assert_fails(self, content, expected):
+        path = self.write_dockerfile(content)
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(expected, result.stdout)
+
+    def assert_passes(self, content):
+        path = self.write_dockerfile(content)
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_later_shell_reset_rechecks_portability(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            SHELL ["/bin/bash", "-c"]
+            RUN echo {a,b}
+            SHELL ["/bin/sh", "-c"]
+            RUN echo {c,d}
+            """,
+            "Dockerfile:5: Brace expansion detected",
+        )
+
+    def test_earlier_run_uses_default_shell(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo {a,b}
+            SHELL ["/bin/bash", "-c"]
+            RUN echo {c,d}
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_exec_form_bash_allows_brace_expansion(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN ["bash", "-c", "echo {a,b}"]
+            """
+        )
+
+    def test_shell_form_bash_path_allows_brace_expansion(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN /bin/bash -c "echo {a,b}"
+            """
+        )
+
+    def test_exec_form_sh_still_rejects_brace_expansion(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN ["sh", "-c", "echo {a,b}"]
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_exec_form_without_a_shell_has_no_shell_expansion(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN ["echo", "{a,b}"]
+            """
+        )
+
+    def test_existing_detections_still_fail(self):
+        cases = {
+            "double brackets": "RUN [[ -f /etc/os-release ]] && echo found",
+            "array": "RUN myarray=(one two three)",
+            "source": "RUN source /etc/profile",
+            "process substitution": "RUN diff <(cat /etc/passwd) /dev/null",
+        }
+        for label, command in cases.items():
+            with self.subTest(label=label):
+                self.assert_fails(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """,
+                    "Dockerfile:2:",
+                )
+
+    def test_multiline_run_reports_the_start_line(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN apt-get update \\
+                && rm -rf /path/{cache,src}
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_variable_expansion_is_not_brace_expansion(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo "${HOME}" && ls "${PATH}"
+            """
+        )
+
+    def test_find_warning_does_not_fail(self):
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN find /usr -name '*.so' -exec ls {} +
+            """
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("find command with -name", result.stdout)
+
+    def test_find_with_type_file_does_not_warn(self):
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN find /usr -type f -name '*.so' -exec ls {} +
+            """
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("find command with -name", result.stdout)
+
+    def test_no_run_commands_passes(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            CMD ["echo", "hello"]
+            """
+        )
+
+    def test_discovery_finds_dockerfile_variants(self):
+        self.write_dockerfile("FROM debian:bookworm\nRUN echo {a,b}\n", "Dockerfile.one")
+        self.write_dockerfile("FROM debian:bookworm\nRUN echo {c,d}\n", "app.Dockerfile")
+        result = self.run_checker("--quiet")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("./Dockerfile.one:2:", result.stdout)
+        self.assertIn("./app.Dockerfile:2:", result.stdout)
+
+    def test_help_exits_zero(self):
+        result = self.run_checker("--help")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Usage:", result.stdout)
+
+    def test_files_requires_an_argument(self):
+        result = self.run_checker("--files")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(
+            "Error: --files requires at least one file argument", result.stdout
+        )
+
+    def test_unknown_option_exits_two(self):
+        result = self.run_checker("--unknown")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Unknown option: --unknown", result.stdout)
+
+    def test_missing_file_warns_and_passes(self):
+        result = self.run_checker("--quiet", "--files", str(self.directory / "missing"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("File not found (skipped)", result.stdout)
+
+    def test_quiet_clean_file_has_no_output(self):
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN apt-get update && apt-get install -y curl
+            """
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_python_module_is_typed_standard_library_only(self):
+        source = (REPO_ROOT / "scripts" / "check_dockerfile_portability.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("from __future__ import annotations", source)
+        self.assertIn("from dataclasses import dataclass", source)
+        self.assertNotIn("import yaml", source)
+        self.assertNotIn("import requests", source)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
