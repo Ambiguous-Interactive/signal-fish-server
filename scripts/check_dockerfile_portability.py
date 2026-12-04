@@ -395,16 +395,12 @@ def iter_run_commands(text: str) -> Iterable[RunCommand]:
     active_shell = DEFAULT_SHELL
     active_shell_line: Optional[int] = None
     current_stage: Optional[str] = None
-    current_stage_index: Optional[int] = None
-    next_stage_index = 0
     stage_shells: dict[str, Tuple[str, ...]] = {}
 
     for instruction in parse_instructions(text):
         if instruction.keyword == "FROM":
             if current_stage is not None:
                 stage_shells[current_stage] = active_shell
-            if current_stage_index is not None:
-                stage_shells[str(current_stage_index)] = active_shell
             image, current_stage = parse_stage(instruction.value)
             active_shell = (
                 stage_shells.get(image, DEFAULT_SHELL)
@@ -412,8 +408,6 @@ def iter_run_commands(text: str) -> Iterable[RunCommand]:
                 else DEFAULT_SHELL
             )
             active_shell_line = None
-            current_stage_index = next_stage_index
-            next_stage_index += 1
             continue
         if instruction.keyword == "SHELL":
             active_shell = parse_shell(instruction.value)
@@ -434,8 +428,6 @@ def iter_run_commands(text: str) -> Iterable[RunCommand]:
 
     if current_stage is not None:
         stage_shells[current_stage] = active_shell
-    if current_stage_index is not None:
-        stage_shells[str(current_stage_index)] = active_shell
 
 
 def bash_checks_apply(command: RunCommand) -> bool:

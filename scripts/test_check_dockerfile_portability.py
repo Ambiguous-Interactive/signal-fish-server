@@ -244,14 +244,15 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
-    def test_numeric_parent_stage_keeps_its_shell(self):
-        self.assert_passes(
+    def test_numeric_image_name_does_not_inherit_a_stage_shell(self):
+        self.assert_fails(
             """
             FROM debian:bookworm AS base
             SHELL ["/bin/bash", "-c"]
             FROM 0 AS child
             RUN echo {a,b}
-            """
+            """,
+            "Dockerfile:4: Brace expansion detected",
         )
 
     def test_exec_form_ash_is_checked(self):
