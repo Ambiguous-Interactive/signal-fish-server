@@ -591,6 +591,46 @@ class DockerfilePortabilityTests(unittest.TestCase):
         self.assertIn("'source' command detected", result.stdout)
         self.assertNotIn("Brace expansion", result.stdout)
 
+    def test_quoted_command_name_still_runs_source(self):
+        cases = {
+            "single": "RUN 'source' /etc/profile",
+            "double": 'RUN "source" /etc/profile',
+            "assignment prefix": "RUN FOO=bar 'source' /etc/profile",
+        }
+        for label, command in cases.items():
+            with self.subTest(label=label):
+                self.assert_fails(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """,
+                    "'source' command detected",
+                )
+
+    def test_quoted_command_name_after_newline_still_runs_source(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            echo start
+            'source' /etc/profile
+            EOF
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_continued_line_can_join_a_literal_hash(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            "echo foo\\\n"
+            "# {a,b}\n"
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dockerfile:2: Brace expansion detected", result.stdout)
+
     def test_escaped_bash_syntax_is_literal(self):
         self.assert_passes(
             """
