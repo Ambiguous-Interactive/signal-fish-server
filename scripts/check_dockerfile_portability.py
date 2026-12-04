@@ -212,6 +212,10 @@ def iter_run_commands(text: str) -> Iterable[RunCommand]:
     active_shell = DEFAULT_SHELL
     active_shell_line: Optional[int] = None
     for instruction in parse_instructions(text):
+        if instruction.keyword == "FROM":
+            active_shell = DEFAULT_SHELL
+            active_shell_line = None
+            continue
         if instruction.keyword == "SHELL":
             active_shell = parse_shell(instruction.value)
             active_shell_line = instruction.line

@@ -57,6 +57,18 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:5: Brace expansion detected",
         )
 
+    def test_new_build_stage_resets_the_shell(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            SHELL ["/bin/bash", "-c"]
+            RUN echo {a,b}
+            FROM alpine:3.22
+            RUN echo {c,d}
+            """,
+            "Dockerfile:5: Brace expansion detected",
+        )
+
     def test_earlier_run_uses_default_shell(self):
         self.assert_fails(
             """
