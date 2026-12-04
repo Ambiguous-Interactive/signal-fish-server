@@ -43,6 +43,10 @@ PROCESS_SUBSTITUTION = re.compile(r"[<>]\(")
 FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
 FIND_FILE_EXTENSION = re.compile(r"-name\s+['\"]?\*\.")
+BASH_C_PAYLOAD = re.compile(
+    r"""(?<![\w./-])(?:(?:/usr)?/bin/|/usr/local/bin/)?bash\s+-c\s+"""
+    r"""(?P<payload>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)"""
+)
 CHECKER_NAME = os.environ.get(
     "SIGNAL_FISH_CHECKER_NAME", "scripts/check-dockerfile-portability.sh"
 )
@@ -195,6 +199,16 @@ def has_unquoted_control_operator(value: str) -> bool:
                 return True
         index += 1
     return False
+
+
+def mask_bash_payloads(value: str) -> str:
+    """Blank bash -c scripts so outer-shell checks ignore their syntax."""
+
+    def replace(match: re.Match[str]) -> str:
+        payload = match.group("payload")
+        return match.group(0).replace(payload, " " * len(payload))
+
+    return BASH_C_PAYLOAD.sub(replace, value)
 
 
 def strip_env_wrapper(arguments: Sequence[str]) -> Tuple[str, ...]:
@@ -359,6 +373,8 @@ def find_run_findings(command: RunCommand) -> List[Finding]:
     findings: List[Finding] = []
     text = shell_command_text(command)
     checks_apply = bash_checks_apply(command)
+    if checks_apply and command.exec_args is None:
+        text = mask_bash_payloads(text)
 
     if checks_apply and text:
         stripped = VARIABLE_EXPANSION.sub("", text)

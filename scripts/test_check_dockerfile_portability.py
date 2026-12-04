@@ -168,6 +168,23 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_bash_payload_is_not_scanned_as_outer_syntax(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'echo {a,b}' && echo done
+            """
+        )
+
+    def test_outer_syntax_after_bash_payload_still_fails(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN bash -c 'echo ok' && values=(one two)
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
     def test_run_flags_do_not_hide_the_bash_command(self):
         self.assert_passes(
             """
