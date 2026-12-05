@@ -608,3 +608,31 @@ fn test_validate_lychee_config_ignores_python_named_unicode_escapes() {
         "a Python named Unicode escape must not claim exclusion coverage.\nOutput:\n{output}"
     );
 }
+
+#[test]
+fn test_validate_lychee_config_ignores_non_portable_regex_classes() {
+    let cases = [
+        ("posix-space", "http://localho[[:space:]]t"),
+        ("class-intersection", "http://local[a&&h]ost"),
+        ("class-difference", "http://local[a--h]ost"),
+    ];
+
+    for (name, pattern) in cases {
+        let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16")
+            .replace("\"^https?://localhost\",", &format!("'{pattern}',"));
+        let (exit_code, output) = run_validator_with_config(&config);
+
+        assert_eq!(
+            exit_code, 0,
+            "case {name} is a conservative warning, not an error.\nOutput:\n{output}"
+        );
+        assert!(
+            output.contains("Missing exclusion for: http://localhost"),
+            "case {name} must not count as a portable Lychee exclusion.\nOutput:\n{output}"
+        );
+        assert!(
+            !output.contains("Excludes: http://localhost"),
+            "case {name} must not claim exclusion coverage.\nOutput:\n{output}"
+        );
+    }
+}

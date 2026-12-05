@@ -44,7 +44,8 @@ UNPORTABLE_PATTERN_PARTS = (
     re.compile(r"\\[0-9]"),  # numeric backreference or octal escape
     re.compile(r"\\N\{"),  # Python named Unicode escape
     re.compile(r"[*+?}][+]"),  # possessive quantifier
-    re.compile(r"\[\[[a-z]+:\]\]"),  # POSIX character class
+    re.compile(r"\[\[:"),  # POSIX character class
+    re.compile(r"&&|~~|--"),  # Rust class set operation
     re.compile(r"\\Z"),  # Python-only end-of-text anchor
 )
 
