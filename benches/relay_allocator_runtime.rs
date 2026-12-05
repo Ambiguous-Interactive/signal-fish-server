@@ -404,7 +404,8 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
         let mut sends = 0;
         for producer in producers {
             match tokio::time::timeout(PRODUCER_STOP_GRACE, producer).await {
-                Ok(Ok(count)) => sends += count,
+                Ok(Ok(Ok(count))) => sends += count,
+                Ok(Ok(Err(error))) => return Err(error),
                 Ok(Err(error)) => return Err(format!("producer task: {error}")),
                 Err(_) => return Err("producer did not stop inside the grace window".to_string()),
             }
@@ -448,7 +449,7 @@ async fn produce(
     room_id: RoomId,
     payload_json: Vec<u8>,
     stop: Arc<AtomicBool>,
-) -> u64 {
+) -> Result<u64, String> {
     let sender_id = players[index];
     let mut seq = 0_u64;
     let mut sends = 0_u64;
@@ -479,11 +480,13 @@ async fn produce(
         .await
         .is_err()
         {
-            break;
+            return Err(format!(
+                "producer {index} failed to broadcast relay sequence {seq}"
+            ));
         }
         sends = sends.saturating_add(1);
     }
-    sends
+    Ok(sends)
 }
 
 async fn consume(receiver: OutboundReceiver, deliveries: Arc<AtomicU64>) {
