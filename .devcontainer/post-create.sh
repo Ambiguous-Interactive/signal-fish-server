@@ -13,9 +13,10 @@ echo "  Signal Fish Server — Setting up dev env"
 echo "============================================"
 echo ""
 
-# Shared agent-tooling helpers (npm prefix, Codex/OpenCode/Nanocoder/Z.AI
-# installs, GitHub + Z.AI MCP wiring) live in lib-agent-tools.sh, which powers
-# .devcontainer/post-start.sh on every container launch.
+# Shared agent-tooling helpers (one durable agent volume, native Codex/Claude/
+# OpenCode installers, npm-only Nanocoder/Z.AI, GitHub + Z.AI MCP wiring) live
+# in lib-agent-tools.sh, which powers .devcontainer/post-start.sh on every
+# container launch.
 
 prepare_worktree_cache_dirs() {
     local cache_dir
@@ -152,14 +153,24 @@ if ! configure_git_safe_directory; then
     echo "[setup] Warning: Git safe-directory setup failed; continuing."
 fi
 
+# Prepare the durable paths before any MCP config writes into ~/.codex.
+if ! prepare_agent_home; then
+    echo "[setup] Warning: durable agent home setup failed; continuing setup."
+fi
+
 # Config is local and fast, so make every MCP available before registry work.
 if ! configure_codex_mcp_servers; then
     echo "[setup] Warning: Codex MCP configuration failed; continuing setup."
 fi
 
+if ! install_agent_clis; then
+    echo "[setup] Warning: one or more native agent CLIs failed to install; continuing setup."
+    echo "[setup] Retry later with: agent-cli install"
+fi
+
 if ! refresh_agent_npm_tools; then
-    echo "[setup] Warning: one or more agent npm tools failed to refresh; continuing setup."
-    echo "[setup] Retry later with: bash .devcontainer/post-start.sh"
+    echo "[setup] Warning: one or more npm agent tools failed to refresh; continuing setup."
+    echo "[setup] Retry later with: bash .devcontainer/post-create.sh"
 fi
 
 if ! verify_required_rust_tools; then
@@ -215,11 +226,13 @@ echo "    cargo llvm-cov --all-features --html"
 echo "                                        Generate coverage report"
 echo "    cargo bench                         Run benchmarks"
 echo "    codex                               Start Codex CLI; sign in if prompted"
+echo "    claude                              Start Claude Code; sign in if prompted"
 echo "    opencode                            Start OpenCode"
 echo "    nanocoder                           Start Nanocoder"
 echo ""
-echo "  Agent CLIs and the Z.AI Vision MCP refresh on every container start;"
-echo "  rerun manually with: bash .devcontainer/post-start.sh"
+echo "  Native Codex, Claude, and OpenCode live in the durable ~/.agent volume."
+echo "  Check or update them with: agent-cli verify"
+echo "                              agent-cli update"
 echo ""
 echo "  GitHub and Z.AI MCPs are wired into every harness (Codex, Claude Code,"
 echo "  Copilot, VS Code, OpenCode, Nanocoder). Set these in .env.local before"

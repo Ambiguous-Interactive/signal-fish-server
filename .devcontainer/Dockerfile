@@ -148,13 +148,12 @@ RUN set -eux; \
 # The base image makes the shared Cargo and rustup roots writable by vscode.
 # Install developer toolchains as the final non-root user so ownership is
 # correct without a recursive chown layer that duplicates the toolchains.
-USER vscode
-
-# npm global installs land in a user-owned prefix so `npm install -g ...`
-# never needs sudo (the nvm-managed Node under /usr/local/share/nvm is
-# root-owned; without this, global installs fail with EACCES). The agent CLIs
-# (codex, opencode, nanocoder) are installed/refreshed through this prefix by
-# .devcontainer/lib-agent-tools.sh on create and on every container start.
+#
+# Agent CLI state lives in one project-scoped volume mounted at
+# /home/vscode/.agent. The vendor-default paths are symlinked into that volume
+# so native installers and VS Code extensions resolve the same state without
+# changing vendor defaults. The image pre-creates the target directories so a
+# fresh named volume inherits vscode ownership instead of root.
 #
 # NEVER set NPM_CONFIG_PREFIX (or PREFIX) via ENV here. Devcontainer features
 # install in layers appended AFTER this Dockerfile, and the nvm-based Node
@@ -162,8 +161,48 @@ USER vscode
 # build environment ("nvm is not compatible with the NPM_CONFIG_PREFIX
 # environment variable"), failing every no-cache image build. The prefix is
 # runtime-only: devcontainer.json containerEnv + configure_user_npm_prefix.
-ENV PATH="/home/vscode/.npm-global/bin:${PATH}"
-RUN mkdir -p /home/vscode/.npm-global
+ARG AGENT_HOME=/home/vscode/.agent
+ENV PATH="/home/vscode/.local/bin:/home/vscode/.npm-global/bin:${PATH}"
+
+USER vscode
+
+RUN set -eux; \
+    mkdir -p \
+    "$AGENT_HOME/bin" \
+    "$AGENT_HOME/codex" \
+    "$AGENT_HOME/claude" \
+    "$AGENT_HOME/claude-versions" \
+    "$AGENT_HOME/opencode" \
+    "$AGENT_HOME/opencode-data" \
+    "$AGENT_HOME/opencode-state" \
+    "$AGENT_HOME/npm-global" \
+    "$AGENT_HOME/state" \
+    /home/vscode/.local/share \
+    /home/vscode/.local/state; \
+    migrate_agent_dir() { \
+        source_dir="$1"; \
+        target_dir="$2"; \
+        if [ -d "$source_dir" ] && [ ! -L "$source_dir" ]; then \
+            cp -a "$source_dir/." "$target_dir/"; \
+        fi; \
+        rm -rf "$source_dir"; \
+    }; \
+    migrate_agent_dir /home/vscode/.local/bin "$AGENT_HOME/bin"; \
+    migrate_agent_dir /home/vscode/.codex "$AGENT_HOME/codex"; \
+    migrate_agent_dir /home/vscode/.claude "$AGENT_HOME/claude"; \
+    migrate_agent_dir /home/vscode/.local/share/claude "$AGENT_HOME/claude-versions"; \
+    migrate_agent_dir /home/vscode/.local/share/opencode "$AGENT_HOME/opencode-data"; \
+    migrate_agent_dir /home/vscode/.local/state/opencode "$AGENT_HOME/opencode-state"; \
+    migrate_agent_dir /home/vscode/.opencode "$AGENT_HOME/opencode"; \
+    migrate_agent_dir /home/vscode/.npm-global "$AGENT_HOME/npm-global"; \
+    ln -s /home/vscode/.agent/bin /home/vscode/.local/bin; \
+    ln -s /home/vscode/.agent/codex /home/vscode/.codex; \
+    ln -s /home/vscode/.agent/claude /home/vscode/.claude; \
+    ln -s /home/vscode/.agent/claude-versions /home/vscode/.local/share/claude; \
+    ln -s /home/vscode/.agent/opencode-data /home/vscode/.local/share/opencode; \
+    ln -s /home/vscode/.agent/opencode-state /home/vscode/.local/state/opencode; \
+    ln -s /home/vscode/.agent/opencode /home/vscode/.opencode; \
+    ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global
 
 # Rust components
 RUN rustup component add \

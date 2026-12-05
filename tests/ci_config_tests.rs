@@ -36309,6 +36309,8 @@ fn test_post_create_verifies_required_rust_tools() {
 
     let required_fragments = [
         "verify_required_rust_tools",
+        "prepare_agent_home",
+        "install_agent_clis",
         "if ! refresh_agent_npm_tools; then",
         "run_with_retries 3 5 cargo fetch",
         "is_truthy",

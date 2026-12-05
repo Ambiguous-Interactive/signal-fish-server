@@ -6,14 +6,13 @@
 #   1. Routes npm global installs through a user-owned prefix
 #      (~/.npm-global) so `npm install -g ...` never needs sudo — the
 #      nvm-managed Node under /usr/local/share/nvm is root-owned.
-#   2. Installs/refreshes the terminal agent CLIs (OpenAI Codex, OpenCode via
-#      the @opencode/cli V2 package, Nanocoder) and the Z.AI Vision MCP server
-#      (latest, from npm). A one-time migration removes the legacy opencode-ai
-#      V1 package before V2 installs — both own the `opencode` bin symlink. A
-#      version-check fast path probes the registry and skips the reinstall when
-#      the installed version is already current, so post-start stays cheap; an
-#      unreachable registry keeps whatever is already installed.
-#   3. Wires the pinned GitHub MCP server and the official Z.AI MCP suite into
+#   2. Installs Codex, Claude Code, and OpenCode through their native
+#      installers/updaters into one durable agent volume. The vendor default
+#      paths (`~/.local/bin`, `~/.codex`, `~/.claude`, `~/.opencode`, and
+#      `~/.npm-global`) are symlinked into that volume.
+#   3. Installs Nanocoder and the Z.AI Vision MCP server from npm. The npm
+#      path is limited to tools that have no standalone native channel.
+#   4. Wires the pinned GitHub MCP server and the official Z.AI MCP suite into
 #      Codex. The other harnesses are configured via committed files
 #      (.vscode/mcp.json, .mcp.json, opencode.json).
 #
@@ -21,6 +20,9 @@
 # callers can degrade gracefully (`if ! f; then warn; fi`).
 
 AGENT_TOOLS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENT_HOME="${SIGNAL_FISH_AGENT_HOME:-${HOME:-}/.agent}"
+AGENT_BIN="${AGENT_HOME}/bin"
+AGENT_STATE="${AGENT_HOME}/state"
 
 run_with_retries() {
     local max_attempts="$1"
@@ -60,6 +62,388 @@ is_truthy() {
         return 1
         ;;
     esac
+}
+
+# Resolve a vendor-default command name to the durable agent bin.
+agent_expected_path() {
+    case "$1" in
+    codex | claude | opencode)
+        printf '%s/%s\n' "$AGENT_BIN" "$1"
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+}
+
+# Replace <link> with a symlink to <target> only when safe. A real directory
+# is migrated into an empty target; a non-empty target is never overwritten.
+ensure_agent_symlink() {
+    local link="$1"
+    local target="$2"
+
+    if [[ -L "$link" ]]; then
+        if [[ "$(readlink "$link")" = "$target" ]]; then
+            return 0
+        fi
+        rm -f "$link" || return 1
+    elif [[ -e "$link" ]]; then
+        if [[ -d "$link" && -d "$target" ]]; then
+            if [[ -n "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+                echo "[setup] Warning: refusing to replace non-empty '$link'; target '$target' already has data."
+                return 1
+            fi
+            cp -a "$link/." "$target/" || return 1
+            rm -rf "$link" || return 1
+        else
+            echo "[setup] Warning: refusing to replace '$link' with a symlink to '$target'."
+            return 1
+        fi
+    fi
+
+    mkdir -p "$(dirname "$link")" || return 1
+    ln -s "$target" "$link"
+}
+
+# Create the one durable agent root and point every vendor-default path at it.
+# The Dockerfile bakes the same links, so this repairs older containers and
+# reused volumes without racing the editor extensions at first attach.
+prepare_agent_home() {
+    local link_spec
+    local link
+    local target
+    local dir
+    local dirs=(
+        bin
+        codex
+        claude
+        claude-versions
+        opencode
+        opencode-data
+        opencode-state
+        npm-global
+        state
+    )
+    local links=(
+        "${HOME}/.local/bin:${AGENT_HOME}/bin"
+        "${HOME}/.codex:${AGENT_HOME}/codex"
+        "${HOME}/.claude:${AGENT_HOME}/claude"
+        "${HOME}/.local/share/claude:${AGENT_HOME}/claude-versions"
+        "${HOME}/.local/share/opencode:${AGENT_HOME}/opencode-data"
+        "${HOME}/.local/state/opencode:${AGENT_HOME}/opencode-state"
+        "${HOME}/.opencode:${AGENT_HOME}/opencode"
+        "${HOME}/.npm-global:${AGENT_HOME}/npm-global"
+    )
+
+    if [[ -z "${HOME:-}" ]]; then
+        return 0
+    fi
+
+    if [[ ! -d "$AGENT_HOME" ]]; then
+        if ! mkdir -p "$AGENT_HOME"; then
+            echo "[setup] ERROR: could not create agent home '$AGENT_HOME'."
+            return 1
+        fi
+    fi
+
+    if [[ ! -w "$AGENT_HOME" ]]; then
+        echo "[setup] Agent home '$AGENT_HOME' is not writable by $(id -un); attempting ownership repair."
+        if ! command -v sudo >/dev/null 2>&1 \
+            || ! sudo -n true >/dev/null 2>&1 \
+            || ! sudo chown -R "$(id -u):$(id -g)" "$AGENT_HOME"; then
+            echo "[setup] ERROR: could not make '$AGENT_HOME' writable."
+            return 1
+        fi
+    fi
+
+    for dir in "${dirs[@]}"; do
+        if ! mkdir -p "$AGENT_HOME/$dir"; then
+            echo "[setup] ERROR: could not create agent directory '$AGENT_HOME/$dir'."
+            return 1
+        fi
+    done
+    mkdir -p "$HOME/.local/share" "$HOME/.local/state" || return 1
+
+    for link_spec in "${links[@]}"; do
+        link="${link_spec%%:*}"
+        target="${link_spec#*:}"
+        if ! ensure_agent_symlink "$link" "$target"; then
+            echo "[setup] Warning: could not link '$link' -> '$target'."
+            return 1
+        fi
+    done
+
+    # Keep the maintenance command beside the launchers without copying it.
+    if [[ -x "${AGENT_TOOLS_LIB_DIR}/../scripts/agent-cli.sh" ]]; then
+        ln -sfn "$(cd "${AGENT_TOOLS_LIB_DIR}/.." && pwd)/scripts/agent-cli.sh" "$AGENT_BIN/agent-cli" || return 1
+    fi
+
+    case ":${PATH}:" in
+    *":${AGENT_BIN}:"*) ;;
+    *) export PATH="${AGENT_BIN}:${PATH}" ;;
+    esac
+    export SIGNAL_FISH_AGENT_HOME="$AGENT_HOME"
+    export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+    return 0
+}
+
+agent_cli_version() {
+    local command_name="$1"
+    "$command_name" --version 2>/dev/null | head -n 1
+}
+
+# Install Codex from the official standalone installer. The installer verifies
+# SHA-256, keeps versioned releases under CODEX_HOME/packages/standalone, and
+# updates its own atomic `current` link. CODEX_INSTALL_DIR must stay the
+# visible bin directory, never the managed standalone tree.
+install_codex_native() {
+    local codex_home="${CODEX_HOME:-${HOME:-}/.codex}"
+
+    if [[ -x "$AGENT_BIN/codex" ]] && "$AGENT_BIN/codex" --version >/dev/null 2>&1; then
+        echo "[setup] Codex is current: $(agent_cli_version "$AGENT_BIN/codex")"
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "[setup] ERROR: curl is required to install Codex."
+        return 1
+    fi
+
+    echo "[setup] Installing Codex CLI with the official standalone installer..."
+    if ! run_with_retries 3 3 env \
+        CODEX_NON_INTERACTIVE=1 \
+        CODEX_INSTALL_DIR="$AGENT_BIN" \
+        CODEX_HOME="$codex_home" \
+        sh -c 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'; then
+        return 1
+    fi
+    if [[ ! -x "$AGENT_BIN/codex" ]] || ! "$AGENT_BIN/codex" --version >/dev/null 2>&1; then
+        echo "[setup] ERROR: Codex installer completed but '$AGENT_BIN/codex' is not runnable."
+        return 1
+    fi
+    echo "[setup] Codex CLI: $(agent_cli_version "$AGENT_BIN/codex")"
+}
+
+# Install Claude Code from the official native installer. The installer keeps
+# immutable versions under ~/.local/share/claude/versions and manages
+# ~/.local/bin/claude as the launcher; CLAUDE_CONFIG_DIR keeps .claude.json in
+# the durable config volume.
+install_claude_native() {
+    local claude_home="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
+
+    if [[ -x "$AGENT_BIN/claude" ]] && "$AGENT_BIN/claude" --version >/dev/null 2>&1; then
+        echo "[setup] Claude Code is current: $(agent_cli_version "$AGENT_BIN/claude")"
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "[setup] ERROR: curl is required to install Claude Code."
+        return 1
+    fi
+
+    echo "[setup] Installing Claude Code with the official native installer..."
+    export CLAUDE_CONFIG_DIR="$claude_home"
+    if ! run_with_retries 3 3 sh -c 'curl -fsSL https://claude.ai/install.sh | bash'; then
+        return 1
+    fi
+    if [[ ! -x "$AGENT_BIN/claude" ]] || ! "$AGENT_BIN/claude" --version >/dev/null 2>&1; then
+        echo "[setup] ERROR: Claude installer completed but '$AGENT_BIN/claude' is not runnable."
+        return 1
+    fi
+    echo "[setup] Claude Code: $(agent_cli_version "$AGENT_BIN/claude")"
+}
+
+# Install OpenCode V2 from the official installer. The installer writes to
+# ~/.opencode/bin; the durable volume is exposed through a symlink, and
+# ~/.local/bin/opencode points at the same binary for PATH stability.
+install_opencode_native() {
+    local opencode_bin="${HOME:-}/.opencode/bin/opencode"
+
+    if [[ -x "$opencode_bin" ]] && "$opencode_bin" --version >/dev/null 2>&1; then
+        ln -sfn "$opencode_bin" "$AGENT_BIN/opencode" || return 1
+        echo "[setup] OpenCode is current: $(agent_cli_version "$opencode_bin")"
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "[setup] ERROR: curl is required to install OpenCode."
+        return 1
+    fi
+
+    echo "[setup] Installing OpenCode CLI with the official native installer..."
+    if ! run_with_retries 3 3 sh -c 'curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path'; then
+        return 1
+    fi
+    if [[ ! -x "$opencode_bin" ]] || ! "$opencode_bin" --version >/dev/null 2>&1; then
+        echo "[setup] ERROR: OpenCode installer completed but '$opencode_bin' is not runnable."
+        return 1
+    fi
+    ln -sfn "$opencode_bin" "$AGENT_BIN/opencode" || return 1
+    echo "[setup] OpenCode: $(agent_cli_version "$opencode_bin")"
+}
+
+# Remove npm copies only after the native binary is verified. The npm prefix
+# remains for Nanocoder and the Z.AI MCP server.
+migrate_agent_npm_packages() {
+    load_node_toolchain || return 1
+
+    if [[ -x "$AGENT_BIN/codex" ]] && "$AGENT_BIN/codex" --version >/dev/null 2>&1 \
+        && npm ls --global --depth=0 @openai/codex >/dev/null 2>&1; then
+        if ! npm uninstall --global @openai/codex >/dev/null 2>&1; then
+            echo "[setup] Warning: could not remove npm-managed Codex."
+            return 1
+        fi
+        echo "[setup] Removed npm-managed Codex; native Codex is active."
+    fi
+
+    if [[ -x "$AGENT_BIN/claude" ]] && "$AGENT_BIN/claude" --version >/dev/null 2>&1 \
+        && npm ls --global --depth=0 @anthropic-ai/claude-code >/dev/null 2>&1; then
+        if ! npm uninstall --global @anthropic-ai/claude-code >/dev/null 2>&1; then
+            echo "[setup] Warning: could not remove npm-managed Claude Code."
+            return 1
+        fi
+        echo "[setup] Removed npm-managed Claude Code; native Claude is active."
+    fi
+
+    if [[ -x "$AGENT_BIN/opencode" ]] && "$AGENT_BIN/opencode" --version >/dev/null 2>&1 \
+        && { npm ls --global --depth=0 @opencode/cli >/dev/null 2>&1 \
+            || npm ls --global --depth=0 opencode-ai >/dev/null 2>&1; }; then
+        npm uninstall --global @opencode/cli >/dev/null 2>&1 || true
+        npm uninstall --global opencode-ai >/dev/null 2>&1 || true
+        echo "[setup] Removed npm-managed OpenCode; native OpenCode is active."
+    fi
+
+    # Repair the native launcher in case a package-manager uninstall removed a
+    # shared bin link. This must never recreate an npm-owned command.
+    if [[ -x "$HOME/.opencode/bin/opencode" ]]; then
+        ln -sfn "$HOME/.opencode/bin/opencode" "$AGENT_BIN/opencode" || return 1
+    fi
+    return 0
+}
+
+install_agent_clis() {
+    local failures=0
+
+    prepare_agent_home || return 1
+    install_codex_native || failures=$((failures + 1))
+    install_claude_native || failures=$((failures + 1))
+    install_opencode_native || failures=$((failures + 1))
+    migrate_agent_npm_packages || echo "[setup] Warning: npm agent-package cleanup did not complete."
+    write_agent_manifest || true
+    verify_agent_clis || failures=$((failures + 1))
+    ((failures == 0))
+}
+
+write_agent_manifest() {
+    local manifest="${AGENT_STATE}/versions.tsv"
+    local tool
+    local path
+    local version
+
+    mkdir -p "$AGENT_STATE" || return 1
+    : >"$manifest" || return 1
+    for tool in codex claude opencode; do
+        path="$(agent_expected_path "$tool")" || continue
+        if [[ -x "$path" ]]; then
+            version="$(agent_cli_version "$path" || true)"
+            printf '%s\tnative\t%s\t%s\t%s\n' "$tool" "$path" "$version" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$manifest"
+        fi
+    done
+}
+
+# Offline health check for post-start: paths and versions only, no install and
+# no network. A mismatch is reported, never repaired during attach.
+verify_agent_clis() {
+    local failures=0
+    local tool
+    local actual
+    local expected
+    local version
+
+    for tool in codex claude opencode; do
+        expected="$(agent_expected_path "$tool")" || continue
+        actual="$(command -v "$tool" 2>/dev/null || true)"
+        if [[ -z "$actual" ]]; then
+            echo "[setup] Warning: $tool is not on PATH; run: agent-cli update"
+            failures=$((failures + 1))
+            continue
+        fi
+        if [[ "$(readlink -f "$actual")" != "$(readlink -f "$expected")" ]]; then
+            echo "[setup] Warning: $tool resolves to '$actual', expected '$expected'; run: agent-cli update"
+            failures=$((failures + 1))
+            continue
+        fi
+        version="$(agent_cli_version "$actual" || true)"
+        if [[ -z "$version" ]]; then
+            echo "[setup] Warning: $tool did not report a version; run: agent-cli update"
+            failures=$((failures + 1))
+            continue
+        fi
+        echo "[setup] $tool: $version ($actual)"
+    done
+    ((failures == 0))
+}
+
+# Locked, verified update path. Vendor updaters remain the source of truth;
+# this wrapper adds serialization, a backup for OpenCode's in-place replacement,
+# and a final path/version health check.
+update_agent_clis() {
+    local force="${1:-0}"
+    local failures=0
+    local opencode_bin=""
+    local opencode_prev="${AGENT_STATE}/opencode.prev"
+
+    prepare_agent_home || return 1
+    mkdir -p "$AGENT_STATE" || return 1
+
+    exec 9>"${AGENT_STATE}/update.lock"
+    if command -v flock >/dev/null 2>&1; then
+        if ! flock -n 9; then
+            echo "[setup] ERROR: another agent CLI update is already running."
+            return 1
+        fi
+    else
+        echo "[setup] Warning: flock is unavailable; updates are not serialized."
+    fi
+
+    # Repair missing installs only after this process owns the update lock.
+    install_agent_clis || true
+
+    if [[ -x "$AGENT_BIN/opencode" ]]; then
+        opencode_bin="$(readlink -f "$AGENT_BIN/opencode")"
+        cp -a "$opencode_bin" "$opencode_prev" || {
+            echo "[setup] ERROR: could not back up the OpenCode binary."
+            return 1
+        }
+    fi
+
+    if command -v pgrep >/dev/null 2>&1 && pgrep -x opencode >/dev/null 2>&1 && [[ "$force" != "1" ]]; then
+        echo "[setup] Warning: OpenCode is running; skipping its update (use --force to override)."
+    else
+        echo "[setup] Updating OpenCode..."
+        if ! opencode upgrade --method curl; then
+            failures=$((failures + 1))
+        fi
+        if ! opencode service restart >/dev/null 2>&1; then
+            echo "[setup] Warning: could not restart the OpenCode service after update."
+        fi
+    fi
+
+    echo "[setup] Updating Codex..."
+    codex update || failures=$((failures + 1))
+
+    echo "[setup] Updating Claude Code..."
+    claude update || failures=$((failures + 1))
+
+    if [[ -n "$opencode_bin" ]] && ! "$opencode_bin" --version >/dev/null 2>&1; then
+        echo "[setup] ERROR: updated OpenCode is not runnable; restoring the previous binary."
+        if cp -a "$opencode_prev" "$opencode_bin"; then
+            chmod 0755 "$opencode_bin" || true
+        fi
+        failures=$((failures + 1))
+    fi
+
+    write_agent_manifest || true
+    verify_agent_clis || failures=$((failures + 1))
+    ((failures == 0))
 }
 
 # Point npm's global prefix at a user-owned directory (env, ~/.npmrc, PATH)
@@ -117,9 +501,11 @@ configure_user_npm_prefix() {
     rm -f "$tmp_npmrc"
 
     export NPM_CONFIG_PREFIX="$npm_prefix"
+    # Append, not prepend: the native agent bin (~/.local/bin -> ~/.agent/bin)
+    # must win over any stale npm Codex/OpenCode package during migration.
     case ":${PATH}:" in
     *":${npm_prefix}/bin:"*) ;;
-    *) export PATH="${npm_prefix}/bin:${PATH}" ;;
+    *) export PATH="${PATH}:${npm_prefix}/bin" ;;
     esac
 }
 
@@ -146,9 +532,14 @@ install_bash_nvm_compatibility_block() {
 # >>> signal-fish npm prefix + nvm compatibility >>>
 # User-owned npm global prefix so \`npm install -g\` never needs sudo.
 export NPM_CONFIG_PREFIX="\${NPM_CONFIG_PREFIX:-\$HOME/.npm-global}"
+# Native agent binaries win over npm fallbacks.
+case ":\$PATH:" in
+    *":\$HOME/.local/bin:"*) ;;
+    *) export PATH="\$HOME/.local/bin:\$PATH" ;;
+esac
 case ":\$PATH:" in
     *":\$NPM_CONFIG_PREFIX/bin:"*) ;;
-    *) export PATH="\$NPM_CONFIG_PREFIX/bin:\$PATH" ;;
+    *) export PATH="\$PATH:\$NPM_CONFIG_PREFIX/bin" ;;
 esac
 export NVM_DIR="\${NVM_DIR:-$nvm_dir}"
 if [ -d "\$NVM_DIR/current/bin" ]; then
@@ -184,6 +575,49 @@ EOF
     rm -f "$tmp_bashrc"
 }
 
+# Expose the nvm-managed Node toolchain from the user-owned npm prefix. The
+# npm-delivered tools (Nanocoder and Z.AI MCP) still use `#!/usr/bin/env node`;
+# a node symlink beside their bin shims survives a rebuilt PATH that drops the
+# nvm directory. Idempotent: repairs a wrong link, creates a missing one, and
+# never clobbers a real (non-symlink) file.
+install_node_shims() {
+    local nvm_dir="$1"
+    local bin_dir
+    local tool
+    local target
+    local link
+    local shim_tools=(node npm npx corepack)
+
+    if [[ -z "${NPM_CONFIG_PREFIX:-}" || ! -d "$nvm_dir/current/bin" ]]; then
+        return 0
+    fi
+
+    bin_dir="${NPM_CONFIG_PREFIX}/bin"
+    if ! mkdir -p "$bin_dir"; then
+        echo "[setup] Warning: could not create '$bin_dir' for Node shims."
+        return 1
+    fi
+
+    for tool in "${shim_tools[@]}"; do
+        target="$nvm_dir/current/bin/$tool"
+        link="$bin_dir/$tool"
+
+        if [[ ! -e "$target" ]]; then
+            continue
+        fi
+        if [[ -e "$link" && ! -L "$link" ]]; then
+            continue
+        fi
+        if [[ -L "$link" && "$(readlink "$link")" = "$target" ]]; then
+            continue
+        fi
+        if ! ln -sfn "$target" "$link"; then
+            echo "[setup] Warning: could not link Node shim '$link' -> '$target'."
+            return 1
+        fi
+    done
+}
+
 load_node_toolchain() {
     local nvm_dir="${NVM_DIR:-/usr/local/share/nvm}"
 
@@ -193,29 +627,21 @@ load_node_toolchain() {
 
     configure_user_npm_prefix || true
 
-    # Fast path: lifecycle shells usually resolve node/npm from the container
-    # environment already; skip sourcing nvm.sh (slow) unless needed.
-    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-        if [[ -s "$nvm_dir/nvm.sh" ]]; then
-            # shellcheck disable=SC1091
-            . "$nvm_dir/nvm.sh"
-
-            if command -v nvm >/dev/null 2>&1; then
-                nvm use --silent default >/dev/null 2>&1 \
-                    || nvm use --silent --lts >/dev/null 2>&1 \
-                    || true
-            fi
-        fi
-
-        if [[ -d "$nvm_dir/current/bin" ]]; then
-            export PATH="$nvm_dir/current/bin:$PATH"
-        fi
+    # Use the version-pinned nvm `current` symlink directly. Sourcing nvm.sh
+    # aborts with "nvm is not compatible with NPM_CONFIG_PREFIX" (our sudo-free
+    # global prefix), so it must not be used to build PATH here.
+    if [[ -d "$nvm_dir/current/bin" ]]; then
+        case ":${PATH}:" in
+        *":$nvm_dir/current/bin:"*) ;;
+        *) export PATH="$nvm_dir/current/bin:$PATH" ;;
+        esac
     fi
 
     install_bash_nvm_compatibility_block "$nvm_dir"
+    install_node_shims "$nvm_dir" || true
 
     if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-        echo "[setup] ERROR: Node.js and npm are required to install the agent CLIs (Codex, OpenCode, Nanocoder)."
+        echo "[setup] ERROR: Node.js and npm are required for Nanocoder and the Z.AI MCP server."
         echo "[setup] Rebuild the dev container so the Node devcontainer feature is applied."
         return 1
     fi
@@ -223,9 +649,9 @@ load_node_toolchain() {
     _SIGNAL_FISH_NODE_TOOLCHAIN_READY=1
 }
 
-# Strip an optional tag/version suffix from an npm spec: "@openai/codex@latest"
-# -> "@openai/codex", "@opencode/cli@latest" -> "@opencode/cli", a bare package
-# name (scoped or not) passes through unchanged.
+# Strip an optional tag/version suffix from an npm spec:
+# "@nanocollective/nanocoder@latest" -> "@nanocollective/nanocoder";
+# a bare package name (scoped or not) passes through unchanged.
 npm_spec_package_name() {
     local spec="$1"
     local pkg="${spec%@*}"
@@ -384,22 +810,6 @@ install_npm_global_cli() {
     "$binary" --version 2>/dev/null || true
 }
 
-install_codex_cli() {
-    install_npm_global_cli "codex" "${CODEX_NPM_SPEC:-@openai/codex@latest}"
-}
-
-# OpenCode V2 ships as @opencode/cli; the legacy opencode-ai package still
-# serves V1 1.x from npm's latest tag. Both own the `opencode` bin symlink in
-# the shared npm prefix: npm refuses an install over a present V1 (EEXIST on
-# the shared bin shim), and uninstalling V1 afterwards would delete the bin
-# link V2 just created. refresh_agent_npm_tools is the only sanctioned entry
-# point — it runs migrate_opencode_to_v2 first and skips this install while
-# V1 cannot be removed. A user-pinned OPENCODE_NPM_SPEC overrides the default
-# and skips the automatic migration.
-install_opencode_cli() {
-    install_npm_global_cli "opencode" "${OPENCODE_NPM_SPEC:-@opencode/cli@latest}"
-}
-
 install_nanocoder_cli() {
     install_npm_global_cli "nanocoder" "${NANOCODER_NPM_SPEC:-@nanocollective/nanocoder@latest}"
 }
@@ -408,44 +818,12 @@ install_zai_vision_mcp() {
     install_npm_global_cli "zai-mcp-server" "${ZAI_MCP_NPM_SPEC:-@z_ai/mcp-server@latest}"
 }
 
-# One-time OpenCode V1→V2 migration: remove the legacy opencode-ai package
-# before @opencode/cli installs. Both packages own the `opencode` bin symlink
-# in the shared npm prefix, so installing V2 over a present V1 and
-# uninstalling V1 afterwards would delete the bin link V2 just created. A
-# user-pinned OPENCODE_NPM_SPEC is respected untouched (no-op), and the check
-# is offline-safe: an absent V1 package no-ops, and the caller only invokes
-# this when the registry is reachable, so an offline launch keeps V1 until the
-# next online launch. Prints the removed V1 version on stdout (empty when
-# nothing was removed); non-zero exit means the uninstall failed and the
-# caller must skip the V2 install for this launch.
-migrate_opencode_to_v2() {
-    local installed_state="$1"
-    local v1_installed
-
-    if [[ -n "${OPENCODE_NPM_SPEC:-}" ]]; then
-        return 0
-    fi
-
-    v1_installed="$(npm_global_installed_version "opencode-ai" "$installed_state")"
-    if [[ -z "$v1_installed" ]]; then
-        return 0
-    fi
-
-    if ! npm uninstall --global opencode-ai >/dev/null; then
-        echo "[setup] ERROR: could not uninstall the legacy opencode-ai package." >&2
-        return 1
-    fi
-    printf '%s\n' "$v1_installed"
-}
-
-# Refresh all npm-delivered agent tools after one bulk registry request. On an
-# ordinary launch `npm outdated` reports an empty object, allowing every
-# current package to skip with one network round trip instead of four.
+# Refresh the npm-delivered tools that have no standalone native installer.
+# Codex, Claude Code, and OpenCode are native now; they are installed by
+# install_agent_clis and updated by scripts/agent-cli.sh, never by this path.
 refresh_agent_npm_tools() {
-    local binaries=(codex opencode nanocoder zai-mcp-server)
+    local binaries=(nanocoder zai-mcp-server)
     local specs=(
-        "${CODEX_NPM_SPEC:-@openai/codex@latest}"
-        "${OPENCODE_NPM_SPEC:-@opencode/cli@latest}"
         "${NANOCODER_NPM_SPEC:-@nanocollective/nanocoder@latest}"
         "${ZAI_MCP_NPM_SPEC:-@z_ai/mcp-server@latest}"
     )
@@ -453,7 +831,6 @@ refresh_agent_npm_tools() {
     local installed_state
     local outdated_state
     local registry_available=1
-    local migrate_opencode_v1_failed=0
     local failures=0
     local index
     local spec
@@ -479,20 +856,6 @@ refresh_agent_npm_tools() {
         registry_available=0
     fi
 
-    # One-time OpenCode V1→V2 migration, only when the registry is reachable:
-    # an offline launch must keep V1 intact rather than leave no `opencode` at
-    # all. A failed uninstall skips the V2 install for this launch — never
-    # install V2 over a present V1 — and the next launch retries.
-    local opencode_v1_removed=""
-    if ((registry_available == 1)); then
-        if ! opencode_v1_removed="$(migrate_opencode_to_v2 "$installed_state")"; then
-            echo "[setup] Warning: legacy opencode-ai could not be removed; skipping the @opencode/cli install this launch."
-            migrate_opencode_v1_failed=1
-        elif [[ -n "$opencode_v1_removed" ]]; then
-            echo "[setup] Removed legacy OpenCode V1 package (opencode-ai ${opencode_v1_removed})."
-        fi
-    fi
-
     for index in "${!binaries[@]}"; do
         local binary="${binaries[$index]}"
         local spec="${specs[$index]}"
@@ -506,26 +869,10 @@ refresh_agent_npm_tools() {
         if ((registry_available == 0)); then
             if [[ -n "$installed" ]]; then
                 echo "[setup] Registry unreachable; keeping installed ${binary} (${installed})."
-            elif [[ "$binary" == "opencode" ]] \
-                && [[ -n "$(npm_global_installed_version "opencode-ai" "$installed_state")" ]]; then
-                echo "[setup] Registry unreachable; keeping the legacy opencode-ai package for ${binary}."
             else
                 echo "[setup] Registry unreachable and ${binary} is not installed; skipping install (rerun post-create when online)."
             fi
             continue
-        fi
-
-        if [[ "$binary" == "opencode" ]]; then
-            if [[ "$migrate_opencode_v1_failed" == 1 ]]; then
-                echo "[setup] Skipping ${binary} this launch: the legacy opencode-ai package must be removed before installing @opencode/cli."
-                failures=$((failures + 1))
-                continue
-            fi
-            # V1 was just removed and its bin link went with it, so reinstall
-            # V2 even when the version check would call it current.
-            if [[ -n "$opencode_v1_removed" ]]; then
-                installed=""
-            fi
         fi
 
         latest="$(npm_outdated_package_field "$outdated_state" "$pkg" latest)"

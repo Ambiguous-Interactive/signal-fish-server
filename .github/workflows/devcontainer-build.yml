@@ -31,6 +31,7 @@ on:
     branches: [main]
     paths:
       - '.devcontainer/**'
+      - 'scripts/agent-cli.sh'
       - '.rumdl-version'
       - 'scripts/dev-storage.py'
       - 'scripts/test_dev_storage.py'
@@ -73,6 +74,7 @@ jobs:
             python3 scripts/test_dev_storage.py
             pwsh -NoLogo -NoProfile -NonInteractive -File scripts/test-dev-storage-host.ps1
             bash .devcontainer/post-start.sh
+            bash scripts/agent-cli.sh install
             bash .devcontainer/verify-agent-tooling-runtime.sh
 
       - name: Smoke-check installed features at runtime
@@ -97,3 +99,25 @@ jobs:
             exit 1
           fi
           echo "npm prefix owner: ${prefix_owner}"
+
+          # The agent volume targets must exist in the image and be owned by
+          # the runtime user, so a fresh named volume inherits vscode ownership.
+          agent_owner=$(docker run --rm "$image" bash -c \
+            'stat -c %U /home/vscode/.agent')
+          if [ "${agent_owner}" != "vscode" ]; then
+            echo "ERROR: /home/vscode/.agent is owned by '${agent_owner}', expected 'vscode' (the durable agent volume contract)." >&2
+            exit 1
+          fi
+          echo "agent volume owner: ${agent_owner}"
+
+          for link in .local/bin .codex .claude .opencode .npm-global; do
+            target=$(docker run --rm "$image" bash -c "readlink /home/vscode/${link}")
+            case "${target}" in
+              /home/vscode/.agent/*) ;;
+              *)
+                echo "ERROR: /home/vscode/${link} points to '${target}', expected a /home/vscode/.agent path." >&2
+                exit 1
+                ;;
+            esac
+          done
+          echo "agent symlink layout verified"
