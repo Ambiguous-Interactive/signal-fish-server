@@ -44,11 +44,13 @@ exclude_path = [
 }
 
 fn copy_validator_script(temp_root: &Path) {
-    let script_src = repo_root().join("scripts/validate-lychee-config.sh");
-    let script_dst = temp_root.join("scripts/validate-lychee-config.sh");
-    let script = fs::read_to_string(&script_src)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", script_src.display()));
-    write_file(&script_dst, &script);
+    for name in ["validate-lychee-config.sh", "validate_lychee_config.py"] {
+        let script_src = repo_root().join("scripts").join(name);
+        let script_dst = temp_root.join("scripts").join(name);
+        let script = fs::read_to_string(&script_src)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", script_src.display()));
+        write_file(&script_dst, &script);
+    }
 }
 
 fn install_fake_lychee(temp_root: &Path) -> std::path::PathBuf {
@@ -299,4 +301,101 @@ exclude_path = ['target/', '.git/', 'third_party/', 'node_modules/']
             "table-scoped {field} must not satisfy required root key.\nOutput:\n{output}"
         );
     }
+}
+
+#[test]
+fn test_validate_lychee_config_ignores_root_like_lines_inside_multiline_strings() {
+    let config = r#"
+max_concurrency = 16
+accept = ["200..=299"]
+exclude = [
+    "^https?://localhost",
+    "^https?://127\\.0\\.0\\.1",
+    "^wss?://localhost",
+    "^mailto:",
+]
+user_agent = "Signal Fish test"
+exclude_path = ["target/", ".git/", "third_party/", "node_modules/"]
+notes = """
+timeout = 20
+"""
+"#;
+
+    let (exit_code, output) = run_validator_with_config(config);
+
+    assert_eq!(
+        exit_code, 1,
+        "a root-like line inside a multiline string must not satisfy a required key.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing required field: timeout"),
+        "the validator must report the real missing root key.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_accepts_quoted_root_keys() {
+    let config = r#"
+max_concurrency = 16
+accept = ["200..=299"]
+exclude = [
+    "^https?://localhost",
+    "^https?://127\\.0\\.0\\.1",
+    "^wss?://localhost",
+    "^mailto:",
+]
+"timeout" = 20
+user_agent = "Signal Fish test"
+exclude_path = ["target/", ".git/", "third_party/", "node_modules/"]
+"#;
+
+    let (exit_code, output) = run_validator_with_config(config);
+
+    assert_eq!(
+        exit_code, 0,
+        "quoted TOML root keys must satisfy the required-key checks.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Found: timeout") && output.contains("Timeout is reasonable (20 seconds)"),
+        "quoted root keys must be parsed as their bare key names.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_accepts_valid_toml_integer_bases() {
+    let cases = [
+        ("hex", "timeout = 0x14"),
+        ("octal", "timeout = 0o24"),
+        ("binary", "timeout = 0b10100"),
+        ("underscored", "timeout = 2_0"),
+        ("signed", "timeout = +20"),
+    ];
+
+    for (name, timeout_assignment) in cases {
+        let config = lychee_config_with_assignments(timeout_assignment, "max_concurrency = 16");
+        let (exit_code, output) = run_validator_with_config(&config);
+
+        assert_eq!(
+            exit_code, 0,
+            "case {name} is a valid TOML integer and should pass.\nOutput:\n{output}"
+        );
+        assert!(
+            output.contains("Timeout is reasonable (20 seconds)"),
+            "case {name} should decode to 20 seconds.\nOutput:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_lychee_config_reports_invalid_toml_without_lychee_syntax_check() {
+    let (exit_code, output) = run_validator_with_config("this is not toml\n");
+
+    assert_eq!(
+        exit_code, 1,
+        "invalid TOML must fail even when the external syntax check passes.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Configuration has syntax errors"),
+        "the checker must report its own TOML parse failure.\nOutput:\n{output}"
+    );
 }
