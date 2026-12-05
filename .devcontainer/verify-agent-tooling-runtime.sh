@@ -98,6 +98,13 @@ if ! env -i PATH="/home/vscode/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/u
     exit 1
 fi
 
+if [[ -n "${GITHUB_PERSONAL_ACCESS_TOKEN:-${GITHUB_MCP_PAT:-}}" ]]; then
+    if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+        echo "ERROR: gh is not authenticated even though a GitHub token is present." >&2
+        exit 1
+    fi
+fi
+
 test -x /usr/local/bin/github-mcp-server
 test -x /home/vscode/.local/bin/signal-fish-zai-mcp-headers
 

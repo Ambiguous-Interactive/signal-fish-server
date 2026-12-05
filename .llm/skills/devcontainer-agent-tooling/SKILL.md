@@ -77,7 +77,9 @@ description: >-
    (zai-mcp.mjs precedence) and falls back to the inherited value; with
    neither it starts unauthenticated (interactive device flow), so
    credential-free containers never hard-fail. Auth is never stored in
-   config.
+   config. The lifecycle also auto-authenticates `gh` from the same
+   environment/`.env.local` token via `gh auth login --with-token`; the token is
+   piped on stdin and never echoed, logged, or passed as an argument.
 
 7. **Z.AI MCP everywhere**: all frontends invoke `.devcontainer/zai-mcp.mjs`
    over stdio. It parses repository `.env.local` at startup using Node `parseEnv`;

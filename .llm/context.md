@@ -211,8 +211,7 @@ readers, operators under pressure, and automated tools.
 - Keep one `${devcontainerId}-agent` volume at `/home/vscode/.agent`, with
   vendor-default paths (`~/.local/bin`, `~/.codex`, `~/.claude`,
   `~/.local/share/{claude,opencode}`, `~/.opencode`, `~/.npm-global`) symlinked
-  into it by the Dockerfile and targets pre-created as `vscode`. No per-vendor
-  volumes for the same state.
+  into it by the Dockerfile. Pre-create targets as `vscode`; no per-vendor volumes.
 - Codex, Claude Code, and OpenCode use native channels:
   Codex standalone (`codex update`), Claude native (`claude update`), and
   OpenCode V2 native (`opencode upgrade --method curl` followed by
@@ -250,7 +249,8 @@ readers, operators under pressure, and automated tools.
   (`{env:GITHUB_PERSONAL_ACCESS_TOKEN}`) — observed in #496,
   shell-environment inheritance must not be relied on. The shared
   `.mcp.json` must keep BOTH keys — `type` (Claude Code) and `transport`
-  (Nanocoder) — or one harness silently loses GitHub.
+  (Nanocoder) — or one harness silently loses GitHub. The lifecycle also
+  auto-authenticates `gh` from that same token via stdin.
 - Keep the official Z.AI MCP suite wired through `.devcontainer/zai-mcp.mjs`
   in all four harness configs. It reads `.env.local` at MCP startup, preferring
   file keys over inherited `Z_AI_API_KEY`; restart MCP servers after edits.

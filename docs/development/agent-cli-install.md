@@ -95,6 +95,14 @@ OpenCode failure.
   `chatgpt.cliExecutable` for normal use; it is a development-only override.
   The extension still shares `~/.codex` configuration, auth, MCP, and sessions.
 
+## GitHub CLI
+
+`post-create` and `post-start` auto-authenticate `gh` from
+`GITHUB_PERSONAL_ACCESS_TOKEN` or `GITHUB_MCP_PAT` in the environment or
+`.env.local`. The token is piped to `gh auth login --with-token`; it is never
+echoed, logged, or passed as a command-line argument. `gh` stores it in its
+`0600` `hosts.yml`.
+
 ## Migration
 
 The agent volume starts empty. A rebuild therefore does not automatically copy

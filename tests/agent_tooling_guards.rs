@@ -364,6 +364,43 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
 }
 
 #[test]
+fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
+    let contract = "The GitHub CLI must auto-authenticate from the same \
+                    environment/.env.local credential that feeds the GitHub MCP \
+                    launcher. The token must only be piped to gh, never echoed \
+                    or logged, and the runtime check must prove authenticated \
+                    state when a token is present.";
+
+    let lib = read_live(".devcontainer/lib-agent-tools.sh");
+    require_fragments(
+        &lib,
+        &[
+            "github_token_from_env_or_file",
+            "configure_github_cli",
+            "GITHUB_MCP_PAT",
+            ".env.local",
+            "gh auth login --with-token",
+        ],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/post-create.sh"),
+        &["configure_github_cli"],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/post-start.sh"),
+        &["configure_github_cli"],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/verify-agent-tooling-runtime.sh"),
+        &["gh auth status --hostname github.com"],
+        contract,
+    );
+}
+
+#[test]
 fn scratch_cleanup_is_bounded_and_independent_of_agent_refresh() {
     let live = read_live(".devcontainer/post-start.sh");
     require_fragments(

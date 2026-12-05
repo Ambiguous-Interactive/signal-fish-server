@@ -158,6 +158,10 @@ if ! prepare_agent_home; then
     echo "[setup] Warning: durable agent home setup failed; continuing setup."
 fi
 
+if ! configure_github_cli; then
+    echo "[setup] Warning: GitHub CLI auto-wiring failed; continuing setup."
+fi
+
 # Config is local and fast, so make every MCP available before registry work.
 if ! configure_codex_mcp_servers; then
     echo "[setup] Warning: Codex MCP configuration failed; continuing setup."

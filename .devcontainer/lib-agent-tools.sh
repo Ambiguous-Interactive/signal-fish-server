@@ -888,6 +888,53 @@ refresh_agent_npm_tools() {
     ((failures == 0))
 }
 
+# Read a GitHub token from the environment or .env.local. The value is only
+# assigned to a shell variable; callers must never echo or log it.
+github_token_from_env_or_file() {
+    local token="${GITHUB_PERSONAL_ACCESS_TOKEN:-${GITHUB_MCP_PAT:-}}"
+    local env_file="${AGENT_TOOLS_LIB_DIR}/../.env.local"
+    local file_token=""
+
+    if [[ -f "$env_file" ]]; then
+        file_token="$(
+            grep -E '^(export )?(GITHUB_PERSONAL_ACCESS_TOKEN|GITHUB_MCP_PAT)=' \
+                "$env_file" 2>/dev/null |
+                tail -n 1 | cut -d= -f2- | tr -d '\r' |
+                sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//' || true
+        )"
+        if [[ -n "$file_token" ]]; then
+            token="$file_token"
+        fi
+    fi
+    printf '%s' "$token"
+}
+
+# Wire the GitHub CLI from the same env-file credential that feeds the MCP
+# launcher. gh stores the token in its 0600 hosts.yml; nothing is printed.
+configure_github_cli() {
+    local token
+
+    if ! command -v gh >/dev/null 2>&1; then
+        return 0
+    fi
+    if gh auth status --hostname github.com >/dev/null 2>&1; then
+        return 0
+    fi
+
+    token="$(github_token_from_env_or_file)"
+    if [[ -z "$token" ]]; then
+        echo "[setup] GitHub CLI is not authenticated; no token in the environment or .env.local."
+        return 0
+    fi
+
+    if printf '%s\n' "$token" | gh auth login --with-token --hostname github.com >/dev/null 2>&1; then
+        echo "[setup] GitHub CLI authenticated from the environment or .env.local."
+        return 0
+    fi
+    echo "[setup] Warning: GitHub CLI authentication failed."
+    return 1
+}
+
 install_zai_mcp_header_helper() {
     local helper_dir="${HOME:-}/.local/bin"
     local helper_path="${helper_dir}/signal-fish-zai-mcp-headers"
