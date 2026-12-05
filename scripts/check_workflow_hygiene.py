@@ -3,6 +3,7 @@
 
 The shell entrypoint ``scripts/check-workflow-hygiene.sh`` keeps the public
 interface. This module owns discovery, checks, diagnostics, and exit codes.
+Python 3.10 or newer is required.
 
 Checks:
     1. Language-specific cache setup matches the project type.
