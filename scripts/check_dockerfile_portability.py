@@ -64,9 +64,6 @@ BRACE_EXPANSION = re.compile(r"\{[^}]*,[^}]*\}")
 VARIABLE_EXPANSION = re.compile(r"\$\{[^}]*\}")
 DOUBLE_BRACKETS = re.compile(r"\[\[\s")
 ARRAY_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\(")
-SOURCE_COMMAND = re.compile(
-    r"(?:^|&&|\|\||[;|&({`])\s*source\s+", re.MULTILINE
-)
 PROCESS_SUBSTITUTION = re.compile(r"[<>]\(")
 FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
@@ -713,16 +710,25 @@ def matching_parenthesis(text: str, open_index: int) -> Optional[int]:
     """Return the index of the parenthesis that closes ``open_index``."""
     depth = 1
     index = open_index + 1
+    word_start = True
     while index < len(text):
         character = text[index]
         if character == "\\" and index + 1 < len(text):
-            index += 2
+            fragment, next_index = escaped_fragment(text, index)
+            if fragment:
+                word_start = False
+            index = next_index
+            continue
+        if text.startswith("$'", index):
+            index = ansi_c_quote_end(text, index)
+            word_start = False
             continue
         if character == "'":
             index += 1
             while index < len(text) and text[index] != "'":
                 index += 1
             index += 1
+            word_start = False
             continue
         if character == '"':
             index += 1
@@ -734,6 +740,7 @@ def matching_parenthesis(text: str, open_index: int) -> Optional[int]:
                     index += 1
                     break
                 index += 1
+            word_start = False
             continue
         if character == "`":
             index += 1
@@ -745,13 +752,24 @@ def matching_parenthesis(text: str, open_index: int) -> Optional[int]:
                     index += 1
                     break
                 index += 1
+            word_start = False
+            continue
+        if character == "#" and word_start:
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
             continue
         if character == "(":
             depth += 1
+            word_start = True
         elif character == ")":
             depth -= 1
             if depth == 0:
                 return index
+            word_start = False
+        else:
+            word_start = (
+                character.isspace() or character in WORD_SEPARATOR_CHARACTERS
+            )
         index += 1
     return None
 
@@ -823,6 +841,9 @@ def outer_substitution_spans(source: str) -> List[Tuple[int, int]]:
             index += 1
             continue
 
+        if source.startswith("$'", index):
+            index = ansi_c_quote_end(source, index)
+            continue
         if character in ("'", '"'):
             quote = character
             index += 1
@@ -883,6 +904,35 @@ def ansi_c_quote_end(text: str, index: int) -> int:
             return end + 1
         end += 1
     return len(text)
+
+
+def continuation_free_index(text: str, index: int) -> int:
+    """Return the next index after active backslash-newline continuations."""
+    while index < len(text):
+        if text.startswith("\\\r\n", index):
+            index += 3
+            continue
+        if text.startswith("\\\n", index):
+            index += 2
+            continue
+        break
+    return index
+
+
+def mask_joined_substitution(text: str, index: int) -> Optional[Tuple[str, int]]:
+    """Mask a substitution whose dollar and parenthesis have a continuation."""
+    if text[index] != "$":
+        return None
+    open_index = continuation_free_index(text, index + 1)
+    if open_index >= len(text) or text[open_index] != "(":
+        return None
+    closing = matching_parenthesis(text, open_index)
+    end = len(text) if closing is None else closing + 1
+    if text.startswith("((", open_index):
+        return mask_arithmetic_substitution("$" + text[open_index:end]), end
+    inner_end = end - 1 if closing is not None else end
+    inner = text[open_index + 1 : inner_end]
+    return "$(" + mask_quoted_shell_source(inner) + ")", end
 
 
 def substitution_parts(span: str) -> Tuple[str, str, str]:
@@ -960,6 +1010,12 @@ def mask_quoted_shell_source(text: str) -> str:
                     masked.append(" ")
                     index += 1
                     break
+                if character == "$":
+                    joined = mask_joined_substitution(text, index)
+                    if joined is not None:
+                        fragment, index = joined
+                        masked.append(fragment)
+                        continue
                 if text.startswith("$((", index):
                     end = substitution_end(text, index)
                     masked.append(mask_arithmetic_substitution(text[index:end]))
@@ -987,6 +1043,13 @@ def mask_quoted_shell_source(text: str) -> str:
             masked.append(" " * (end - index))
             index = end
             continue
+        if character == "$":
+            joined = mask_joined_substitution(text, index)
+            if joined is not None:
+                fragment, index = joined
+                masked.append(fragment)
+                word_start = False
+                continue
         if text.startswith("$((", index):
             end = substitution_end(text, index)
             masked.append(mask_arithmetic_substitution(text[index:end]))
@@ -1116,10 +1179,12 @@ def raw_word_command_position(
     separator = text[previous.end : words[word_index].start]
     if "\n" in separator:
         return True
-    if separator.strip() in {"&&", "||", ";", "|", "&", "(", "{", "!"}:
+    if re.search(r"&&|\|\||[;|&({!]", separator):
         return True
     previous_value = raw_word_value(previous) or ""
-    return previous_value in COMMAND_SEPARATORS
+    if previous_value in COMMAND_SEPARATORS:
+        return raw_word_command_position(text, words, position)
+    return False
 
 
 def find_bash_word(
@@ -1522,14 +1587,6 @@ def bash_findings_for_text(text: str, line: int) -> List[Finding]:
                 ),
             )
         )
-    if SOURCE_COMMAND.search(text):
-        findings.append(
-            Finding(
-                line=line,
-                message=SOURCE_MESSAGE,
-                suggestion=SOURCE_SUGGESTION,
-            )
-        )
     if PROCESS_SUBSTITUTION.search(text):
         findings.append(
             Finding(
@@ -1589,9 +1646,7 @@ def find_run_findings(command: RunCommand) -> List[Finding]:
         if checks_apply:
             masked_text = mask_quoted_shell_source(mask_bash_payloads(text))
             text_findings = bash_findings_for_text(masked_text, command.line)
-            if contains_source_command(text) and not any(
-                finding.message == SOURCE_MESSAGE for finding in text_findings
-            ):
+            if contains_source_command(text):
                 text_findings.append(
                     Finding(
                         line=command.line,

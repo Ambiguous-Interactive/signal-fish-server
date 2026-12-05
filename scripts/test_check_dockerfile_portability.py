@@ -645,6 +645,34 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: 'source' command detected",
         )
 
+    def test_reserved_word_argument_is_not_a_command_boundary(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo if source /etc/profile
+            RUN echo then source /etc/profile
+            RUN echo ! source /etc/profile
+            """
+        )
+
+    def test_source_after_if_is_detected(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN if source /etc/profile; then echo ok; fi
+            """,
+            "'source' command detected",
+        )
+
+    def test_quoted_leading_word_does_not_make_source_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN 'echo' source /etc/profile
+            RUN "echo" source /etc/profile
+            """
+        )
+
     def test_continued_line_can_join_a_literal_hash(self):
         path = self.write_dockerfile(
             "FROM debian:bookworm\n"
@@ -672,6 +700,14 @@ class DockerfilePortabilityTests(unittest.TestCase):
             RUN echo $'it\'s' {c,d}
             """,
             "Brace expansion detected",
+        )
+
+    def test_ansi_c_quote_hides_literal_substitution(self):
+        self.assert_passes(
+            r"""
+            FROM debian:bookworm
+            RUN echo $'it\'s $(source /etc/profile)'
+            """
         )
 
     def test_escaped_bash_syntax_is_literal(self):
@@ -712,6 +748,41 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """,
             "Dockerfile:2: Brace expansion detected",
         )
+
+    def test_comment_parenthesis_does_not_end_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            echo "$(echo ok # )
+            values=(one two)
+            )"
+            EOF
+            """,
+            "Bash-style array assignment detected",
+        )
+
+    def test_continued_substitution_keeps_brace_check(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            'echo "$\\\n(echo {a,b})"\n'
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dockerfile:2: Brace expansion detected", result.stdout)
+
+    def test_escaped_dollar_before_continuation_is_literal(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            'echo "\\$\\\n(echo {a,b})"\n'
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_backslash_newline_continuation_joins_words(self):
         path = self.write_dockerfile(
