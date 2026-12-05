@@ -24,16 +24,17 @@ fn run_hygiene_with_fixture_env(
     path_prefix: Option<&std::path::Path>,
 ) -> (bool, String) {
     let temp_root = unique_temp_dir("workflow-hygiene");
-    let script_src = repo_root().join("scripts/check-workflow-hygiene.sh");
-    let script_dst = temp_root.path().join("scripts/check-workflow-hygiene.sh");
     let workflow_path = temp_root
         .path()
         .join(format!(".github/workflows/{workflow_name}"));
 
-    let script = fs::read_to_string(&script_src)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", script_src.display()));
-
-    write_file(&script_dst, &script);
+    for name in ["check-workflow-hygiene.sh", "check_workflow_hygiene.py"] {
+        let script_src = repo_root().join("scripts").join(name);
+        let script_dst = temp_root.path().join("scripts").join(name);
+        let script = fs::read_to_string(&script_src)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", script_src.display()));
+        write_file(&script_dst, &script);
+    }
     write_file(&workflow_path, workflow_content);
     for (relative_path, content) in extra_files {
         write_file(&temp_root.path().join(relative_path), content);
@@ -1016,6 +1017,198 @@ jobs:
 "#;
     let (success, output) = run_hygiene_with_workflow("shared-review.yml", workflow);
     assert!(success, "Shared workflow commit must be accepted: {output}");
+}
+
+#[test]
+fn test_workflow_hygiene_rejects_python_cache_without_python_project() {
+    let workflow = r#"name: Python Cache
+on: [push]
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5.0.0
+        with:
+          cache: pip
+      - run: echo ok
+"#;
+
+    let (success, output) = run_hygiene_with_workflow("python-cache.yml", workflow);
+    assert!(
+        !success,
+        "A pip cache without a Python project must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Uses Python pip cache but no Python project files found"),
+        "Expected the pip-cache diagnostic.\nOutput:\n{output}"
+    );
+
+    let (success, output) =
+        run_hygiene_with_fixture("python-cache.yml", workflow, &[("requirements.txt", "")]);
+    assert!(
+        success,
+        "A declared Python project may use the pip cache.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Uses Python pip cache but no Python project files found"),
+        "Did not expect a pip-cache diagnostic for a Python project.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_rejects_moving_toolchain_aliases() {
+    let moving = r#"name: Moving Toolchain
+on: [push]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - run: echo ok
+"#;
+
+    let (success, output) = run_hygiene_with_workflow("moving-toolchain.yml", moving);
+    assert!(
+        !success,
+        "A moving toolchain alias must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Uses moving Rust toolchain alias in workflow: "),
+        "Expected the moving-toolchain diagnostic.\nOutput:\n{output}"
+    );
+
+    let pinned = moving.replace("toolchain: stable", "toolchain: 1.94.0");
+    let (success, output) = run_hygiene_with_workflow("pinned-toolchain.yml", &pinned);
+    assert!(success, "A pinned toolchain must pass.\nOutput:\n{output}");
+    assert!(
+        !output.contains("Uses moving Rust toolchain alias in workflow: "),
+        "Did not expect a moving-toolchain diagnostic for a pin.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_rejects_missing_trailing_newline_and_empty_files() {
+    let no_newline = "name: No Newline\non: [push]\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - run: echo ok";
+    let (success, output) = run_hygiene_with_workflow("no-newline.yml", no_newline);
+    assert!(
+        !success,
+        "A workflow without a trailing newline must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing trailing newline at end of file"),
+        "Expected the trailing-newline diagnostic.\nOutput:\n{output}"
+    );
+
+    let (success, output) = run_hygiene_with_workflow("empty-workflow.yml", "");
+    assert!(!success, "An empty workflow must fail.\nOutput:\n{output}");
+    assert!(
+        output.contains("File is empty"),
+        "Expected the empty-file diagnostic.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_warns_when_jobs_have_no_timeout() {
+    let workflow = r#"name: No Timeout
+on: [push]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#;
+
+    let (success, output) = run_hygiene_with_workflow("no-timeout.yml", workflow);
+    assert!(
+        success,
+        "A missing timeout is a warning, not an error.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("No timeout-minutes found"),
+        "Expected the missing-timeout diagnostic.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_rejects_windows_bash_syntax_without_shell() {
+    let workflow = r#"name: Windows Bash
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Build
+        run: |
+          set -euo pipefail
+          echo "ok"
+"#;
+
+    let (success, output) = run_hygiene_with_workflow("windows-bash.yml", workflow);
+    assert!(
+        !success,
+        "Bash syntax in a Windows job without shell: bash must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains(r#"Step "Build" uses Bash syntax without shell: bash"#),
+        "Expected the Windows shell diagnostic.\nOutput:\n{output}"
+    );
+
+    let explicit = workflow.replace(
+        "      - name: Build\n",
+        "      - name: Build\n        shell: bash\n",
+    );
+    let (success, output) = run_hygiene_with_workflow("windows-bash-explicit.yml", &explicit);
+    assert!(
+        success,
+        "Bash syntax in a Windows job with shell: bash must pass.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("uses Bash syntax without shell: bash"),
+        "Did not expect a Windows shell diagnostic for an explicit shell.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_reports_stale_and_recent_nightly_toolchains() {
+    let stale = r#"name: Stale Nightly
+# Nightly Version: 2020-01-01
+on: [push]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly-2020-01-01
+      - run: echo ok
+"#;
+
+    let (success, output) = run_hygiene_with_workflow("stale-nightly.yml", stale);
+    assert!(
+        !success,
+        "A nightly toolchain over one year old must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Nightly toolchain is over 1 year old"),
+        "Expected the stale-nightly diagnostic.\nOutput:\n{output}"
+    );
+
+    let recent = stale.replace("2020-01-01", "2099-01-01");
+    let (success, output) = run_hygiene_with_workflow("recent-nightly.yml", &recent);
+    assert!(
+        success,
+        "A recent nightly toolchain must pass.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Nightly toolchain is recent"),
+        "Expected the recent-nightly success message.\nOutput:\n{output}"
+    );
 }
 
 fn run_toolchain_with_fixtures(
