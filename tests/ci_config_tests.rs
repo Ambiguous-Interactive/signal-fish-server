@@ -19633,6 +19633,7 @@ fn test_workflows_and_scripts_avoid_exact_space_config_parsers() {
         "scripts/check-msrv-consistency.sh",
         "scripts/validate-lychee-config.sh",
         "scripts/check-workflow-hygiene.sh",
+        "scripts/check_workflow_hygiene.py",
         "scripts/check-ci-config.sh",
         "scripts/check_ci_config.py",
         "scripts/read-toml-string.sh",

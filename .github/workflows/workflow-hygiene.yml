@@ -30,6 +30,7 @@ on:
       - '.github/workflows/*.yml'
       - '.github/workflows/*.yaml'
       - 'scripts/check-workflow-hygiene.sh'
+      - 'scripts/check_workflow_hygiene.py'
       - 'scripts/check-workflow-toolchain.sh'
       - 'scripts/check_workflow_toolchain.py'
       - 'scripts/validate-workflow-awk.sh'
