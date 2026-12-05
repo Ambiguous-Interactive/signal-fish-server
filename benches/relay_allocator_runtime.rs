@@ -5,14 +5,18 @@
 //! allocator itself:
 //!
 //! ```text
-//! cargo build --locked --release --bench relay_allocator_runtime \
-//!   --features allocation-tracking --message-format=json
-//! target/release/deps/relay_allocator_runtime-* --bench --samples 5
+//! cargo bench --locked --bench relay_allocator_runtime \
+//!   --features allocation-tracking -- --mode relay --samples 5
 //! LD_PRELOAD=/lib/aarch64-linux-gnu/libjemalloc.so.2 \
-//!   target/release/deps/relay_allocator_runtime-* --bench --samples 5
+//!   cargo bench --locked --bench relay_allocator_runtime \
+//!   --features allocation-tracking -- --mode relay --samples 5
 //! LD_PRELOAD=/lib/aarch64-linux-gnu/libmimalloc.so.2 \
-//!   target/release/deps/relay_allocator_runtime-* --bench --samples 5
+//!   cargo bench --locked --bench relay_allocator_runtime \
+//!   --features allocation-tracking -- --mode relay --samples 5
 //! ```
+//!
+//! The project page carries the exact build-output selection and the
+//! end-to-end capacity command: `docs/development/allocator-evaluation.md`.
 //!
 //! The `relay` mode drives the production JSON relay handoff
 //! (`broadcast_game_data_with`), the production outbound queues, and the
@@ -286,7 +290,7 @@ fn main() {
     for index in 0..config.samples {
         match run_sample(config) {
             Ok(sample) => println!(
-                "sample,{index},{},{},{:.3},{:.0},{:.0},{},{:.3},{}",
+                "sample,{index},{},{},{:.3},{:.0},{:.0},{},{},{}",
                 sample.sends,
                 sample.deliveries,
                 sample.elapsed.as_secs_f64(),
