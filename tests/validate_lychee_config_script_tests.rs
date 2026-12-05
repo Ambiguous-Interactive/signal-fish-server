@@ -673,3 +673,22 @@ fn test_validate_lychee_config_survives_deeply_nested_regex() {
         "the nested pattern must not count as an exclusion.\nOutput:\n{output}"
     );
 }
+
+#[test]
+fn test_validate_lychee_config_masks_multiline_strings_before_the_boolean_scan() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16").replace(
+        "user_agent = \"Signal Fish test\"",
+        "user_agent = \"Signal Fish test\"\nnotes = \"\"\"true\"\"\"\nstrict = \"\"\"\nstrict = \"true\"\n\"\"\"",
+    );
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "a decoded boolean string must not expose text inside another multiline string.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Boolean values should not be quoted"),
+        "multiline bodies must be masked before the quoted-boolean scan.\nOutput:\n{output}"
+    );
+}

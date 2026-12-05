@@ -187,17 +187,44 @@ def _has_boolean_string_value(value: object) -> bool:
     return isinstance(value, str) and value in {"true", "false"}
 
 
+def _mask_multiline_strings(source: str) -> str:
+    """Remove multiline string bodies so their text cannot look like keys."""
+    masked: list[str] = []
+    index = 0
+    while index < len(source):
+        delimiter = ""
+        for candidate in ('"""', "'''"):
+            if source.startswith(candidate, index):
+                delimiter = candidate
+                break
+        if not delimiter:
+            masked.append(source[index])
+            index += 1
+            continue
+        index += len(delimiter)
+        while index < len(source):
+            if delimiter == '"""' and source[index] == "\\":
+                index += 2
+                continue
+            if source.startswith(delimiter, index):
+                index += len(delimiter)
+                break
+            index += 1
+        masked.append("\n")
+    return "".join(masked)
+
+
 def _has_quoted_boolean(source: str, config: dict[str, Any]) -> bool:
     """Detect a single-line quoted boolean assignment.
 
-    The source scan alone would also match assignment-like text inside a
-    multiline string. The parsed value gate excludes that text because it
-    never becomes a scalar key. ``user_agent = \"\"\"true\"\"\"`` is also not a
-    single-line assignment, so it does not match the source pattern.
+    The parsed value gate excludes text that is only a multiline string
+    fragment. Multiline bodies are also masked before the source scan so an
+    unrelated decoded boolean string cannot expose assignment-like text in
+    another multiline string.
     """
-    return _has_boolean_string_value(config) and (
-        QUOTED_BOOLEAN_ASSIGNMENT.search(source) is not None
-    )
+    if not _has_boolean_string_value(config):
+        return False
+    return QUOTED_BOOLEAN_ASSIGNMENT.search(_mask_multiline_strings(source)) is not None
 
 
 def _test_lychee_syntax(checker: Checker) -> bool:
