@@ -474,6 +474,32 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: Bash-style array assignment detected",
         )
 
+    def test_unquoted_arithmetic_keeps_nested_substitution_visible(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo $(( $(source /etc/profile) + 1 ))
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_arithmetic_variable_named_source_is_not_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN source=1; echo "$((source + 1))"
+            """
+        )
+
+    def test_arithmetic_keeps_multiple_nested_substitutions_visible(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo $(( $(echo ok) + $(values=(one two)) ))
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
     def test_single_quoted_bash_payload_hides_outer_substitution_syntax(self):
         self.assert_passes(
             """
@@ -489,6 +515,325 @@ class DockerfilePortabilityTests(unittest.TestCase):
             RUN bash -c "echo {a,b}"
             """
         )
+
+    def test_single_quoted_bash_features_are_literal(self):
+        cases = {
+            "brace expansion": "RUN echo '{a,b}'",
+            "double brackets": "RUN echo '[[ -f /etc/os-release ]]'",
+            "array assignment": "RUN echo 'values=(one two)'",
+            "source command": "RUN echo 'x; source /etc/profile'",
+            "process substitution": "RUN echo '<(cat /etc/passwd)'",
+        }
+        for label, command in cases.items():
+            with self.subTest(label=label):
+                self.assert_passes(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """
+                )
+
+    def test_double_quoted_bash_features_are_literal(self):
+        cases = {
+            "brace expansion": 'RUN echo "{a,b}"',
+            "double brackets": 'RUN echo "[[ -f /etc/os-release ]]"',
+            "array assignment": 'RUN echo "values=(one two)"',
+            "source command": 'RUN echo "x; source /etc/profile"',
+            "process substitution": 'RUN echo "<(cat /etc/passwd)"',
+        }
+        for label, command in cases.items():
+            with self.subTest(label=label):
+                self.assert_passes(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """
+                )
+
+    def test_single_quoted_substitutions_are_literal(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo '$(source /etc/profile)' '`values=(one two)`'
+            """
+        )
+
+    def test_double_quoted_substitutions_remain_visible(self):
+        cases = {
+            "source": (
+                'RUN echo "$(source /etc/profile)"',
+                "'source' command detected",
+            ),
+            "brace expansion": (
+                'RUN echo "$(echo {a,b})"',
+                "Brace expansion detected",
+            ),
+            "backtick array": (
+                'RUN echo "`values=(one two)`"',
+                "Bash-style array assignment detected",
+            ),
+        }
+        for label, (command, expected) in cases.items():
+            with self.subTest(label=label):
+                self.assert_fails(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """,
+                    expected,
+                )
+
+    def test_nested_quoted_text_inside_substitution_is_literal(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo "$(echo '[[ -f /etc/os-release ]]' 'values=(one two)')"
+            """
+        )
+
+    def test_mixed_quotes_hide_literal_text_but_keep_substitutions(self):
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN echo '{a,b}'"$(source /etc/profile)" && echo "[[ -f /etc/os-release ]]"
+            """
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("'source' command detected", result.stdout)
+        self.assertNotIn("Brace expansion", result.stdout)
+        self.assertNotIn("Bash-style [[ ]]", result.stdout)
+
+    def test_quoted_literal_text_does_not_hide_unquoted_syntax(self):
+        path = self.write_dockerfile(
+            """
+            FROM debian:bookworm
+            RUN echo "{a,b}" && values=(one two) && source /etc/profile
+            """
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Bash-style array assignment detected", result.stdout)
+        self.assertIn("'source' command detected", result.stdout)
+        self.assertNotIn("Brace expansion", result.stdout)
+
+    def test_quoted_command_name_still_runs_source(self):
+        cases = {
+            "single": "RUN 'source' /etc/profile",
+            "double": 'RUN "source" /etc/profile',
+            "assignment prefix": "RUN FOO=bar 'source' /etc/profile",
+        }
+        for label, command in cases.items():
+            with self.subTest(label=label):
+                self.assert_fails(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """,
+                    "'source' command detected",
+                )
+
+    def test_quoted_command_name_after_newline_still_runs_source(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            echo start
+            'source' /etc/profile
+            EOF
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_reserved_word_argument_is_not_a_command_boundary(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo if source /etc/profile
+            RUN echo then source /etc/profile
+            RUN echo ! source /etc/profile
+            """
+        )
+
+    def test_source_after_if_is_detected(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN if source /etc/profile; then echo ok; fi
+            """,
+            "'source' command detected",
+        )
+
+    def test_quoted_leading_word_does_not_make_source_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN 'echo' source /etc/profile
+            RUN "echo" source /etc/profile
+            """
+        )
+
+    def test_source_after_command_prefix_is_detected(self):
+        cases = {
+            "command": "RUN command source /etc/profile",
+            "command -p": "RUN command -p source /etc/profile",
+            "builtin": "RUN builtin source /etc/profile",
+            "input redirection": "RUN </dev/null source /etc/profile",
+            "fd redirection": "RUN 2>/dev/null source /etc/profile",
+        }
+        for label, command in cases.items():
+            with self.subTest(label=label):
+                self.assert_fails(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """,
+                    "'source' command detected",
+                )
+
+    def test_redirection_argument_does_not_make_source_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo hi >/tmp/out source /etc/profile
+            RUN echo hi >&2 source /etc/profile
+            RUN echo command source /etc/profile
+            """
+        )
+
+    def test_source_redirection_target_is_not_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN >source
+            RUN 2>source
+            RUN cat >source
+            """
+        )
+
+    def test_continued_line_can_join_a_literal_hash(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            "echo foo\\\n"
+            "# {a,b}\n"
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dockerfile:2: Brace expansion detected", result.stdout)
+
+    def test_ansi_c_quote_escaped_apostrophe_is_literal(self):
+        self.assert_passes(
+            r"""
+            FROM debian:bookworm
+            RUN echo $'it\'s {a,b}'
+            """
+        )
+
+    def test_ansi_c_quote_does_not_hide_following_syntax(self):
+        self.assert_fails(
+            r"""
+            FROM debian:bookworm
+            RUN echo $'it\'s' {c,d}
+            """,
+            "Brace expansion detected",
+        )
+
+    def test_ansi_c_quote_hides_literal_substitution(self):
+        self.assert_passes(
+            r"""
+            FROM debian:bookworm
+            RUN echo $'it\'s $(source /etc/profile)'
+            """
+        )
+
+    def test_escaped_bash_syntax_is_literal(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo \\{a,b\\} \\[\\[x\\]\\] \\(one two\\)
+            """
+        )
+
+    def test_quoted_literal_text_in_heredoc_is_ignored(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            echo '{a,b}'
+            echo "[[ -f /etc/os-release ]]"
+            EOF
+            """
+        )
+
+    def test_bash_features_in_a_comment_are_ignored(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo ok # {a,b} [[ x ]] values=(one two) source /etc/profile
+            """
+        )
+
+    def test_comment_apostrophe_does_not_hide_later_syntax(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            # don't skip this line
+            echo {a,b}
+            EOF
+            """,
+            "Dockerfile:2: Brace expansion detected",
+        )
+
+    def test_comment_parenthesis_does_not_end_substitution(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN <<EOF
+            echo "$(echo ok # )
+            values=(one two)
+            )"
+            EOF
+            """,
+            "Bash-style array assignment detected",
+        )
+
+    def test_continued_substitution_keeps_brace_check(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            'echo "$\\\n(echo {a,b})"\n'
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dockerfile:2: Brace expansion detected", result.stdout)
+
+    def test_escaped_dollar_before_continuation_is_literal(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            'echo "\\$\\\n(echo {a,b})"\n'
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_backslash_newline_continuation_joins_words(self):
+        path = self.write_dockerfile(
+            "FROM debian:bookworm\n"
+            "RUN <<EOF\n"
+            "echo '{a,b}' && sou\\\n"
+            "rce /etc/profile\n"
+            "EOF\n"
+        )
+        result = self.run_checker("--quiet", "--files", str(path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("'source' command detected", result.stdout)
+        self.assertNotIn("Brace expansion", result.stdout)
 
     def test_bare_heredoc_body_is_shell_source(self):
         self.assert_fails(

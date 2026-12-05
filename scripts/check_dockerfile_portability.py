@@ -6,8 +6,10 @@ directive changes the active shell. This module parses each instruction in
 order, so a bash directive applies only to the RUN commands that follow it and
 a later sh directive restores the portable checks. Heredoc bodies stay attached
 to their instruction. A bare RUN heredoc body is shell source and is checked;
-a data heredoc body is not. Command substitutions that the outer shell evaluates
-inside a double-quoted ``bash -c`` payload stay visible to the checks.
+a data heredoc body is not. Literal text inside single or double quotes and
+shell comments is not checked. Command substitutions that the outer shell
+evaluates, including those inside double-quoted ``bash -c`` payloads, stay
+visible to the checks.
 
 The shell entrypoint ``scripts/check-dockerfile-portability.sh`` keeps the
 public command-line contract. This module owns discovery, parsing, checks,
@@ -47,6 +49,8 @@ COMMAND_SEPARATORS = frozenset(
         "(",
         "{",
         "!",
+        "builtin",
+        "command",
         "do",
         "elif",
         "else",
@@ -57,14 +61,12 @@ COMMAND_SEPARATORS = frozenset(
         "while",
     }
 )
+COMMAND_BOUNDARY = re.compile(r"&&|\|\||;|(?<![<>])[|&](?![<>])|[({!]")
 
 BRACE_EXPANSION = re.compile(r"\{[^}]*,[^}]*\}")
 VARIABLE_EXPANSION = re.compile(r"\$\{[^}]*\}")
 DOUBLE_BRACKETS = re.compile(r"\[\[\s")
 ARRAY_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\(")
-SOURCE_COMMAND = re.compile(
-    r"(?:^|&&|\|\||[;|&({`])\s*source\s+", re.MULTILINE
-)
 PROCESS_SUBSTITUTION = re.compile(r"[<>]\(")
 FIND_COMMAND = re.compile(r"find\s+.*-name\s+")
 FIND_TYPE_FILE = re.compile(r"find\s+.*-type\s+f(?:\s|$)")
@@ -74,6 +76,9 @@ SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 REDIRECTION_OPERATORS = frozenset(
     {">", ">>", "<", "<<", "<<<", ">&", "<&", "<>", ">|", "&>", "&>>"}
 )
+WORD_SEPARATOR_CHARACTERS = frozenset(" \t\r\n;|&()<>")
+SOURCE_MESSAGE = "'source' command detected (not portable; use '.' instead)"
+SOURCE_SUGGESTION = "Replace 'source file' with '. file'"
 CHECKER_NAME = os.environ.get(
     "SIGNAL_FISH_CHECKER_NAME", "scripts/check-dockerfile-portability.sh"
 )
@@ -708,16 +713,25 @@ def matching_parenthesis(text: str, open_index: int) -> Optional[int]:
     """Return the index of the parenthesis that closes ``open_index``."""
     depth = 1
     index = open_index + 1
+    word_start = True
     while index < len(text):
         character = text[index]
         if character == "\\" and index + 1 < len(text):
-            index += 2
+            fragment, next_index = escaped_fragment(text, index)
+            if fragment:
+                word_start = False
+            index = next_index
+            continue
+        if text.startswith("$'", index):
+            index = ansi_c_quote_end(text, index)
+            word_start = False
             continue
         if character == "'":
             index += 1
             while index < len(text) and text[index] != "'":
                 index += 1
             index += 1
+            word_start = False
             continue
         if character == '"':
             index += 1
@@ -729,6 +743,7 @@ def matching_parenthesis(text: str, open_index: int) -> Optional[int]:
                     index += 1
                     break
                 index += 1
+            word_start = False
             continue
         if character == "`":
             index += 1
@@ -740,13 +755,24 @@ def matching_parenthesis(text: str, open_index: int) -> Optional[int]:
                     index += 1
                     break
                 index += 1
+            word_start = False
+            continue
+        if character == "#" and word_start:
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
             continue
         if character == "(":
             depth += 1
+            word_start = True
         elif character == ")":
             depth -= 1
             if depth == 0:
                 return index
+            word_start = False
+        else:
+            word_start = (
+                character.isspace() or character in WORD_SEPARATOR_CHARACTERS
+            )
         index += 1
     return None
 
@@ -818,12 +844,17 @@ def outer_substitution_spans(source: str) -> List[Tuple[int, int]]:
             index += 1
             continue
 
+        if source.startswith("$'", index):
+            index = ansi_c_quote_end(source, index)
+            continue
         if character in ("'", '"'):
             quote = character
             index += 1
             continue
         if source.startswith("$((", index):
-            index = substitution_end(source, index)
+            end = substitution_end(source, index)
+            spans.extend(arithmetic_substitution_spans(source, index, end))
+            index = end
             continue
         if character == "`" or source.startswith("$(", index):
             end = substitution_end(source, index)
@@ -856,6 +887,299 @@ def mask_nested_bash_payloads(source: str) -> str:
     return masked
 
 
+def escaped_fragment(text: str, index: int) -> Tuple[str, int]:
+    """Return the masked source fragment and next index for one escape."""
+    if text.startswith("\\\r\n", index):
+        return "", index + 3
+    if text.startswith("\\\n", index):
+        return "", index + 2
+    return "  ", index + 2
+
+
+def ansi_c_quote_end(text: str, index: int) -> int:
+    """Return the exclusive end of a $'...' quote that starts at index."""
+    end = index + 2
+    while end < len(text):
+        if text[end] == "\\" and end + 1 < len(text):
+            end += 2
+            continue
+        if text[end] == "'":
+            return end + 1
+        end += 1
+    return len(text)
+
+
+def continuation_free_index(text: str, index: int) -> int:
+    """Return the next index after active backslash-newline continuations."""
+    while index < len(text):
+        if text.startswith("\\\r\n", index):
+            index += 3
+            continue
+        if text.startswith("\\\n", index):
+            index += 2
+            continue
+        break
+    return index
+
+
+def mask_joined_substitution(text: str, index: int) -> Optional[Tuple[str, int]]:
+    """Mask a substitution whose dollar and parenthesis have a continuation."""
+    if text[index] != "$":
+        return None
+    open_index = continuation_free_index(text, index + 1)
+    if open_index >= len(text) or text[open_index] != "(":
+        return None
+    closing = matching_parenthesis(text, open_index)
+    end = len(text) if closing is None else closing + 1
+    if text.startswith("((", open_index):
+        return mask_arithmetic_substitution("$" + text[open_index:end]), end
+    inner_end = end - 1 if closing is not None else end
+    inner = text[open_index + 1 : inner_end]
+    return "$(" + mask_quoted_shell_source(inner) + ")", end
+
+
+def substitution_parts(span: str) -> Tuple[str, str, str]:
+    """Split one command substitution into prefix, inner text, and suffix."""
+    if span.startswith("$("):
+        prefix = "$("
+        suffix = ")" if span.endswith(")") else ""
+    else:
+        prefix = "`"
+        suffix = "`" if len(span) > 1 and span.endswith("`") else ""
+    inner_start = len(prefix)
+    inner_end = len(span) - len(suffix)
+    if inner_end <= inner_start:
+        return prefix, "", suffix
+    return prefix, span[inner_start:inner_end], suffix
+
+
+def mask_substitution(span: str) -> str:
+    """Mask quoted literal text inside one command substitution."""
+    prefix, inner, suffix = substitution_parts(span)
+    if not inner:
+        return prefix + suffix
+    return prefix + mask_quoted_shell_source(inner) + suffix
+
+
+def mask_arithmetic_substitution(span: str) -> str:
+    """Blank arithmetic text but keep nested command substitutions visible."""
+    masked = [" "] * len(span)
+    for start, end in arithmetic_substitution_spans(span, 0, len(span)):
+        replacement = mask_substitution(span[start:end])
+        width = end - start
+        masked[start:end] = (replacement + " " * width)[:width]
+    return "".join(masked)
+
+
+def normalize_substitution(span: str) -> str:
+    """Remove comments and continuations inside one command substitution."""
+    prefix, inner, suffix = substitution_parts(span)
+    if not inner:
+        return prefix + suffix
+    return prefix + normalize_shell_source(inner) + suffix
+
+
+def mask_quoted_shell_source(text: str) -> str:
+    """Blank quoted literal text while keeping command substitutions visible."""
+    masked: List[str] = []
+    word_start = True
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if text.startswith("$'", index):
+            end = ansi_c_quote_end(text, index)
+            masked.append(" " * (end - index))
+            index = end
+            word_start = False
+            continue
+        if character == "'":
+            end = text.find("'", index + 1)
+            if end < 0:
+                end = len(text) - 1
+            masked.append(" " * (end + 1 - index))
+            index = end + 1
+            word_start = False
+            continue
+        if character == '"':
+            masked.append(" ")
+            index += 1
+            while index < len(text):
+                character = text[index]
+                if character == "\\" and index + 1 < len(text):
+                    fragment, index = escaped_fragment(text, index)
+                    masked.append(fragment)
+                    continue
+                if character == '"':
+                    masked.append(" ")
+                    index += 1
+                    break
+                if character == "$":
+                    joined = mask_joined_substitution(text, index)
+                    if joined is not None:
+                        fragment, index = joined
+                        masked.append(fragment)
+                        continue
+                if text.startswith("$((", index):
+                    end = substitution_end(text, index)
+                    masked.append(mask_arithmetic_substitution(text[index:end]))
+                    index = end
+                    continue
+                if character == "`" or text.startswith("$(", index):
+                    end = substitution_end(text, index)
+                    masked.append(mask_substitution(text[index:end]))
+                    index = end
+                    continue
+                masked.append(" ")
+                index += 1
+            word_start = False
+            continue
+        if character == "\\" and index + 1 < len(text):
+            fragment, index = escaped_fragment(text, index)
+            masked.append(fragment)
+            if fragment:
+                word_start = False
+            continue
+        if character == "#" and word_start:
+            end = text.find("\n", index)
+            if end < 0:
+                end = len(text)
+            masked.append(" " * (end - index))
+            index = end
+            continue
+        if character == "$":
+            joined = mask_joined_substitution(text, index)
+            if joined is not None:
+                fragment, index = joined
+                masked.append(fragment)
+                word_start = False
+                continue
+        if text.startswith("$((", index):
+            end = substitution_end(text, index)
+            masked.append(mask_arithmetic_substitution(text[index:end]))
+            index = end
+            word_start = False
+            continue
+        if character == "`" or text.startswith("$(", index):
+            end = substitution_end(text, index)
+            masked.append(mask_substitution(text[index:end]))
+            index = end
+            word_start = False
+            continue
+        masked.append(character)
+        word_start = (
+            character.isspace() or character in WORD_SEPARATOR_CHARACTERS
+        )
+        index += 1
+    return "".join(masked)
+
+
+def normalize_shell_source(text: str) -> str:
+    """Remove shell comments and continuations while keeping code text."""
+    normalized: List[str] = []
+    word_start = True
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if text.startswith("$'", index):
+            end = ansi_c_quote_end(text, index)
+            normalized.append(text[index:end])
+            index = end
+            word_start = False
+            continue
+        if character == "'":
+            end = text.find("'", index + 1)
+            if end < 0:
+                end = len(text) - 1
+            normalized.append(text[index : end + 1])
+            index = end + 1
+            word_start = False
+            continue
+        if character == '"':
+            normalized.append('"')
+            index += 1
+            while index < len(text):
+                character = text[index]
+                if character == "\\" and index + 1 < len(text):
+                    fragment, next_index = escaped_fragment(text, index)
+                    if fragment:
+                        normalized.append(text[index:next_index])
+                    index = next_index
+                    continue
+                if character == '"':
+                    normalized.append('"')
+                    index += 1
+                    break
+                if character == "`" or text.startswith("$(", index):
+                    end = substitution_end(text, index)
+                    normalized.append(normalize_substitution(text[index:end]))
+                    index = end
+                    continue
+                normalized.append(character)
+                index += 1
+            word_start = False
+            continue
+        if character == "\\" and index + 1 < len(text):
+            fragment, next_index = escaped_fragment(text, index)
+            if fragment:
+                normalized.append(text[index:next_index])
+                word_start = False
+            index = next_index
+            continue
+        if character == "#" and word_start:
+            end = text.find("\n", index)
+            if end < 0:
+                end = len(text)
+            index = end
+            continue
+        if character == "`" or text.startswith("$(", index):
+            end = substitution_end(text, index)
+            normalized.append(normalize_substitution(text[index:end]))
+            index = end
+            word_start = False
+            continue
+        normalized.append(character)
+        word_start = (
+            character.isspace() or character in WORD_SEPARATOR_CHARACTERS
+        )
+        index += 1
+    return "".join(normalized)
+
+
+def contains_source_command(text: str) -> bool:
+    """Return true when active shell code invokes the source builtin."""
+    normalized = normalize_shell_source(text)
+    words = shell_words(normalized)
+    for word_index, word in enumerate(words):
+        if raw_word_value(word) != "source":
+            continue
+        if follows_redirection(normalized, word) or is_fd_redirection(
+            normalized, word
+        ):
+            continue
+        if raw_word_command_position(normalized, words, word_index):
+            return True
+    for start, end in outer_substitution_spans(normalized):
+        inner_start = start + 2 if normalized.startswith("$(", start) else start + 1
+        inner_end = end - 1
+        if inner_end <= inner_start:
+            continue
+        if contains_source_command(normalized[inner_start:inner_end]):
+            return True
+    return False
+
+
+def follows_redirection(text: str, word: RawWord) -> bool:
+    """Return true when the word supplies a redirection target."""
+    before = text[: word.start].rstrip()
+    return before.endswith((">", "<", ">&", "<&", "&>", ">|"))
+
+
+def is_fd_redirection(text: str, word: RawWord) -> bool:
+    """Return true when the word is a file descriptor before a redirection."""
+    value = raw_word_value(word) or ""
+    return value.isdigit() and text[word.end :].startswith((">", "<"))
+
+
 def raw_word_command_position(
     text: str, words: Sequence[RawWord], word_index: int
 ) -> bool:
@@ -866,16 +1190,29 @@ def raw_word_command_position(
         if SHELL_ASSIGNMENT.fullmatch(previous_value):
             position -= 1
             continue
+        if follows_redirection(text, words[position]) or is_fd_redirection(
+            text, words[position]
+        ):
+            position -= 1
+            continue
         break
     if position < 0:
         return True
 
     previous = words[position]
-    separator = text[previous.end : words[word_index].start].strip()
-    if separator in {"&&", "||", ";", "|", "&", "(", "{", "!"}:
+    separator = text[previous.end : words[word_index].start]
+    if "\n" in separator:
+        return True
+    if COMMAND_BOUNDARY.search(separator):
         return True
     previous_value = raw_word_value(previous) or ""
-    return previous_value in COMMAND_SEPARATORS
+    if previous_value in COMMAND_SEPARATORS:
+        return raw_word_command_position(text, words, position)
+    if previous_value in {"-p", "--"} and position > 0:
+        prefix_value = raw_word_value(words[position - 1]) or ""
+        if prefix_value in {"builtin", "command", "time"}:
+            return raw_word_command_position(text, words, position - 1)
+    return False
 
 
 def find_bash_word(
@@ -1278,14 +1615,6 @@ def bash_findings_for_text(text: str, line: int) -> List[Finding]:
                 ),
             )
         )
-    if SOURCE_COMMAND.search(text):
-        findings.append(
-            Finding(
-                line=line,
-                message="'source' command detected (not portable; use '.' instead)",
-                suggestion="Replace 'source file' with '. file'",
-            )
-        )
     if PROCESS_SUBSTITUTION.search(text):
         findings.append(
             Finding(
@@ -1343,9 +1672,17 @@ def find_run_findings(command: RunCommand) -> List[Finding]:
 
     for text, checks_apply in check_texts:
         if checks_apply:
-            findings.extend(
-                bash_findings_for_text(mask_bash_payloads(text), command.line)
-            )
+            masked_text = mask_quoted_shell_source(mask_bash_payloads(text))
+            text_findings = bash_findings_for_text(masked_text, command.line)
+            if contains_source_command(text):
+                text_findings.append(
+                    Finding(
+                        line=command.line,
+                        message=SOURCE_MESSAGE,
+                        suggestion=SOURCE_SUGGESTION,
+                    )
+                )
+            findings.extend(text_findings)
     for text, policy in find_texts:
         if policy is not None:
             findings.extend(find_findings_for_text(text, command.line))
