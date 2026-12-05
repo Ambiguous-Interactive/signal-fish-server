@@ -45,7 +45,6 @@ UNPORTABLE_PATTERN_PARTS = (
     re.compile(r"\\N\{"),  # Python named Unicode escape
     re.compile(r"[*+?}][+]"),  # possessive quantifier
     re.compile(r"\[\[:"),  # POSIX character class
-    re.compile(r"&&|~~|--"),  # Rust class set operation
     re.compile(r"\\Z"),  # Python-only end-of-text anchor
 )
 
@@ -100,6 +99,31 @@ def _string_list(value: object) -> list[str]:
     return [item for item in value if isinstance(item, str)]
 
 
+def _has_class_set_operation(pattern: str) -> bool:
+    """Detect a Rust character-class set operation.
+
+    ``&&``, ``~~``, and ``--`` are literals outside a character class, so a
+    URL such as ``https://example--host`` must still match. Only the same
+    text inside a class changes meaning.
+    """
+    in_class = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+            continue
+        if in_class:
+            if char == "]":
+                in_class = False
+            elif pattern.startswith(("&&", "~~", "--"), index):
+                return True
+        elif char == "[":
+            in_class = True
+        index += 1
+    return False
+
+
 def _matches(pattern: str, url: str) -> bool:
     """Match one exclude regex that both Python and Lychee can interpret.
 
@@ -109,9 +133,11 @@ def _matches(pattern: str, url: str) -> bool:
     """
     if any(part.search(pattern) for part in UNPORTABLE_PATTERN_PARTS):
         return False
+    if _has_class_set_operation(pattern):
+        return False
     try:
         return re.search(pattern, url) is not None
-    except re.error:
+    except (re.error, RecursionError):
         return False
 
 

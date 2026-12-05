@@ -636,3 +636,40 @@ fn test_validate_lychee_config_ignores_non_portable_regex_classes() {
         );
     }
 }
+
+#[test]
+fn test_validate_lychee_config_accepts_double_dash_outside_classes() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16").replace(
+        "\"^https?://localhost\",",
+        "'http://localhost|https://example--host',",
+    );
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "double dashes outside a class are literal text.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Excludes: http://localhost"),
+        "a literal double dash must not hide a valid exclusion.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_survives_deeply_nested_regex() {
+    let deeply_nested = format!("{}a{}", "(".repeat(2_000), ")".repeat(2_000));
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16")
+        .replace("\"^https?://localhost\",", &format!("'{deeply_nested}',"));
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "a regex recursion failure is a warning, not a crash.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing exclusion for: http://localhost"),
+        "the nested pattern must not count as an exclusion.\nOutput:\n{output}"
+    );
+}
