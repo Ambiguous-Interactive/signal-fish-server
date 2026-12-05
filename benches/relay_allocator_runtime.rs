@@ -269,6 +269,10 @@ fn main() {
         config.sample.as_millis(),
         config.payload_bytes
     );
+    println!(
+        "sample,index,sends,deliveries,elapsed_s,sends_per_sec,deliveries_per_sec,\
+         cpu_ms,cpu_us_per_delivery,cross_thread_percent"
+    );
     let mut failures = 0;
     for index in 0..config.samples {
         match run_sample(config) {
@@ -621,7 +625,7 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
         if cross_thread.saturating_mul(2) < deliveries {
             return Err(format!(
                 "handoff sample is not a cross-thread control: {cross_thread} of {deliveries} \
-                 payloads were dropped on the allocating thread"
+                 payloads were dropped on a different thread; at least half must cross"
             ));
         }
         Ok(Sample {
