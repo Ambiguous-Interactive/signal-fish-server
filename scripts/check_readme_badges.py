@@ -41,6 +41,9 @@ FOR_THE_BADGE = re.compile(r"[?&]style=for-the-badge(?:[&#]|$)")
 _BLOCKQUOTE_PREFIX = re.compile(r"^ {0,3}> ?")
 _LIST_PREFIX = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)]) +")
 _ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+_THEMATIC_BREAK = re.compile(
+    r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$"
+)
 
 
 @dataclass(frozen=True)
@@ -159,17 +162,24 @@ def iter_inline_blocks(text: str) -> Iterator[tuple[int, str]]:
     for line in text.splitlines(keepends=True):
         line_start = offset
         offset += len(line)
+        body = line.rstrip("\r\n")
         if line.strip() == "":
             if block_start < block_end:
                 yield block_start, text[block_start:block_end]
             block_start = offset
             block_end = offset
             continue
-        if _ATX_HEADING.match(line):
+        if _ATX_HEADING.match(line) or _THEMATIC_BREAK.match(body):
             if block_start < block_end:
                 yield block_start, text[block_start:block_end]
             yield line_start, line
             block_start = offset
+            block_end = offset
+            continue
+        if _LIST_PREFIX.match(line):
+            if block_start < block_end:
+                yield block_start, text[block_start:block_end]
+            block_start = line_start
             block_end = offset
             continue
         block_end = offset

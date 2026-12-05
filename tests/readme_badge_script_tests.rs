@@ -348,6 +348,20 @@ fn test_readme_badge_checker_data_driven_cases() {
             must_not_contain: vec![],
         },
         ScriptCase {
+            name: "code_span_does_not_cross_list_items",
+            files: vec![(
+                "README.md",
+                "- first item with an unmatched ` backtick\n- second item with a closing ` backtick\n<img src=\"https://img.shields.io/badge/after-list-item-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:3",
+                "URL: https://img.shields.io/badge/after-list-item-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
             name: "escaped_backticks_do_not_form_code_span",
             files: vec![(
                 "README.md",

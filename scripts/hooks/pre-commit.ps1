@@ -2388,6 +2388,18 @@ function Get-ReadmeMaskedText {
             Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
             Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges -InlinePattern $inlinePattern
             $blockStart = $offset
+            continue
+        }
+        if ($body -match '^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$') {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges -InlinePattern $inlinePattern
+            $blockStart = $offset
+            continue
+        }
+        if ($body -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
+            $blockStart = $lineStart
+            continue
         }
     }
     Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $masked.Length -Ranges $ranges -InlinePattern $inlinePattern

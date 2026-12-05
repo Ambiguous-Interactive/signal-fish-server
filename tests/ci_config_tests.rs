@@ -5426,6 +5426,15 @@ First paragraph has an unmatched ` backtick.
                 Assert ($afterHeading.Count -eq 1) "a code span must not cross an ATX heading"
                 Assert ($afterHeading[0].Contains('after-heading-blue')) "expected after-heading-blue, got $($afterHeading[0])"
 
+                $acrossListItems = @'
+- first item with an unmatched ` backtick
+- second item with a closing ` backtick
+<img src="https://img.shields.io/badge/after-list-item-blue">
+'@
+                $afterListItems = @(Get-ReadmeBadgeViolations -Text $acrossListItems)
+                Assert ($afterListItems.Count -eq 1) "a code span must not cross list items"
+                Assert ($afterListItems[0].Contains('after-list-item-blue')) "expected after-list-item-blue, got $($afterListItems[0])"
+
                 $escapedBackticks = 'Use \`<img src="https://img.shields.io/badge/escaped-blue">\` here.'
                 $escaped = @(Get-ReadmeBadgeViolations -Text $escapedBackticks)
                 Assert ($escaped.Count -eq 1) "escaped backticks must not form a code span"
