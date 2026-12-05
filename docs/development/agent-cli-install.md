@@ -89,8 +89,9 @@ paths and versions, and restores the previous OpenCode binary on failure.
 ## VS Code
 
 - Claude Code panel: `claudeCode.claudeProcessWrapper` points at
-  `/home/vscode/.local/bin/claude`, so the panel and terminal use the same native
-  binary.
+  `/home/vscode/.local/bin/claude-process-wrapper`. The extension passes its
+  bundled CLI path as the first argument; the wrapper drops that path and execs
+  the same native `claude` binary as the terminal.
 - OpenCode extensions: point their binary-path setting at
   `/home/vscode/.local/bin/opencode`, or rely on PATH.
 - Codex extension: it bundles its own CLI. Do not set

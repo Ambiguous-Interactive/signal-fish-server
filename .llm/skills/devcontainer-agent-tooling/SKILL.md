@@ -151,7 +151,7 @@ Changing the contract requires updating ALL of the above in the same commit.
 ## Verification
 
 ```bash
-bash -n .devcontainer/*.sh scripts/agent-cli.sh
+for script in .devcontainer/*.sh scripts/agent-cli.sh; do bash -n "$script"; done
 shellcheck --severity=warning .devcontainer/*.sh scripts/agent-cli.sh
 bash scripts/check-tooling-parity.sh
 python3 scripts/test_zai_mcp.py

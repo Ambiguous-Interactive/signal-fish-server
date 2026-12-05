@@ -289,7 +289,7 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
             "source=${devcontainerId}-agent,target=/home/vscode/.agent,type=volume",
             "\"CLAUDE_CONFIG_DIR\": \"/home/vscode/.claude\"",
             "\"CODEX_HOME\": \"/home/vscode/.codex\"",
-            "\"claudeCode.claudeProcessWrapper\": \"/home/vscode/.local/bin/claude\"",
+            "\"claudeCode.claudeProcessWrapper\": \"/home/vscode/.local/bin/claude-process-wrapper\"",
         ],
         contract,
     );
@@ -308,6 +308,16 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
             "ln -s /home/vscode/.agent/opencode-config /home/vscode/.config/opencode",
             "ln -s /home/vscode/.agent/opencode /home/vscode/.opencode",
             "ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global",
+            "COPY --chown=vscode:vscode .devcontainer/claude-process-wrapper.sh",
+        ],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/claude-process-wrapper.sh"),
+        &[
+            "resources/native-binary/claude",
+            "shift",
+            "exec \"$native_claude\" \"$@\"",
         ],
         contract,
     );
@@ -325,6 +335,7 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
             "install_claude_native",
             "install_opencode_native",
             "install_agent_clis_locked",
+            "install_claude_process_wrapper",
             "prepare_agent_home",
             "verify_agent_clis",
             "migrate_agent_npm_packages",

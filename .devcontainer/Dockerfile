@@ -208,6 +208,11 @@ RUN set -eux; \
     ln -s /home/vscode/.agent/opencode /home/vscode/.opencode; \
     ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global
 
+# The Claude VS Code panel passes its bundled CLI path as an argument. This
+# wrapper drops that path and runs the durable native CLI instead.
+COPY --chown=vscode:vscode .devcontainer/claude-process-wrapper.sh /home/vscode/.agent/bin/claude-process-wrapper
+RUN chmod 0755 /home/vscode/.agent/bin/claude-process-wrapper
+
 # Rust components
 RUN rustup component add \
     rustfmt \

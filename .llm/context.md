@@ -228,8 +228,8 @@ readers, operators under pressure, and automated tools.
   Never pin these three tools to a version; vendor `latest`/native update is
   the contract.
 - Claude's VS Code panel uses `claudeCode.claudeProcessWrapper` pointing at
-  the native `~/.local/bin/claude`. The Codex extension bundles its own CLI;
-  it shares `~/.codex` config/auth but `chatgpt.cliExecutable` is a
+  the native `~/.local/bin/claude-process-wrapper`. The Codex extension bundles
+  its own CLI; it shares `~/.codex` config/auth but `chatgpt.cliExecutable` is a
   development-only override and must not be enabled by default.
 - Do not add lifecycle-script gates (such as `--allow-scripts`) to npm global
   installs: npm runs lifecycle scripts by default and treats that flag as an

@@ -105,6 +105,17 @@ ensure_agent_symlink() {
     ln -s "$target" "$link"
 }
 
+install_claude_process_wrapper() {
+    local source="${AGENT_TOOLS_LIB_DIR}/claude-process-wrapper.sh"
+    local target="${AGENT_BIN}/claude-process-wrapper"
+
+    if [[ ! -f "$source" ]]; then
+        echo "[setup] Warning: $source is missing; Claude VS Code panel wrapper is unavailable."
+        return 1
+    fi
+    install -m 0755 "$source" "$target"
+}
+
 # Create the one durable agent root and point every vendor-default path at it.
 # The Dockerfile bakes the same links, so this repairs older containers and
 # reused volumes without racing the editor extensions at first attach.
@@ -179,6 +190,7 @@ prepare_agent_home() {
     if [[ -x "${AGENT_TOOLS_LIB_DIR}/../scripts/agent-cli.sh" ]]; then
         ln -sfn "$(cd "${AGENT_TOOLS_LIB_DIR}/.." && pwd)/scripts/agent-cli.sh" "$AGENT_BIN/agent-cli" || return 1
     fi
+    install_claude_process_wrapper || return 1
 
     case ":${PATH}:" in
     *":${AGENT_BIN}:"*) ;;
@@ -192,7 +204,11 @@ prepare_agent_home() {
 
 agent_cli_version() {
     local command_name="$1"
-    "$command_name" --version 2>/dev/null | head -n 1
+    local output
+    if ! output="$("$command_name" --version 2>/dev/null)"; then
+        return 1
+    fi
+    printf '%s\n' "$output" | head -n 1
 }
 
 # Install Codex from the official standalone installer. The installer verifies
@@ -216,7 +232,7 @@ install_codex_native() {
         CODEX_NON_INTERACTIVE=1 \
         CODEX_INSTALL_DIR="$AGENT_BIN" \
         CODEX_HOME="$codex_home" \
-        sh -c 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'; then
+        bash -o pipefail -c 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'; then
         return 1
     fi
     if [[ ! -x "$AGENT_BIN/codex" ]] || ! "$AGENT_BIN/codex" --version >/dev/null 2>&1; then
@@ -244,7 +260,7 @@ install_claude_native() {
 
     echo "[setup] Installing Claude Code with the official native installer..."
     export CLAUDE_CONFIG_DIR="$claude_home"
-    if ! run_with_retries 3 3 sh -c 'curl -fsSL https://claude.ai/install.sh | bash'; then
+    if ! run_with_retries 3 3 bash -o pipefail -c 'curl -fsSL https://claude.ai/install.sh | bash'; then
         return 1
     fi
     if [[ ! -x "$AGENT_BIN/claude" ]] || ! "$AGENT_BIN/claude" --version >/dev/null 2>&1; then
@@ -271,7 +287,7 @@ install_opencode_native() {
     fi
 
     echo "[setup] Installing OpenCode CLI with the official native installer..."
-    if ! run_with_retries 3 3 sh -c 'curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path'; then
+    if ! run_with_retries 3 3 bash -o pipefail -c 'curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path'; then
         return 1
     fi
     if [[ ! -x "$opencode_bin" ]] || ! "$opencode_bin" --version >/dev/null 2>&1; then
@@ -399,7 +415,11 @@ verify_agent_clis() {
             failures=$((failures + 1))
             continue
         fi
-        version="$(agent_cli_version "$actual" || true)"
+        if ! version="$(agent_cli_version "$actual")"; then
+            echo "[setup] Warning: $tool --version failed; run: agent-cli update"
+            failures=$((failures + 1))
+            continue
+        fi
         if [[ -z "$version" ]]; then
             echo "[setup] Warning: $tool did not report a version; run: agent-cli update"
             failures=$((failures + 1))
@@ -920,6 +940,33 @@ refresh_agent_npm_tools() {
     ((failures == 0))
 }
 
+# Read one key from a dotenv-style file without printing the value. Only the
+# fallback path uses this; Node parseEnv is preferred because it handles quotes
+# and inline comments exactly like the Z.AI launcher.
+read_github_token_key() {
+    local key="$1"
+    local env_file="$2"
+    local value
+
+    value="$(
+        grep -E "^(export )?${key}=" "$env_file" 2>/dev/null |
+            tail -n 1 | cut -d= -f2- | tr -d '\r' || true
+    )"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "$value" == \"*\" ]]; then
+        value="${value#\"}"
+        value="${value%%\"*}"
+    elif [[ "$value" == \'*\' ]]; then
+        value="${value#\'}"
+        value="${value%%\'*}"
+    else
+        value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
+    fi
+    printf '%s' "$value"
+}
+
 # Read a GitHub token from the environment or .env.local into a private shell
 # variable. It is never printed, logged, or passed as a command-line argument.
 SIGNAL_FISH_GITHUB_CLI_TOKEN=""
@@ -945,13 +992,15 @@ github_token_from_env_or_file() {
                 ' "$env_file" 2>/dev/null || true
             )"
         else
-            file_token="$(
-                grep -E '^(export )?(GITHUB_PERSONAL_ACCESS_TOKEN|GITHUB_MCP_PAT)=' \
-                    "$env_file" 2>/dev/null |
-                    tail -n 1 | cut -d= -f2- | tr -d '\r' |
-                    sed -e 's/[[:space:]]#.*$//' \
-                        -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//' || true
-            )"
+            local primary
+            local fallback
+            primary="$(read_github_token_key GITHUB_PERSONAL_ACCESS_TOKEN "$env_file")"
+            fallback="$(read_github_token_key GITHUB_MCP_PAT "$env_file")"
+            if [[ -n "$primary" ]]; then
+                file_token="$primary"
+            elif [[ -n "$fallback" ]]; then
+                file_token="$fallback"
+            fi
         fi
         if [[ -n "$file_token" ]]; then
             token="$file_token"

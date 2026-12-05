@@ -335,7 +335,12 @@ assert_contains_literal "$DEVCONTAINER_JSON" 'source=${devcontainerId}-agent,tar
 assert_contains_literal "$DEVCONTAINER_JSON" '"NPM_CONFIG_PREFIX": "/home/vscode/.npm-global"' "Devcontainer containerEnv overrides the root-owned npm prefix"
 assert_contains_literal "$DEVCONTAINER_JSON" '"CLAUDE_CONFIG_DIR": "/home/vscode/.claude"' "Claude config is rooted in the durable agent volume"
 assert_contains_literal "$DEVCONTAINER_JSON" '"CODEX_HOME": "/home/vscode/.codex"' "Codex home is rooted in the durable agent volume"
-assert_contains_literal "$DEVCONTAINER_JSON" '"claudeCode.claudeProcessWrapper": "/home/vscode/.local/bin/claude"' "Claude VS Code uses the native CLI"
+assert_contains_literal "$DEVCONTAINER_JSON" '"claudeCode.claudeProcessWrapper": "/home/vscode/.local/bin/claude-process-wrapper"' "Claude VS Code uses the argument-adapting native wrapper"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "COPY --chown=vscode:vscode .devcontainer/claude-process-wrapper.sh" "Devcontainer ships the Claude VS Code wrapper"
+for fragment in 'resources/native-binary/claude' 'shift' 'exec "$native_claude" "$@"'; do
+    assert_contains_literal ".devcontainer/claude-process-wrapper.sh" "$fragment" "Claude wrapper adapts the extension argument"
+done
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_claude_process_wrapper" "Agent tooling library repairs the Claude wrapper"
 assert_contains_literal "$DEVCONTAINER_JSON" '"postStartCommand": "bash .devcontainer/post-start.sh"' "Devcontainer checks agent CLIs on every container start"
 assert_contains_literal "$DEVCONTAINER_JSON" '"waitFor": "updateContentCommand"' "Devcontainer attaches before post-create network work"
 assert_contains_literal "$DEVCONTAINER_JSON" '"GITHUB_PERSONAL_ACCESS_TOKEN"' "Devcontainer passes the GitHub token into the container environment"

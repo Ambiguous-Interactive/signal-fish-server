@@ -115,8 +115,8 @@
                     "**/target": true
                 },
                 // Agent extensions: the Claude panel launches the native CLI
-                // from the durable agent volume instead of its bundled copy.
-                "claudeCode.claudeProcessWrapper": "/home/vscode/.local/bin/claude",
+                // through a wrapper that drops the extension's bundled-CLI arg.
+                "claudeCode.claudeProcessWrapper": "/home/vscode/.local/bin/claude-process-wrapper",
                 // Terminal
                 "terminal.integrated.defaultProfile.linux": "bash",
                 // Belt-and-suspenders: also set in containerEnv, kept for terminal profiles that don't inherit
