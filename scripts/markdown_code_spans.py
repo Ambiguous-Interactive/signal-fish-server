@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Shared CommonMark code-span helpers for repository Markdown scanners.
 
-Both Markdown checkers must ignore link examples inside inline code spans. A
+Repository Markdown scanners must ignore examples inside inline code spans. A
 code span opens with a backtick run and closes with a run of the same length.
 It may contain line endings, so callers mask a whole paragraph block and then
 map the masked text back onto each line.
 """
 
 from __future__ import annotations
+
+from typing import Iterator
 
 
 def backslash_escaped(text: str, index: int) -> bool:
@@ -20,15 +22,14 @@ def backslash_escaped(text: str, index: int) -> bool:
     return backslashes % 2 == 1
 
 
-def mask_code_spans(text: str) -> str:
-    """Mask matched inline code spans across a paragraph block.
+def iter_code_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield every matched inline code span as a half-open range.
 
     CommonMark code spans may contain line endings, but an unmatched or
     backslash-escaped backtick run is literal text. Only an unescaped run with
-    a later unescaped run of the same length is masked, so a literal backtick
+    a later unescaped run of the same length is a span, so a literal backtick
     cannot hide a real link.
     """
-    characters = list(text)
     index = 0
     length = len(text)
     while index < length:
@@ -42,7 +43,6 @@ def mask_code_spans(text: str) -> str:
         run_length = run_end - index
 
         closing_start = run_end
-        matched = False
         while closing_start < length:
             # Backslashes are literal inside a code span, so any run of the
             # same length closes it, even when preceded by a backslash.
@@ -53,12 +53,18 @@ def mask_code_spans(text: str) -> str:
             while closing_end < length and text[closing_end] == "`":
                 closing_end += 1
             if closing_end - closing_start == run_length:
-                for position in range(index, closing_end):
-                    characters[position] = " "
+                yield index, closing_end
                 index = closing_end
-                matched = True
                 break
             closing_start = closing_end
-        if not matched:
+        else:
             index = run_end
+
+
+def mask_code_spans(text: str) -> str:
+    """Mask matched inline code spans across a paragraph block."""
+    characters = list(text)
+    for start, end in iter_code_spans(text):
+        for position in range(start, end):
+            characters[position] = " "
     return "".join(characters)

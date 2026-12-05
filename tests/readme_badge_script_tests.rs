@@ -278,6 +278,48 @@ fn test_readme_badge_checker_data_driven_cases() {
             must_not_contain: vec![],
         },
         ScriptCase {
+            name: "inline_code_comment_marker_does_not_hide_real_badge",
+            files: vec![(
+                "README.md",
+                "Use `<!--` as an inline example.\n<img src=\"https://img.shields.io/badge/after-inline-comment-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:2",
+                "URL: https://img.shields.io/badge/after-inline-comment-blue",
+            ],
+            must_not_contain: vec!["after-inline-comment-blue</"],
+        },
+        ScriptCase {
+            name: "comment_backtick_does_not_hide_real_badge",
+            files: vec![(
+                "README.md",
+                "<!-- ` -->\n<img src=\"https://img.shields.io/badge/after-comment-backtick-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:2",
+                "URL: https://img.shields.io/badge/after-comment-backtick-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "comment_with_code_span_does_not_hide_real_badge",
+            files: vec![(
+                "README.md",
+                "<!-- `code` -->\n<img src=\"https://img.shields.io/badge/after-comment-code-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:2",
+                "URL: https://img.shields.io/badge/after-comment-code-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
             name: "strict_mode_still_ignores_code_examples",
             files: vec![(
                 "README.md",

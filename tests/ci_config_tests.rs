@@ -5317,7 +5317,7 @@ fn test_readme_badge_checker_entrypoint_delegates_to_typed_python() {
     let module = read_file(&root.join("scripts/check_readme_badges.py"));
     for required in [
         "def mask_fenced_code",
-        "def mask_html_comments",
+        "def mask_inline_examples",
         "def find_badges",
     ] {
         assert!(
@@ -5389,6 +5389,22 @@ Inline example: `<img src="https://img.shields.io/badge/inline-blue">`.
                 $afterFence = @(Get-ReadmeBadgeViolations -Text $fenceThenReal)
                 Assert ($afterFence.Count -eq 1) "a comment opener inside a fence must not hide a later real badge"
                 Assert ($afterFence[0].Contains('after-fence-blue')) "expected after-fence-blue, got $($afterFence[0])"
+
+                $inlineComment = @'
+Use `<!--` as an inline example.
+<img src="https://img.shields.io/badge/after-inline-comment-blue">
+'@
+                $afterInlineComment = @(Get-ReadmeBadgeViolations -Text $inlineComment)
+                Assert ($afterInlineComment.Count -eq 1) "a comment marker inside inline code must not hide a later real badge"
+                Assert ($afterInlineComment[0].Contains('after-inline-comment-blue')) "expected after-inline-comment-blue, got $($afterInlineComment[0])"
+
+                $commentBacktick = @'
+<!-- ` -->
+<img src="https://img.shields.io/badge/after-comment-backtick-blue">
+'@
+                $afterCommentBacktick = @(Get-ReadmeBadgeViolations -Text $commentBacktick)
+                Assert ($afterCommentBacktick.Count -eq 1) "a backtick inside a comment must not hide a later real badge"
+                Assert ($afterCommentBacktick[0].Contains('after-comment-backtick-blue')) "expected after-comment-backtick-blue, got $($afterCommentBacktick[0])"
             "##,
         ])
         .current_dir(&root)

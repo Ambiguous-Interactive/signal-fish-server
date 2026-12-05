@@ -2331,7 +2331,18 @@ function Get-ReadmeMaskedText {
         $offset += $line.Length + 1
     }
 
+    # A comment marker inside a code span is code. A backtick inside an HTML
+    # comment is comment text. The earlier opening construct wins, so neither
+    # form can hide a later rendered badge.
     $masked = -join $characters
+    $ranges = [System.Collections.Generic.List[object]]::new()
+    $inlinePattern = '(?s)(?<!`)(?<run>`+)(?!`)(?:(?!\k<run>`).)*?\k<run>(?!`)'
+    foreach ($match in [regex]::Matches($masked, $inlinePattern)) {
+        [void]$ranges.Add([pscustomobject]@{
+                Start = [int]$match.Index
+                End = [int]($match.Index + $match.Length)
+            })
+    }
     $searchFrom = 0
     while ($true) {
         $start = $masked.IndexOf("<!--", $searchFrom, [System.StringComparison]::Ordinal)
@@ -2340,14 +2351,20 @@ function Get-ReadmeMaskedText {
         }
         $end = $masked.IndexOf("-->", $start + 4, [System.StringComparison]::Ordinal)
         $stop = if ($end -lt 0) { $masked.Length } else { $end + 3 }
-        Mask-ReadmeRange -Characters $characters -Start $start -End $stop
+        [void]$ranges.Add([pscustomobject]@{
+                Start = [int]$start
+                End = [int]$stop
+            })
         $searchFrom = $stop
     }
 
-    $masked = -join $characters
-    $inlinePattern = '(?s)(?<!`)(?<run>`+)(?!`)(?:(?!\k<run>`).)*?\k<run>(?!`)'
-    foreach ($match in [regex]::Matches($masked, $inlinePattern)) {
-        Mask-ReadmeRange -Characters $characters -Start $match.Index -End ($match.Index + $match.Length)
+    $cursor = 0
+    foreach ($range in @($ranges | Sort-Object -Property Start, End)) {
+        if ($range.Start -lt $cursor) {
+            continue
+        }
+        Mask-ReadmeRange -Characters $characters -Start $range.Start -End $range.End
+        $cursor = $range.End
     }
     -join $characters
 }

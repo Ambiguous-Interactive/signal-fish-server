@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from markdown_code_spans import mask_code_spans
+from markdown_code_spans import iter_code_spans
 
 USAGE = """Usage:
   ./scripts/check-readme-badges.sh [--require-at-least-one] [README.md]
@@ -145,9 +145,15 @@ def mask_fenced_code(text: str) -> str:
     return "".join(characters)
 
 
-def mask_html_comments(text: str) -> str:
-    """Mask HTML comments, including an unclosed comment to end of file."""
-    characters = list(text)
+def mask_inline_examples(text: str) -> str:
+    """Mask inline code spans and HTML comments by their starting position.
+
+    A comment marker inside a code span is code. A backtick inside an HTML
+    comment is comment text. The earlier opening construct wins, so neither
+    form can hide a later rendered badge.
+    """
+    code_spans = list(iter_code_spans(text))
+    comments: list[tuple[int, int]] = []
     index = 0
     while True:
         start = text.find("<!--", index)
@@ -155,8 +161,16 @@ def mask_html_comments(text: str) -> str:
             break
         end = text.find("-->", start + 4)
         stop = len(text) if end < 0 else end + 3
-        _mask_range(characters, start, stop)
+        comments.append((start, stop))
         index = stop
+
+    characters = list(text)
+    cursor = 0
+    for start, end in sorted(code_spans + comments):
+        if start < cursor:
+            continue
+        _mask_range(characters, start, end)
+        cursor = end
     return "".join(characters)
 
 
@@ -165,8 +179,7 @@ def mask_examples(text: str) -> str:
     # Fences run first so an HTML comment opener inside a fenced block stays
     # literal code instead of hiding every later real badge.
     without_fences = mask_fenced_code(text)
-    without_comments = mask_html_comments(without_fences)
-    return mask_code_spans(without_comments)
+    return mask_inline_examples(without_fences)
 
 
 def find_badges(text: str) -> list[BadgeMatch]:
