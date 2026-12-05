@@ -2227,6 +2227,309 @@ function Test-LlmFileSizes {
     }
 }
 
+function Mask-ReadmeRange {
+    param(
+        [Parameter(Mandatory = $true)][char[]]$Characters,
+        [Parameter(Mandatory = $true)][int]$Start,
+        [Parameter(Mandatory = $true)][int]$End
+    )
+    for ($index = $Start; $index -lt $End; $index++) {
+        if ($Characters[$index] -ne "`n" -and $Characters[$index] -ne "`r") {
+            $Characters[$index] = " "
+        }
+    }
+}
+
+function Get-ReadmeFenceBody {
+    param(
+        [AllowEmptyString()][string]$Line,
+        [bool]$StripContainers = $true
+    )
+    $text = $Line
+    if ($StripContainers) {
+        while ($true) {
+            if ($text -match '^ {0,3}> ?') {
+                $text = $text.Substring($Matches[0].Length)
+                continue
+            }
+            if ($text -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
+                $text = $text.Substring($Matches[0].Length)
+                continue
+            }
+            break
+        }
+    }
+    $stripped = $text.TrimStart([char]' ')
+    if (($text.Length - $stripped.Length) -gt 3) {
+        return ""
+    }
+    return $stripped
+}
+
+function Get-ReadmeOpeningFence {
+    param([AllowEmptyString()][string]$Line)
+    $stripContainers = (($Line -match '^ {0,3}> ?') -or ($Line -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +'))
+    $body = Get-ReadmeFenceBody -Line $Line -StripContainers $stripContainers
+    if ([string]::IsNullOrEmpty($body)) {
+        return $null
+    }
+    $fence = $body[0]
+    if ($fence -ne '`' -and $fence -ne '~') {
+        return $null
+    }
+    $length = 0
+    while ($length -lt $body.Length -and $body[$length] -eq $fence) {
+        $length++
+    }
+    if ($length -lt 3) {
+        return $null
+    }
+    if ($fence -eq '`' -and $body.Substring($length).Contains('`')) {
+        return $null
+    }
+    [pscustomobject]@{
+        Character = [char]$fence
+        Length = [int]$length
+        StripContainers = [bool]$stripContainers
+    }
+}
+
+function Test-ReadmeClosingFence {
+    param(
+        [AllowEmptyString()][string]$Line,
+        [char]$Fence,
+        [int]$FenceLength,
+        [bool]$StripContainers = $true
+    )
+    $body = Get-ReadmeFenceBody -Line $Line -StripContainers $StripContainers
+    if ([string]::IsNullOrEmpty($body)) {
+        return $false
+    }
+    $length = 0
+    while ($length -lt $body.Length -and $body[$length] -eq $Fence) {
+        $length++
+    }
+    if ($length -lt $FenceLength) {
+        return $false
+    }
+    return [string]::IsNullOrWhiteSpace($body.Substring($length))
+}
+
+function Add-ReadmeCodeSpanRanges {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][int]$Start,
+        [Parameter(Mandatory = $true)][int]$End,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Ranges
+    )
+    if ($End -le $Start) {
+        return
+    }
+    $block = $Text.Substring($Start, $End - $Start)
+    $index = 0
+    while ($index -lt $block.Length) {
+        if ($block[$index] -ne '`') {
+            $index++
+            continue
+        }
+
+        # A backslash escapes an opening backtick, but backslashes are literal
+        # inside a matched code span. Do not blank escaped closing runs.
+        $backslashes = 0
+        $position = $index - 1
+        while ($position -ge 0 -and $block[$position] -eq '\') {
+            $backslashes++
+            $position--
+        }
+        if (($backslashes % 2) -eq 1) {
+            $index++
+            continue
+        }
+
+        $runEnd = $index
+        while ($runEnd -lt $block.Length -and $block[$runEnd] -eq '`') {
+            $runEnd++
+        }
+        $runLength = $runEnd - $index
+        $closingStart = $runEnd
+        $matched = $false
+        while ($closingStart -lt $block.Length) {
+            if ($block[$closingStart] -ne '`') {
+                $closingStart++
+                continue
+            }
+            $closingEnd = $closingStart
+            while ($closingEnd -lt $block.Length -and $block[$closingEnd] -eq '`') {
+                $closingEnd++
+            }
+            if (($closingEnd - $closingStart) -eq $runLength) {
+                [void]$Ranges.Add([pscustomobject]@{
+                        Start = [int]($Start + $index)
+                        End = [int]($Start + $closingEnd)
+                    })
+                $index = $closingEnd
+                $matched = $true
+                break
+            }
+            $closingStart = $closingEnd
+        }
+        if (-not $matched) {
+            $index = $runEnd
+        }
+    }
+}
+
+function Get-ReadmeMaskedText {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+
+    # Fences run first so an HTML comment opener inside a fenced block stays
+    # literal code instead of hiding every later real badge.
+    $characters = $Text.ToCharArray()
+    $lines = $Text -split "`n"
+    $offset = 0
+    $fence = [char]0
+    $fenceLength = 0
+    $fenceStripContainers = $false
+    foreach ($line in $lines) {
+        $body = $line.TrimEnd("`r")
+        if ($fence -ne [char]0) {
+            Mask-ReadmeRange -Characters $characters -Start $offset -End ($offset + $line.Length)
+            if (Test-ReadmeClosingFence -Line $body -Fence $fence -FenceLength $fenceLength -StripContainers $fenceStripContainers) {
+                $fence = [char]0
+                $fenceLength = 0
+                $fenceStripContainers = $false
+            }
+        } else {
+            $opening = Get-ReadmeOpeningFence -Line $body
+            if ($null -ne $opening) {
+                $fence = [char]$opening.Character
+                $fenceLength = [int]$opening.Length
+                $fenceStripContainers = [bool]$opening.StripContainers
+                Mask-ReadmeRange -Characters $characters -Start $offset -End ($offset + $line.Length)
+            }
+        }
+        $offset += $line.Length + 1
+    }
+
+    # A comment marker inside a code span is code. A backtick inside an HTML
+    # comment is comment text. The earlier opening construct wins, so neither
+    # form can hide a later rendered badge.
+    $masked = -join $characters
+    $ranges = [System.Collections.Generic.List[object]]::new()
+    $blockStart = 0
+    $offset = 0
+    $inBlockquote = $false
+    foreach ($line in $masked -split "`n") {
+        $lineStart = $offset
+        $offset += $line.Length + 1
+        $body = $line.TrimEnd("`r")
+        if ([string]::IsNullOrWhiteSpace($body)) {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            $blockStart = $offset
+            $inBlockquote = $false
+            continue
+        }
+        if ($body -match '^ {0,3}> ?') {
+            $quoteBody = $body
+            while ($quoteBody -match '^ {0,3}> ?') {
+                $quoteBody = $quoteBody.Substring($Matches[0].Length)
+            }
+            if ($quoteBody -match '^ {0,3}#{1,6}(?:[ \t]|$)') {
+                Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+                Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges
+                $blockStart = $offset
+                $inBlockquote = $false
+                continue
+            }
+            if (-not $inBlockquote) {
+                Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+                $blockStart = $lineStart
+            }
+            $inBlockquote = $true
+            continue
+        }
+        if ($inBlockquote) {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            $blockStart = $lineStart
+            $inBlockquote = $false
+        }
+        if ($body -match '^ {0,3}#{1,6}(?:[ \t]|$)') {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges
+            $blockStart = $offset
+            continue
+        }
+        if ($body -match '^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$') {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges
+            $blockStart = $offset
+            continue
+        }
+        if ($body -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            $blockStart = $lineStart
+            continue
+        }
+    }
+    Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $masked.Length -Ranges $ranges
+    $searchFrom = 0
+    while ($true) {
+        $start = $masked.IndexOf("<!--", $searchFrom, [System.StringComparison]::Ordinal)
+        if ($start -lt 0) {
+            break
+        }
+        $backslashes = 0
+        $position = $start - 1
+        while ($position -ge 0 -and $masked[$position] -eq '\') {
+            $backslashes++
+            $position--
+        }
+        if (($backslashes % 2) -eq 1) {
+            $searchFrom = $start + 1
+            continue
+        }
+        $end = $masked.IndexOf("-->", $start + 4, [System.StringComparison]::Ordinal)
+        $stop = if ($end -lt 0) { $masked.Length } else { $end + 3 }
+        [void]$ranges.Add([pscustomobject]@{
+                Start = [int]$start
+                End = [int]$stop
+            })
+        $searchFrom = $stop
+    }
+
+    $cursor = 0
+    foreach ($range in @($ranges | Sort-Object -Property Start, End)) {
+        if ($range.Start -lt $cursor) {
+            continue
+        }
+        Mask-ReadmeRange -Characters $characters -Start $range.Start -End $range.End
+        $cursor = $range.End
+    }
+    -join $characters
+}
+
+function Get-ReadmeBadgeViolations {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+
+    $violations = [System.Collections.Generic.List[string]]::new()
+    $masked = Get-ReadmeMaskedText -Text $Text
+    $lineNumber = 0
+    foreach ($line in $masked -split "`r?`n") {
+        $lineNumber++
+        foreach ($match in [regex]::Matches($line, 'https://img\.shields\.io/[^''"\)\>\s]+')) {
+            $url = $match.Value
+            if ($url -notmatch '[?&]style=for-the-badge([&#]|$)') {
+                [void]$violations.Add("README.md:${lineNumber}: $url")
+            }
+        }
+    }
+
+    if ($violations.Count -eq 0) {
+        return
+    }
+    [string[]]$violations.ToArray()
+}
+
 function Test-ReadmeBadges {
     if ($null -ne $script:PreloadError) {
         Skip "README badge styles" "staged content preload failed"
@@ -2244,18 +2547,7 @@ function Test-ReadmeBadges {
         return
     }
 
-    $violations = [System.Collections.Generic.List[string]]::new()
-    $lineNumber = 0
-    foreach ($line in $readme -split "`r?`n") {
-        $lineNumber++
-        foreach ($match in [regex]::Matches($line, "https://img\.shields\.io/[^'""\)\>\s]+")) {
-            $url = $match.Value
-            if ($url -notmatch "[?&]style=for-the-badge([&#]|$)") {
-                [void]$violations.Add("README.md:${lineNumber}: $url")
-            }
-        }
-    }
-
+    $violations = @(Get-ReadmeBadgeViolations -Text $readme)
     if ($violations.Count -gt 0) {
         Fail "README badge styles" "All Shields.io badges must use style=for-the-badge.`n$($violations -join "`n")"
     } else {

@@ -5304,6 +5304,207 @@ fn test_check_readme_badges_script_rejects_multiple_positional_args() {
 }
 
 #[test]
+fn test_readme_badge_checker_entrypoint_delegates_to_typed_python() {
+    let root = repo_root();
+    let script = read_file(&root.join("scripts/check-readme-badges.sh"));
+    let script_live = strip_comment_lines(&script);
+    assert!(
+        script_live.contains("check_readme_badges.py"),
+        "scripts/check-readme-badges.sh must delegate scanning to scripts/check_readme_badges.py.\n\
+         The shell entrypoint keeps the caller contract; the typed module owns policy logic."
+    );
+
+    let module = read_file(&root.join("scripts/check_readme_badges.py"));
+    for required in [
+        "def mask_fenced_code",
+        "def mask_inline_examples",
+        "def find_badges",
+    ] {
+        assert!(
+            module.contains(required),
+            "scripts/check_readme_badges.py must retain `{required}` so fenced, inline, \
+             and comment examples stay out of the badge policy."
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn test_pre_commit_readme_badge_hook_ignores_markdown_examples_when_pwsh_available() {
+    let root = repo_root();
+    let output = Command::new("pwsh")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r##"
+                . ./scripts/hooks/pre-commit.ps1 -SourceOnly
+                function Assert($condition, $message) {
+                    if (-not $condition) { throw $message }
+                }
+
+                $fixture = @'
+# README
+
+```markdown
+<img src="https://img.shields.io/badge/example-blue">
+```
+
+Inline example: `<img src="https://img.shields.io/badge/inline-blue">`.
+
+<!-- <img src="https://img.shields.io/badge/comment-blue"> -->
+
+<img src="https://img.shields.io/badge/real-blue">
+'@
+                $violations = @(Get-ReadmeBadgeViolations -Text $fixture)
+                Assert ($violations.Count -eq 1) "expected one real violation, got $($violations.Count): $($violations -join '; ')"
+                Assert ($violations[0].Contains('real-blue')) "expected real-blue, got $($violations[0])"
+                Assert (-not $violations[0].Contains('example-blue')) "fenced example leaked"
+                Assert (-not $violations[0].Contains('inline-blue')) "inline example leaked"
+                Assert (-not $violations[0].Contains('comment-blue')) "comment example leaked"
+
+                $compliant = @'
+<img src="https://img.shields.io/badge/real-blue?style=for-the-badge">
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $compliant).Count -eq 0) "compliant badge must pass"
+
+                $tabbed = '<img src="https://img.shields.io/badge/tab-blue' + [char]9 + '?style=for-the-badge">'
+                $tabViolations = @(Get-ReadmeBadgeViolations -Text $tabbed)
+                Assert ($tabViolations.Count -eq 1) "tab must terminate the URL"
+                Assert ($tabViolations[0].Contains('tab-blue')) "expected tab-blue, got $($tabViolations[0])"
+
+                $unclosedFence = @'
+```markdown
+<img src="https://img.shields.io/badge/hidden-blue">
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $unclosedFence).Count -eq 0) "an unclosed fence masks the rest of the document"
+
+                $fenceThenReal = @'
+```html
+<!--
+```
+<img src="https://img.shields.io/badge/after-fence-blue">
+'@
+                $afterFence = @(Get-ReadmeBadgeViolations -Text $fenceThenReal)
+                Assert ($afterFence.Count -eq 1) "a comment opener inside a fence must not hide a later real badge"
+                Assert ($afterFence[0].Contains('after-fence-blue')) "expected after-fence-blue, got $($afterFence[0])"
+
+                $inlineComment = @'
+Use `<!--` as an inline example.
+<img src="https://img.shields.io/badge/after-inline-comment-blue">
+'@
+                $afterInlineComment = @(Get-ReadmeBadgeViolations -Text $inlineComment)
+                Assert ($afterInlineComment.Count -eq 1) "a comment marker inside inline code must not hide a later real badge"
+                Assert ($afterInlineComment[0].Contains('after-inline-comment-blue')) "expected after-inline-comment-blue, got $($afterInlineComment[0])"
+
+                $commentBacktick = @'
+<!-- ` -->
+<img src="https://img.shields.io/badge/after-comment-backtick-blue">
+'@
+                $afterCommentBacktick = @(Get-ReadmeBadgeViolations -Text $commentBacktick)
+                Assert ($afterCommentBacktick.Count -eq 1) "a backtick inside a comment must not hide a later real badge"
+                Assert ($afterCommentBacktick[0].Contains('after-comment-backtick-blue')) "expected after-comment-backtick-blue, got $($afterCommentBacktick[0])"
+
+                $acrossParagraphs = @'
+First paragraph has an unmatched ` backtick.
+
+<img src="https://img.shields.io/badge/after-paragraph-blue">
+
+A later paragraph has a closing ` backtick.
+'@
+                $afterParagraphs = @(Get-ReadmeBadgeViolations -Text $acrossParagraphs)
+                Assert ($afterParagraphs.Count -eq 1) "a code span must not cross a blank line"
+                Assert ($afterParagraphs[0].Contains('after-paragraph-blue')) "expected after-paragraph-blue, got $($afterParagraphs[0])"
+
+                $acrossHeading = @'
+First paragraph has an unmatched ` backtick.
+# Heading has a closing ` backtick
+<img src="https://img.shields.io/badge/after-heading-blue">
+'@
+                $afterHeading = @(Get-ReadmeBadgeViolations -Text $acrossHeading)
+                Assert ($afterHeading.Count -eq 1) "a code span must not cross an ATX heading"
+                Assert ($afterHeading[0].Contains('after-heading-blue')) "expected after-heading-blue, got $($afterHeading[0])"
+
+                $acrossListItems = @'
+- first item with an unmatched ` backtick
+- second item with a closing ` backtick
+<img src="https://img.shields.io/badge/after-list-item-blue">
+'@
+                $afterListItems = @(Get-ReadmeBadgeViolations -Text $acrossListItems)
+                Assert ($afterListItems.Count -eq 1) "a code span must not cross list items"
+                Assert ($afterListItems[0].Contains('after-list-item-blue')) "expected after-list-item-blue, got $($afterListItems[0])"
+
+                $nestedFence = @'
+- > ```markdown
+  > <img src="https://img.shields.io/badge/nested-fence-blue">
+  > ```
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $nestedFence).Count -eq 0) "a nested list and blockquote fence must mask its body"
+
+                $rootFenceListMarker = @'
+~~~text
+- ~~~
+<img src="https://img.shields.io/badge/inside-root-fence-blue">
+~~~
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $rootFenceListMarker).Count -eq 0) "a list marker inside a root fence must not close it"
+
+                $acrossBlockquote = @'
+Paragraph has an unmatched ` backtick.
+> ` <img src="https://img.shields.io/badge/after-blockquote-blue">
+'@
+                $afterBlockquote = @(Get-ReadmeBadgeViolations -Text $acrossBlockquote)
+                Assert ($afterBlockquote.Count -eq 1) "a code span must not cross a blockquote boundary"
+                Assert ($afterBlockquote[0].Contains('after-blockquote-blue')) "expected after-blockquote-blue, got $($afterBlockquote[0])"
+
+                $escapedClosing = '`code\` <img src="https://img.shields.io/badge/escaped-close-blue"> `'
+                $escapedClosingViolations = @(Get-ReadmeBadgeViolations -Text $escapedClosing)
+                Assert ($escapedClosingViolations.Count -eq 1) "a backslash before a closing backtick must not keep the span open"
+                Assert ($escapedClosingViolations[0].Contains('escaped-close-blue')) "expected escaped-close-blue, got $($escapedClosingViolations[0])"
+
+                $escapedComment = 'Use \<!-- as text.' + "`n" + '<img src="https://img.shields.io/badge/after-escaped-comment-blue">'
+                $escapedCommentViolations = @(Get-ReadmeBadgeViolations -Text $escapedComment)
+                Assert ($escapedCommentViolations.Count -eq 1) "an escaped comment opener must not hide a later real badge"
+                Assert ($escapedCommentViolations[0].Contains('after-escaped-comment-blue')) "expected after-escaped-comment-blue, got $($escapedCommentViolations[0])"
+
+                $quotedHeading = @'
+> Paragraph has an unmatched ` backtick.
+> # Quoted heading has a closing ` backtick
+> <img src="https://img.shields.io/badge/after-quoted-heading-blue">
+'@
+                $afterQuotedHeading = @(Get-ReadmeBadgeViolations -Text $quotedHeading)
+                Assert ($afterQuotedHeading.Count -eq 1) "a code span must not cross a quoted ATX heading"
+                Assert ($afterQuotedHeading[0].Contains('after-quoted-heading-blue')) "expected after-quoted-heading-blue, got $($afterQuotedHeading[0])"
+
+                $escapedBackticks = 'Use \`<img src="https://img.shields.io/badge/escaped-blue">\` here.'
+                $escaped = @(Get-ReadmeBadgeViolations -Text $escapedBackticks)
+                Assert ($escaped.Count -eq 1) "escaped backticks must not form a code span"
+                Assert ($escaped[0].Contains('escaped-blue')) "expected escaped-blue, got $($escaped[0])"
+            "##,
+        ])
+        .current_dir(&root)
+        .output();
+
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping PowerShell README badge test because pwsh is unavailable.");
+            return;
+        }
+        Err(error) => panic!("Failed to run pwsh for the README badge test: {error}"),
+    };
+
+    assert!(
+        output.status.success(),
+        "pre-commit README badge helper must ignore Markdown examples and keep real violations.\n\
+         stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn test_markdown_guidance_avoids_stale_md060_references() {
     // The repository disables MD060 in .rumdl.toml, so guidance should not
     // instruct contributors to rely on MD060 behavior.

@@ -190,6 +190,8 @@ Run markdown checks through agent workflow, local CI, or GitHub CI.
 For README Shields badges (`https://img.shields.io/...`), enforce a consistent
 visual style by including `style=for-the-badge` on every badge URL.
 This rule is conditional: if no Shields badges are present, the check still passes.
+Matches inside fenced code blocks, inline code spans, and HTML comments are
+examples. They do not count as badges and do not need the style parameter.
 Use strict mode only when repository policy explicitly requires at least one badge:
 `./scripts/check-readme-badges.sh --require-at-least-one README.md`.
 
