@@ -175,6 +175,9 @@ impl Config {
         if config.samples == 0 {
             return Err("--samples must be positive".to_string());
         }
+        if config.sample.is_zero() {
+            return Err("--sample-ms must be positive".to_string());
+        }
         if config.payload_bytes == 0 {
             return Err("--payload-bytes must be positive".to_string());
         }
