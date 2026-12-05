@@ -1389,6 +1389,55 @@ jobs:
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_workflow_hygiene_preserves_git_root_with_trailing_space() {
+    let temp_root = unique_temp_dir("workflow-hygiene-space");
+    let repo = temp_root.path().join("repo ");
+    fs::create_dir_all(repo.join("scripts")).expect("create scripts directory");
+    fs::create_dir_all(repo.join("sub")).expect("create subdirectory");
+    let init = std::process::Command::new("git")
+        .arg("init")
+        .arg("--quiet")
+        .current_dir(&repo)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run git init");
+    assert!(init.success(), "git init must succeed in the fixture root");
+
+    for name in ["check-workflow-hygiene.sh", "check_workflow_hygiene.py"] {
+        let source = repo_root().join("scripts").join(name);
+        let content = fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("Failed to read {}: {error}", source.display()));
+        write_file(&repo.join("scripts").join(name), &content);
+    }
+    write_file(
+        &repo.join(".github/workflows/bad.yml"),
+        "name: Bad\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout\n      - run: echo ok\n",
+    );
+
+    let output = bash_command()
+        .arg(repo.join("scripts/check-workflow-hygiene.sh"))
+        .current_dir(repo.join("sub"))
+        .output()
+        .expect("run hygiene checker from a subdirectory");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "The checker must find the violation from a subdirectory.\nOutput:\n{combined}"
+    );
+    assert!(
+        combined.contains("Malformed remote action reference"),
+        "Expected the repository violation after changing to the git root.\n\
+         Output:\n{combined}"
+    );
+}
+
 #[test]
 fn test_workflow_hygiene_wrapper_ignores_cdpath_output() {
     let temp_root = unique_temp_dir("workflow-hygiene-cdpath");
