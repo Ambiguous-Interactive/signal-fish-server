@@ -54,6 +54,9 @@ const DATA_CAPACITY: usize = 4_096;
 const CONTROL_CAPACITY: usize = 8;
 const WARMUP: Duration = Duration::from_millis(400);
 const PRODUCER_STOP_GRACE: Duration = Duration::from_secs(2);
+/// Leave room for the JSON envelope and escaping below the production outbound
+/// frame limit. A larger filler would make every projected relay fail closed.
+const MAX_BENCHMARK_PAYLOAD_BYTES: usize = MAX_OUTBOUND_MESSAGE_SIZE.saturating_sub(64 * 1024);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -170,6 +173,12 @@ impl Config {
         }
         if config.payload_bytes == 0 {
             return Err("--payload-bytes must be positive".to_string());
+        }
+        if config.payload_bytes > MAX_BENCHMARK_PAYLOAD_BYTES {
+            return Err(format!(
+                "--payload-bytes must be at most {MAX_BENCHMARK_PAYLOAD_BYTES} so the projected \
+                 frame stays under the {MAX_OUTBOUND_MESSAGE_SIZE}-byte production limit"
+            ));
         }
         if config.mode == Mode::Handoff && config.workers < 2 {
             return Err("--mode handoff needs at least two workers".to_string());
