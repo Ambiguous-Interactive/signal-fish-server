@@ -1017,19 +1017,21 @@ configure_github_cli() {
     if ! command -v gh >/dev/null 2>&1; then
         return 0
     fi
-    if gh auth status --hostname github.com >/dev/null 2>&1; then
-        gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
-        return 0
-    fi
 
     github_token_from_env_or_file
     token="$SIGNAL_FISH_GITHUB_CLI_TOKEN"
     SIGNAL_FISH_GITHUB_CLI_TOKEN=""
+
     if [[ -z "$token" ]]; then
-        echo "[setup] GitHub CLI is not authenticated; no token in the environment or .env.local."
+        if gh auth status --hostname github.com >/dev/null 2>&1; then
+            gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
+        else
+            echo "[setup] GitHub CLI is not authenticated; no token in the environment or .env.local."
+        fi
         return 0
     fi
 
+    # A configured token always wins over a stale gh login.
     if printf '%s\n' "$token" | gh auth login --with-token --hostname github.com >/dev/null 2>&1; then
         # Make plain `git push` use the same credential helper as gh.
         gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
