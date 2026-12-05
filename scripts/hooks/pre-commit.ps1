@@ -2243,11 +2243,16 @@ function Mask-ReadmeRange {
 function Get-ReadmeFenceBody {
     param([AllowEmptyString()][string]$Line)
     $text = $Line
-    while ($text -match '^ {0,3}> ?') {
-        $text = $text.Substring($Matches[0].Length)
-    }
-    if ($text -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
-        $text = $text.Substring($Matches[0].Length)
+    while ($true) {
+        if ($text -match '^ {0,3}> ?') {
+            $text = $text.Substring($Matches[0].Length)
+            continue
+        }
+        if ($text -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
+            $text = $text.Substring($Matches[0].Length)
+            continue
+        }
+        break
     }
     $stripped = $text.TrimStart([char]' ')
     if (($text.Length - $stripped.Length) -gt 3) {
@@ -2307,34 +2312,62 @@ function Add-ReadmeCodeSpanRanges {
         [Parameter(Mandatory = $true)][string]$Text,
         [Parameter(Mandatory = $true)][int]$Start,
         [Parameter(Mandatory = $true)][int]$End,
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Ranges,
-        [Parameter(Mandatory = $true)][string]$InlinePattern
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Ranges
     )
     if ($End -le $Start) {
         return
     }
     $block = $Text.Substring($Start, $End - $Start)
-    $search = $block.ToCharArray()
-    for ($index = 0; $index -lt $search.Length; $index++) {
-        if ($search[$index] -ne '`') {
+    $index = 0
+    while ($index -lt $block.Length) {
+        if ($block[$index] -ne '`') {
+            $index++
             continue
         }
+
+        # A backslash escapes an opening backtick, but backslashes are literal
+        # inside a matched code span. Do not blank escaped closing runs.
         $backslashes = 0
         $position = $index - 1
-        while ($position -ge 0 -and $search[$position] -eq '\') {
+        while ($position -ge 0 -and $block[$position] -eq '\') {
             $backslashes++
             $position--
         }
         if (($backslashes % 2) -eq 1) {
-            $search[$index] = ' '
+            $index++
+            continue
         }
-    }
-    $searchable = -join $search
-    foreach ($match in [regex]::Matches($searchable, $InlinePattern)) {
-        [void]$Ranges.Add([pscustomobject]@{
-                Start = [int]($Start + $match.Index)
-                End = [int]($Start + $match.Index + $match.Length)
-            })
+
+        $runEnd = $index
+        while ($runEnd -lt $block.Length -and $block[$runEnd] -eq '`') {
+            $runEnd++
+        }
+        $runLength = $runEnd - $index
+        $closingStart = $runEnd
+        $matched = $false
+        while ($closingStart -lt $block.Length) {
+            if ($block[$closingStart] -ne '`') {
+                $closingStart++
+                continue
+            }
+            $closingEnd = $closingStart
+            while ($closingEnd -lt $block.Length -and $block[$closingEnd] -eq '`') {
+                $closingEnd++
+            }
+            if (($closingEnd - $closingStart) -eq $runLength) {
+                [void]$Ranges.Add([pscustomobject]@{
+                        Start = [int]($Start + $index)
+                        End = [int]($Start + $closingEnd)
+                    })
+                $index = $closingEnd
+                $matched = $true
+                break
+            }
+            $closingStart = $closingEnd
+        }
+        if (-not $matched) {
+            $index = $runEnd
+        }
     }
 }
 
@@ -2372,37 +2405,51 @@ function Get-ReadmeMaskedText {
     # form can hide a later rendered badge.
     $masked = -join $characters
     $ranges = [System.Collections.Generic.List[object]]::new()
-    $inlinePattern = '(?s)(?<!`)(?<run>`+)(?!`)(?:(?!\k<run>`).)*?\k<run>(?!`)'
     $blockStart = 0
     $offset = 0
+    $inBlockquote = $false
     foreach ($line in $masked -split "`n") {
         $lineStart = $offset
         $offset += $line.Length + 1
         $body = $line.TrimEnd("`r")
         if ([string]::IsNullOrWhiteSpace($body)) {
-            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
             $blockStart = $offset
+            $inBlockquote = $false
             continue
         }
+        if ($body -match '^ {0,3}> ?') {
+            if (-not $inBlockquote) {
+                Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+                $blockStart = $lineStart
+            }
+            $inBlockquote = $true
+            continue
+        }
+        if ($inBlockquote) {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            $blockStart = $lineStart
+            $inBlockquote = $false
+        }
         if ($body -match '^ {0,3}#{1,6}(?:[ \t]|$)') {
-            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
-            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges -InlinePattern $inlinePattern
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges
             $blockStart = $offset
             continue
         }
         if ($body -match '^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$') {
-            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
-            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges -InlinePattern $inlinePattern
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges
             $blockStart = $offset
             continue
         }
         if ($body -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
-            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
             $blockStart = $lineStart
             continue
         }
     }
-    Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $masked.Length -Ranges $ranges -InlinePattern $inlinePattern
+    Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $masked.Length -Ranges $ranges
     $searchFrom = 0
     while ($true) {
         $start = $masked.IndexOf("<!--", $searchFrom, [System.StringComparison]::Ordinal)

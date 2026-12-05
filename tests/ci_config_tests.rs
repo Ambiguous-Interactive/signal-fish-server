@@ -5435,6 +5435,26 @@ First paragraph has an unmatched ` backtick.
                 Assert ($afterListItems.Count -eq 1) "a code span must not cross list items"
                 Assert ($afterListItems[0].Contains('after-list-item-blue')) "expected after-list-item-blue, got $($afterListItems[0])"
 
+                $nestedFence = @'
+- > ```markdown
+  > <img src="https://img.shields.io/badge/nested-fence-blue">
+  > ```
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $nestedFence).Count -eq 0) "a nested list and blockquote fence must mask its body"
+
+                $acrossBlockquote = @'
+Paragraph has an unmatched ` backtick.
+> ` <img src="https://img.shields.io/badge/after-blockquote-blue">
+'@
+                $afterBlockquote = @(Get-ReadmeBadgeViolations -Text $acrossBlockquote)
+                Assert ($afterBlockquote.Count -eq 1) "a code span must not cross a blockquote boundary"
+                Assert ($afterBlockquote[0].Contains('after-blockquote-blue')) "expected after-blockquote-blue, got $($afterBlockquote[0])"
+
+                $escapedClosing = '`code\` <img src="https://img.shields.io/badge/escaped-close-blue"> `'
+                $escapedClosingViolations = @(Get-ReadmeBadgeViolations -Text $escapedClosing)
+                Assert ($escapedClosingViolations.Count -eq 1) "a backslash before a closing backtick must not keep the span open"
+                Assert ($escapedClosingViolations[0].Contains('escaped-close-blue')) "expected escaped-close-blue, got $($escapedClosingViolations[0])"
+
                 $escapedBackticks = 'Use \`<img src="https://img.shields.io/badge/escaped-blue">\` here.'
                 $escaped = @(Get-ReadmeBadgeViolations -Text $escapedBackticks)
                 Assert ($escaped.Count -eq 1) "escaped backticks must not form a code span"

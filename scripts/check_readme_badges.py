@@ -82,13 +82,14 @@ def _fence_body(line: str) -> str:
     text = line
     while True:
         match = _BLOCKQUOTE_PREFIX.match(text)
-        if match is None:
-            break
-        text = text[match.end() :]
-
-    match = _LIST_PREFIX.match(text)
-    if match is not None:
-        text = text[match.end() :]
+        if match is not None:
+            text = text[match.end() :]
+            continue
+        match = _LIST_PREFIX.match(text)
+        if match is not None:
+            text = text[match.end() :]
+            continue
+        break
 
     stripped = text.lstrip(" ")
     if len(text) - len(stripped) > 3:
@@ -159,6 +160,7 @@ def iter_inline_blocks(text: str) -> Iterator[tuple[int, str]]:
     block_start = 0
     block_end = 0
     offset = 0
+    in_blockquote = False
     for line in text.splitlines(keepends=True):
         line_start = offset
         offset += len(line)
@@ -168,7 +170,22 @@ def iter_inline_blocks(text: str) -> Iterator[tuple[int, str]]:
                 yield block_start, text[block_start:block_end]
             block_start = offset
             block_end = offset
+            in_blockquote = False
             continue
+        if _BLOCKQUOTE_PREFIX.match(line):
+            if not in_blockquote:
+                if block_start < block_end:
+                    yield block_start, text[block_start:block_end]
+                block_start = line_start
+            block_end = offset
+            in_blockquote = True
+            continue
+        if in_blockquote:
+            if block_start < block_end:
+                yield block_start, text[block_start:block_end]
+            block_start = line_start
+            block_end = offset
+            in_blockquote = False
         if _ATX_HEADING.match(line) or _THEMATIC_BREAK.match(body):
             if block_start < block_end:
                 yield block_start, text[block_start:block_end]

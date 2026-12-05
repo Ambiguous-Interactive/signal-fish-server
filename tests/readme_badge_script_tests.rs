@@ -362,6 +362,45 @@ fn test_readme_badge_checker_data_driven_cases() {
             must_not_contain: vec![],
         },
         ScriptCase {
+            name: "ignores_nested_list_blockquote_fence",
+            files: vec![(
+                "README.md",
+                "- > ```markdown\n  > <img src=\"https://img.shields.io/badge/nested-fence-blue\">\n  > ```\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 0,
+            must_contain: vec!["PASS: No Shields badge URLs found in README.md."],
+            must_not_contain: vec!["nested-fence-blue"],
+        },
+        ScriptCase {
+            name: "code_span_does_not_cross_blockquote",
+            files: vec![(
+                "README.md",
+                "Paragraph has an unmatched ` backtick.\n> ` <img src=\"https://img.shields.io/badge/after-blockquote-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:2",
+                "URL: https://img.shields.io/badge/after-blockquote-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "escaped_closing_backtick_keeps_badge_visible",
+            files: vec![(
+                "README.md",
+                "`code\\` <img src=\"https://img.shields.io/badge/escaped-close-blue\"> `\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:1",
+                "URL: https://img.shields.io/badge/escaped-close-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
             name: "escaped_backticks_do_not_form_code_span",
             files: vec![(
                 "README.md",
