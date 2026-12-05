@@ -43,20 +43,32 @@ The tracked benchmark is `benches/relay_allocator_runtime.rs`. It prints the
 mapped allocator, wall throughput, and process CPU time. It has two modes:
 
 - `relay`: four producer tasks and sixteen players on a multi-thread Tokio
-  runtime. Each producer parses a 256-byte JSON payload, calls the production
-  `broadcast_game_data_with` handoff, and each recipient drains its production
-  outbound queue and applies the production game-data projection. The last
-  recipient drops the shared message on another worker thread.
-- `handoff`: positive control. Producers allocate a 256-byte `Vec<u8>` on one
-  worker and send it to consumers on other workers, which drop it. There is no
-  production routing or serialization.
+  runtime. Each producer parses a fixed JSON document with a 256-byte filler
+  string, calls the production `broadcast_game_data_with` handoff, and each
+  recipient drains its production outbound queue and applies the production
+  game-data projection. The last recipient drops the shared message on a
+  consumer task.
+- `handoff`: positive control. Producers allocate a 256-byte `Vec<u8>` on a
+  task and send it to consumer tasks, which drop it. Each payload records the
+  allocating thread; the consumer counts drops on a different thread. The
+  control requires at least two workers and rejects a sample when fewer than
+  half of the drops cross a thread. There is no production routing or
+  serialization. Recorded cross-thread fractions were 60.6-90.3%.
 
 Build and run:
 
 ```bash
-cargo build --locked --release --bench relay_allocator_runtime \
-  --features allocation-tracking
-BIN=$(ls -t target/release/deps/relay_allocator_runtime-* | grep -v '\.d$' | head -1)
+BIN=$(cargo build --locked --release --bench relay_allocator_runtime \
+  --features allocation-tracking --message-format=json \
+  | python3 -c 'import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if (
+        message.get("reason") == "compiler-artifact"
+        and message.get("target", {}).get("name") == "relay_allocator_runtime"
+        and message.get("executable")
+    ):
+        print(message["executable"])')
 
 LD_PRELOAD= taskset -c 0-7 "$BIN" --mode relay --samples 5 --sample-ms 2000
 LD_PRELOAD=/lib/aarch64-linux-gnu/libjemalloc.so.2 \
@@ -84,28 +96,30 @@ and the runner on CPUs 8-11. Server CPU is `utime + stime` from
 
 Five samples per arm. CPU is process CPU per delivered payload.
 
-| Allocator | Wall messages/s (median) | Range | CPU us per delivery (median) |
-| --- | ---: | ---: | ---: |
-| system | 1,953,484 | 1,939,218-2,012,029 | 2.4 |
-| jemalloc | 5,500,300 | 5,354,841-6,300,848 | 1.1 |
-| mimalloc | 4,620,610 | 4,581,409-5,021,884 | 1.3 |
+| Allocator | Wall messages/s (median) | Range | CPU us per delivery (median) | Valid samples |
+| --- | ---: | ---: | ---: | ---: |
+| system | 1,936,776 | 1,871,305-2,043,746 | 1.60 | 5 |
+| jemalloc | 4,685,232 | 4,263,385-4,933,524 | 0.90 | 5 |
+| mimalloc | 4,886,611 | 4,319,034-5,488,675 | 0.95 | 4 |
 
 The control shows the expected contention effect: `jemalloc` delivered about
-2.8 times the wall throughput and about 2.2 times less CPU per payload.
+2.4 times the wall throughput and about 1.8 times less CPU per payload. One
+mimalloc sample was rejected at 48.4% cross-thread drops.
 
 ### Production relay projection
 
-Five samples per arm, 16 players, four producers, 256-byte payload.
+Ten samples per arm across two rounds, 16 players, four producers, fixed JSON
+with a 256-byte filler.
 
-| Allocator | Sends/s (median) | Range | CPU us per delivery (median) |
-| --- | ---: | ---: | ---: |
-| system | 131,613 | 129,102-132,905 | 3.1 |
-| jemalloc | 123,485 | 112,643-136,971 | 3.2 |
-| mimalloc | 91,398 | 82,143-120,785 | 3.4 |
+| Allocator | Sends/s (median) | Range | CPU us per delivery (median) | Range |
+| --- | ---: | ---: | ---: | ---: |
+| system | 124,388 | 95,406-132,905 | 3.30 | 3.10-3.60 |
+| jemalloc | 125,004 | 112,643-136,971 | 3.20 | 3.00-3.40 |
+| mimalloc | 82,228 | 54,804-120,785 | 3.35 | 3.10-4.00 |
 
-The system allocator matched or beat the alternatives. No arm produced a
-clear wall or CPU gain. `jemalloc` and `mimalloc` were slower per delivery in
-this run.
+The system allocator matched the alternatives. `jemalloc` measured about three
+percent less CPU per delivery, inside the system arm's own range. No arm
+produced a consistent wall gain, and `mimalloc` had the lowest throughput.
 
 ### End-to-end server
 

@@ -6,24 +6,29 @@
 //!
 //! ```text
 //! cargo build --locked --release --bench relay_allocator_runtime \
-//!   --features allocation-tracking
-//! target/release/deps/relay_allocator_runtime-* --samples 5
+//!   --features allocation-tracking --message-format=json
+//! target/release/deps/relay_allocator_runtime-* --bench --samples 5
 //! LD_PRELOAD=/lib/aarch64-linux-gnu/libjemalloc.so.2 \
-//!   target/release/deps/relay_allocator_runtime-* --samples 5
+//!   target/release/deps/relay_allocator_runtime-* --bench --samples 5
 //! LD_PRELOAD=/lib/aarch64-linux-gnu/libmimalloc.so.2 \
-//!   target/release/deps/relay_allocator_runtime-* --samples 5
+//!   target/release/deps/relay_allocator_runtime-* --bench --samples 5
 //! ```
 //!
-//! The workload drives the production JSON relay handoff
+//! The `relay` mode drives the production JSON relay handoff
 //! (`broadcast_game_data_with`), the production outbound queues, and the
 //! production per-recipient frame projection on a multi-thread Tokio runtime.
-//! Producers parse a JSON payload and fan it out; recipients materialize and
-//! drop the projected frame on other worker threads. That cross-thread drop is
-//! the allocation pattern the allocator comparison is meant to expose.
+//! Producers parse a fixed JSON document with a configurable filler and fan it
+//! out; each recipient materializes the projected frame on a consumer task.
+//!
+//! The `handoff` mode is the positive control. Producers allocate a payload on
+//! a task and consumers drop it. Each payload records the allocating thread.
+//! The sample reports the fraction of drops that crossed a thread and rejects
+//! a sample below half, so a same-worker run cannot be reported as a
+//! cross-thread control.
 //!
 //! The default shape is intentionally small enough for a routine local probe.
-//! Use `--players`, `--producers`, `--workers`, `--samples`, and `--sample-ms`
-//! to widen it on a dedicated capacity host.
+//! Use `--players`, `--producers`, `--workers`, `--samples`, `--sample-ms`, and
+//! `--payload-bytes` to widen it on a dedicated capacity host.
 
 use signal_fish_server::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE;
 use signal_fish_server::coordination::allocation_benchmark::{
@@ -139,6 +144,7 @@ impl Config {
                             .map_err(|error| format!("{arg}: {error}"))?,
                     )
                 }
+                "--bench" | "--test" => {}
                 "--help" | "-h" => {
                     println!(
                         "relay_allocator_runtime [--mode relay|handoff] [--players N] \
@@ -165,6 +171,9 @@ impl Config {
         if config.payload_bytes == 0 {
             return Err("--payload-bytes must be positive".to_string());
         }
+        if config.mode == Mode::Handoff && config.workers < 2 {
+            return Err("--mode handoff needs at least two workers".to_string());
+        }
         Ok(config)
     }
 }
@@ -173,6 +182,7 @@ impl Config {
 struct Sample {
     sends: u64,
     deliveries: u64,
+    cross_thread: Option<u64>,
     elapsed: Duration,
     cpu: Option<Duration>,
 }
@@ -193,6 +203,11 @@ impl Sample {
     fn cpu_us_per_delivery(&self) -> Option<f64> {
         let cpu = self.cpu?;
         (self.deliveries > 0).then(|| cpu.as_secs_f64() * 1_000_000.0 / self.deliveries as f64)
+    }
+
+    fn cross_thread_percent(&self) -> Option<f64> {
+        let cross = self.cross_thread?;
+        (self.deliveries > 0).then(|| cross as f64 * 100.0 / self.deliveries as f64)
     }
 }
 
@@ -258,7 +273,7 @@ fn main() {
     for index in 0..config.samples {
         match run_sample(config) {
             Ok(sample) => println!(
-                "sample,{index},{},{},{:.3},{:.0},{:.0},{},{:.3}",
+                "sample,{index},{},{},{:.3},{:.0},{:.0},{},{:.3},{}",
                 sample.sends,
                 sample.deliveries,
                 sample.elapsed.as_secs_f64(),
@@ -271,6 +286,10 @@ fn main() {
                 sample
                     .cpu_us_per_delivery()
                     .map(|cpu| format!("{cpu:.3}"))
+                    .unwrap_or_else(|| "n/a".to_string()),
+                sample
+                    .cross_thread_percent()
+                    .map(|percent| format!("{percent:.1}"))
                     .unwrap_or_else(|| "n/a".to_string())
             ),
             Err(error) => {
@@ -365,6 +384,10 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
 
         tokio::time::sleep(config.sample).await;
         stop.store(true, Ordering::Release);
+        // The send window ends here. Producer joins and the consumer drain are
+        // outside the throughput denominator; their CPU is charged to the
+        // deliveries that caused it.
+        let elapsed = started.elapsed();
         let mut sends = 0;
         for producer in producers {
             match tokio::time::timeout(PRODUCER_STOP_GRACE, producer).await {
@@ -373,7 +396,6 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
                 Err(_) => return Err("producer did not stop inside the grace window".to_string()),
             }
         }
-        let elapsed = started.elapsed();
         // Close every registered queue, then let each consumer drain its
         // accepted work before the delivery denominator and CPU snapshot are
         // taken. The send window stays the throughput denominator; the drain
@@ -396,6 +418,7 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
         Ok(Sample {
             sends,
             deliveries,
+            cross_thread: None,
             elapsed,
             cpu: process_cpu()
                 .zip(cpu_before)
@@ -515,10 +538,19 @@ fn classified_room_queue(
     (sender, receiver)
 }
 
+/// One positive-control payload, tagged with the worker that allocated it so
+/// the consumer can prove whether the drop crossed a worker thread.
+struct HandoffPayload {
+    data: Vec<u8>,
+    producer_thread: std::thread::ThreadId,
+}
+
 /// Positive control for the allocator comparison.
 ///
 /// Producers allocate a payload on their worker thread and send it to a
-/// consumer worker, which drops it. This is the cross-thread allocate/free
+/// consumer task, which drops it. The sample records how many payloads were
+/// dropped on a different worker thread, and a sample with fewer than half
+/// cross-thread drops is rejected. This is the cross-thread allocate/free
 /// shape from the cited allocator-contention report, with no production
 /// routing, parsing, or serialization in the way. If an alternative allocator
 /// cannot beat the system allocator here, the production result below cannot
@@ -534,12 +566,14 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
         let mut senders = Vec::with_capacity(config.players);
         let mut consumers = Vec::with_capacity(config.players);
         let deliveries = Arc::new(AtomicU64::new(0));
+        let cross_thread = Arc::new(AtomicU64::new(0));
         for _ in 0..config.players {
-            let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(1_024);
+            let (sender, receiver) = tokio::sync::mpsc::channel::<HandoffPayload>(1_024);
             senders.push(sender);
             consumers.push(tokio::spawn(handoff_consume(
                 receiver,
                 Arc::clone(&deliveries),
+                Arc::clone(&cross_thread),
             )));
         }
 
@@ -560,6 +594,7 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
 
         tokio::time::sleep(config.sample).await;
         stop.store(true, Ordering::Release);
+        let elapsed = started.elapsed();
         let mut sends = 0;
         for producer in producers {
             match tokio::time::timeout(PRODUCER_STOP_GRACE, producer).await {
@@ -568,7 +603,6 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
                 Err(_) => return Err("handoff producer did not stop in time".to_string()),
             }
         }
-        let elapsed = started.elapsed();
         // Drop the last senders so every consumer drains its accepted payloads
         // and exits before the denominator is sampled.
         drop(senders);
@@ -583,9 +617,17 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
                 "handoff delivery count mismatch: {deliveries} drained, expected {sends}"
             ));
         }
+        let cross_thread = cross_thread.load(Ordering::Relaxed);
+        if cross_thread.saturating_mul(2) < deliveries {
+            return Err(format!(
+                "handoff sample is not a cross-thread control: {cross_thread} of {deliveries} \
+                 payloads were dropped on the allocating thread"
+            ));
+        }
         Ok(Sample {
             sends,
             deliveries,
+            cross_thread: Some(cross_thread),
             elapsed,
             cpu: process_cpu()
                 .zip(cpu_before)
@@ -596,18 +638,22 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
 
 async fn handoff_produce(
     index: usize,
-    senders: Vec<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    senders: Vec<tokio::sync::mpsc::Sender<HandoffPayload>>,
     stop: Arc<AtomicBool>,
     payload_bytes: usize,
 ) -> u64 {
     let mut sends = 0_u64;
     let mut next = index % senders.len();
     while !stop.load(Ordering::Acquire) {
-        let mut payload = Vec::with_capacity(payload_bytes);
-        payload.resize(payload_bytes, u8::try_from(index % 251).unwrap_or(0));
+        let mut data = Vec::with_capacity(payload_bytes);
+        data.resize(payload_bytes, u8::try_from(index % 251).unwrap_or(0));
         if payload_bytes >= 8 {
-            payload[..8].copy_from_slice(&sends.to_le_bytes());
+            data[..8].copy_from_slice(&sends.to_le_bytes());
         }
+        let payload = HandoffPayload {
+            data,
+            producer_thread: std::thread::current().id(),
+        };
         if senders[next].send(payload).await.is_err() {
             break;
         }
@@ -618,11 +664,15 @@ async fn handoff_produce(
 }
 
 async fn handoff_consume(
-    mut receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    mut receiver: tokio::sync::mpsc::Receiver<HandoffPayload>,
     deliveries: Arc<AtomicU64>,
+    cross_thread: Arc<AtomicU64>,
 ) {
     while let Some(payload) = receiver.recv().await {
-        black_box(payload.len());
+        if payload.producer_thread != std::thread::current().id() {
+            cross_thread.fetch_add(1, Ordering::Relaxed);
+        }
+        black_box(payload.data.len());
         deliveries.fetch_add(1, Ordering::Relaxed);
     }
 }
