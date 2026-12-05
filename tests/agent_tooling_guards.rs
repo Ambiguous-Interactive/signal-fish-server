@@ -343,7 +343,11 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
     );
     forbid_fragments(
         &read_raw(".devcontainer/lib-agent-tools.sh"),
-        &["@openai/codex@latest", "@opencode/cli@latest", "migrate_opencode_to_v2"],
+        &[
+            "@openai/codex@latest",
+            "@opencode/cli@latest",
+            "migrate_opencode_to_v2",
+        ],
         contract,
     );
     forbid_fragments(
@@ -600,7 +604,12 @@ fn post_start_is_an_offline_agent_health_check() {
     );
     forbid_fragments(
         &read_raw(".devcontainer/post-start.sh"),
-        &["npm install", "npm outdated", "curl ", "refresh_agent_npm_tools"],
+        &[
+            "npm install",
+            "npm outdated",
+            "curl ",
+            "refresh_agent_npm_tools",
+        ],
         contract,
     );
 
