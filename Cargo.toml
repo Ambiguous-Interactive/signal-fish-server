@@ -344,6 +344,11 @@ harness = false
 required-features = ["allocation-tracking"]
 
 [[bench]]
+name = "relay_allocator_runtime"
+harness = false
+required-features = ["allocation-tracking"]
+
+[[bench]]
 name = "relay_compression_frames"
 harness = false
 required-features = ["allocation-tracking"]
