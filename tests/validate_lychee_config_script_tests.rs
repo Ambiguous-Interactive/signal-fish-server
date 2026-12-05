@@ -476,3 +476,22 @@ fn test_validate_lychee_config_renders_array_diagnostics_as_toml() {
         "array diagnostics must use TOML string quoting.\nOutput:\n{output}"
     );
 }
+
+#[test]
+fn test_validate_lychee_config_ignores_assignments_inside_multiline_strings() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16").replace(
+        "user_agent = \"Signal Fish test\"",
+        "user_agent = \"\"\"\nstrict = \"true\"\n\"\"\"",
+    );
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "assignment-like text inside a multiline string is not a key.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Boolean values should not be quoted"),
+        "only parsed scalar keys may trigger the quoted-boolean check.\nOutput:\n{output}"
+    );
+}

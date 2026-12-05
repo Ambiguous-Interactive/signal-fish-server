@@ -139,15 +139,35 @@ def _literal(value: object) -> str:
     return repr(value)
 
 
-def _has_quoted_boolean(source: str) -> bool:
+def _has_boolean_string_value(value: object) -> bool:
+    """Detect a string scalar that decodes to a quoted boolean.
+
+    Direct array entries are skipped: a string such as ``"true"`` can be a
+    legitimate exclude pattern. Scalar fields in tables and array tables are
+    inspected.
+    """
+    if isinstance(value, dict):
+        return any(_has_boolean_string_value(item) for item in value.values())
+    if isinstance(value, list):
+        return any(
+            _has_boolean_string_value(item)
+            for item in value
+            if isinstance(item, (dict, list))
+        )
+    return isinstance(value, str) and value in {"true", "false"}
+
+
+def _has_quoted_boolean(source: str, config: dict[str, Any]) -> bool:
     """Detect a single-line quoted boolean assignment.
 
-    The check reads the source text, not decoded values: ``user_agent =
-    \"\"\"true\"\"\"`` is a valid multiline string, not a quoted boolean. Array
-    entries are also ignored because a string such as ``"true"`` can be a
-    legitimate exclude pattern.
+    The source scan alone would also match assignment-like text inside a
+    multiline string. The parsed value gate excludes that text because it
+    never becomes a scalar key. ``user_agent = \"\"\"true\"\"\"`` is also not a
+    single-line assignment, so it does not match the source pattern.
     """
-    return QUOTED_BOOLEAN_ASSIGNMENT.search(source) is not None
+    return _has_boolean_string_value(config) and (
+        QUOTED_BOOLEAN_ASSIGNMENT.search(source) is not None
+    )
 
 
 def _test_lychee_syntax(checker: Checker) -> bool:
@@ -195,7 +215,7 @@ def _check_common_mistakes(
     checker: Checker, config: dict[str, Any], source: str
 ) -> None:
     checker.info("Checking for common configuration mistakes...")
-    if _has_quoted_boolean(source):
+    if _has_quoted_boolean(source, config):
         checker.error("Boolean values should not be quoted")
         checker.error('Use: field = true (not field = "true")')
 
