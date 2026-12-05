@@ -41,7 +41,8 @@ UNPORTABLE_PATTERN_PARTS = (
     re.compile(r"\(\?#"),  # comment group
     re.compile(r"\(\?P="),  # named backreference
     re.compile(r"\(\?[aiLmsux-]*[aL]"),  # Python-only inline flags
-    re.compile(r"\\[1-9]"),  # numeric backreference
+    re.compile(r"\\[0-9]"),  # numeric backreference or octal escape
+    re.compile(r"\\N\{"),  # Python named Unicode escape
     re.compile(r"[*+?}][+]"),  # possessive quantifier
     re.compile(r"\[\[[a-z]+:\]\]"),  # POSIX character class
     re.compile(r"\\Z"),  # Python-only end-of-text anchor

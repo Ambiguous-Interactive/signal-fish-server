@@ -585,3 +585,26 @@ fn test_validate_lychee_config_resolves_config_from_module_location() {
         "the module must resolve .lychee.toml from its own location.\nOutput:\n{output}"
     );
 }
+
+#[test]
+fn test_validate_lychee_config_ignores_python_named_unicode_escapes() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16").replace(
+        "\"^https?://localhost\",",
+        "'http://local\\N{LATIN SMALL LETTER H}ost',",
+    );
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "a Python named Unicode escape is a warning, not an error.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing exclusion for: http://localhost"),
+        "a Python named Unicode escape must not count as a Lychee exclusion.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Excludes: http://localhost"),
+        "a Python named Unicode escape must not claim exclusion coverage.\nOutput:\n{output}"
+    );
+}
