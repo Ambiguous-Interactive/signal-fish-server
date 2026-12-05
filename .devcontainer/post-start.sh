@@ -41,10 +41,7 @@ if ! configure_user_npm_prefix; then
     echo "[post-start] Warning: could not configure the user-owned npm prefix."
 fi
 
-if ! configure_github_cli; then
-    echo "[post-start] Warning: GitHub CLI auto-wiring failed; continuing."
-fi
-
+# GitHub CLI authentication is create-time only; post-start stays offline.
 if ! configure_codex_mcp_servers; then
     echo "[post-start] Warning: Codex MCP configuration failed; continuing."
 fi

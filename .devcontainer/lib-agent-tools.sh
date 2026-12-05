@@ -937,11 +937,11 @@ github_token_from_env_or_file() {
                     const { parseEnv } = require("node:util");
                     const { readFileSync } = require("node:fs");
                     const values = parseEnv(readFileSync(process.argv[1], "utf8"));
-                    process.stdout.write(
-                        values.GITHUB_PERSONAL_ACCESS_TOKEN ??
-                        values.GITHUB_MCP_PAT ??
-                        ""
-                    );
+                    const token = [
+                        values.GITHUB_PERSONAL_ACCESS_TOKEN,
+                        values.GITHUB_MCP_PAT,
+                    ].find((value) => typeof value === "string" && value.length > 0);
+                    process.stdout.write(token ?? "");
                 ' "$env_file" 2>/dev/null || true
             )"
         else
@@ -969,6 +969,7 @@ configure_github_cli() {
         return 0
     fi
     if gh auth status --hostname github.com >/dev/null 2>&1; then
+        gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
         return 0
     fi
 

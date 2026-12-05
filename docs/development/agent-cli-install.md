@@ -99,11 +99,12 @@ paths and versions, and restores the previous OpenCode binary on failure.
 
 ## GitHub CLI
 
-`post-create` and `post-start` auto-authenticate `gh` from
-`GITHUB_PERSONAL_ACCESS_TOKEN` or `GITHUB_MCP_PAT` in the environment or
-`.env.local`. The token is piped to `gh auth login --with-token`; it is never
-echoed, logged, or passed as a command-line argument. `gh` stores it in its
-`0600` `hosts.yml`.
+`post-create` auto-authenticates `gh` from `GITHUB_PERSONAL_ACCESS_TOKEN` or
+`GITHUB_MCP_PAT` in the environment or `.env.local`. The token is piped to
+`gh auth login --with-token`; it is never echoed, logged, or passed as a
+command-line argument. `gh` stores it in its `0600` `hosts.yml`, and
+`gh auth setup-git` wires the same credential for `git push`. Post-start stays
+offline and does not re-run authentication.
 
 ## Migration
 

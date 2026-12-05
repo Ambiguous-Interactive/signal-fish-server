@@ -409,9 +409,9 @@ fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
         &["configure_github_cli"],
         contract,
     );
-    require_fragments(
-        &read_live(".devcontainer/post-start.sh"),
-        &["configure_github_cli"],
+    forbid_fragments(
+        &read_raw(".devcontainer/post-start.sh"),
+        &["configure_github_cli", "gh auth"],
         contract,
     );
     require_fragments(
@@ -419,6 +419,7 @@ fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
         &["gh auth status --hostname github.com"],
         contract,
     );
+    require_fragments(&lib, &[".find((value)"], contract);
 }
 
 #[test]
@@ -612,6 +613,8 @@ fn post_start_is_an_offline_agent_health_check() {
             "npm outdated",
             "curl ",
             "refresh_agent_npm_tools",
+            "configure_github_cli",
+            "gh auth",
         ],
         contract,
     );
