@@ -34,6 +34,8 @@ COMMON_EXCLUDES = ("target/", ".git/", "third_party/", "node_modules/")
 # module accepts several constructs that crate rejects, so a pattern that only
 # Python understands must not mark a placeholder as excluded. Such patterns
 # produce the same warning as the previous grep -E checker and as Lychee.
+# Rust regex does accept \u007F, \u{7F}, \U0000007F, and \U{7F}, so those
+# escapes stay allowed and must not join this list.
 UNPORTABLE_PATTERN_PARTS = (
     re.compile(r"\(\?(?:[=!]|<[=!])"),  # lookahead and lookbehind
     re.compile(r"\(\?>"),  # atomic group

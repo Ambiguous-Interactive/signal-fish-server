@@ -711,3 +711,20 @@ fn test_validate_lychee_config_ignores_triple_quotes_in_comments() {
         "comments must be skipped, not treated as multiline strings.\nOutput:\n{output}"
     );
 }
+
+#[test]
+fn test_validate_lychee_config_accepts_rust_unicode_escapes() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16")
+        .replace("\"^https?://localhost\",", "'\\u0068ttp://localhost',");
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "Rust regex accepts the \\u escape.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Excludes: http://localhost"),
+        "a Rust-supported Unicode escape must count as an exclusion.\nOutput:\n{output}"
+    );
+}
