@@ -23,7 +23,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from markdown_code_spans import iter_code_spans
 
@@ -40,6 +40,7 @@ FOR_THE_BADGE = re.compile(r"[?&]style=for-the-badge(?:[&#]|$)")
 
 _BLOCKQUOTE_PREFIX = re.compile(r"^ {0,3}> ?")
 _LIST_PREFIX = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)]) +")
+_ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,37 @@ def mask_fenced_code(text: str) -> str:
     return "".join(characters)
 
 
+def iter_inline_blocks(text: str) -> Iterator[tuple[int, str]]:
+    """Yield paragraph-sized inline blocks with their starting offsets.
+
+    CommonMark inline code spans cannot cross a blank line or an ATX heading.
+    Isolating those boundaries keeps an unmatched backtick in one block from
+    pairing with a backtick in a later block and hiding a rendered badge.
+    """
+    block_start = 0
+    block_end = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_start = offset
+        offset += len(line)
+        if line.strip() == "":
+            if block_start < block_end:
+                yield block_start, text[block_start:block_end]
+            block_start = offset
+            block_end = offset
+            continue
+        if _ATX_HEADING.match(line):
+            if block_start < block_end:
+                yield block_start, text[block_start:block_end]
+            yield line_start, line
+            block_start = offset
+            block_end = offset
+            continue
+        block_end = offset
+    if block_start < block_end:
+        yield block_start, text[block_start:block_end]
+
+
 def mask_inline_examples(text: str) -> str:
     """Mask inline code spans and HTML comments by their starting position.
 
@@ -152,7 +184,11 @@ def mask_inline_examples(text: str) -> str:
     comment is comment text. The earlier opening construct wins, so neither
     form can hide a later rendered badge.
     """
-    code_spans = list(iter_code_spans(text))
+    code_spans: list[tuple[int, int]] = []
+    for offset, block in iter_inline_blocks(text):
+        code_spans.extend(
+            (offset + start, offset + end) for start, end in iter_code_spans(block)
+        )
     comments: list[tuple[int, int]] = []
     index = 0
     while True:

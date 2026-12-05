@@ -2302,6 +2302,42 @@ function Test-ReadmeClosingFence {
     return [string]::IsNullOrWhiteSpace($body.Substring($length))
 }
 
+function Add-ReadmeCodeSpanRanges {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][int]$Start,
+        [Parameter(Mandatory = $true)][int]$End,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Ranges,
+        [Parameter(Mandatory = $true)][string]$InlinePattern
+    )
+    if ($End -le $Start) {
+        return
+    }
+    $block = $Text.Substring($Start, $End - $Start)
+    $search = $block.ToCharArray()
+    for ($index = 0; $index -lt $search.Length; $index++) {
+        if ($search[$index] -ne '`') {
+            continue
+        }
+        $backslashes = 0
+        $position = $index - 1
+        while ($position -ge 0 -and $search[$position] -eq '\') {
+            $backslashes++
+            $position--
+        }
+        if (($backslashes % 2) -eq 1) {
+            $search[$index] = ' '
+        }
+    }
+    $searchable = -join $search
+    foreach ($match in [regex]::Matches($searchable, $InlinePattern)) {
+        [void]$Ranges.Add([pscustomobject]@{
+                Start = [int]($Start + $match.Index)
+                End = [int]($Start + $match.Index + $match.Length)
+            })
+    }
+}
+
 function Get-ReadmeMaskedText {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
 
@@ -2337,12 +2373,24 @@ function Get-ReadmeMaskedText {
     $masked = -join $characters
     $ranges = [System.Collections.Generic.List[object]]::new()
     $inlinePattern = '(?s)(?<!`)(?<run>`+)(?!`)(?:(?!\k<run>`).)*?\k<run>(?!`)'
-    foreach ($match in [regex]::Matches($masked, $inlinePattern)) {
-        [void]$ranges.Add([pscustomobject]@{
-                Start = [int]$match.Index
-                End = [int]($match.Index + $match.Length)
-            })
+    $blockStart = 0
+    $offset = 0
+    foreach ($line in $masked -split "`n") {
+        $lineStart = $offset
+        $offset += $line.Length + 1
+        $body = $line.TrimEnd("`r")
+        if ([string]::IsNullOrWhiteSpace($body)) {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
+            $blockStart = $offset
+            continue
+        }
+        if ($body -match '^ {0,3}#{1,6}(?:[ \t]|$)') {
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges -InlinePattern $inlinePattern
+            Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges -InlinePattern $inlinePattern
+            $blockStart = $offset
+        }
     }
+    Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $masked.Length -Ranges $ranges -InlinePattern $inlinePattern
     $searchFrom = 0
     while ($true) {
         $start = $masked.IndexOf("<!--", $searchFrom, [System.StringComparison]::Ordinal)

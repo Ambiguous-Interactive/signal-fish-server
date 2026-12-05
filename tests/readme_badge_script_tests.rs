@@ -320,6 +320,48 @@ fn test_readme_badge_checker_data_driven_cases() {
             must_not_contain: vec![],
         },
         ScriptCase {
+            name: "code_span_does_not_cross_blank_line",
+            files: vec![(
+                "README.md",
+                "First paragraph has an unmatched ` backtick.\n\n<img src=\"https://img.shields.io/badge/after-paragraph-blue\">\n\nA later paragraph has a closing ` backtick.\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:3",
+                "URL: https://img.shields.io/badge/after-paragraph-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "code_span_does_not_cross_atx_heading",
+            files: vec![(
+                "README.md",
+                "First paragraph has an unmatched ` backtick.\n# Heading has a closing ` backtick\n<img src=\"https://img.shields.io/badge/after-heading-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:3",
+                "URL: https://img.shields.io/badge/after-heading-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "escaped_backticks_do_not_form_code_span",
+            files: vec![(
+                "README.md",
+                "Use \\`<img src=\"https://img.shields.io/badge/escaped-blue\">\\` here.\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:1",
+                "URL: https://img.shields.io/badge/escaped-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
             name: "strict_mode_still_ignores_code_examples",
             files: vec![(
                 "README.md",

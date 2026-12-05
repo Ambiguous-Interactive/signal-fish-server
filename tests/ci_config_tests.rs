@@ -5405,6 +5405,31 @@ Use `<!--` as an inline example.
                 $afterCommentBacktick = @(Get-ReadmeBadgeViolations -Text $commentBacktick)
                 Assert ($afterCommentBacktick.Count -eq 1) "a backtick inside a comment must not hide a later real badge"
                 Assert ($afterCommentBacktick[0].Contains('after-comment-backtick-blue')) "expected after-comment-backtick-blue, got $($afterCommentBacktick[0])"
+
+                $acrossParagraphs = @'
+First paragraph has an unmatched ` backtick.
+
+<img src="https://img.shields.io/badge/after-paragraph-blue">
+
+A later paragraph has a closing ` backtick.
+'@
+                $afterParagraphs = @(Get-ReadmeBadgeViolations -Text $acrossParagraphs)
+                Assert ($afterParagraphs.Count -eq 1) "a code span must not cross a blank line"
+                Assert ($afterParagraphs[0].Contains('after-paragraph-blue')) "expected after-paragraph-blue, got $($afterParagraphs[0])"
+
+                $acrossHeading = @'
+First paragraph has an unmatched ` backtick.
+# Heading has a closing ` backtick
+<img src="https://img.shields.io/badge/after-heading-blue">
+'@
+                $afterHeading = @(Get-ReadmeBadgeViolations -Text $acrossHeading)
+                Assert ($afterHeading.Count -eq 1) "a code span must not cross an ATX heading"
+                Assert ($afterHeading[0].Contains('after-heading-blue')) "expected after-heading-blue, got $($afterHeading[0])"
+
+                $escapedBackticks = 'Use \`<img src="https://img.shields.io/badge/escaped-blue">\` here.'
+                $escaped = @(Get-ReadmeBadgeViolations -Text $escapedBackticks)
+                Assert ($escaped.Count -eq 1) "escaped backticks must not form a code span"
+                Assert ($escaped[0].Contains('escaped-blue')) "expected escaped-blue, got $($escaped[0])"
             "##,
         ])
         .current_dir(&root)
