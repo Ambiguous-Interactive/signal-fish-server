@@ -371,6 +371,7 @@ assert_contains_literal "$DEVCONTAINER_POST_START" "configure_github_cli" "Post-
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "gh auth status --hostname github.com" "Runtime check verifies GitHub CLI authentication"
 assert_contains_literal "$DEVCONTAINER_AGENT_CLI" "update_agent_clis" "Agent CLI command exposes the locked updater"
 assert_contains_literal "$DEVCONTAINER_AGENT_CLI" "verify_agent_clis" "Agent CLI command exposes the offline health check"
+assert_contains_literal "$DEVCONTAINER_AGENT_CLI" "refresh_agent_npm_tools" "Agent CLI install also installs the npm-delivered tools"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_nanocoder_cli" "Agent tooling library installs Nanocoder"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" '@z_ai/mcp-server@latest' "Agent tooling library installs the latest Z.AI Vision MCP server"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "NPM_CONFIG_PREFIX" "Agent tooling library enforces the user-owned npm prefix"

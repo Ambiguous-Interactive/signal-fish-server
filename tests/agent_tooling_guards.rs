@@ -357,6 +357,11 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
         &["prepare_agent_home", "install_agent_clis"],
         contract,
     );
+    require_fragments(
+        &read_live("scripts/agent-cli.sh"),
+        &["install_agent_clis", "refresh_agent_npm_tools"],
+        contract,
+    );
 
     let post_start = read_live(".devcontainer/post-start.sh");
     require_fragments(

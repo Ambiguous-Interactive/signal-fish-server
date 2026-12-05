@@ -2,7 +2,7 @@
 # Agent CLI maintenance entrypoint for the Signal Fish dev container.
 #
 # Usage:
-#   scripts/agent-cli.sh install          Install missing native CLIs
+#   scripts/agent-cli.sh install          Install missing agent tools
 #   scripts/agent-cli.sh update [--force] Update all native CLIs
 #   scripts/agent-cli.sh verify           Offline path/version health check
 #   scripts/agent-cli.sh versions         Print the last install/update manifest
@@ -26,7 +26,7 @@ SCRIPT_DIR="$(resolve_script_dir)"
 usage() {
     cat <<'USAGE'
 Usage:
-  scripts/agent-cli.sh install          Install missing native CLIs
+  scripts/agent-cli.sh install          Install missing agent tools
   scripts/agent-cli.sh update [--force] Update all native CLIs
   scripts/agent-cli.sh verify           Offline path/version health check
   scripts/agent-cli.sh versions         Print the last install/update manifest
@@ -38,7 +38,16 @@ shift || true
 
 case "$command" in
 install)
-    install_agent_clis
+    status=0
+    if ! install_agent_clis; then
+        echo "Warning: one or more native agent CLIs failed to install." >&2
+        status=1
+    fi
+    if ! refresh_agent_npm_tools; then
+        echo "Warning: one or more npm-delivered agent tools failed to install." >&2
+        status=1
+    fi
+    exit "$status"
     ;;
 update)
     force=0
