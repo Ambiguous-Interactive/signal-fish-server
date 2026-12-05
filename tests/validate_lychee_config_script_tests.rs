@@ -109,6 +109,58 @@ fn run_validator_with_config(config: &str) -> (i32, String) {
     )
 }
 
+fn python_with_tomllib() -> Option<&'static str> {
+    for name in ["python3", "python"] {
+        if let Ok(output) = std::process::Command::new(name)
+            .arg("-c")
+            .arg("import tomllib")
+            .output()
+        {
+            if output.status.success() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn run_validator_module_from_other_directory(config: &str) -> Option<(i32, String)> {
+    let python = python_with_tomllib()?;
+    let temp_root = unique_temp_dir("validate-lychee-config-module");
+    copy_validator_script(temp_root.path());
+    write_file(&temp_root.path().join(".lychee.toml"), config);
+
+    let fake_bin = install_fake_lychee(temp_root.path());
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin).chain(std::env::split_paths(&original_path)),
+    )
+    .expect("valid PATH");
+
+    let other_directory = unique_temp_dir("validate-lychee-config-cwd");
+    let module = temp_root.path().join("scripts/validate_lychee_config.py");
+    let output = std::process::Command::new(python)
+        .arg(&module)
+        .env("PATH", path)
+        .current_dir(other_directory.path())
+        .output()
+        .unwrap_or_else(|e| {
+            panic!(
+                "Failed to run {python} {} in {}: {e}",
+                module.display(),
+                other_directory.path().display()
+            )
+        });
+
+    let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+
+    Some((
+        output.status.code().unwrap_or(-1),
+        combined.replace("\r\n", "\n"),
+    ))
+}
+
 #[test]
 fn test_validate_lychee_config_accepts_toml_assignment_whitespace_variants() {
     let cases = [
@@ -493,5 +545,43 @@ fn test_validate_lychee_config_ignores_assignments_inside_multiline_strings() {
     assert!(
         !output.contains("Boolean values should not be quoted"),
         "only parsed scalar keys may trigger the quoted-boolean check.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_ignores_python_only_regex_flags() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16")
+        .replace("\"^https?://localhost\",", "\"(?a)^http://localhost\",");
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "a Python-only flag is a warning, not an error.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing exclusion for: http://localhost"),
+        "a Python-only flag must not count as a Lychee exclusion.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Excludes: http://localhost"),
+        "a Python-only flag must not claim exclusion coverage.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_resolves_config_from_module_location() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16");
+    let Some((exit_code, output)) = run_validator_module_from_other_directory(&config) else {
+        return;
+    };
+
+    assert_eq!(
+        exit_code, 0,
+        "direct module use from another directory must find the repository config.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Found: timeout"),
+        "the module must resolve .lychee.toml from its own location.\nOutput:\n{output}"
     );
 }

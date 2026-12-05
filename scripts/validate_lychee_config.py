@@ -24,7 +24,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-CONFIG_PATH = Path(".lychee.toml")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = REPO_ROOT / ".lychee.toml"
 REQUIRED_FIELDS = ("max_concurrency", "accept", "exclude", "timeout", "user_agent")
 PLACEHOLDER_URLS = ("http://localhost", "http://127.0.0.1", "ws://localhost", "mailto:")
 COMMON_EXCLUDES = ("target/", ".git/", "third_party/", "node_modules/")
@@ -39,6 +40,7 @@ UNPORTABLE_PATTERN_PARTS = (
     re.compile(r"\(\?\("),  # conditional group
     re.compile(r"\(\?#"),  # comment group
     re.compile(r"\(\?P="),  # named backreference
+    re.compile(r"\(\?[aiLmsux-]*[aL]"),  # Python-only inline flags
     re.compile(r"\\[1-9]"),  # numeric backreference
     re.compile(r"[*+?}][+]"),  # possessive quantifier
     re.compile(r"\[\[[a-z]+:\]\]"),  # POSIX character class
