@@ -399,3 +399,80 @@ fn test_validate_lychee_config_reports_invalid_toml_without_lychee_syntax_check(
         "the checker must report its own TOML parse failure.\nOutput:\n{output}"
     );
 }
+
+#[test]
+fn test_validate_lychee_config_ignores_python_only_regex_syntax() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16").replace(
+        "\"^https?://localhost\",",
+        "\"(?=http://localhost)http://localhost\",",
+    );
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "an unsupported exclusion regex is a warning, not an error.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing exclusion for: http://localhost"),
+        "a lookahead must not count as a Lychee exclusion.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Excludes: http://localhost"),
+        "a Python-only regex must not claim exclusion coverage.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_does_not_flag_multiline_boolean_strings() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16").replace(
+        "user_agent = \"Signal Fish test\"",
+        "user_agent = \"\"\"true\"\"\"",
+    );
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "a multiline string that decodes to true is not a quoted boolean.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Boolean values should not be quoted"),
+        "decoded string values must not drive the quoted-boolean check.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_rejects_single_line_quoted_booleans() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16").replace(
+        "user_agent = \"Signal Fish test\"",
+        "user_agent = \"Signal Fish test\"\nstrict = \"true\"",
+    );
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 1,
+        "a single-line quoted boolean assignment must still fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Boolean values should not be quoted"),
+        "the source check must retain the existing quoted-boolean error.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_renders_array_diagnostics_as_toml() {
+    let config = lychee_config_with_assignments("timeout = [\"x\"]", "max_concurrency = 16");
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 1,
+        "a non-integer array timeout must fail.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("timeout must be an integer, got: [\"x\"]"),
+        "array diagnostics must use TOML string quoting.\nOutput:\n{output}"
+    );
+}

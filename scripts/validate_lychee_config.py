@@ -28,7 +28,27 @@ CONFIG_PATH = Path(".lychee.toml")
 REQUIRED_FIELDS = ("max_concurrency", "accept", "exclude", "timeout", "user_agent")
 PLACEHOLDER_URLS = ("http://localhost", "http://127.0.0.1", "ws://localhost", "mailto:")
 COMMON_EXCLUDES = ("target/", ".git/", "third_party/", "node_modules/")
-QUOTED_BOOLEAN_VALUES = frozenset({"true", "false"})
+
+# Lychee compiles exclusion patterns with the Rust regex crate. Python's re
+# module accepts several constructs that crate rejects, so a pattern that only
+# Python understands must not mark a placeholder as excluded. Such patterns
+# produce the same warning as the previous grep -E checker and as Lychee.
+UNPORTABLE_PATTERN_PARTS = (
+    re.compile(r"\(\?(?:[=!]|<[=!])"),  # lookahead and lookbehind
+    re.compile(r"\(\?>"),  # atomic group
+    re.compile(r"\(\?\("),  # conditional group
+    re.compile(r"\(\?#"),  # comment group
+    re.compile(r"\(\?P="),  # named backreference
+    re.compile(r"\\[1-9]"),  # numeric backreference
+    re.compile(r"[*+?}][+]"),  # possessive quantifier
+    re.compile(r"\[\[[a-z]+:\]\]"),  # POSIX character class
+    re.compile(r"\\Z"),  # Python-only end-of-text anchor
+)
+
+QUOTED_BOOLEAN_ASSIGNMENT = re.compile(
+    r"""^[ \t]*[^=#\n]+=[ \t]*(?:"true"|'true'|"false"|'false')[ \t]*(?:#.*)?$""",
+    re.MULTILINE,
+)
 
 
 class Checker:
@@ -53,12 +73,19 @@ class Checker:
         print(f"\033[1;32m[OK]\033[0m    {message}")
 
 
-def _load_config() -> dict[str, Any] | None:
+def _read_config_text() -> str | None:
     """Read the configuration, or return ``None`` for an unreadable file."""
     try:
-        with CONFIG_PATH.open("rb") as handle:
-            return tomllib.load(handle)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return CONFIG_PATH.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _parse_config(source: str) -> dict[str, Any] | None:
+    """Parse the configuration, or return ``None`` for invalid TOML."""
+    try:
+        return tomllib.loads(source)
+    except tomllib.TOMLDecodeError:
         return None
 
 
@@ -70,7 +97,14 @@ def _string_list(value: object) -> list[str]:
 
 
 def _matches(pattern: str, url: str) -> bool:
-    """Match one exclude regex, treating an invalid regex as no match."""
+    """Match one exclude regex that both Python and Lychee can interpret.
+
+    An invalid or portability-uncertain pattern is treated as no match. That
+    keeps the advisory exclusion check conservative: it may warn about a valid
+    exclusion, but it never claims coverage that Lychee does not have.
+    """
+    if any(part.search(pattern) for part in UNPORTABLE_PATTERN_PARTS):
+        return False
     try:
         return re.search(pattern, url) is not None
     except re.error:
@@ -81,6 +115,12 @@ def _is_non_negative_integer(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _toml_key(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return json.dumps(key)
+
+
 def _literal(value: object) -> str:
     """Render a TOML value for a diagnostic without changing its meaning."""
     if isinstance(value, bool):
@@ -89,25 +129,25 @@ def _literal(value: object) -> str:
         return json.dumps(value)
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_literal(item) for item in value) + "]"
+    if isinstance(value, dict):
+        entries = ", ".join(
+            f"{_toml_key(str(key))} = {_literal(item)}" for key, item in value.items()
+        )
+        return "{" + entries + "}"
     return repr(value)
 
 
-def _has_quoted_boolean(value: object) -> bool:
-    """Detect a string scalar that should be a TOML boolean.
+def _has_quoted_boolean(source: str) -> bool:
+    """Detect a single-line quoted boolean assignment.
 
-    Plain array entries are skipped: a string such as ``"true"`` can be a
-    legitimate exclude pattern. Scalar fields in tables and array tables are
-    still inspected.
+    The check reads the source text, not decoded values: ``user_agent =
+    \"\"\"true\"\"\"`` is a valid multiline string, not a quoted boolean. Array
+    entries are also ignored because a string such as ``"true"`` can be a
+    legitimate exclude pattern.
     """
-    if isinstance(value, dict):
-        return any(_has_quoted_boolean(item) for item in value.values())
-    if isinstance(value, list):
-        return any(
-            _has_quoted_boolean(item)
-            for item in value
-            if isinstance(item, (dict, list))
-        )
-    return isinstance(value, str) and value in QUOTED_BOOLEAN_VALUES
+    return QUOTED_BOOLEAN_ASSIGNMENT.search(source) is not None
 
 
 def _test_lychee_syntax(checker: Checker) -> bool:
@@ -151,9 +191,11 @@ def _check_placeholder_exclusions(checker: Checker, config: dict[str, Any]) -> N
             checker.warn(f"Missing exclusion for: {url}")
 
 
-def _check_common_mistakes(checker: Checker, config: dict[str, Any]) -> None:
+def _check_common_mistakes(
+    checker: Checker, config: dict[str, Any], source: str
+) -> None:
     checker.info("Checking for common configuration mistakes...")
-    if _has_quoted_boolean(config):
+    if _has_quoted_boolean(source):
         checker.error("Boolean values should not be quoted")
         checker.error('Use: field = true (not field = "true")')
 
@@ -229,7 +271,12 @@ def main() -> int:
     if not _test_lychee_syntax(checker):
         return 1
 
-    config = _load_config()
+    source = _read_config_text()
+    if source is None:
+        checker.error("Configuration has syntax errors")
+        checker.error("Run: lychee --dump .lychee.toml")
+        return 1
+    config = _parse_config(source)
     if config is None:
         checker.error("Configuration has syntax errors")
         checker.error("Run: lychee --dump .lychee.toml")
@@ -237,7 +284,7 @@ def main() -> int:
 
     _check_required_fields(checker, config)
     _check_placeholder_exclusions(checker, config)
-    _check_common_mistakes(checker, config)
+    _check_common_mistakes(checker, config, source)
     _check_timeout(checker, config)
     _check_max_concurrency(checker, config)
     _check_exclude_paths(checker, config)
