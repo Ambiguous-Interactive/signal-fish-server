@@ -1454,6 +1454,9 @@ fn is_documented_env_var_allowed(env_var: &str) -> bool {
         // Devcontainer lifecycle opt-out consumed by post-start.sh, not a
         // server configuration field override.
         "SIGNAL_FISH_SKIP_AGENT_REFRESH",
+        // Devcontainer lifecycle opt-in consumed by post-start.sh, not a
+        // server configuration field override.
+        "SIGNAL_FISH_AGENT_AUTOUPDATE",
         // Managed scratch output and cleanup opt-out are development tooling,
         // not server configuration field overrides.
         "SIGNAL_FISH_SCRATCH_DIR",
