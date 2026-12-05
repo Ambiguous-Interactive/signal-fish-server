@@ -474,6 +474,32 @@ class DockerfilePortabilityTests(unittest.TestCase):
             "Dockerfile:2: Bash-style array assignment detected",
         )
 
+    def test_unquoted_arithmetic_keeps_nested_substitution_visible(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo $(( $(source /etc/profile) + 1 ))
+            """,
+            "Dockerfile:2: 'source' command detected",
+        )
+
+    def test_arithmetic_variable_named_source_is_not_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN source=1; echo "$((source + 1))"
+            """
+        )
+
+    def test_arithmetic_keeps_multiple_nested_substitutions_visible(self):
+        self.assert_fails(
+            """
+            FROM debian:bookworm
+            RUN echo $(( $(echo ok) + $(values=(one two)) ))
+            """,
+            "Dockerfile:2: Bash-style array assignment detected",
+        )
+
     def test_single_quoted_bash_payload_hides_outer_substitution_syntax(self):
         self.assert_passes(
             """

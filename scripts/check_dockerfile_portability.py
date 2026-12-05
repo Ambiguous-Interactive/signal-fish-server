@@ -828,7 +828,9 @@ def outer_substitution_spans(source: str) -> List[Tuple[int, int]]:
             index += 1
             continue
         if source.startswith("$((", index):
-            index = substitution_end(source, index)
+            end = substitution_end(source, index)
+            spans.extend(arithmetic_substitution_spans(source, index, end))
+            index = end
             continue
         if character == "`" or source.startswith("$(", index):
             end = substitution_end(source, index)
@@ -906,6 +908,16 @@ def mask_substitution(span: str) -> str:
     return prefix + mask_quoted_shell_source(inner) + suffix
 
 
+def mask_arithmetic_substitution(span: str) -> str:
+    """Blank arithmetic text but keep nested command substitutions visible."""
+    masked = [" "] * len(span)
+    for start, end in arithmetic_substitution_spans(span, 0, len(span)):
+        replacement = mask_substitution(span[start:end])
+        width = end - start
+        masked[start:end] = (replacement + " " * width)[:width]
+    return "".join(masked)
+
+
 def normalize_substitution(span: str) -> str:
     """Remove comments and continuations inside one command substitution."""
     prefix, inner, suffix = substitution_parts(span)
@@ -948,6 +960,11 @@ def mask_quoted_shell_source(text: str) -> str:
                     masked.append(" ")
                     index += 1
                     break
+                if text.startswith("$((", index):
+                    end = substitution_end(text, index)
+                    masked.append(mask_arithmetic_substitution(text[index:end]))
+                    index = end
+                    continue
                 if character == "`" or text.startswith("$(", index):
                     end = substitution_end(text, index)
                     masked.append(mask_substitution(text[index:end]))
@@ -969,6 +986,12 @@ def mask_quoted_shell_source(text: str) -> str:
                 end = len(text)
             masked.append(" " * (end - index))
             index = end
+            continue
+        if text.startswith("$((", index):
+            end = substitution_end(text, index)
+            masked.append(mask_arithmetic_substitution(text[index:end]))
+            index = end
+            word_start = False
             continue
         if character == "`" or text.startswith("$(", index):
             end = substitution_end(text, index)
