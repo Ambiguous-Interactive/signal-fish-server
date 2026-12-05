@@ -49,6 +49,8 @@ COMMAND_SEPARATORS = frozenset(
         "(",
         "{",
         "!",
+        "builtin",
+        "command",
         "do",
         "elif",
         "else",
@@ -59,6 +61,7 @@ COMMAND_SEPARATORS = frozenset(
         "while",
     }
 )
+COMMAND_BOUNDARY = re.compile(r"&&|\|\||;|(?<![<>])[|&](?![<>])|[({!]")
 
 BRACE_EXPANSION = re.compile(r"\{[^}]*,[^}]*\}")
 VARIABLE_EXPANSION = re.compile(r"\$\{[^}]*\}")
@@ -1161,6 +1164,18 @@ def contains_source_command(text: str) -> bool:
     return False
 
 
+def follows_redirection(text: str, word: RawWord) -> bool:
+    """Return true when the word supplies a redirection target."""
+    before = text[: word.start].rstrip()
+    return before.endswith((">", "<", ">&", "<&", "&>", ">|"))
+
+
+def is_fd_redirection(text: str, word: RawWord) -> bool:
+    """Return true when the word is a file descriptor before a redirection."""
+    value = raw_word_value(word) or ""
+    return value.isdigit() and text[word.end :].startswith((">", "<"))
+
+
 def raw_word_command_position(
     text: str, words: Sequence[RawWord], word_index: int
 ) -> bool:
@@ -1171,6 +1186,11 @@ def raw_word_command_position(
         if SHELL_ASSIGNMENT.fullmatch(previous_value):
             position -= 1
             continue
+        if follows_redirection(text, words[position]) or is_fd_redirection(
+            text, words[position]
+        ):
+            position -= 1
+            continue
         break
     if position < 0:
         return True
@@ -1179,11 +1199,15 @@ def raw_word_command_position(
     separator = text[previous.end : words[word_index].start]
     if "\n" in separator:
         return True
-    if re.search(r"&&|\|\||[;|&({!]", separator):
+    if COMMAND_BOUNDARY.search(separator):
         return True
     previous_value = raw_word_value(previous) or ""
     if previous_value in COMMAND_SEPARATORS:
         return raw_word_command_position(text, words, position)
+    if previous_value in {"-p", "--"} and position > 0:
+        prefix_value = raw_word_value(words[position - 1]) or ""
+        if prefix_value in {"builtin", "command", "time"}:
+            return raw_word_command_position(text, words, position - 1)
     return False
 
 

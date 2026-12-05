@@ -673,6 +673,34 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_source_after_command_prefix_is_detected(self):
+        cases = {
+            "command": "RUN command source /etc/profile",
+            "command -p": "RUN command -p source /etc/profile",
+            "builtin": "RUN builtin source /etc/profile",
+            "input redirection": "RUN </dev/null source /etc/profile",
+            "fd redirection": "RUN 2>/dev/null source /etc/profile",
+        }
+        for label, command in cases.items():
+            with self.subTest(label=label):
+                self.assert_fails(
+                    f"""
+                    FROM debian:bookworm
+                    {command}
+                    """,
+                    "'source' command detected",
+                )
+
+    def test_redirection_argument_does_not_make_source_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN echo hi >/tmp/out source /etc/profile
+            RUN echo hi >&2 source /etc/profile
+            RUN echo command source /etc/profile
+            """
+        )
+
     def test_continued_line_can_join_a_literal_hash(self):
         path = self.write_dockerfile(
             "FROM debian:bookworm\n"
