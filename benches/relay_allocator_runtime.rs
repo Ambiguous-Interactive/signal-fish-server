@@ -385,6 +385,14 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
                 .map_err(|error| format!("consumer task: {error}"))?;
         }
         let deliveries = deliveries.load(Ordering::Relaxed);
+        let expected = sends.saturating_mul((config.players - 1) as u64);
+        if deliveries != expected {
+            return Err(format!(
+                "relay delivery count mismatch: {deliveries} drained, expected {expected} \
+                 from {sends} sends across {} recipients",
+                config.players - 1
+            ));
+        }
         Ok(Sample {
             sends,
             deliveries,
@@ -570,6 +578,11 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
                 .map_err(|error| format!("handoff consumer task: {error}"))?;
         }
         let deliveries = deliveries.load(Ordering::Relaxed);
+        if deliveries != sends {
+            return Err(format!(
+                "handoff delivery count mismatch: {deliveries} drained, expected {sends}"
+            ));
+        }
         Ok(Sample {
             sends,
             deliveries,
