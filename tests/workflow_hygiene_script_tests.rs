@@ -1211,6 +1211,215 @@ jobs:
     );
 }
 
+#[test]
+fn test_workflow_hygiene_detects_multiline_windows_bash_if() {
+    let workflow = r#"name: Windows If
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Conditional
+        run: |
+          if true;
+          then
+            echo ok
+          fi
+"#;
+
+    let (success, output) = run_hygiene_with_workflow("windows-if.yml", workflow);
+    assert!(
+        !success,
+        "A multiline Bash if/then must fail without shell: bash.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains(r#"Step "Conditional" uses Bash syntax without shell: bash"#),
+        "Expected the multiline Windows shell diagnostic.\nOutput:\n{output}"
+    );
+
+    let explicit = workflow.replace(
+        "      - name: Conditional\n",
+        "      - name: Conditional\n        shell: bash\n",
+    );
+    let (success, output) = run_hygiene_with_workflow("windows-if-explicit.yml", &explicit);
+    assert!(
+        success,
+        "A multiline Bash if/then must pass with shell: bash.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_ignores_unicode_line_separators() {
+    let workflow = "name: Unicode\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - name: \"before\u{2028}uses: notes\"\n        run: echo ok\n";
+    let (success, output) = run_hygiene_with_workflow("unicode.yml", workflow);
+    assert!(
+        success,
+        "A Unicode line separator inside a scalar must not become a uses key.\n\
+         Output:\n{output}"
+    );
+    assert!(
+        !output.contains("Malformed remote action reference"),
+        "Did not expect a malformed action from a quoted scalar.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_ignores_dot_prefixed_workflows_and_scripts() {
+    let workflow = r#"name: Minimal
+on: [push]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: echo ok
+"#;
+    let (success, output) = run_hygiene_with_fixture(
+        "minimal.yml",
+        workflow,
+        &[
+            (".github/workflows/.draft.yml", ""),
+            (
+                "scripts/.hidden.sh",
+                "#!/usr/bin/env bash\nnpx --yes example\n",
+            ),
+        ],
+    );
+    assert!(
+        success,
+        "Dot-prefixed wildcard entries must stay outside the scan scope.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("File is empty"),
+        "Did not expect the hidden workflow to be scanned.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Uses npx invocation"),
+        "Did not expect the hidden script to be scanned.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_ignores_cargo_example_with_repeated_spaces() {
+    let workflow = r#"name: Cargo Example
+on: [push]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Documentation example
+        run: echo "Use cargo  sbom --locked as an example"
+"#;
+    let (success, output) = run_hygiene_with_workflow("cargo-example.yml", workflow);
+    assert!(
+        success,
+        "A quoted example with repeated spaces is not a cargo command.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("cargo sbom does not support --locked"),
+        "Did not expect a cargo diagnostic from quoted example text.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_flushes_final_windows_step_before_next_job() {
+    let workflow = r#"name: Windows Then Linux
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Final
+        run: |
+          set -euo pipefail
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: echo ok
+"#;
+    let (success, output) = run_hygiene_with_workflow("windows-final.yml", workflow);
+    assert!(
+        !success,
+        "A pending Windows step must be checked before the next job starts.\n\
+         Output:\n{output}"
+    );
+    assert!(
+        output.contains(r#"Step "Final" uses Bash syntax without shell: bash"#),
+        "Expected the final Windows step diagnostic.\nOutput:\n{output}"
+    );
+
+    let explicit = workflow.replace(
+        "      - name: Final\n",
+        "      - name: Final\n        shell: bash\n",
+    );
+    let (success, output) = run_hygiene_with_workflow("windows-final-explicit.yml", &explicit);
+    assert!(
+        success,
+        "An explicit shell must exempt the final Windows step.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_rejects_unsafe_save_if_alternative() {
+    let workflow = r#"name: Unsafe Save If
+on:
+  pull_request:
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: Swatinem/rust-cache@v2.9.1
+        with:
+          save-if: ${{ true || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - run: cargo test --locked
+"#;
+    let (success, output) = run_hygiene_with_workflow("unsafe-save-if.yml", workflow);
+    assert!(
+        !success,
+        "An always-true alternative must not count as a fork gate.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("rust-cache save-if must gate fork PR writes"),
+        "Expected the unsafe save-if diagnostic.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_workflow_hygiene_wrapper_ignores_cdpath_output() {
+    let temp_root = unique_temp_dir("workflow-hygiene-cdpath");
+    for name in ["check-workflow-hygiene.sh", "check_workflow_hygiene.py"] {
+        let source = repo_root().join("scripts").join(name);
+        let content = fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("Failed to read {}: {error}", source.display()));
+        write_file(&temp_root.path().join("scripts").join(name), &content);
+    }
+    write_file(
+        &temp_root.path().join(".github/workflows/minimal.yml"),
+        "name: Minimal\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - run: echo ok\n",
+    );
+    let cdpath = temp_root.path().to_string_lossy().to_string();
+    let output = bash_command()
+        .arg("scripts/check-workflow-hygiene.sh")
+        .current_dir(temp_root.path())
+        .env("CDPATH", &cdpath)
+        .output()
+        .unwrap_or_else(|error| panic!("Failed to run hygiene checker: {error}"));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "CDPATH output must not corrupt the script directory.\nOutput:\n{combined}"
+    );
+}
+
 fn run_toolchain_with_fixtures(
     workflows: &[(&str, &str)],
     extra_files: &[(&str, &str)],

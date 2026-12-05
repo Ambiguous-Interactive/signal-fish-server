@@ -28,7 +28,6 @@ Exit codes:
 from __future__ import annotations
 
 import calendar
-import contextlib
 import datetime as dt
 import os
 import re
@@ -95,16 +94,24 @@ PULL_REQUEST_TRIGGER = re.compile(
     r"|^[ \t]*on:[ \t]*\[[^]]*pull_request",
     re.MULTILINE,
 )
-CARGO_INVOCATION = re.compile(r"(?:^|[\s(){}|&;])cargo\s+(?:\+[^\s]+\s+)?([a-z-]+)")
+CARGO_INVOCATION = re.compile(r"(?:^|[\s(){}|&;])cargo\s(?:\+[^\s]+\s+)?([a-z-]+)")
 CARGO_VERSION_PROBE = re.compile(
     r"(?:^|\s)cargo\s+(?:\+[^\s]+\s+)?(?:-V|--version|version)(?:\s|$)"
 )
 CARGO_SUBCOMMAND_VERSION_PROBE = re.compile(
     r"(?:^|\s)cargo\s+(?:\+[^\s]+\s+)?[a-z-]+\s+(?:-V|--version)(?:\s|$)"
 )
+SAVE_IF_EVENT_GATE = r"github\.event_name!=(?:'pull_request'|\"pull_request\")"
+SAVE_IF_REPO_GATE = (
+    r"github\.event\.pull_request\.head\.repo\.full_name==github\.repository"
+)
+SAVE_IF_GATE = re.compile(
+    rf"^\(?(?:{SAVE_IF_EVENT_GATE}\|\|{SAVE_IF_REPO_GATE}"
+    rf"|{SAVE_IF_REPO_GATE}\|\|{SAVE_IF_EVENT_GATE})\)?$"
+)
 BASH_SYNTAX = (
     re.compile(r"\$\(|\$\{|\[\[|;;|>&[0-9]"),
-    re.compile(r"if\s.*;.*then"),
+    re.compile(r"if\s.*;.*then", re.DOTALL),
     re.compile(r"esac"),
     re.compile(r"set -[euo]"),
     re.compile(r"\|\s*(?:grep|sed|awk) "),
@@ -158,8 +165,12 @@ def _read_text(path: Path) -> str:
 
 
 def _read_lines(path: Path) -> list[str]:
-    """Read a text file with normalized line endings."""
-    return _read_text(path).splitlines()
+    """Split only at source line endings, like the shell ``read`` loop."""
+    text = _read_text(path).replace("\r\n", "\n")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
 
 
 def _indent_level(line: str) -> int:
@@ -200,7 +211,8 @@ def _git_text(args: Sequence[str], timeout: float = 15.0) -> str | None:
     result = _run_git(args, timeout=timeout)
     if result is None or result.returncode != 0:
         return None
-    return result.stdout.decode("utf-8", "replace").strip()
+    # Command substitution removes trailing newlines, not path spaces.
+    return result.stdout.decode("utf-8", "replace").rstrip("\n")
 
 
 def _git_available() -> bool:
@@ -224,7 +236,8 @@ def _workflows() -> list[Path]:
     found: list[Path] = []
     for pattern in WORKFLOW_PATTERNS:
         for path in sorted(Path().glob(pattern)):
-            if path.is_file():
+            # Shell globs skip dot-prefixed entries; pathlib globs do not.
+            if path.is_file() and not path.name.startswith("."):
                 found.append(path)
     return found
 
@@ -894,7 +907,9 @@ def check_unpinned_tooling(reporter: Reporter, allowed_images: Sequence[str]) ->
         ".github/workflows/*.yaml",
     ):
         candidates.extend(sorted(Path().glob(pattern)))
-    candidates = [path for path in candidates if path.is_file()]
+    candidates = [
+        path for path in candidates if path.is_file() and not path.name.startswith(".")
+    ]
 
     for candidate in candidates:
         candidate_name = candidate.as_posix()
@@ -997,6 +1012,7 @@ def _windows_job_violations(lines: Sequence[str]) -> list[str]:
                 f'Step "{label}" uses Bash syntax without shell: bash '
                 f"(line {state.step_run_line})"
             )
+        state.in_step = False
 
     for line_number, line in enumerate(lines, start=1):
         if line.startswith("jobs:"):
@@ -1006,6 +1022,8 @@ def _windows_job_violations(lines: Sequence[str]) -> list[str]:
             in_jobs = False
 
         if in_jobs and re.match(r"^  [a-zA-Z_-]+:", line):
+            # A new job line precedes the leave-job branch, so flush here.
+            flush_step()
             state = _WindowsJobState(in_job=True)
             continue
 
@@ -1229,16 +1247,9 @@ def _classify_save_if(value: str) -> int:
     normalized = _normalize_save_if(value)
     if normalized in {"false", "${{false}}", "0", "${{0}}"}:
         return 3
-    gates_event = (
-        "github.event_name!='pull_request'" in normalized
-        or 'github.event_name!="pull_request"' in normalized
-    )
-    if (
-        gates_event
-        and "||" in normalized
-        and "github.event.pull_request.head.repo.full_name==github.repository"
-        in normalized
-    ):
+    if normalized.startswith("${{") and normalized.endswith("}}"):
+        normalized = normalized[3:-2]
+    if SAVE_IF_GATE.fullmatch(normalized):
         return 2
     return 1
 
@@ -1329,12 +1340,10 @@ def check_rust_cache(reporter: Reporter) -> None:
     restore_only_steps = 0
 
     for workflow in _workflows():
-        text = _read_text(workflow)
-        if PULL_REQUEST_TRIGGER.search(text) is None:
+        lines = _read_lines(workflow)
+        if PULL_REQUEST_TRIGGER.search("\n".join(lines)) is None:
             continue
-        for cache_line, save_if_state, preview in _rust_cache_records(
-            text.splitlines()
-        ):
+        for cache_line, save_if_state, preview in _rust_cache_records(lines):
             if save_if_state == 2:
                 gated_steps += 1
             elif save_if_state == 3:
@@ -1375,8 +1384,14 @@ def check_rust_cache(reporter: Reporter) -> None:
 def main() -> int:
     reporter = Reporter()
     root = _repo_root()
-    with contextlib.suppress(OSError):
+    try:
         os.chdir(root)
+    except OSError as exc:
+        print(
+            f"{RED}[ERROR]{NC} Cannot change to repository root '{root}': {exc}",
+            file=sys.stderr,
+        )
+        return 2
 
     print(f"{BLUE}Workflow Hygiene Checker{NC}")
     print(f"Repository: {root}")

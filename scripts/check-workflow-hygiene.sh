@@ -12,11 +12,14 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd -P)"
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "ERROR: python3 is required to run the workflow hygiene checker" >&2
-    exit 2
-fi
+for python in python3 python; do
+    if command -v "$python" >/dev/null 2>&1 &&
+        "$python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+        exec "$python" "$SCRIPT_DIR/check_workflow_hygiene.py" "$@"
+    fi
+done
 
-exec python3 "$SCRIPT_DIR/check_workflow_hygiene.py" "$@"
+echo "ERROR: Python 3.11 or newer is required for the workflow hygiene check." >&2
+exit 2
