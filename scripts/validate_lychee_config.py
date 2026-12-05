@@ -19,9 +19,11 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import signal
 import subprocess
 import tomllib
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +31,10 @@ CONFIG_PATH = REPO_ROOT / ".lychee.toml"
 REQUIRED_FIELDS = ("max_concurrency", "accept", "exclude", "timeout", "user_agent")
 PLACEHOLDER_URLS = ("http://localhost", "http://127.0.0.1", "ws://localhost", "mailto:")
 COMMON_EXCLUDES = ("target/", ".git/", "third_party/", "node_modules/")
+TIMEOUT_SHORT_SECONDS = 5
+TIMEOUT_LONG_SECONDS = 60
+MAX_CONCURRENCY_WARN = 100
+MATCH_TIMEOUT_SECONDS = 0.25
 
 # Lychee compiles exclusion patterns with the Rust regex crate. Python's re
 # module accepts several constructs that crate rejects, so a pattern that only
@@ -45,10 +51,14 @@ UNPORTABLE_PATTERN_PARTS = (
     re.compile(r"\(\?[aiLmsux-]*[aL]"),  # Python-only inline flags
     re.compile(r"\\[0-9]"),  # numeric backreference or octal escape
     re.compile(r"\\N\{"),  # Python named Unicode escape
+    re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}"),  # surrogate escape
+    re.compile(r"\\U0000[dD][89a-fA-F][0-9a-fA-F]{3}"),  # surrogate escape
     re.compile(r"[*+?}][+]"),  # possessive quantifier
     re.compile(r"\[\[:"),  # POSIX character class
     re.compile(r"\\Z"),  # Python-only end-of-text anchor
 )
+
+INLINE_FLAG_GROUP = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]*))?[:)]")
 
 QUOTED_BOOLEAN_ASSIGNMENT = re.compile(
     r"""^[ \t]*[^=#\n]+=[ \t]*(?:"true"|'true'|"false"|'false')[ \t]*(?:#.*)?$""",
@@ -126,6 +136,40 @@ def _has_class_set_operation(pattern: str) -> bool:
     return False
 
 
+def _has_enabled_verbose_mode(pattern: str) -> bool:
+    """Detect enabled verbose mode, where whitespace rules differ by engine."""
+    return any(
+        "x" in (match.group(1) or "") for match in INLINE_FLAG_GROUP.finditer(pattern)
+    )
+
+
+class _RegexTimeout(Exception):
+    """Stop a pathological exclusion match without ending the checker."""
+
+
+def _search_with_timeout(pattern: str, url: str) -> bool:
+    """Run one match with a small wall-clock bound where signals exist."""
+    if not hasattr(signal, "SIGALRM") or not hasattr(signal, "setitimer"):
+        return re.search(pattern, url) is not None
+
+    def _raise_timeout(_signum: int, _frame: FrameType | None) -> None:
+        raise _RegexTimeout
+
+    previous = signal.getsignal(signal.SIGALRM)
+    try:
+        signal.signal(signal.SIGALRM, _raise_timeout)
+    except ValueError:
+        return re.search(pattern, url) is not None
+    try:
+        signal.setitimer(signal.ITIMER_REAL, MATCH_TIMEOUT_SECONDS)
+        return re.search(pattern, url) is not None
+    except _RegexTimeout:
+        return False
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def _matches(pattern: str, url: str) -> bool:
     """Match one exclude regex that both Python and Lychee can interpret.
 
@@ -135,11 +179,11 @@ def _matches(pattern: str, url: str) -> bool:
     """
     if any(part.search(pattern) for part in UNPORTABLE_PATTERN_PARTS):
         return False
-    if _has_class_set_operation(pattern):
+    if _has_class_set_operation(pattern) or _has_enabled_verbose_mode(pattern):
         return False
     try:
-        return re.search(pattern, url) is not None
-    except (re.error, RecursionError):
+        return _search_with_timeout(pattern, url)
+    except (re.error, RecursionError, OverflowError):
         return False
 
 
@@ -231,7 +275,7 @@ def _mask_comments_and_multiline_strings(source: str) -> str:
                         masked.append(source[index])
                         index += 1
                     continue
-                if current == quote or current == "\n":
+                if current in (quote, "\n"):
                     break
             continue
         masked.append(char)
@@ -257,14 +301,16 @@ def _has_quoted_boolean(source: str, config: dict[str, Any]) -> bool:
 
 def _test_lychee_syntax(checker: Checker) -> bool:
     """Run the tool's own parser when lychee is available."""
-    if shutil.which("lychee") is None:
+    lychee = shutil.which("lychee")
+    if lychee is None:
         checker.warn("lychee is not installed (cannot test configuration)")
         checker.warn("Install with: cargo install lychee")
         return True
 
     checker.info("Testing configuration syntax...")
+    # Fixed local tool and absolute paths; no caller-controlled arguments.
     result = subprocess.run(
-        ["lychee", "--dump", str(CONFIG_PATH)],
+        [lychee, "--config", str(CONFIG_PATH), "--dump", str(CONFIG_PATH)],
         check=False,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -316,10 +362,10 @@ def _check_timeout(checker: Checker, config: dict[str, Any]) -> None:
     if not _is_non_negative_integer(timeout):
         checker.error(f"timeout must be an integer, got: {_literal(timeout)}")
         return
-    if timeout < 5:
+    if timeout < TIMEOUT_SHORT_SECONDS:
         checker.warn(f"Timeout is very short ({timeout} seconds)")
         checker.warn("Consider increasing to at least 10 seconds")
-    elif timeout > 60:
+    elif timeout > TIMEOUT_LONG_SECONDS:
         checker.warn(f"Timeout is very long ({timeout} seconds)")
         checker.warn("Consider reducing to 30-60 seconds")
     else:
@@ -337,7 +383,7 @@ def _check_max_concurrency(checker: Checker, config: dict[str, Any]) -> None:
         return
     if concurrency < 1:
         checker.error("max_concurrency must be at least 1")
-    elif concurrency > 100:
+    elif concurrency > MAX_CONCURRENCY_WARN:
         checker.warn(f"max_concurrency is very high ({concurrency})")
         checker.warn("Consider reducing to 10-50 to avoid rate limiting")
     else:

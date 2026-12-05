@@ -57,7 +57,7 @@ fn install_fake_lychee(temp_root: &Path) -> std::path::PathBuf {
     let fake_lychee = temp_root.join("bin/lychee");
     write_file(
         &fake_lychee,
-        "#!/usr/bin/env bash\nset -euo pipefail\nif [ \"${1:-}\" = \"--dump\" ]; then exit 0; fi\nexit 1\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\nhas_config=0\nhas_dump=0\nfor arg in \"$@\"; do\n    if [ \"$arg\" = \"--config\" ]; then has_config=1; fi\n    if [ \"$arg\" = \"--dump\" ]; then has_dump=1; fi\ndone\n[ \"$has_config\" -eq 1 ] && [ \"$has_dump\" -eq 1 ]\n",
     );
 
     #[cfg(unix)]
@@ -726,5 +726,64 @@ fn test_validate_lychee_config_accepts_rust_unicode_escapes() {
     assert!(
         output.contains("Excludes: http://localhost"),
         "a Rust-supported Unicode escape must count as an exclusion.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_ignores_verbose_mode_differences() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16")
+        .replace("\"^https?://localhost\",", "'(?x)http://local[ -~]ost',");
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "verbose mode is a conservative warning, not an error.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing exclusion for: http://localhost"),
+        "Python and Rust class whitespace rules differ in verbose mode.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Excludes: http://localhost"),
+        "verbose mode must not claim exclusion coverage.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_ignores_surrogate_escapes() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16")
+        .replace("\"^https?://localhost\",", "'http://localhost|x\\ud800',");
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "a surrogate escape is a conservative warning, not an error.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing exclusion for: http://localhost"),
+        "Rust rejects surrogate escapes, so the alternative must not count.\nOutput:\n{output}"
+    );
+    assert!(
+        !output.contains("Excludes: http://localhost"),
+        "a surrogate escape must not claim exclusion coverage.\nOutput:\n{output}"
+    );
+}
+
+#[test]
+fn test_validate_lychee_config_survives_oversized_repetition() {
+    let config = lychee_config_with_assignments("timeout = 20", "max_concurrency = 16")
+        .replace("\"^https?://localhost\",", "'a{999999999999}',");
+
+    let (exit_code, output) = run_validator_with_config(&config);
+
+    assert_eq!(
+        exit_code, 0,
+        "an oversized repetition is a warning, not a crash.\nOutput:\n{output}"
+    );
+    assert!(
+        output.contains("Missing exclusion for: http://localhost"),
+        "an oversized repetition must not claim exclusion coverage.\nOutput:\n{output}"
     );
 }
