@@ -434,6 +434,42 @@ fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
 }
 
 #[test]
+fn first_rebuild_agent_state_migration_is_available() {
+    let contract = "The first rebuild replaces the old container home with a new \
+                    empty agent volume. A gitignored, 0700 workspace backup must \
+                    let users stage the old .codex/.claude/npm/OpenCode state \
+                    before removal, and post-create must restore it into an \
+                    empty agent volume.";
+
+    let script = read_live("scripts/migrate-agent-state.sh");
+    require_fragments(
+        &script,
+        &[
+            "export_state",
+            "restore_agent_state_backup",
+            "chmod 0700",
+            "clean",
+        ],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/lib-agent-tools.sh"),
+        &["restore_agent_state_backup", "migrated-from-backup"],
+        contract,
+    );
+    require_fragments(
+        &read_live(".gitignore"),
+        &[".devcontainer/agent-state-backup/"],
+        contract,
+    );
+    require_fragments(
+        &read_live(".dockerignore"),
+        &[".devcontainer/agent-state-backup/"],
+        contract,
+    );
+}
+
+#[test]
 fn scratch_cleanup_is_bounded_and_independent_of_agent_refresh() {
     let live = read_live(".devcontainer/post-start.sh");
     require_fragments(

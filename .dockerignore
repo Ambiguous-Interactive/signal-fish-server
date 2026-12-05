@@ -5,3 +5,6 @@ coverage/
 # Local credentials are runtime-only, never part of the build context.
 .env
 .env.*
+
+# First-rebuild agent state migration (contains credentials)
+.devcontainer/agent-state-backup/

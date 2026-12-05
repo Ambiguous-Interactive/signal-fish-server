@@ -109,10 +109,24 @@ offline and does not re-run authentication.
 
 ## Migration
 
-The agent volume starts empty. A rebuild therefore does not automatically copy
-the old container's `~/.codex`, `~/.claude`, `~/.npm-global`, or
-`~/.local/share/opencode`. Sign in again, or copy the directories into the
-volume before removing the old container if the history matters.
+The agent volume starts empty on the first rebuild. In the **old** container,
+stage the existing state before rebuilding:
+
+```bash
+bash scripts/migrate-agent-state.sh export
+```
+
+This writes a gitignored, `0700` `.devcontainer/agent-state-backup/`. Rebuild;
+post-create restores the backup into the empty agent volume. After verifying
+the new container, remove the credential-bearing backup:
+
+```bash
+bash scripts/migrate-agent-state.sh clean
+```
+
+The backup covers `~/.codex`, `~/.claude`, `~/.npm-global`, Claude and OpenCode
+data/state/config, and `~/.local/bin`. If the old container is already gone,
+sign in again instead.
 
 ## No version pins
 

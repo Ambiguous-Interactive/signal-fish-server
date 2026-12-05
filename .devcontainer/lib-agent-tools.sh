@@ -105,6 +105,50 @@ ensure_agent_symlink() {
     ln -s "$target" "$link"
 }
 
+# Restore a workspace-staged migration backup into an empty agent volume. The
+# backup is created by scripts/migrate-agent-state.sh before the old container
+# is removed. Existing target data always wins; the backup is left for cleanup.
+restore_agent_state_backup() {
+    local backup="${AGENT_TOOLS_LIB_DIR}/agent-state-backup"
+    local link_spec
+    local name
+    local source
+    local target
+    local mappings=(
+        "codex:codex"
+        "claude:claude"
+        "claude-versions:claude-versions"
+        "opencode:opencode"
+        "opencode-data:opencode-data"
+        "opencode-state:opencode-state"
+        "opencode-config:opencode-config"
+        "npm-global:npm-global"
+        "bin:bin"
+    )
+
+    if [[ ! -d "$backup" ]]; then
+        return 0
+    fi
+
+    for link_spec in "${mappings[@]}"; do
+        name="${link_spec%%:*}"
+        target="${AGENT_HOME}/${link_spec#*:}"
+        source="${backup}/${name}"
+        if [[ ! -d "$source" ]]; then
+            continue
+        fi
+        if [[ -n "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+            continue
+        fi
+        mkdir -p "$target" || return 1
+        cp -a "$source/." "$target/" || return 1
+        echo "[setup] Restored ${name} from the agent-state migration backup."
+    done
+
+    mkdir -p "$AGENT_STATE" || return 1
+    date -u +%Y-%m-%dT%H:%M:%SZ >"${AGENT_STATE}/migrated-from-backup" || return 1
+}
+
 install_claude_process_wrapper() {
     local source="${AGENT_TOOLS_LIB_DIR}/claude-process-wrapper.sh"
     local target="${AGENT_BIN}/claude-process-wrapper"
@@ -176,6 +220,7 @@ prepare_agent_home() {
         fi
     done
     mkdir -p "$HOME/.config" "$HOME/.local/share" "$HOME/.local/state" || return 1
+    restore_agent_state_backup || return 1
 
     for link_spec in "${links[@]}"; do
         link="${link_spec%%:*}"

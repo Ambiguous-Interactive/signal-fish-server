@@ -53,7 +53,12 @@ description: >-
    `scripts/agent-cli.sh update`; `SIGNAL_FISH_AGENT_AUTOUPDATE=1` is the opt-in
    launch update. The npm-only refresh keeps its bulk `npm outdated -g --json`
    fast path and remains offline-safe.
-5. **Fast attach and best effort**: keep `waitFor: updateContentCommand`
+5. **Migration**: the first rebuild starts an empty agent volume. In the old
+   container, `scripts/migrate-agent-state.sh export` stages state under the
+   gitignored `.devcontainer/agent-state-backup/`; post-create restores it into
+   empty targets. `clean` removes the credential-bearing backup after verify.
+
+6. **Fast attach and best effort**: keep `waitFor: updateContentCommand`
    explicit so post-create work runs behind the editor attach point. Every
    step in post-create/post-start warns and continues; a failure must never
    block the container from opening. Bootstrap functions `return`, never
@@ -69,7 +74,7 @@ description: >-
    Do not create session-named target trees or leave experiment trees in `/tmp`.
    Keep durable reports outside scratch; successful runs are removed immediately.
    See [storage maintenance](../../../docs/development/devcontainer-storage.md).
-6. **GitHub MCP everywhere**: the pinned, checksum-verified
+7. **GitHub MCP everywhere**: the pinned, checksum-verified
    `github-mcp-server` binary (`ARG GITHUB_MCP_VERSION` in the Dockerfile)
    is wired into every harness below through `.devcontainer/github-mcp.sh`.
    The launcher prefers the `GITHUB_PERSONAL_ACCESS_TOKEN`/`GITHUB_MCP_PAT`
@@ -81,7 +86,7 @@ description: >-
    environment/`.env.local` token via `gh auth login --with-token`; the token is
    piped on stdin and never echoed, logged, or passed as an argument.
 
-7. **Z.AI MCP everywhere**: all frontends invoke `.devcontainer/zai-mcp.mjs`
+8. **Z.AI MCP everywhere**: all frontends invoke `.devcontainer/zai-mcp.mjs`
    over stdio. It parses repository `.env.local` at startup using Node `parseEnv`;
    file keys override inherited credentials, including explicit empty values.
    Missing files/keys fall back to `Z_AI_API_KEY`. Restart MCP servers after key
@@ -91,7 +96,7 @@ description: >-
    launcher paths and preserves custom tables. No keys are stored in config.
    Keep `.env*` out of Docker builds; empty `.env.local` is valid without MCP use.
    `check-zai-mcp.py --live` checks the exact launcher through tools/list.
-8. **The image builds and runs in CI**: `.github/workflows/devcontainer-build.yml`
+9. **The image builds and runs in CI**: `.github/workflows/devcontainer-build.yml`
    builds the devcontainer image via `devcontainers/ci` on `.devcontainer/**`
    changes and monthly (upstream base-image/feature drift). Feature installs
    only fail at image-build time, so this is the only check that catches
