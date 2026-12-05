@@ -895,8 +895,9 @@ refresh_agent_npm_tools() {
     ((failures == 0))
 }
 
-# Read a GitHub token from the environment or .env.local. The value is only
-# assigned to a shell variable; callers must never echo or log it.
+# Read a GitHub token from the environment or .env.local into a private shell
+# variable. It is never printed, logged, or passed as a command-line argument.
+SIGNAL_FISH_GITHUB_CLI_TOKEN=""
 github_token_from_env_or_file() {
     local token="${GITHUB_PERSONAL_ACCESS_TOKEN:-${GITHUB_MCP_PAT:-}}"
     local env_file="${AGENT_TOOLS_LIB_DIR}/../.env.local"
@@ -913,7 +914,7 @@ github_token_from_env_or_file() {
             token="$file_token"
         fi
     fi
-    printf '%s' "$token"
+    SIGNAL_FISH_GITHUB_CLI_TOKEN="$token"
 }
 
 # Wire the GitHub CLI from the same env-file credential that feeds the MCP
@@ -928,7 +929,9 @@ configure_github_cli() {
         return 0
     fi
 
-    token="$(github_token_from_env_or_file)"
+    github_token_from_env_or_file
+    token="$SIGNAL_FISH_GITHUB_CLI_TOKEN"
+    SIGNAL_FISH_GITHUB_CLI_TOKEN=""
     if [[ -z "$token" ]]; then
         echo "[setup] GitHub CLI is not authenticated; no token in the environment or .env.local."
         return 0
