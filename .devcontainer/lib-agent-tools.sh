@@ -903,12 +903,30 @@ github_token_from_env_or_file() {
     local file_token=""
 
     if [[ -f "$env_file" ]]; then
-        file_token="$(
-            grep -E '^(export )?(GITHUB_PERSONAL_ACCESS_TOKEN|GITHUB_MCP_PAT)=' \
-                "$env_file" 2>/dev/null |
-                tail -n 1 | cut -d= -f2- | tr -d '\r' |
-                sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//' || true
-        )"
+        if command -v node >/dev/null 2>&1; then
+            # Match the Z.AI launcher's dotenv semantics (quotes and inline
+            # comments). The value is captured by the caller, never printed.
+            file_token="$(
+                node -e '
+                    const { parseEnv } = require("node:util");
+                    const { readFileSync } = require("node:fs");
+                    const values = parseEnv(readFileSync(process.argv[1], "utf8"));
+                    process.stdout.write(
+                        values.GITHUB_PERSONAL_ACCESS_TOKEN ??
+                        values.GITHUB_MCP_PAT ??
+                        ""
+                    );
+                ' "$env_file" 2>/dev/null || true
+            )"
+        else
+            file_token="$(
+                grep -E '^(export )?(GITHUB_PERSONAL_ACCESS_TOKEN|GITHUB_MCP_PAT)=' \
+                    "$env_file" 2>/dev/null |
+                    tail -n 1 | cut -d= -f2- | tr -d '\r' |
+                    sed -e 's/[[:space:]]#.*$//' \
+                        -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//' || true
+            )"
+        fi
         if [[ -n "$file_token" ]]; then
             token="$file_token"
         fi

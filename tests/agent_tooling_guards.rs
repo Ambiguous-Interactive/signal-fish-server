@@ -397,6 +397,7 @@ fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
             "configure_github_cli",
             "GITHUB_MCP_PAT",
             ".env.local",
+            "parseEnv",
             "gh auth login --with-token",
         ],
         contract,
