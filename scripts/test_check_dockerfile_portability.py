@@ -631,6 +631,23 @@ class DockerfilePortabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Dockerfile:2: Brace expansion detected", result.stdout)
 
+    def test_ansi_c_quote_escaped_apostrophe_is_literal(self):
+        self.assert_passes(
+            r"""
+            FROM debian:bookworm
+            RUN echo $'it\'s {a,b}'
+            """
+        )
+
+    def test_ansi_c_quote_does_not_hide_following_syntax(self):
+        self.assert_fails(
+            r"""
+            FROM debian:bookworm
+            RUN echo $'it\'s' {c,d}
+            """,
+            "Brace expansion detected",
+        )
+
     def test_escaped_bash_syntax_is_literal(self):
         self.assert_passes(
             """

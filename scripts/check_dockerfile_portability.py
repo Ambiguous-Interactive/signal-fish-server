@@ -870,6 +870,19 @@ def escaped_fragment(text: str, index: int) -> Tuple[str, int]:
     return "  ", index + 2
 
 
+def ansi_c_quote_end(text: str, index: int) -> int:
+    """Return the exclusive end of a $'...' quote that starts at index."""
+    end = index + 2
+    while end < len(text):
+        if text[end] == "\\" and end + 1 < len(text):
+            end += 2
+            continue
+        if text[end] == "'":
+            return end + 1
+        end += 1
+    return len(text)
+
+
 def substitution_parts(span: str) -> Tuple[str, str, str]:
     """Split one command substitution into prefix, inner text, and suffix."""
     if span.startswith("$("):
@@ -908,6 +921,12 @@ def mask_quoted_shell_source(text: str) -> str:
     index = 0
     while index < len(text):
         character = text[index]
+        if text.startswith("$'", index):
+            end = ansi_c_quote_end(text, index)
+            masked.append(" " * (end - index))
+            index = end
+            word_start = False
+            continue
         if character == "'":
             end = text.find("'", index + 1)
             if end < 0:
@@ -972,6 +991,12 @@ def normalize_shell_source(text: str) -> str:
     index = 0
     while index < len(text):
         character = text[index]
+        if text.startswith("$'", index):
+            end = ansi_c_quote_end(text, index)
+            normalized.append(text[index:end])
+            index = end
+            word_start = False
+            continue
         if character == "'":
             end = text.find("'", index + 1)
             if end < 0:
