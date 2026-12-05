@@ -328,6 +328,7 @@ assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/cl
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/claude-versions /home/vscode/.local/share/claude" "Devcontainer links Claude versions into the agent volume"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode-data /home/vscode/.local/share/opencode" "Devcontainer links OpenCode data into the agent volume"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode-state /home/vscode/.local/state/opencode" "Devcontainer links OpenCode state into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode-config /home/vscode/.config/opencode" "Devcontainer links OpenCode config into the agent volume"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode /home/vscode/.opencode" "Devcontainer links OpenCode install into the agent volume"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global" "Devcontainer links npm globals into the agent volume"
 assert_contains_literal "$DEVCONTAINER_JSON" 'source=${devcontainerId}-agent,target=/home/vscode/.agent,type=volume' "Devcontainer mounts one durable agent volume"
@@ -357,6 +358,8 @@ assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "codex update" "Agent tooling 
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "claude update" "Agent tooling library updates Claude natively"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode upgrade --method curl" "Agent tooling library updates OpenCode natively"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode service restart" "Agent tooling library restarts the OpenCode service after update"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode_upgrade_failed" "Agent tooling library restores OpenCode after a nonzero upgrade"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "restoring the previous binary" "Agent tooling library reports OpenCode rollback"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "flock" "Agent tooling library serializes updates"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" '$AGENT_BIN/agent-cli' "Agent tooling library exposes the maintenance command on PATH"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "github_token_from_env_or_file" "Agent tooling library reads the GitHub token without printing it"
@@ -464,6 +467,8 @@ assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" '$workspace_root/node_modu
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" '$workspace_root/clients/browser/node_modules' "Runtime smoke check verifies the browser local npm dependency volume"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "scripts/test_zai_mcp.py" "Runtime smoke check exercises Z.AI auth regression tests"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "zai-mcp-server" "Runtime smoke check verifies the Z.AI Vision MCP binary"
+assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "command -v zai-mcp-server" "Runtime smoke check handles zai-mcp-server without masking failures"
+assert_not_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "|| true" "Runtime smoke check never masks a command failure"
 
 if [ "$ERRORS" -gt 0 ]; then
     echo ""

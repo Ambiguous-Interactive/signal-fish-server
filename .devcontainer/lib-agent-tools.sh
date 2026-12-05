@@ -121,6 +121,7 @@ prepare_agent_home() {
         opencode
         opencode-data
         opencode-state
+        opencode-config
         npm-global
         state
     )
@@ -131,6 +132,7 @@ prepare_agent_home() {
         "${HOME}/.local/share/claude:${AGENT_HOME}/claude-versions"
         "${HOME}/.local/share/opencode:${AGENT_HOME}/opencode-data"
         "${HOME}/.local/state/opencode:${AGENT_HOME}/opencode-state"
+        "${HOME}/.config/opencode:${AGENT_HOME}/opencode-config"
         "${HOME}/.opencode:${AGENT_HOME}/opencode"
         "${HOME}/.npm-global:${AGENT_HOME}/npm-global"
     )
@@ -162,7 +164,7 @@ prepare_agent_home() {
             return 1
         fi
     done
-    mkdir -p "$HOME/.local/share" "$HOME/.local/state" || return 1
+    mkdir -p "$HOME/.config" "$HOME/.local/share" "$HOME/.local/state" || return 1
 
     for link_spec in "${links[@]}"; do
         link="${link_spec%%:*}"
@@ -389,6 +391,7 @@ update_agent_clis() {
     local force="${1:-0}"
     local failures=0
     local opencode_bin=""
+    local opencode_upgrade_failed=0
     local opencode_prev="${AGENT_STATE}/opencode.prev"
 
     prepare_agent_home || return 1
@@ -421,6 +424,7 @@ update_agent_clis() {
         echo "[setup] Updating OpenCode..."
         if ! opencode upgrade --method curl; then
             failures=$((failures + 1))
+            opencode_upgrade_failed=1
         fi
         if ! opencode service restart >/dev/null 2>&1; then
             echo "[setup] Warning: could not restart the OpenCode service after update."
@@ -433,12 +437,15 @@ update_agent_clis() {
     echo "[setup] Updating Claude Code..."
     claude update || failures=$((failures + 1))
 
-    if [[ -n "$opencode_bin" ]] && ! "$opencode_bin" --version >/dev/null 2>&1; then
-        echo "[setup] ERROR: updated OpenCode is not runnable; restoring the previous binary."
+    if [[ -n "$opencode_bin" ]] \
+        && { ((opencode_upgrade_failed == 1)) || ! "$opencode_bin" --version >/dev/null 2>&1; }; then
+        echo "[setup] ERROR: OpenCode update failed; restoring the previous binary."
         if cp -a "$opencode_prev" "$opencode_bin"; then
             chmod 0755 "$opencode_bin" || true
         fi
-        failures=$((failures + 1))
+        if ((opencode_upgrade_failed == 0)); then
+            failures=$((failures + 1))
+        fi
     fi
 
     write_agent_manifest || true

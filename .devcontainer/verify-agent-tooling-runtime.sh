@@ -39,6 +39,7 @@ done <<EOF
 /home/vscode/.local/share/claude $agent_home/claude-versions
 /home/vscode/.local/share/opencode $agent_home/opencode-data
 /home/vscode/.local/state/opencode $agent_home/opencode-state
+/home/vscode/.config/opencode $agent_home/opencode-config
 /home/vscode/.opencode $agent_home/opencode
 /home/vscode/.npm-global $agent_home/npm-global
 EOF
@@ -90,11 +91,17 @@ if ! env -i PATH="/home/vscode/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sb
     exit 1
 fi
 
-# Nanocoder and the Z.AI MCP server still use Node; prove the node shim beside
-# them resolves in a non-interactive shell.
+# Nanocoder still uses Node; prove the node shim beside it resolves in a
+# non-interactive shell. zai-mcp-server has no stable --version contract, so
+# check its launcher separately instead of masking every failure.
 if ! env -i PATH="/home/vscode/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    bash -c 'nanocoder --version >/dev/null && node --version >/dev/null && zai-mcp-server --version >/dev/null 2>&1 || true'; then
-    echo "ERROR: the npm-delivered agent tools cannot resolve node from their own bin directory." >&2
+    bash -c 'nanocoder --version >/dev/null && node --version >/dev/null'; then
+    echo "ERROR: Nanocoder or the node shim cannot run from the npm bin directory." >&2
+    exit 1
+fi
+if ! env -i PATH="/home/vscode/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    bash -c 'command -v zai-mcp-server >/dev/null && node --version >/dev/null'; then
+    echo "ERROR: zai-mcp-server is not available from the npm bin directory." >&2
     exit 1
 fi
 

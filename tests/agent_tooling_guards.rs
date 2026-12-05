@@ -305,6 +305,7 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
             "ln -s /home/vscode/.agent/claude-versions /home/vscode/.local/share/claude",
             "ln -s /home/vscode/.agent/opencode-data /home/vscode/.local/share/opencode",
             "ln -s /home/vscode/.agent/opencode-state /home/vscode/.local/state/opencode",
+            "ln -s /home/vscode/.agent/opencode-config /home/vscode/.config/opencode",
             "ln -s /home/vscode/.agent/opencode /home/vscode/.opencode",
             "ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global",
         ],
@@ -331,6 +332,8 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
             "claude update",
             "opencode upgrade --method curl",
             "opencode service restart",
+            "opencode_upgrade_failed",
+            "restoring the previous binary",
             "flock",
             "@nanocollective/nanocoder@latest",
             "@z_ai/mcp-server@latest",
@@ -340,6 +343,11 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
     forbid_fragments(
         &read_raw(".devcontainer/lib-agent-tools.sh"),
         &["@openai/codex@latest", "@opencode/cli@latest", "migrate_opencode_to_v2"],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/verify-agent-tooling-runtime.sh"),
+        &["|| true"],
         contract,
     );
 

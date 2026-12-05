@@ -17,6 +17,7 @@ The `${devcontainerId}-agent` volume mounts at `/home/vscode/.agent`:
 | `~/.agent/opencode` | OpenCode native binary |
 | `~/.agent/opencode-data` | OpenCode data and auth database |
 | `~/.agent/opencode-state` | OpenCode session state |
+| `~/.agent/opencode-config` | OpenCode user configuration |
 | `~/.agent/npm-global` | Nanocoder and Z.AI npm globals |
 | `~/.agent/state` | Update lock, backup, and version manifest |
 
@@ -29,6 +30,7 @@ The vendor-default paths are symlinked into the volume by the Dockerfile:
 ~/.local/share/claude     -> ~/.agent/claude-versions
 ~/.local/share/opencode   -> ~/.agent/opencode-data
 ~/.local/state/opencode   -> ~/.agent/opencode-state
+~/.config/opencode        -> ~/.agent/opencode-config
 ~/.opencode               -> ~/.agent/opencode
 ~/.npm-global             -> ~/.agent/npm-global
 ```

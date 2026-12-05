@@ -175,8 +175,10 @@ RUN set -eux; \
     "$AGENT_HOME/opencode" \
     "$AGENT_HOME/opencode-data" \
     "$AGENT_HOME/opencode-state" \
+    "$AGENT_HOME/opencode-config" \
     "$AGENT_HOME/npm-global" \
     "$AGENT_HOME/state" \
+    /home/vscode/.config \
     /home/vscode/.local/share \
     /home/vscode/.local/state; \
     migrate_agent_dir() { \
@@ -193,6 +195,7 @@ RUN set -eux; \
     migrate_agent_dir /home/vscode/.local/share/claude "$AGENT_HOME/claude-versions"; \
     migrate_agent_dir /home/vscode/.local/share/opencode "$AGENT_HOME/opencode-data"; \
     migrate_agent_dir /home/vscode/.local/state/opencode "$AGENT_HOME/opencode-state"; \
+    migrate_agent_dir /home/vscode/.config/opencode "$AGENT_HOME/opencode-config"; \
     migrate_agent_dir /home/vscode/.opencode "$AGENT_HOME/opencode"; \
     migrate_agent_dir /home/vscode/.npm-global "$AGENT_HOME/npm-global"; \
     ln -s /home/vscode/.agent/bin /home/vscode/.local/bin; \
@@ -201,6 +204,7 @@ RUN set -eux; \
     ln -s /home/vscode/.agent/claude-versions /home/vscode/.local/share/claude; \
     ln -s /home/vscode/.agent/opencode-data /home/vscode/.local/share/opencode; \
     ln -s /home/vscode/.agent/opencode-state /home/vscode/.local/state/opencode; \
+    ln -s /home/vscode/.agent/opencode-config /home/vscode/.config/opencode; \
     ln -s /home/vscode/.agent/opencode /home/vscode/.opencode; \
     ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global
 
