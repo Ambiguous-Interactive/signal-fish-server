@@ -8,6 +8,29 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+fn utc_date_days_ago(days_ago: u64) -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock must be after the Unix epoch")
+        .as_secs();
+    let days = (seconds / 86_400) as i64 - days_ago as i64;
+
+    // Howard Hinnant's civil-from-days conversion.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let mut year = yoe + era * 400;
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 fn run_hygiene_with_fixture(
     workflow_name: &str,
     workflow_content: &str,
@@ -1199,7 +1222,8 @@ jobs:
         "Expected the stale-nightly diagnostic.\nOutput:\n{output}"
     );
 
-    let recent = stale.replace("2020-01-01", "2099-01-01");
+    let recent_date = utc_date_days_ago(1);
+    let recent = stale.replace("2020-01-01", &recent_date);
     let (success, output) = run_hygiene_with_workflow("recent-nightly.yml", &recent);
     assert!(
         success,
