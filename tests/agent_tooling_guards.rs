@@ -332,6 +332,7 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
             "claude update",
             "opencode upgrade --method curl",
             "opencode service restart",
+            "elif ! opencode service restart",
             "opencode_upgrade_failed",
             "restoring the previous binary",
             "flock",

@@ -425,8 +425,7 @@ update_agent_clis() {
         if ! opencode upgrade --method curl; then
             failures=$((failures + 1))
             opencode_upgrade_failed=1
-        fi
-        if ! opencode service restart >/dev/null 2>&1; then
+        elif ! opencode service restart >/dev/null 2>&1; then
             echo "[setup] Warning: could not restart the OpenCode service after update."
         fi
     fi

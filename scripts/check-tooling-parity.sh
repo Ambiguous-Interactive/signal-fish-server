@@ -358,6 +358,7 @@ assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "codex update" "Agent tooling 
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "claude update" "Agent tooling library updates Claude natively"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode upgrade --method curl" "Agent tooling library updates OpenCode natively"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode service restart" "Agent tooling library restarts the OpenCode service after update"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "elif ! opencode service restart" "Restart happens only after a successful OpenCode upgrade"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode_upgrade_failed" "Agent tooling library restores OpenCode after a nonzero upgrade"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "restoring the previous binary" "Agent tooling library reports OpenCode rollback"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "flock" "Agent tooling library serializes updates"
