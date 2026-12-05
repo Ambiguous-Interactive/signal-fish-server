@@ -374,7 +374,8 @@ To check external links, run: lychee --config .lychee.toml <file>
 
 ### 2. Lychee Config Validation: `scripts/validate-lychee-config.sh`
 
-Validate `.lychee.toml` configuration file.
+Validate `.lychee.toml` configuration file. The wrapper requires Python 3.11
+or newer as `python3` or `python`.
 
 **Usage:**
 
@@ -542,8 +543,12 @@ cargo fmt --check
 
 ### Full CI Validation Locally
 
+Python 3.11 or newer must be available as `python3` or `python` on `PATH` for
+the repository script checks.
+
 ```bash
 # Explicit deep diagnosis; routine iteration uses scripts/dev-loop.sh
+python3 -c 'import tomllib'
 cargo fmt --check
 cargo clippy --all-targets --all-features
 cargo test --all-features
@@ -694,7 +699,7 @@ cargo test --manifest-path tools/repo-checks/Cargo.toml --test ci_config_tests
 
 # Check for syntax errors
 # For .lychee.toml
-lychee --dump .lychee.toml
+lychee --config .lychee.toml --dump .lychee.toml
 
 # For .rumdl.toml
 bash scripts/check-markdown.sh
