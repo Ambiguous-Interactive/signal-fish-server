@@ -187,30 +187,53 @@ def _has_boolean_string_value(value: object) -> bool:
     return isinstance(value, str) and value in {"true", "false"}
 
 
-def _mask_multiline_strings(source: str) -> str:
-    """Remove multiline string bodies so their text cannot look like keys."""
+def _mask_comments_and_multiline_strings(source: str) -> str:
+    """Remove comments and multiline string bodies before the source scan.
+
+    A triple quote inside a comment must not start a multiline mask, and a
+    hash inside a single-line string must not start a comment. The scanner
+    tracks both string forms so only real code and single-line strings reach
+    the quoted-boolean pattern.
+    """
     masked: list[str] = []
     index = 0
     while index < len(source):
-        delimiter = ""
-        for candidate in ('"""', "'''"):
-            if source.startswith(candidate, index):
-                delimiter = candidate
-                break
-        if not delimiter:
-            masked.append(source[index])
-            index += 1
+        char = source[index]
+        if char == "#":
+            while index < len(source) and source[index] != "\n":
+                index += 1
             continue
-        index += len(delimiter)
-        while index < len(source):
-            if delimiter == '"""' and source[index] == "\\":
-                index += 2
-                continue
-            if source.startswith(delimiter, index):
-                index += len(delimiter)
-                break
+        if source.startswith('"""', index) or source.startswith("'''", index):
+            delimiter = source[index : index + 3]
+            index += 3
+            while index < len(source):
+                if delimiter == '"""' and source[index] == "\\":
+                    index += 2
+                    continue
+                if source.startswith(delimiter, index):
+                    index += 3
+                    break
+                index += 1
+            masked.append("\n")
+            continue
+        if char in ('"', "'"):
+            quote = char
+            masked.append(char)
             index += 1
-        masked.append("\n")
+            while index < len(source):
+                current = source[index]
+                masked.append(current)
+                index += 1
+                if current == "\\" and quote == '"':
+                    if index < len(source):
+                        masked.append(source[index])
+                        index += 1
+                    continue
+                if current == quote or current == "\n":
+                    break
+            continue
+        masked.append(char)
+        index += 1
     return "".join(masked)
 
 
@@ -224,7 +247,10 @@ def _has_quoted_boolean(source: str, config: dict[str, Any]) -> bool:
     """
     if not _has_boolean_string_value(config):
         return False
-    return QUOTED_BOOLEAN_ASSIGNMENT.search(_mask_multiline_strings(source)) is not None
+    return (
+        QUOTED_BOOLEAN_ASSIGNMENT.search(_mask_comments_and_multiline_strings(source))
+        is not None
+    )
 
 
 def _test_lychee_syntax(checker: Checker) -> bool:
