@@ -701,6 +701,16 @@ class DockerfilePortabilityTests(unittest.TestCase):
             """
         )
 
+    def test_source_redirection_target_is_not_a_command(self):
+        self.assert_passes(
+            """
+            FROM debian:bookworm
+            RUN >source
+            RUN 2>source
+            RUN cat >source
+            """
+        )
+
     def test_continued_line_can_join_a_literal_hash(self):
         path = self.write_dockerfile(
             "FROM debian:bookworm\n"

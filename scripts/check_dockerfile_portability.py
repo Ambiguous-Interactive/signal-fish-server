@@ -1152,6 +1152,10 @@ def contains_source_command(text: str) -> bool:
     for word_index, word in enumerate(words):
         if raw_word_value(word) != "source":
             continue
+        if follows_redirection(normalized, word) or is_fd_redirection(
+            normalized, word
+        ):
+            continue
         if raw_word_command_position(normalized, words, word_index):
             return True
     for start, end in outer_substitution_spans(normalized):
