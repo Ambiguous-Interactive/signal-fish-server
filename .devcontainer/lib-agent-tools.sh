@@ -955,6 +955,8 @@ configure_github_cli() {
     fi
 
     if printf '%s\n' "$token" | gh auth login --with-token --hostname github.com >/dev/null 2>&1; then
+        # Make plain `git push` use the same credential helper as gh.
+        gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
         echo "[setup] GitHub CLI authenticated from the environment or .env.local."
         return 0
     fi

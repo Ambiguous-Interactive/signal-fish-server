@@ -399,6 +399,7 @@ fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
             ".env.local",
             "parseEnv",
             "gh auth login --with-token",
+            "gh auth setup-git",
         ],
         contract,
     );

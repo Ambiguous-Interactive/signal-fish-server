@@ -368,6 +368,7 @@ assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "configure_github_cli" "Agent 
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "gh auth login --with-token" "GitHub CLI authentication uses stdin, not an argument"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "GITHUB_MCP_PAT" "GitHub CLI accepts the env-file token key"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "parseEnv" "GitHub CLI uses dotenv semantics for inline comments"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "gh auth setup-git" "GitHub CLI wires the git credential helper"
 assert_contains_literal "$DEVCONTAINER_POST_CREATE" "configure_github_cli" "Post-create auto-wires the GitHub CLI"
 assert_contains_literal "$DEVCONTAINER_POST_START" "configure_github_cli" "Post-start repairs GitHub CLI authentication"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "gh auth status --hostname github.com" "Runtime check verifies GitHub CLI authentication"
