@@ -401,10 +401,6 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
 
         tokio::time::sleep(config.sample).await;
         stop.store(true, Ordering::Release);
-        // The send window ends here. Producer joins and the consumer drain are
-        // outside the throughput denominator; their CPU is charged to the
-        // deliveries that caused it.
-        let elapsed = started.elapsed();
         let mut sends = 0;
         for producer in producers {
             match tokio::time::timeout(PRODUCER_STOP_GRACE, producer).await {
@@ -414,6 +410,11 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
                 Err(_) => return Err("producer did not stop inside the grace window".to_string()),
             }
         }
+        // The send window ends after every producer finishes its last accepted
+        // broadcast. The join waits only for that in-flight work, so the
+        // numerator and the duration cover the same interval. The consumer
+        // drain below stays outside the throughput denominator.
+        let elapsed = started.elapsed();
         // Close every registered queue, then let each consumer drain its
         // accepted work before the delivery denominator and CPU snapshot are
         // taken. The send window stays the throughput denominator; the drain
@@ -614,7 +615,6 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
 
         tokio::time::sleep(config.sample).await;
         stop.store(true, Ordering::Release);
-        let elapsed = started.elapsed();
         let mut sends = 0;
         for producer in producers {
             match tokio::time::timeout(PRODUCER_STOP_GRACE, producer).await {
@@ -623,6 +623,9 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
                 Err(_) => return Err("handoff producer did not stop in time".to_string()),
             }
         }
+        // The send window ends after the last accepted handoff completes, so
+        // the numerator and duration cover the same interval.
+        let elapsed = started.elapsed();
         // Drop the last senders so every consumer drains its accepted payloads
         // and exits before the denominator is sampled.
         drop(senders);
