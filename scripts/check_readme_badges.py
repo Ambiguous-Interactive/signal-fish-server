@@ -77,19 +77,20 @@ def _mask_range(characters: list[str], start: int, end: int) -> None:
             characters[index] = " "
 
 
-def _fence_body(line: str) -> str:
-    """Return the fence candidate after container prefixes and indentation."""
+def _fence_body(line: str, strip_containers: bool = True) -> str:
+    """Return the fence candidate after allowed container prefixes."""
     text = line
-    while True:
-        match = _BLOCKQUOTE_PREFIX.match(text)
-        if match is not None:
-            text = text[match.end() :]
-            continue
-        match = _LIST_PREFIX.match(text)
-        if match is not None:
-            text = text[match.end() :]
-            continue
-        break
+    if strip_containers:
+        while True:
+            match = _BLOCKQUOTE_PREFIX.match(text)
+            if match is not None:
+                text = text[match.end() :]
+                continue
+            match = _LIST_PREFIX.match(text)
+            if match is not None:
+                text = text[match.end() :]
+                continue
+            break
 
     stripped = text.lstrip(" ")
     if len(text) - len(stripped) > 3:
@@ -97,9 +98,12 @@ def _fence_body(line: str) -> str:
     return stripped
 
 
-def _opening_fence(line: str) -> tuple[str, int] | None:
-    """Return the fence character and length for an opening fence line."""
-    body = _fence_body(line)
+def _opening_fence(line: str) -> tuple[str, int, bool] | None:
+    """Return the fence character, length, and container handling for a line."""
+    strip_containers = bool(
+        _BLOCKQUOTE_PREFIX.match(line) or _LIST_PREFIX.match(line)
+    )
+    body = _fence_body(line, strip_containers)
     if not body or body[0] not in "`~":
         return None
 
@@ -111,12 +115,14 @@ def _opening_fence(line: str) -> tuple[str, int] | None:
         return None
     if fence == "`" and "`" in body[length:]:
         return None
-    return fence, length
+    return fence, length, strip_containers
 
 
-def _closing_fence(line: str, fence: str, length: int) -> bool:
+def _closing_fence(
+    line: str, fence: str, length: int, strip_containers: bool
+) -> bool:
     """Return whether the line closes a fence of the given character and length."""
-    body = _fence_body(line)
+    body = _fence_body(line, strip_containers)
     if not body:
         return False
 
@@ -143,18 +149,20 @@ def mask_fenced_code(text: str) -> str:
     characters = list(text)
     fence = ""
     fence_length = 0
+    fence_strip_containers = False
     offset = 0
     for line in text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         if fence:
             _mask_range(characters, offset, offset + len(line))
-            if _closing_fence(body, fence, fence_length):
+            if _closing_fence(body, fence, fence_length, fence_strip_containers):
                 fence = ""
                 fence_length = 0
+                fence_strip_containers = False
         else:
             opening = _opening_fence(body)
             if opening is not None:
-                fence, fence_length = opening
+                fence, fence_length, fence_strip_containers = opening
                 _mask_range(characters, offset, offset + len(line))
         offset += len(line)
     return "".join(characters)

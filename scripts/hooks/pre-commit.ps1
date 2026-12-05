@@ -2241,18 +2241,23 @@ function Mask-ReadmeRange {
 }
 
 function Get-ReadmeFenceBody {
-    param([AllowEmptyString()][string]$Line)
+    param(
+        [AllowEmptyString()][string]$Line,
+        [bool]$StripContainers = $true
+    )
     $text = $Line
-    while ($true) {
-        if ($text -match '^ {0,3}> ?') {
-            $text = $text.Substring($Matches[0].Length)
-            continue
+    if ($StripContainers) {
+        while ($true) {
+            if ($text -match '^ {0,3}> ?') {
+                $text = $text.Substring($Matches[0].Length)
+                continue
+            }
+            if ($text -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
+                $text = $text.Substring($Matches[0].Length)
+                continue
+            }
+            break
         }
-        if ($text -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
-            $text = $text.Substring($Matches[0].Length)
-            continue
-        }
-        break
     }
     $stripped = $text.TrimStart([char]' ')
     if (($text.Length - $stripped.Length) -gt 3) {
@@ -2263,7 +2268,8 @@ function Get-ReadmeFenceBody {
 
 function Get-ReadmeOpeningFence {
     param([AllowEmptyString()][string]$Line)
-    $body = Get-ReadmeFenceBody -Line $Line
+    $stripContainers = (($Line -match '^ {0,3}> ?') -or ($Line -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +'))
+    $body = Get-ReadmeFenceBody -Line $Line -StripContainers $stripContainers
     if ([string]::IsNullOrEmpty($body)) {
         return $null
     }
@@ -2284,6 +2290,7 @@ function Get-ReadmeOpeningFence {
     [pscustomobject]@{
         Character = [char]$fence
         Length = [int]$length
+        StripContainers = [bool]$stripContainers
     }
 }
 
@@ -2291,9 +2298,10 @@ function Test-ReadmeClosingFence {
     param(
         [AllowEmptyString()][string]$Line,
         [char]$Fence,
-        [int]$FenceLength
+        [int]$FenceLength,
+        [bool]$StripContainers = $true
     )
-    $body = Get-ReadmeFenceBody -Line $Line
+    $body = Get-ReadmeFenceBody -Line $Line -StripContainers $StripContainers
     if ([string]::IsNullOrEmpty($body)) {
         return $false
     }
@@ -2381,19 +2389,22 @@ function Get-ReadmeMaskedText {
     $offset = 0
     $fence = [char]0
     $fenceLength = 0
+    $fenceStripContainers = $false
     foreach ($line in $lines) {
         $body = $line.TrimEnd("`r")
         if ($fence -ne [char]0) {
             Mask-ReadmeRange -Characters $characters -Start $offset -End ($offset + $line.Length)
-            if (Test-ReadmeClosingFence -Line $body -Fence $fence -FenceLength $fenceLength) {
+            if (Test-ReadmeClosingFence -Line $body -Fence $fence -FenceLength $fenceLength -StripContainers $fenceStripContainers) {
                 $fence = [char]0
                 $fenceLength = 0
+                $fenceStripContainers = $false
             }
         } else {
             $opening = Get-ReadmeOpeningFence -Line $body
             if ($null -ne $opening) {
                 $fence = [char]$opening.Character
                 $fenceLength = [int]$opening.Length
+                $fenceStripContainers = [bool]$opening.StripContainers
                 Mask-ReadmeRange -Characters $characters -Start $offset -End ($offset + $line.Length)
             }
         }

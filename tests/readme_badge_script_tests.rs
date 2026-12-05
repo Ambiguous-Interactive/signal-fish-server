@@ -378,6 +378,17 @@ fn test_readme_badge_checker_data_driven_cases() {
             must_not_contain: vec!["nested-fence-blue"],
         },
         ScriptCase {
+            name: "root_fence_ignores_list_marker_lines",
+            files: vec![(
+                "README.md",
+                "~~~text\n- ~~~\n<img src=\"https://img.shields.io/badge/inside-root-fence-blue\">\n~~~\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 0,
+            must_contain: vec!["PASS: No Shields badge URLs found in README.md."],
+            must_not_contain: vec!["inside-root-fence-blue"],
+        },
+        ScriptCase {
             name: "code_span_does_not_cross_blockquote",
             files: vec![(
                 "README.md",

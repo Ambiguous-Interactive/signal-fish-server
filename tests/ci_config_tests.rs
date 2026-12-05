@@ -5442,6 +5442,14 @@ First paragraph has an unmatched ` backtick.
 '@
                 Assert (@(Get-ReadmeBadgeViolations -Text $nestedFence).Count -eq 0) "a nested list and blockquote fence must mask its body"
 
+                $rootFenceListMarker = @'
+~~~text
+- ~~~
+<img src="https://img.shields.io/badge/inside-root-fence-blue">
+~~~
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $rootFenceListMarker).Count -eq 0) "a list marker inside a root fence must not close it"
+
                 $acrossBlockquote = @'
 Paragraph has an unmatched ` backtick.
 > ` <img src="https://img.shields.io/badge/after-blockquote-blue">
