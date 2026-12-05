@@ -26,6 +26,24 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
+# Keep standalone help available when no Python interpreter is installed.
+# `-- --help` is a filename, so only a single help argument qualifies.
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        -h | --help)
+            cat <<'EOF'
+Usage:
+  ./scripts/check-readme-badges.sh [--require-at-least-one] [README.md]
+
+Options:
+  --require-at-least-one  Fail if no Shields badge URLs are found.
+  -h, --help              Show this help text.
+EOF
+            exit 0
+            ;;
+    esac
+fi
+
 for python in python3 python; do
     if command -v "$python" >/dev/null 2>&1 &&
         "$python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then

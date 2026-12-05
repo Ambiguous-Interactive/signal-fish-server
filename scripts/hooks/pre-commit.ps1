@@ -2419,6 +2419,17 @@ function Get-ReadmeMaskedText {
             continue
         }
         if ($body -match '^ {0,3}> ?') {
+            $quoteBody = $body
+            while ($quoteBody -match '^ {0,3}> ?') {
+                $quoteBody = $quoteBody.Substring($Matches[0].Length)
+            }
+            if ($quoteBody -match '^ {0,3}#{1,6}(?:[ \t]|$)') {
+                Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
+                Add-ReadmeCodeSpanRanges -Text $masked -Start $lineStart -End ($lineStart + $line.Length) -Ranges $ranges
+                $blockStart = $offset
+                $inBlockquote = $false
+                continue
+            }
             if (-not $inBlockquote) {
                 Add-ReadmeCodeSpanRanges -Text $masked -Start $blockStart -End $lineStart -Ranges $ranges
                 $blockStart = $lineStart
@@ -2455,6 +2466,16 @@ function Get-ReadmeMaskedText {
         $start = $masked.IndexOf("<!--", $searchFrom, [System.StringComparison]::Ordinal)
         if ($start -lt 0) {
             break
+        }
+        $backslashes = 0
+        $position = $start - 1
+        while ($position -ge 0 -and $masked[$position] -eq '\') {
+            $backslashes++
+            $position--
+        }
+        if (($backslashes % 2) -eq 1) {
+            $searchFrom = $start + 1
+            continue
         }
         $end = $masked.IndexOf("-->", $start + 4, [System.StringComparison]::Ordinal)
         $stop = if ($end -lt 0) { $masked.Length } else { $end + 3 }

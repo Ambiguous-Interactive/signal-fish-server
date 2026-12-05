@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from markdown_code_spans import iter_code_spans
+from markdown_code_spans import backslash_escaped, iter_code_spans
 
 USAGE = """Usage:
   ./scripts/check-readme-badges.sh [--require-at-least-one] [README.md]
@@ -35,7 +35,7 @@ Options:
   -h, --help              Show this help text.
 """
 
-SHIELDS_URL = re.compile(r"https://img\.shields\.io/[^\"'\s)<>]+")
+SHIELDS_URL = re.compile(r"https://img\.shields\.io/[^\"'\s)>]+")
 FOR_THE_BADGE = re.compile(r"[?&]style=for-the-badge(?:[&#]|$)")
 
 _BLOCKQUOTE_PREFIX = re.compile(r"^ {0,3}> ?")
@@ -128,6 +128,16 @@ def _closing_fence(line: str, fence: str, length: int) -> bool:
     return body[run:].strip(" \t") == ""
 
 
+def _strip_blockquote_prefix(line: str) -> str:
+    """Remove every leading blockquote marker from a line."""
+    text = line
+    while True:
+        match = _BLOCKQUOTE_PREFIX.match(text)
+        if match is None:
+            return text
+        text = text[match.end() :]
+
+
 def mask_fenced_code(text: str) -> str:
     """Mask fenced code blocks, including their opening and closing lines."""
     characters = list(text)
@@ -173,6 +183,14 @@ def iter_inline_blocks(text: str) -> Iterator[tuple[int, str]]:
             in_blockquote = False
             continue
         if _BLOCKQUOTE_PREFIX.match(line):
+            if _ATX_HEADING.match(_strip_blockquote_prefix(line)):
+                if block_start < block_end:
+                    yield block_start, text[block_start:block_end]
+                yield line_start, line
+                block_start = offset
+                block_end = offset
+                in_blockquote = False
+                continue
             if not in_blockquote:
                 if block_start < block_end:
                     yield block_start, text[block_start:block_end]
@@ -222,6 +240,9 @@ def mask_inline_examples(text: str) -> str:
         start = text.find("<!--", index)
         if start < 0:
             break
+        if backslash_escaped(text, start):
+            index = start + 1
+            continue
         end = text.find("-->", start + 4)
         stop = len(text) if end < 0 else end + 3
         comments.append((start, stop))
@@ -309,7 +330,11 @@ def main(argv: Sequence[str]) -> int:
 
     target = Path(arguments.target)
     target_path = target if target.is_absolute() else repo_root() / target
-    if not target_path.is_file():
+    try:
+        target_is_file = target_path.is_file()
+    except OSError:
+        target_is_file = False
+    if not target_is_file:
         print(f"ERROR: File not found: {arguments.target}")
         return 2
     try:

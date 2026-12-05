@@ -5455,6 +5455,20 @@ Paragraph has an unmatched ` backtick.
                 Assert ($escapedClosingViolations.Count -eq 1) "a backslash before a closing backtick must not keep the span open"
                 Assert ($escapedClosingViolations[0].Contains('escaped-close-blue')) "expected escaped-close-blue, got $($escapedClosingViolations[0])"
 
+                $escapedComment = 'Use \<!-- as text.' + "`n" + '<img src="https://img.shields.io/badge/after-escaped-comment-blue">'
+                $escapedCommentViolations = @(Get-ReadmeBadgeViolations -Text $escapedComment)
+                Assert ($escapedCommentViolations.Count -eq 1) "an escaped comment opener must not hide a later real badge"
+                Assert ($escapedCommentViolations[0].Contains('after-escaped-comment-blue')) "expected after-escaped-comment-blue, got $($escapedCommentViolations[0])"
+
+                $quotedHeading = @'
+> Paragraph has an unmatched ` backtick.
+> # Quoted heading has a closing ` backtick
+> <img src="https://img.shields.io/badge/after-quoted-heading-blue">
+'@
+                $afterQuotedHeading = @(Get-ReadmeBadgeViolations -Text $quotedHeading)
+                Assert ($afterQuotedHeading.Count -eq 1) "a code span must not cross a quoted ATX heading"
+                Assert ($afterQuotedHeading[0].Contains('after-quoted-heading-blue')) "expected after-quoted-heading-blue, got $($afterQuotedHeading[0])"
+
                 $escapedBackticks = 'Use \`<img src="https://img.shields.io/badge/escaped-blue">\` here.'
                 $escaped = @(Get-ReadmeBadgeViolations -Text $escapedBackticks)
                 Assert ($escaped.Count -eq 1) "escaped backticks must not form a code span"
@@ -5464,9 +5478,13 @@ Paragraph has an unmatched ` backtick.
         .current_dir(&root)
         .output();
 
-    let Ok(output) = output else {
-        eprintln!("Skipping PowerShell README badge test because pwsh is unavailable.");
-        return;
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping PowerShell README badge test because pwsh is unavailable.");
+            return;
+        }
+        Err(error) => panic!("Failed to run pwsh for the README badge test: {error}"),
     };
 
     assert!(

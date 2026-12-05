@@ -4,9 +4,9 @@ mod common;
 
 use common::{bash_command, repo_root, unique_temp_dir, write_file};
 use std::fs;
+use std::path::Path;
 
-fn run_checker_with_files(files: &[(&str, &str)], args: &[&str]) -> (i32, String) {
-    let temp_root = unique_temp_dir("readme-badge");
+fn copy_checker_scripts(temp_root: &Path) {
     for source in [
         "scripts/check-readme-badges.sh",
         "scripts/check_readme_badges.py",
@@ -15,8 +15,13 @@ fn run_checker_with_files(files: &[(&str, &str)], args: &[&str]) -> (i32, String
         let source_path = repo_root().join(source);
         let content = fs::read_to_string(&source_path)
             .unwrap_or_else(|e| panic!("Failed to read {}: {e}", source_path.display()));
-        write_file(&temp_root.path().join(source), &content);
+        write_file(&temp_root.join(source), &content);
     }
+}
+
+fn run_checker_with_files(files: &[(&str, &str)], args: &[&str]) -> (i32, String) {
+    let temp_root = unique_temp_dir("readme-badge");
+    copy_checker_scripts(temp_root.path());
 
     for (relative_path, content) in files {
         write_file(&temp_root.path().join(relative_path), content);
@@ -401,6 +406,34 @@ fn test_readme_badge_checker_data_driven_cases() {
             must_not_contain: vec![],
         },
         ScriptCase {
+            name: "escaped_comment_opener_keeps_badge_visible",
+            files: vec![(
+                "README.md",
+                "Use \\<!-- as text.\n<img src=\"https://img.shields.io/badge/after-escaped-comment-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:2",
+                "URL: https://img.shields.io/badge/after-escaped-comment-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "code_span_does_not_cross_quoted_heading",
+            files: vec![(
+                "README.md",
+                "> Paragraph has an unmatched ` backtick.\n> # Quoted heading has a closing ` backtick\n> <img src=\"https://img.shields.io/badge/after-quoted-heading-blue\">\n",
+            )],
+            args: vec!["README.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "Missing style=for-the-badge: README.md:3",
+                "URL: https://img.shields.io/badge/after-quoted-heading-blue",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
             name: "escaped_backticks_do_not_form_code_span",
             files: vec![(
                 "README.md",
@@ -431,12 +464,12 @@ fn test_readme_badge_checker_data_driven_cases() {
             name: "checks_style_query_boundaries",
             files: vec![(
                 "README.md",
-                "<img src=\"https://img.shields.io/badge/ok-blue?a=b&style=for-the-badge&c=d#readme\">\n<img src=\"https://img.shields.io/badge/nostyle-blue?nostyle=for-the-badge\">\n<img src=\"https://img.shields.io/badge/path-blue/path/style=for-the-badge\">\n<img src=\"https://img.shields.io/badge/suffix-blue?style=for-the-badge-extra\">\n",
+                "<img src=\"https://img.shields.io/badge/ok-blue?a=b&style=for-the-badge&c=d#readme\">\n<img src=\"https://img.shields.io/badge/nostyle-blue?nostyle=for-the-badge\">\n<img src=\"https://img.shields.io/badge/path-blue/path/style=for-the-badge\">\n<img src=\"https://img.shields.io/badge/suffix-blue?style=for-the-badge-extra\">\n![badge](https://img.shields.io/badge/a<b-blue?style=for-the-badge)\n",
             )],
             args: vec!["README.md"],
             expected_exit: 1,
             must_contain: vec!["FAILED: 3 Shields badge URL(s) missing style=for-the-badge in README.md."],
-            must_not_contain: vec!["ok-blue"],
+            must_not_contain: vec!["ok-blue", "a<b-blue"],
         },
         ScriptCase {
             name: "reports_multiple_violations",
@@ -563,4 +596,87 @@ fn test_readme_badge_checker_data_driven_cases() {
             );
         }
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn test_standalone_help_works_without_python_on_path() {
+    let temp_root = unique_temp_dir("readme-badge-help");
+    copy_checker_scripts(temp_root.path());
+
+    let bin_dir = temp_root.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create restricted bin directory");
+    for tool in ["bash", "dirname", "cat"] {
+        let source = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|directory| Path::new(directory).join(tool))
+            .find(|path| path.exists())
+            .unwrap_or_else(|| panic!("{tool} not found in /usr/bin or /bin"));
+        std::os::unix::fs::symlink(source, bin_dir.join(tool)).expect("create tool symlink");
+    }
+
+    let output = bash_command()
+        .arg("scripts/check-readme-badges.sh")
+        .arg("--help")
+        .env("PATH", &bin_dir)
+        .current_dir(temp_root.path())
+        .output()
+        .expect("run README badge help without Python");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(
+        output.status.success(),
+        "standalone --help must exit 0 without a Python interpreter.\nOutput:\n{combined}"
+    );
+    assert!(
+        combined.contains("Usage:"),
+        "standalone --help must print the usage text.\nOutput:\n{combined}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_unreadable_target_returns_exit_two() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_root = unique_temp_dir("readme-badge-unreadable");
+    copy_checker_scripts(temp_root.path());
+    let blocked = temp_root.path().join("blocked");
+    write_file(&blocked.join("README.md"), "# README\n");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))
+        .expect("make fixture directory unreadable");
+
+    let output = bash_command()
+        .arg("scripts/check-readme-badges.sh")
+        .arg("blocked/README.md")
+        .current_dir(temp_root.path())
+        .output();
+    let root_can_read = fs::read(blocked.join("README.md")).is_ok();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755))
+        .expect("restore fixture directory permissions");
+
+    let output = output.expect("run README badge checker on an unreadable target");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if root_can_read {
+        eprintln!("Skipping unreadable-target control because the test user can read mode 000.");
+        return;
+    }
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "an unreadable target must return exit 2.\nOutput:\n{combined}"
+    );
+    assert!(
+        combined.contains("ERROR: File not found: blocked/README.md"),
+        "an unreadable target must use the input-error message.\nOutput:\n{combined}"
+    );
 }
