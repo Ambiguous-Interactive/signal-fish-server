@@ -10,7 +10,7 @@
     {
       "path": "benches/relay_allocator_runtime.rs",
       "before": null,
-      "after": "f0f5a1e7e56d9adccbfe908dba5c5e81b34c88a8"
+      "after": "969a01193bc39cfab537c904a17b82952f30cdb0"
     }
   ]
 }

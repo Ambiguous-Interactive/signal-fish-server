@@ -86,12 +86,12 @@ Five samples per arm. CPU is process CPU per delivered payload.
 
 | Allocator | Wall messages/s (median) | Range | CPU us per delivery (median) |
 | --- | ---: | ---: | ---: |
-| system | 1,985,568 | 1,960,815-1,995,798 | 2.4 |
-| jemalloc | 5,338,938 | 5,310,521-6,191,095 | 1.0 |
-| mimalloc | 4,601,546 | 4,490,587-4,892,168 | 1.3 |
+| system | 1,953,484 | 1,939,218-2,012,029 | 2.4 |
+| jemalloc | 5,500,300 | 5,354,841-6,300,848 | 1.1 |
+| mimalloc | 4,620,610 | 4,581,409-5,021,884 | 1.3 |
 
 The control shows the expected contention effect: `jemalloc` delivered about
-2.7 times the wall throughput and about 2.4 times less CPU per payload.
+2.8 times the wall throughput and about 2.2 times less CPU per payload.
 
 ### Production relay projection
 
@@ -99,12 +99,13 @@ Five samples per arm, 16 players, four producers, 256-byte payload.
 
 | Allocator | Sends/s (median) | Range | CPU us per delivery (median) |
 | --- | ---: | ---: | ---: |
-| system | 121,899 | 115,479-129,707 | 3.3 |
-| jemalloc | 121,515 | 118,292-122,741 | 3.4 |
-| mimalloc | 120,009 | 115,554-123,072 | 3.4 |
+| system | 131,613 | 129,102-132,905 | 3.1 |
+| jemalloc | 123,485 | 112,643-136,971 | 3.2 |
+| mimalloc | 91,398 | 82,143-120,785 | 3.4 |
 
-The system allocator matched the alternatives. No arm produced a clear wall
-or CPU gain. `jemalloc` and `mimalloc` were slightly slower per delivery.
+The system allocator matched or beat the alternatives. No arm produced a
+clear wall or CPU gain. `jemalloc` and `mimalloc` were slower per delivery in
+this run.
 
 ### End-to-end server
 

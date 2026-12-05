@@ -309,7 +309,7 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
     let payload: serde_json::Value = serde_json::json!({
         "tick": 7,
         "input": [1, -1, 0],
-        "snapshot": "x".repeat(96),
+        "snapshot": "x".repeat(config.payload_bytes),
         "nested": {"health": 100, "position": [1.5, 2.5, 3.5]},
     });
     let payload_json = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
@@ -343,11 +343,7 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
         let deliveries = Arc::new(AtomicU64::new(0));
         let mut consumers = Vec::with_capacity(receivers.len());
         for receiver in receivers {
-            consumers.push(tokio::spawn(consume(
-                receiver,
-                Arc::clone(&stop),
-                Arc::clone(&deliveries),
-            )));
+            consumers.push(tokio::spawn(consume(receiver, Arc::clone(&deliveries))));
         }
 
         tokio::time::sleep(WARMUP).await;
@@ -378,10 +374,17 @@ fn run_relay_sample(config: Config) -> Result<Sample, String> {
             }
         }
         let elapsed = started.elapsed();
-        let deliveries = deliveries.load(Ordering::Relaxed);
+        // Close every registered queue, then let each consumer drain its
+        // accepted work before the delivery denominator and CPU snapshot are
+        // taken. The send window stays the throughput denominator; the drain
+        // CPU is charged to the deliveries that caused it.
+        drop(coordinator);
         for consumer in consumers {
-            consumer.abort();
+            consumer
+                .await
+                .map_err(|error| format!("consumer task: {error}"))?;
         }
+        let deliveries = deliveries.load(Ordering::Relaxed);
         Ok(Sample {
             sends,
             deliveries,
@@ -439,7 +442,7 @@ async fn produce(
     sends
 }
 
-async fn consume(receiver: OutboundReceiver, stop: Arc<AtomicBool>, deliveries: Arc<AtomicU64>) {
+async fn consume(receiver: OutboundReceiver, deliveries: Arc<AtomicU64>) {
     let mut receiver = receiver;
     while let Ok(Some(queued)) = receiver.recv().await {
         match queued.payload {
@@ -465,9 +468,7 @@ async fn consume(receiver: OutboundReceiver, stop: Arc<AtomicBool>, deliveries: 
             }
             OutboundPayload::DeliveryReport(_) => {}
         }
-        if !stop.load(Ordering::Acquire) {
-            deliveries.fetch_add(1, Ordering::Relaxed);
-        }
+        deliveries.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -560,10 +561,15 @@ fn run_handoff_sample(config: Config) -> Result<Sample, String> {
             }
         }
         let elapsed = started.elapsed();
-        let deliveries = deliveries.load(Ordering::Relaxed);
+        // Drop the last senders so every consumer drains its accepted payloads
+        // and exits before the denominator is sampled.
+        drop(senders);
         for consumer in consumers {
-            consumer.abort();
+            consumer
+                .await
+                .map_err(|error| format!("handoff consumer task: {error}"))?;
         }
+        let deliveries = deliveries.load(Ordering::Relaxed);
         Ok(Sample {
             sends,
             deliveries,
