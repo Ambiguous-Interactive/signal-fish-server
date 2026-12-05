@@ -12,7 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Install Codex, Claude Code, and OpenCode through their native updaters backed by one durable devcontainer volume, with an offline health check and a locked update command. Auto-authenticate `gh` from the same environment/`.env.local` credential.
+- Install Codex, Claude Code, and OpenCode through their native updaters backed by one durable devcontainer volume, with an offline health check and a locked update command.
+- Auto-authenticate `gh` from the same environment/`.env.local` credential as the GitHub MCP launcher.
 
 ### Fixed
 
