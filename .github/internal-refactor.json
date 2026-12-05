@@ -1,16 +1,16 @@
 {
-  "base": "43cc57a59496a1294d6739b0a03eb0efb5476c6f",
-  "reason": "Update the browser reference client's pinned Playwright patch release. The client's test-only browser tooling behavior is unchanged; no server or SDK runtime behavior changes.",
+  "base": "79d14c7438116f4dfbe209fca5a10a7aa59ae71f",
+  "reason": "Add a dev-only allocator comparison bench target. The production binary, dependencies, and runtime behavior do not change; the benchmark requires the existing allocation-tracking feature and is not built by default.",
   "files": [
     {
-      "path": "clients/browser/package.json",
-      "before": "3d0958fd683ed63c5e2e0e9aa716b737adf7b674",
-      "after": "ca1f85f6672a70db586060913ba9128c833bf35c"
+      "path": "Cargo.toml",
+      "before": "665558f76b27f8a60a9e2aa5de52c51f3b23d16a",
+      "after": "e284d4d7bbd2a6bf1036f2e2a41d7ac8bbf1fdd5"
     },
     {
-      "path": "clients/browser/package-lock.json",
-      "before": "6da742295a70ac70439febac4f9a6e6f1023c25b",
-      "after": "33013a9f8e5e40573bdf96509f3f956292f8d0be"
+      "path": "benches/relay_allocator_runtime.rs",
+      "before": null,
+      "after": "f0f5a1e7e56d9adccbfe908dba5c5e81b34c88a8"
     }
   ]
 }

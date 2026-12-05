@@ -52,6 +52,13 @@ Consider `tikv-jemallocator` (multi-threaded server workloads) or `mimalloc` (go
 Neither is currently in project dependencies. Benchmark before committing —
 the default is often fine for I/O-bound servers.
 
+The [2026-12-05 allocator evaluation](../../../docs/development/allocator-evaluation.md)
+kept the system allocator. A pure cross-thread handoff control showed a 2.7x
+wall gain for `jemalloc`, but the production relay and real-socket capacity
+cells showed no CPU or latency gain and about 26-48% more resident memory.
+Re-run `benches/relay_allocator_runtime.rs` with its `handoff` control before
+reconsidering this decision.
+
 ```rust
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
