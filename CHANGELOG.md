@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Let a finalized relay-floor room promote to mesh with one fresh reciprocal WebRTC generation when every routed seat supports it (#1889).
 
+### Changed
+
+- Install Codex, Claude Code, and OpenCode through their native updaters backed by one durable devcontainer volume, with an offline health check and a locked update command.
+
 ### Fixed
 
 - Reject a relay-to-mesh promotion if the captured roster changes or a seat loses required Mesh/WebRTC support before commit (#1889).
