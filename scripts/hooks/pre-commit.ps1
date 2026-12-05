@@ -2227,6 +2227,153 @@ function Test-LlmFileSizes {
     }
 }
 
+function Mask-ReadmeRange {
+    param(
+        [Parameter(Mandatory = $true)][char[]]$Characters,
+        [Parameter(Mandatory = $true)][int]$Start,
+        [Parameter(Mandatory = $true)][int]$End
+    )
+    for ($index = $Start; $index -lt $End; $index++) {
+        if ($Characters[$index] -ne "`n" -and $Characters[$index] -ne "`r") {
+            $Characters[$index] = " "
+        }
+    }
+}
+
+function Get-ReadmeFenceBody {
+    param([AllowEmptyString()][string]$Line)
+    $text = $Line
+    while ($text -match '^ {0,3}> ?') {
+        $text = $text.Substring($Matches[0].Length)
+    }
+    if ($text -match '^ {0,3}(?:[-+*]|\d{1,9}[.)]) +') {
+        $text = $text.Substring($Matches[0].Length)
+    }
+    $stripped = $text.TrimStart([char]' ')
+    if (($text.Length - $stripped.Length) -gt 3) {
+        return ""
+    }
+    return $stripped
+}
+
+function Get-ReadmeOpeningFence {
+    param([AllowEmptyString()][string]$Line)
+    $body = Get-ReadmeFenceBody -Line $Line
+    if ([string]::IsNullOrEmpty($body)) {
+        return $null
+    }
+    $fence = $body[0]
+    if ($fence -ne '`' -and $fence -ne '~') {
+        return $null
+    }
+    $length = 0
+    while ($length -lt $body.Length -and $body[$length] -eq $fence) {
+        $length++
+    }
+    if ($length -lt 3) {
+        return $null
+    }
+    if ($fence -eq '`' -and $body.Substring($length).Contains('`')) {
+        return $null
+    }
+    [pscustomobject]@{
+        Character = [char]$fence
+        Length = [int]$length
+    }
+}
+
+function Test-ReadmeClosingFence {
+    param(
+        [AllowEmptyString()][string]$Line,
+        [char]$Fence,
+        [int]$FenceLength
+    )
+    $body = Get-ReadmeFenceBody -Line $Line
+    if ([string]::IsNullOrEmpty($body)) {
+        return $false
+    }
+    $length = 0
+    while ($length -lt $body.Length -and $body[$length] -eq $Fence) {
+        $length++
+    }
+    if ($length -lt $FenceLength) {
+        return $false
+    }
+    return [string]::IsNullOrWhiteSpace($body.Substring($length))
+}
+
+function Get-ReadmeMaskedText {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+
+    # Fences run first so an HTML comment opener inside a fenced block stays
+    # literal code instead of hiding every later real badge.
+    $characters = $Text.ToCharArray()
+    $lines = $Text -split "`n"
+    $offset = 0
+    $fence = [char]0
+    $fenceLength = 0
+    foreach ($line in $lines) {
+        $body = $line.TrimEnd("`r")
+        if ($fence -ne [char]0) {
+            Mask-ReadmeRange -Characters $characters -Start $offset -End ($offset + $line.Length)
+            if (Test-ReadmeClosingFence -Line $body -Fence $fence -FenceLength $fenceLength) {
+                $fence = [char]0
+                $fenceLength = 0
+            }
+        } else {
+            $opening = Get-ReadmeOpeningFence -Line $body
+            if ($null -ne $opening) {
+                $fence = [char]$opening.Character
+                $fenceLength = [int]$opening.Length
+                Mask-ReadmeRange -Characters $characters -Start $offset -End ($offset + $line.Length)
+            }
+        }
+        $offset += $line.Length + 1
+    }
+
+    $masked = -join $characters
+    $searchFrom = 0
+    while ($true) {
+        $start = $masked.IndexOf("<!--", $searchFrom, [System.StringComparison]::Ordinal)
+        if ($start -lt 0) {
+            break
+        }
+        $end = $masked.IndexOf("-->", $start + 4, [System.StringComparison]::Ordinal)
+        $stop = if ($end -lt 0) { $masked.Length } else { $end + 3 }
+        Mask-ReadmeRange -Characters $characters -Start $start -End $stop
+        $searchFrom = $stop
+    }
+
+    $masked = -join $characters
+    $inlinePattern = '(?s)(?<!`)(?<run>`+)(?!`)(?:(?!\k<run>`).)*?\k<run>(?!`)'
+    foreach ($match in [regex]::Matches($masked, $inlinePattern)) {
+        Mask-ReadmeRange -Characters $characters -Start $match.Index -End ($match.Index + $match.Length)
+    }
+    -join $characters
+}
+
+function Get-ReadmeBadgeViolations {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+
+    $violations = [System.Collections.Generic.List[string]]::new()
+    $masked = Get-ReadmeMaskedText -Text $Text
+    $lineNumber = 0
+    foreach ($line in $masked -split "`r?`n") {
+        $lineNumber++
+        foreach ($match in [regex]::Matches($line, 'https://img\.shields\.io/[^''"\)\>\s]+')) {
+            $url = $match.Value
+            if ($url -notmatch '[?&]style=for-the-badge([&#]|$)') {
+                [void]$violations.Add("README.md:${lineNumber}: $url")
+            }
+        }
+    }
+
+    if ($violations.Count -eq 0) {
+        return
+    }
+    [string[]]$violations.ToArray()
+}
+
 function Test-ReadmeBadges {
     if ($null -ne $script:PreloadError) {
         Skip "README badge styles" "staged content preload failed"
@@ -2244,18 +2391,7 @@ function Test-ReadmeBadges {
         return
     }
 
-    $violations = [System.Collections.Generic.List[string]]::new()
-    $lineNumber = 0
-    foreach ($line in $readme -split "`r?`n") {
-        $lineNumber++
-        foreach ($match in [regex]::Matches($line, "https://img\.shields\.io/[^'""\)\>\s]+")) {
-            $url = $match.Value
-            if ($url -notmatch "[?&]style=for-the-badge([&#]|$)") {
-                [void]$violations.Add("README.md:${lineNumber}: $url")
-            }
-        }
-    }
-
+    $violations = @(Get-ReadmeBadgeViolations -Text $readme)
     if ($violations.Count -gt 0) {
         Fail "README badge styles" "All Shields.io badges must use style=for-the-badge.`n$($violations -join "`n")"
     } else {

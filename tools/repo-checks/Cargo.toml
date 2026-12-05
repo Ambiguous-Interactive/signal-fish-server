@@ -100,6 +100,10 @@ name = "read_toml_string_script_tests"
 path = "../../tests/read_toml_string_script_tests.rs"
 
 [[test]]
+name = "readme_badge_script_tests"
+path = "../../tests/readme_badge_script_tests.rs"
+
+[[test]]
 name = "release_publish_tests"
 path = "../../tests/release_publish_tests.rs"
 

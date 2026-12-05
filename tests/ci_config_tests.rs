@@ -5304,6 +5304,111 @@ fn test_check_readme_badges_script_rejects_multiple_positional_args() {
 }
 
 #[test]
+fn test_readme_badge_checker_entrypoint_delegates_to_typed_python() {
+    let root = repo_root();
+    let script = read_file(&root.join("scripts/check-readme-badges.sh"));
+    let script_live = strip_comment_lines(&script);
+    assert!(
+        script_live.contains("check_readme_badges.py"),
+        "scripts/check-readme-badges.sh must delegate scanning to scripts/check_readme_badges.py.\n\
+         The shell entrypoint keeps the caller contract; the typed module owns policy logic."
+    );
+
+    let module = read_file(&root.join("scripts/check_readme_badges.py"));
+    for required in [
+        "def mask_fenced_code",
+        "def mask_html_comments",
+        "def find_badges",
+    ] {
+        assert!(
+            module.contains(required),
+            "scripts/check_readme_badges.py must retain `{required}` so fenced, inline, \
+             and comment examples stay out of the badge policy."
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn test_pre_commit_readme_badge_hook_ignores_markdown_examples_when_pwsh_available() {
+    let root = repo_root();
+    let output = Command::new("pwsh")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r##"
+                . ./scripts/hooks/pre-commit.ps1 -SourceOnly
+                function Assert($condition, $message) {
+                    if (-not $condition) { throw $message }
+                }
+
+                $fixture = @'
+# README
+
+```markdown
+<img src="https://img.shields.io/badge/example-blue">
+```
+
+Inline example: `<img src="https://img.shields.io/badge/inline-blue">`.
+
+<!-- <img src="https://img.shields.io/badge/comment-blue"> -->
+
+<img src="https://img.shields.io/badge/real-blue">
+'@
+                $violations = @(Get-ReadmeBadgeViolations -Text $fixture)
+                Assert ($violations.Count -eq 1) "expected one real violation, got $($violations.Count): $($violations -join '; ')"
+                Assert ($violations[0].Contains('real-blue')) "expected real-blue, got $($violations[0])"
+                Assert (-not $violations[0].Contains('example-blue')) "fenced example leaked"
+                Assert (-not $violations[0].Contains('inline-blue')) "inline example leaked"
+                Assert (-not $violations[0].Contains('comment-blue')) "comment example leaked"
+
+                $compliant = @'
+<img src="https://img.shields.io/badge/real-blue?style=for-the-badge">
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $compliant).Count -eq 0) "compliant badge must pass"
+
+                $tabbed = '<img src="https://img.shields.io/badge/tab-blue' + [char]9 + '?style=for-the-badge">'
+                $tabViolations = @(Get-ReadmeBadgeViolations -Text $tabbed)
+                Assert ($tabViolations.Count -eq 1) "tab must terminate the URL"
+                Assert ($tabViolations[0].Contains('tab-blue')) "expected tab-blue, got $($tabViolations[0])"
+
+                $unclosedFence = @'
+```markdown
+<img src="https://img.shields.io/badge/hidden-blue">
+'@
+                Assert (@(Get-ReadmeBadgeViolations -Text $unclosedFence).Count -eq 0) "an unclosed fence masks the rest of the document"
+
+                $fenceThenReal = @'
+```html
+<!--
+```
+<img src="https://img.shields.io/badge/after-fence-blue">
+'@
+                $afterFence = @(Get-ReadmeBadgeViolations -Text $fenceThenReal)
+                Assert ($afterFence.Count -eq 1) "a comment opener inside a fence must not hide a later real badge"
+                Assert ($afterFence[0].Contains('after-fence-blue')) "expected after-fence-blue, got $($afterFence[0])"
+            "##,
+        ])
+        .current_dir(&root)
+        .output();
+
+    let Ok(output) = output else {
+        eprintln!("Skipping PowerShell README badge test because pwsh is unavailable.");
+        return;
+    };
+
+    assert!(
+        output.status.success(),
+        "pre-commit README badge helper must ignore Markdown examples and keep real violations.\n\
+         stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn test_markdown_guidance_avoids_stale_md060_references() {
     // The repository disables MD060 in .rumdl.toml, so guidance should not
     // instruct contributors to rely on MD060 behavior.
