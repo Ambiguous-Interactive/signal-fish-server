@@ -324,6 +324,7 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
             "install_codex_native",
             "install_claude_native",
             "install_opencode_native",
+            "install_agent_clis_locked",
             "prepare_agent_home",
             "verify_agent_clis",
             "migrate_agent_npm_packages",
@@ -359,12 +360,12 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
     let post_create = read_live(".devcontainer/post-create.sh");
     require_fragments(
         &post_create,
-        &["prepare_agent_home", "install_agent_clis"],
+        &["prepare_agent_home", "install_agent_clis_locked"],
         contract,
     );
     require_fragments(
         &read_live("scripts/agent-cli.sh"),
-        &["install_agent_clis", "refresh_agent_npm_tools"],
+        &["install_agent_clis_locked", "refresh_agent_npm_tools"],
         contract,
     );
 

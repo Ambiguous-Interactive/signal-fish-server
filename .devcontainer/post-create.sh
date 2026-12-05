@@ -167,7 +167,7 @@ if ! configure_codex_mcp_servers; then
     echo "[setup] Warning: Codex MCP configuration failed; continuing setup."
 fi
 
-if ! install_agent_clis; then
+if ! install_agent_clis_locked; then
     echo "[setup] Warning: one or more native agent CLIs failed to install; continuing setup."
     echo "[setup] Retry later with: agent-cli install"
 fi

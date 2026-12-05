@@ -334,6 +334,32 @@ install_agent_clis() {
     ((failures == 0))
 }
 
+# Serialize one-shot installs with the updater. update_agent_clis already owns
+# the lock and calls the unlocked install_agent_clis directly.
+install_agent_clis_locked() {
+    local rc=0
+
+    prepare_agent_home || return 1
+    mkdir -p "$AGENT_STATE" || return 1
+    exec 8>"${AGENT_STATE}/update.lock"
+    if command -v flock >/dev/null 2>&1; then
+        if ! flock -n 8; then
+            echo "[setup] ERROR: another agent CLI install or update is already running."
+            exec 8>&-
+            return 1
+        fi
+    else
+        echo "[setup] Warning: flock is unavailable; installs are not serialized."
+    fi
+
+    install_agent_clis || rc=$?
+    if command -v flock >/dev/null 2>&1; then
+        flock -u 8 >/dev/null 2>&1 || true
+    fi
+    exec 8>&-
+    return "$rc"
+}
+
 write_agent_manifest() {
     local manifest="${AGENT_STATE}/versions.tsv"
     local tool

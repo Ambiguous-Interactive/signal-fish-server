@@ -39,7 +39,7 @@ shift || true
 case "$command" in
 install)
     status=0
-    if ! install_agent_clis; then
+    if ! install_agent_clis_locked; then
         echo "Warning: one or more native agent CLIs failed to install." >&2
         status=1
     fi

@@ -82,9 +82,9 @@ agent-cli versions
 From the repository without the symlink, use `bash scripts/agent-cli.sh` with the
 same arguments.
 
-`update` serializes with `flock`, calls the vendor updaters, verifies the
-expected paths and versions, and leaves the previous version in place on an
-OpenCode failure.
+`install` and `update` serialize with `flock`, so a post-create install cannot
+race a manual update. `update` calls the vendor updaters, verifies the expected
+paths and versions, and restores the previous OpenCode binary on failure.
 
 ## VS Code
 
