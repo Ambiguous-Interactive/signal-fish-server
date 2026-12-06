@@ -8,31 +8,21 @@
 # environment carried an empty GITHUB_PERSONAL_ACCESS_TOKEN made the server
 # device-flow on every call, even though .env.local held a working key.
 #
-# Precedence matches .devcontainer/zai-mcp.mjs: the file key wins over a
-# stale inherited value, and both file names (GITHUB_PERSONAL_ACCESS_TOKEN,
-# GITHUB_MCP_PAT) are accepted. With no key in either place the server starts
+# github-token.sh is the one resolver for this launcher and the `gh` wrapper
+# (gh-env.sh): a non-empty GITHUB_PERSONAL_ACCESS_TOKEN or GITHUB_MCP_PAT key
+# in .env.local wins over the inherited environment, matching
+# .devcontainer/zai-mcp.mjs. With no key in either place the server starts
 # exactly as before (its interactive device-authorization fallback), so the
 # wrapper never hard-fails a credential-free container. The token is only
 # exported to the server process: never echoed, logged, or written.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENV_FILE="${SCRIPT_DIR}/../.env.local"
+# shellcheck source=github-token.sh
+. "${SCRIPT_DIR}/github-token.sh"
 
-token="${GITHUB_PERSONAL_ACCESS_TOKEN:-}"
-if [ -f "$ENV_FILE" ]; then
-    # Only key names and the masked value traverse this pipeline; nothing is
-    # printed. `|| true` keeps a key-less file (CI, fresh clones) non-fatal.
-    file_token="$(
-        grep -E '^(export )?(GITHUB_PERSONAL_ACCESS_TOKEN|GITHUB_MCP_PAT)=' \
-            "$ENV_FILE" 2>/dev/null |
-            tail -n 1 | cut -d= -f2- | tr -d '\r' |
-            sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//' || true
-    )"
-    if [ -n "$file_token" ]; then
-        token="$file_token"
-    fi
-fi
-export GITHUB_PERSONAL_ACCESS_TOKEN="$token"
+github_token_from_env_or_file
+export GITHUB_PERSONAL_ACCESS_TOKEN="$SIGNAL_FISH_GITHUB_CLI_TOKEN"
+SIGNAL_FISH_GITHUB_CLI_TOKEN=""
 
 exec github-mcp-server "$@"

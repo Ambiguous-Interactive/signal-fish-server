@@ -13,7 +13,10 @@
         },
         "ghcr.io/devcontainers/features/node:1": {
             "version": "lts"
-        }
+        },
+        // The real gh. ~/.local/bin/gh (.devcontainer/gh-env.sh) wraps it with
+        // the live .env.local token; git uses that wrapper for github.com.
+        "ghcr.io/devcontainers/features/github-cli:1": {}
     },
     // Forwarded ports
     "forwardPorts": [
