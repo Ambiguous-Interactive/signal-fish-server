@@ -81,6 +81,55 @@ impl DeliveryClass {
     }
 }
 
+/// How the senders of one room place their sends inside each period.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SendAlignment {
+    /// Each send gets its own seed-derived jitter, so senders do not emit in
+    /// lockstep.
+    #[default]
+    Jittered,
+    /// Game-tick traffic: send k of every sender in a room is due at the same
+    /// instant. Each room has its own seed-derived phase below a tenth of the
+    /// period, so rooms do not share one global tick.
+    TickAligned,
+}
+
+impl SendAlignment {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "jittered" => Ok(SendAlignment::Jittered),
+            "tick-aligned" => Ok(SendAlignment::TickAligned),
+            other => Err(format!(
+                "unsupported send alignment {other:?} (expected \"jittered\" or \"tick-aligned\")"
+            )),
+        }
+    }
+}
+
+/// The shape of the application payload around the ledger fields. Every
+/// shape is compact JSON with sorted keys and exactly `payload_bytes` long.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PayloadShape {
+    /// One ASCII `padding` string fills the payload.
+    #[default]
+    Padding,
+    /// An `entities` array of small objects with float fields fills the
+    /// payload. The `padding` string takes the remaining bytes.
+    FloatHeavy,
+}
+
+impl PayloadShape {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "padding" => Ok(PayloadShape::Padding),
+            "float-heavy" => Ok(PayloadShape::FloatHeavy),
+            other => Err(format!(
+                "unsupported payload shape {other:?} (expected \"padding\" or \"float-heavy\")"
+            )),
+        }
+    }
+}
+
 /// A labeled contract experiment: a run whose validation contract differs
 /// from the plain delivery-class semantics. Experiments are separate,
 /// labeled contract cells — their numbers are never read as capacity
@@ -266,8 +315,14 @@ pub struct RunConfig {
     pub encoding: Encoding,
     /// Exact compact JSON bytes of GameData.data, including ledger metadata.
     pub payload_bytes: u32,
+    /// The JSON shape that fills `payload_bytes`.
+    #[serde(default)]
+    pub payload_shape: PayloadShape,
     /// Messages per second per sender.
     pub send_rate_per_sender: f64,
+    /// How the senders of one room place their sends inside each period.
+    #[serde(default)]
+    pub send_alignment: SendAlignment,
     pub delivery_class: DeliveryClass,
     /// The labeled contract experiment this run executes (`None` is a
     /// default-contract run). Serialized into the manifest and echoed into
@@ -646,7 +701,9 @@ impl RunConfig {
     ///
     /// `ENDPOINT` (optional), `EXTERNAL_HOST_EVIDENCE` (optional JSON file,
     /// embedded before the run; requires `ENDPOINT`), `SEED`, `ROOMS`, `PLAYERS`, `ENCODING`
-    /// (`v2-json` | `v3-json`), `PAYLOAD_BYTES`, `RATE_PER_SENDER`, `CLASS`
+    /// (`v2-json` | `v3-json`), `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` (`padding` |
+    /// `float-heavy`), `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
+    /// `tick-aligned`), `CLASS`
     /// (`reliable` | `latest` | `volatile`), `EXPERIMENT`
     /// (`unsupported-format`), `LATEST_KEYS`, `WARMUP_SECS`,
     /// `DURATION_SECS`, `CHURN` (`none` | `reconnect-burst` |
@@ -698,6 +755,14 @@ impl RunConfig {
         let encoding = match var("ENCODING")? {
             Some(raw) => Some(Encoding::parse(&raw)?),
             None => None,
+        };
+        let payload_shape = match var("PAYLOAD_SHAPE")? {
+            Some(raw) => PayloadShape::parse(&raw)?,
+            None => PayloadShape::default(),
+        };
+        let send_alignment = match var("SEND_ALIGNMENT")? {
+            Some(raw) => SendAlignment::parse(&raw)?,
+            None => SendAlignment::default(),
         };
         let delivery_class = match var("CLASS")? {
             Some(raw) => Some(DeliveryClass::parse(&raw)?),
@@ -819,7 +884,9 @@ impl RunConfig {
             players_per_room: players.unwrap_or(4),
             encoding: encoding.unwrap_or(Encoding::V3Json),
             payload_bytes: payload.unwrap_or(96),
+            payload_shape,
             send_rate_per_sender: rate.unwrap_or(20.0),
+            send_alignment,
             delivery_class: delivery_class.unwrap_or(DeliveryClass::Reliable),
             experiment,
             warmup: Duration::from_secs_f64(warmup_secs.unwrap_or(0.2)),
@@ -1035,6 +1102,42 @@ mod receipt_timing_tests {
         config.send_rate_per_sender = 20.0;
         config.duration = Duration::MAX;
         assert!(config.validate_planned_record_budget().is_err());
+    }
+
+    #[test]
+    /// #1925: both workload settings accept their two names, refuse others,
+    /// and default to the old shape when a config JSON omits them.
+    fn alignment_and_payload_shape_parse_and_default_to_the_old_shape() {
+        assert_eq!(
+            SendAlignment::parse("jittered"),
+            Ok(SendAlignment::Jittered)
+        );
+        assert_eq!(
+            SendAlignment::parse("tick-aligned"),
+            Ok(SendAlignment::TickAligned)
+        );
+        assert_eq!(PayloadShape::parse("padding"), Ok(PayloadShape::Padding));
+        assert_eq!(
+            PayloadShape::parse("float-heavy"),
+            Ok(PayloadShape::FloatHeavy)
+        );
+        for raw in ["", "tick_aligned", "TickAligned"] {
+            assert!(SendAlignment::parse(raw)
+                .unwrap_err()
+                .contains("\"tick-aligned\""));
+        }
+        for raw in ["", "float_heavy", "FloatHeavy"] {
+            assert!(PayloadShape::parse(raw)
+                .unwrap_err()
+                .contains("\"float-heavy\""));
+        }
+        let mut value = serde_json::to_value(crate::scenario_config(Encoding::V3Json)).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        assert_eq!(fields.remove("send_alignment"), Some("Jittered".into()));
+        assert_eq!(fields.remove("payload_shape"), Some("Padding".into()));
+        let restored: RunConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.send_alignment, SendAlignment::Jittered);
+        assert_eq!(restored.payload_shape, PayloadShape::Padding);
     }
 
     #[test]

@@ -63,9 +63,12 @@ use crate::schedule::build_run_shape;
 /// CPU into user and system time, records server thread context switches and
 /// accepted-socket counters in every interval sample, and adds the
 /// replay-derived `server_resources` summary. Version 13 is version 12 with
-/// room-spool capture.
-pub const SCHEMA_VERSION: u64 = 12;
-const ROOM_SPOOL_SCHEMA_VERSION: u64 = 13;
+/// room-spool capture. Version 14 records the payload shape and the send
+/// alignment in the run config, because replay rebuilds the schedule and the
+/// payload-size check from them. Version 15 is version 14 with room-spool
+/// capture.
+pub const SCHEMA_VERSION: u64 = 14;
+const ROOM_SPOOL_SCHEMA_VERSION: u64 = 15;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DELIVERIES_FILE: &str = "deliveries.jsonl";
@@ -1122,7 +1125,11 @@ fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<Outcome
     validate_replay_shape(&manifest.config, limits)?;
     manifest.validate_config_provenance()?;
     let (plans, churn) = build_run_shape(&manifest.config)?;
-    crate::runner::validate_payload_size(&plans, manifest.config.payload_bytes)?;
+    crate::runner::validate_payload_size(
+        &plans,
+        manifest.config.payload_bytes,
+        manifest.config.payload_shape,
+    )?;
     let roster = plans
         .iter()
         .map(|plan| (plan.name.clone(), plan.room))

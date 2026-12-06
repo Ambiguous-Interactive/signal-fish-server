@@ -677,6 +677,72 @@ async fn small_reliable_relay_scenario_passes_and_artifacts_replay_to_the_same_s
     );
 }
 
+/// #1925: tick-aligned senders with float-heavy payloads relay through a real
+/// server. Every relayed frame is exactly as long as the canonical frame, so
+/// the server's parse and re-serialization keep the payload text. The
+/// manifest records both settings, and replay rebuilds the aligned schedule
+/// from them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn tick_aligned_float_heavy_run_keeps_exact_bytes_and_replays() {
+    let config = RunConfig {
+        rooms: 3,
+        payload_bytes: 256,
+        payload_shape: config::PayloadShape::FloatHeavy,
+        send_alignment: config::SendAlignment::TickAligned,
+        ..wire_correctness_config(Encoding::V3Json)
+    };
+    let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
+    let summary = &outcome.summary;
+    assert!(summary.valid, "reasons: {:?}", summary.reasons);
+    assert_eq!(summary.totals.scheduled, summary.totals.sent);
+    assert_eq!(summary.totals.outstanding, 0);
+    for phase in [
+        &summary.payload_bytes.warmup,
+        &summary.payload_bytes.measured,
+    ] {
+        for direction in [&phase.ingress, &phase.egress] {
+            assert!(direction.application.samples > 0, "{phase:?}");
+            assert_eq!(direction.application.min_bytes, 256, "{phase:?}");
+            assert_eq!(direction.application.max_bytes, 256, "{phase:?}");
+        }
+    }
+    let records = artifacts::read_records(output.path()).expect("raw events");
+    assert_canonical_frame_bytes(
+        &records,
+        config::PayloadShape::FloatHeavy,
+        256,
+        Encoding::V3Json,
+        (None, None),
+    );
+    let manifest = artifacts::read_manifest(output.path()).expect("read manifest");
+    let recorded = serde_json::to_value(&manifest).expect("manifest JSON");
+    assert_eq!(recorded["config"]["payload_shape"], "FloatHeavy");
+    assert_eq!(recorded["config"]["send_alignment"], "TickAligned");
+    let summary_json = serde_json::to_value(summary).expect("summary JSON");
+    let replayed = artifacts::replay(output.path()).expect("replay aligned run");
+    assert_eq!(
+        serde_json::to_value(&replayed).expect("replay JSON"),
+        summary_json
+    );
+    let mut jittered = recorded.clone();
+    jittered["config"]["send_alignment"] = "Jittered".into();
+    let manifest_path = output.path().join(artifacts::MANIFEST_FILE);
+    artifacts::write_json(&manifest_path, &jittered).expect("write jittered manifest");
+    let replayed = artifacts::replay(output.path()).expect("replay as jittered");
+    assert!(
+        !replayed.valid,
+        "replay must rebuild the recorded alignment"
+    );
+    assert!(
+        serde_json::to_string(&replayed.reasons)
+            .expect("reasons JSON")
+            .contains("intended_time"),
+        "{:?}",
+        replayed.reasons
+    );
+}
+
 /// A paused generator shows up as scheduled-send latency — the pause lands
 /// in the send lag, not as reduced offered load: every scheduled message is
 /// still emitted, and the run stays valid.
@@ -728,7 +794,7 @@ async fn injected_send_pause_lands_in_scheduled_send_latency_without_reducing_of
     );
     let manifest_path = output.path().join(artifacts::MANIFEST_FILE);
     let mut manifest = artifacts::read_manifest(output.path()).expect("read pause manifest");
-    assert_eq!(manifest.schema_version, 12);
+    assert_eq!(manifest.schema_version, 14);
     manifest.schema_version = 8;
     std::fs::write(
         manifest_path,
@@ -737,7 +803,7 @@ async fn injected_send_pause_lands_in_scheduled_send_latency_without_reducing_of
     .expect("write old-schema manifest");
     assert_eq!(
         artifacts::replay(output.path()).expect_err("reject old latency semantics"),
-        "unsupported artifact schema 8 (expected 12)"
+        "unsupported artifact schema 8 (expected 14)"
     );
 }
 
@@ -2027,8 +2093,13 @@ fn exact_application_payload_includes_metadata_at_sequence_boundaries() {
     for bytes in [96, 1024] {
         for sender in ["r0p0", "r998p15", "r\"鱼\\"] {
             for seq in [0, 9, 10, 99, 100, 43_201, u64::MAX] {
-                let data =
-                    runner::ledger_application_data(sender, seq, bytes).expect("exact payload");
+                let data = runner::ledger_application_data(
+                    config::PayloadShape::Padding,
+                    sender,
+                    seq,
+                    bytes,
+                )
+                .expect("exact payload");
                 assert_eq!(
                     serde_json::to_vec(&data).expect("application JSON").len(),
                     config::count_usize(bytes)
@@ -2038,8 +2109,10 @@ fn exact_application_payload_includes_metadata_at_sequence_boundaries() {
             }
         }
     }
-    let nine = runner::ledger_application_data("r0p0", 9, 96).expect("seq 9");
-    let ten = runner::ledger_application_data("r0p0", 10, 96).expect("seq 10");
+    let nine = runner::ledger_application_data(config::PayloadShape::Padding, "r0p0", 9, 96)
+        .expect("seq 9");
+    let ten = runner::ledger_application_data(config::PayloadShape::Padding, "r0p0", 10, 96)
+        .expect("seq 10");
     assert_eq!(
         nine["padding"].as_str().expect("padding").len(),
         ten["padding"].as_str().expect("padding").len() + 1
@@ -2051,7 +2124,8 @@ async fn undersized_application_payload_is_refused_before_run_effects() {
     let output = tempfile::tempdir().expect("refused output");
     let mut config = scenario_config(Encoding::V3Json);
     config.payload_bytes = 45;
-    runner::ledger_application_data("r0p0", 0, 45).expect("the initial sequence fits");
+    runner::ledger_application_data(config::PayloadShape::Padding, "r0p0", 0, 45)
+        .expect("the initial sequence fits");
     config.output_dir = output.path().join("not-created");
     let error = runner::run(config.clone())
         .await
@@ -2060,10 +2134,66 @@ async fn undersized_application_payload_is_refused_before_run_effects() {
     assert!(!config.output_dir.exists());
 }
 
+/// Every send and receipt carries exactly the configured application bytes,
+/// and its frame body is exactly as long as the canonical protocol frame.
+/// The receipt check sees any server change to the relayed payload text,
+/// even when the runner's own parse would hide it.
+fn assert_canonical_frame_bytes(
+    records: &RunRecords,
+    shape: config::PayloadShape,
+    bytes: u32,
+    encoding: Encoding,
+    (class, key): (
+        Option<signal_fish_server::protocol::DeliveryClass>,
+        Option<u32>,
+    ),
+) {
+    use signal_fish_server::protocol::{ClientMessage, PlayerId};
+    assert!(!records.sent.is_empty() && !records.receipts.is_empty());
+    for sent in &records.sent {
+        assert_eq!(sent.application_bytes, u64::from(bytes));
+        let data = runner::ledger_application_data(shape, &sent.sender, sent.seq, bytes)
+            .expect("sent data");
+        let expected = serde_json::to_vec(&ClientMessage::GameData { data, class, key })
+            .expect("ingress body");
+        assert_eq!(
+            sent.encoded_frame_body_bytes,
+            config::count_u64(expected.len())
+        );
+    }
+    for receipt in &records.receipts {
+        assert_eq!(receipt.application_bytes, u64::from(bytes));
+        let (id, _) = records
+            .registry
+            .iter()
+            .find(|(_, (name, epoch))| {
+                name.as_str() == receipt.sender.as_str() && *epoch == receipt.epoch
+            })
+            .expect("sender identity");
+        let data = runner::ledger_application_data(shape, &receipt.sender, receipt.seq, bytes)
+            .expect("received data");
+        let v3 = encoding == Encoding::V3Json;
+        let expected = serde_json::to_vec(&ServerMessage::GameData {
+            from_player: id.parse::<PlayerId>().expect("player ID"),
+            data,
+            seq: v3.then_some(receipt.server_seq),
+            epoch: v3.then_some(1),
+            class,
+            key,
+        })
+        .expect("egress body");
+        assert_eq!(
+            receipt.encoded_frame_body_bytes,
+            config::count_u64(expected.len()),
+            "{receipt:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn exact_payload_cells_record_actual_ingress_and_egress_sizes_and_replay() {
-    use signal_fish_server::protocol::{ClientMessage, DeliveryClass as WireClass, PlayerId};
+    use signal_fish_server::protocol::DeliveryClass as WireClass;
     for (encoding, delivery_class) in [
         (Encoding::V2Json, DeliveryClass::Reliable),
         (Encoding::V3Json, DeliveryClass::Reliable),
@@ -2098,43 +2228,13 @@ async fn exact_payload_cells_record_actual_ingress_and_egress_sizes_and_replay()
                 DeliveryClass::Latest => (Some(WireClass::Latest), Some(0)),
                 DeliveryClass::Volatile => (Some(WireClass::Volatile), None),
             };
-            for sent in &records.sent {
-                assert_eq!(sent.application_bytes, u64::from(bytes));
-                let data = runner::ledger_application_data(&sent.sender, sent.seq, bytes)
-                    .expect("sent data");
-                let expected = serde_json::to_vec(&ClientMessage::GameData { data, class, key })
-                    .expect("ingress body");
-                assert_eq!(
-                    sent.encoded_frame_body_bytes,
-                    config::count_u64(expected.len())
-                );
-            }
-            for receipt in &records.receipts {
-                assert_eq!(receipt.application_bytes, u64::from(bytes));
-                let (id, _) = records
-                    .registry
-                    .iter()
-                    .find(|(_, (name, epoch))| {
-                        name.as_str() == receipt.sender.as_str() && *epoch == receipt.epoch
-                    })
-                    .expect("sender identity");
-                let data = runner::ledger_application_data(&receipt.sender, receipt.seq, bytes)
-                    .expect("received data");
-                let v3 = encoding == Encoding::V3Json;
-                let expected = serde_json::to_vec(&ServerMessage::GameData {
-                    from_player: id.parse::<PlayerId>().expect("player ID"),
-                    data,
-                    seq: v3.then_some(receipt.server_seq),
-                    epoch: v3.then_some(1),
-                    class,
-                    key,
-                })
-                .expect("egress body");
-                assert_eq!(
-                    receipt.encoded_frame_body_bytes,
-                    config::count_u64(expected.len())
-                );
-            }
+            assert_canonical_frame_bytes(
+                &records,
+                config::PayloadShape::Padding,
+                bytes,
+                encoding,
+                (class, key),
+            );
             let evidence = &outcome.summary.payload_bytes;
             for (phase, actual) in [
                 (schedule::Phase::Warmup, &evidence.warmup),
@@ -2298,19 +2398,22 @@ async fn unidentified_game_data_keeps_byte_evidence_without_invented_receipts() 
         ),
         (
             "unknown player",
-            runner::ledger_application_data("r0p0", 0, 96).expect("data"),
+            runner::ledger_application_data(config::PayloadShape::Padding, "r0p0", 0, 96)
+                .expect("data"),
             PlayerId::new_v4(),
             Some(1),
         ),
         (
             "forged sender",
-            runner::ledger_application_data("r0p1", 0, 96).expect("data"),
+            runner::ledger_application_data(config::PayloadShape::Padding, "r0p1", 0, 96)
+                .expect("data"),
             player,
             Some(1),
         ),
         (
             "v2 overflow",
-            runner::ledger_application_data("r0p0", u64::MAX, 96).expect("data"),
+            runner::ledger_application_data(config::PayloadShape::Padding, "r0p0", u64::MAX, 96)
+                .expect("data"),
             player,
             None,
         ),
@@ -2373,7 +2476,8 @@ async fn unidentified_game_data_keeps_byte_evidence_without_invented_receipts() 
             encoded
         );
     }
-    let data = runner::ledger_application_data("r0p0", u64::MAX, 96).expect("max ledger");
+    let data = runner::ledger_application_data(config::PayloadShape::Padding, "r0p0", u64::MAX, 96)
+        .expect("max ledger");
     let frame = serde_json::to_string(&ServerMessage::GameData {
         from_player: player,
         data,
@@ -6681,7 +6785,9 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         players_per_room: 4,
         encoding,
         payload_bytes: 96,
+        payload_shape: config::PayloadShape::Padding,
         send_rate_per_sender: 20.0,
+        send_alignment: config::SendAlignment::Jittered,
         delivery_class: DeliveryClass::Reliable,
         experiment: None,
         warmup: Duration::from_millis(200),

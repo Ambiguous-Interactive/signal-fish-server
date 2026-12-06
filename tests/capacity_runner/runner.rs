@@ -40,7 +40,7 @@ use crate::artifacts::{
 };
 use crate::config::{
     count_u64, count_usize, default_latest_keys, micros, ChurnSchedule, DeliveryClass, Encoding,
-    Experiment, RunConfig, SendPause,
+    Experiment, PayloadShape, RunConfig, SendPause,
 };
 use crate::diagnostics;
 use crate::oracle::{self, InvalidReason, OutcomeSummary};
@@ -897,7 +897,7 @@ pub(super) async fn run_with_capture(
     // cross-talk).
     config.room_code_prefix = Some(room_code_prefix(&run_id));
     let (plans, churn_plan) = build_run_shape(&config)?;
-    validate_payload_size(&plans, config.payload_bytes)?;
+    validate_payload_size(&plans, config.payload_bytes, config.payload_shape)?;
     let roster: Vec<(String, u32)> = plans
         .iter()
         .map(|plan| (plan.name.clone(), plan.room))
@@ -1353,6 +1353,7 @@ pub(super) async fn run_with_capture(
                 encoding: config.encoding,
                 players_per_room: config.players_per_room,
                 payload_bytes: config.payload_bytes,
+                payload_shape: config.payload_shape,
                 delivery_class: config.delivery_class,
                 latest_keys_per_sender: config.latest_keys_per_sender,
                 generator_lag_bound_us: micros(config.generator_lag_bound),
@@ -1791,7 +1792,8 @@ fn invalid_run_diagnostics_from_progress(
             "pause_sends":config.pause_sends.map(|pause|json!({
                 "after_seq":pause.after_seq, "duration_us":micros(pause.duration)})),
             "slow_reader":config.slow_reader, "latest_keys_per_sender":config.latest_keys_per_sender,
-            "payload_bytes":config.payload_bytes, "rooms":config.rooms,
+            "payload_bytes":config.payload_bytes, "payload_shape":config.payload_shape,
+            "send_alignment":config.send_alignment, "rooms":config.rooms,
             "players_per_room":config.players_per_room,
             "send_rate_per_sender":config.send_rate_per_sender,
             "warmup_us":micros(config.warmup), "duration_us":micros(config.duration),
@@ -2361,14 +2363,74 @@ pub(super) fn json_byte_count(
     Ok(count.0)
 }
 
-/// Construct one exact-size application ledger document. ASCII padding does
-/// not escape in JSON, so each padding character adds exactly one byte.
-pub(crate) fn ledger_application_data(
+/// One float-heavy entity: three values, each a whole number of
+/// ten-thousandths in -1000..=1000. One exact division gives the double
+/// nearest that short decimal, so its shortest JSON form is the same decimal.
+/// The server's parse and re-serialization then keep every byte.
+fn float_entity(index: u32) -> serde_json::Value {
+    let value = |axis: u32| {
+        let draw = index
+            .wrapping_mul(0x9E37_79B9)
+            .wrapping_add(axis.wrapping_mul(0x85EB_CA6B))
+            % 20_000_001;
+        f64::from(i32::try_from(draw).expect("draw is below 2^25") - 10_000_000) / 10_000.0
+    };
+    json!({"x": value(0), "y": value(1), "z": value(2)})
+}
+
+/// The float-heavy `entities` block of one sender: as many entities as fit
+/// beside the ledger fields of any u64 sequence. The block depends only on
+/// the sender and the payload size. The padding string takes the remaining
+/// bytes and the sequence's digit growth.
+fn float_entities(sender: &str, payload_bytes: u32) -> Result<serde_json::Value, String> {
+    let ledger = json!({"entities": [], "ledger_sender": sender, "padding": "", "seq": u64::MAX});
+    let mut used =
+        json_byte_count(&ledger).map_err(|error| format!("serialize ledger metadata: {error}"))?;
+    let budget = count_usize(payload_bytes);
+    let mut entities = Vec::new();
+    for index in 0..u32::MAX {
+        let entity = float_entity(index);
+        let bytes = json_byte_count(&entity)
+            .map_err(|error| format!("serialize float entity: {error}"))?
+            + usize::from(index > 0);
+        match used.checked_add(bytes) {
+            Some(next) if next <= budget => used = next,
+            _ => break,
+        }
+        entities.push(entity);
+    }
+    if entities.is_empty() {
+        return Err(format!(
+            "payload_bytes ({payload_bytes}) leaves no room for one float entity beside the \
+             ledger metadata ({used} bytes) of {sender}"
+        ));
+    }
+    Ok(serde_json::Value::Array(entities))
+}
+
+/// The ledger fields of one send with an empty padding string.
+fn ledger_metadata(
+    shape: PayloadShape,
     sender: &str,
     seq: u64,
     payload_bytes: u32,
 ) -> Result<serde_json::Value, String> {
     let mut data = json!({"ledger_sender": sender, "seq": seq, "padding": ""});
+    if shape == PayloadShape::FloatHeavy {
+        data["entities"] = float_entities(sender, payload_bytes)?;
+    }
+    Ok(data)
+}
+
+/// Construct one exact-size application ledger document. ASCII padding does
+/// not escape in JSON, so each padding character adds exactly one byte.
+pub(crate) fn ledger_application_data(
+    shape: PayloadShape,
+    sender: &str,
+    seq: u64,
+    payload_bytes: u32,
+) -> Result<serde_json::Value, String> {
+    let mut data = ledger_metadata(shape, sender, seq, payload_bytes)?;
     let metadata_bytes =
         json_byte_count(&data).map_err(|error| format!("serialize ledger metadata: {error}"))?;
     let padding_bytes = count_usize(payload_bytes).checked_sub(metadata_bytes).ok_or_else(|| {
@@ -2415,8 +2477,8 @@ struct OutgoingLedger {
 }
 
 impl OutgoingLedger {
-    fn new(sender: &str, payload_bytes: u32) -> Result<Self, String> {
-        let data = ledger_application_data(sender, 0, payload_bytes)?;
+    fn new(sender: &str, payload_bytes: u32, shape: PayloadShape) -> Result<Self, String> {
+        let data = ledger_application_data(shape, sender, 0, payload_bytes)?;
         let padding_bytes = data["padding"].as_str().expect("ledger padding").len();
         Ok(Self {
             message: ClientMessage::GameData {
@@ -2508,8 +2570,8 @@ struct ReliableOutgoingLedger {
 }
 
 impl ReliableOutgoingLedger {
-    fn new(sender: &str, payload_bytes: u32) -> Result<Self, String> {
-        let data = json!({"ledger_sender": sender, "seq": 0, "padding": ""});
+    fn new(sender: &str, payload_bytes: u32, shape: PayloadShape) -> Result<Self, String> {
+        let data = ledger_metadata(shape, sender, 0, payload_bytes)?;
         let metadata_bytes = json_byte_count(&data)
             .map_err(|error| format!("serialize ledger metadata: {error}"))?;
         let initial_padding = count_usize(payload_bytes).checked_sub(metadata_bytes).ok_or_else(|| {
@@ -2523,6 +2585,7 @@ impl ReliableOutgoingLedger {
         .map_err(|error| format!("serialize: {error}"))?;
         // Locate the unescaped field names in the canonical serialization.
         // Quoted text inside the sender is escaped and cannot match these literals.
+        // Float entities hold no strings, so they cannot match them either.
         const PADDING: &str = r#""padding":"""#;
         const SEQUENCE: &str = r#""seq":0"#;
         let padding_at = template
@@ -2597,10 +2660,11 @@ impl ReliableOutgoingLedger {
 pub(crate) fn validate_payload_size(
     plans: &[SenderPlan],
     payload_bytes: u32,
+    shape: PayloadShape,
 ) -> Result<(), String> {
     for plan in plans {
         if let Some(seq) = plan.sends.last().map(|send| send.seq) {
-            let data = json!({"ledger_sender": plan.name, "seq": seq, "padding": ""});
+            let data = ledger_metadata(shape, &plan.name, seq, payload_bytes)?;
             let metadata_bytes = json_byte_count(&data)
                 .map_err(|error| format!("serialize ledger metadata: {error}"))?;
             if count_usize(payload_bytes) < metadata_bytes {
@@ -2620,6 +2684,7 @@ struct PeerFacts {
     encoding: Encoding,
     players_per_room: u32,
     payload_bytes: u32,
+    payload_shape: PayloadShape,
     delivery_class: DeliveryClass,
     latest_keys_per_sender: u32,
     generator_lag_bound_us: u64,
@@ -2754,7 +2819,7 @@ async fn peer_task(
     let reliable_ledger = (!plan.sends.is_empty()
         && facts.delivery_class == DeliveryClass::Reliable
         && !facts.experiment.opaque_sender)
-        .then(|| ReliableOutgoingLedger::new(&plan.name, facts.payload_bytes));
+        .then(|| ReliableOutgoingLedger::new(&plan.name, facts.payload_bytes, facts.payload_shape));
     let mut outgoing_ledger = None;
     let epoch = match ready_for_epoch(ready, &mut start).await {
         Ok(epoch) => epoch,
@@ -2939,7 +3004,11 @@ async fn peer_task(
                         Some(Ok(ledger)) => ledger.encode(send.seq),
                         Some(Err(detail)) => Err(detail.clone()),
                         None => match outgoing_ledger.get_or_insert_with(|| {
-                            OutgoingLedger::new(&plan.name, facts.payload_bytes)
+                            OutgoingLedger::new(
+                                &plan.name,
+                                facts.payload_bytes,
+                                facts.payload_shape,
+                            )
                         }) {
                             Ok(ledger) => {
                                 ledger.encode(send.seq, class, key, facts.experiment.opaque_sender)
@@ -5231,7 +5300,10 @@ mod session_poll_tests {
             json!({"control": (0_u8..32).map(char::from).collect::<String>()}),
         ];
         for bytes in [96, 1_024, 16_384, 65_536, 524_288] {
-            documents.push(ledger_application_data("r0p1", u64::MAX, bytes).expect("ledger"));
+            documents.push(
+                ledger_application_data(PayloadShape::Padding, "r0p1", u64::MAX, bytes)
+                    .expect("ledger"),
+            );
         }
         for document in documents {
             assert_eq!(
@@ -5257,7 +5329,10 @@ mod session_poll_tests {
             json!({"escaped\"key": [null, false, 0, "\t\r漢字"]}),
         ];
         for bytes in [96, 1_024, 16_384, 65_536] {
-            documents.push(ledger_application_data("r0p1", u64::MAX, bytes).expect("ledger body"));
+            documents.push(
+                ledger_application_data(PayloadShape::Padding, "r0p1", u64::MAX, bytes)
+                    .expect("ledger body"),
+            );
         }
         for data in documents {
             let reference_body = serde_json::to_vec(&data).expect("canonical body");
@@ -5288,56 +5363,110 @@ mod session_poll_tests {
         }
     }
 
-    #[test]
-    fn reused_ledger_matches_canonical_frames_at_sequence_and_payload_boundaries() {
-        for sender in [
-            "r0p0",
-            "r998p15",
-            "r\"鱼\\\n",
-            r#"r"seq":0"#,
-            r#"r"padding":"""#,
-        ] {
-            for payload_bytes in [96, 1024, 1069, 16_384, 65_536] {
-                let mut ledger = OutgoingLedger::new(sender, payload_bytes).unwrap();
-                let reliable = ReliableOutgoingLedger::new(sender, payload_bytes).unwrap();
-                for seq in [0, 9, 10, 99, 100, 43_201, u64::MAX, 0, u64::MAX] {
-                    let expected = ledger.encode(seq, None, None, false);
-                    assert_eq!(reliable.encode(seq), expected);
-                    for (class, key) in [
-                        (None, None),
-                        (Some(WireDeliveryClass::Reliable), None),
-                        (Some(WireDeliveryClass::Volatile), None),
-                        (Some(WireDeliveryClass::Latest), Some(0)),
-                        (Some(WireDeliveryClass::Latest), Some(u32::MAX)),
-                    ] {
-                        for opaque in [false, true] {
-                            let data = ledger_application_data(sender, seq, payload_bytes).unwrap();
-                            let expected =
-                                encode_application_frame(data, class, key, opaque).unwrap();
-                            let actual = ledger.encode(seq, class, key, opaque).unwrap();
-                            assert_eq!(
-                                actual, expected,
-                                "{sender:?} {payload_bytes} {seq} {class:?} {key:?} {opaque}"
-                            );
-                        }
-                    }
+    /// Both reused encoders must emit the canonical frame of a fresh ledger.
+    fn assert_reused_ledgers_match(shape: PayloadShape, sender: &str, payload_bytes: u32) {
+        let mut ledger = OutgoingLedger::new(sender, payload_bytes, shape).unwrap();
+        let reliable = ReliableOutgoingLedger::new(sender, payload_bytes, shape).unwrap();
+        for seq in [0, 9, 10, 99, 100, 43_201, u64::MAX, 0, u64::MAX] {
+            let expected = ledger.encode(seq, None, None, false);
+            assert_eq!(reliable.encode(seq), expected);
+            for (class, key) in [
+                (None, None),
+                (Some(WireDeliveryClass::Reliable), None),
+                (Some(WireDeliveryClass::Volatile), None),
+                (Some(WireDeliveryClass::Latest), Some(0)),
+                (Some(WireDeliveryClass::Latest), Some(u32::MAX)),
+            ] {
+                for opaque in [false, true] {
+                    let data = ledger_application_data(shape, sender, seq, payload_bytes).unwrap();
+                    let expected = encode_application_frame(data, class, key, opaque).unwrap();
+                    let actual = ledger.encode(seq, class, key, opaque).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{shape:?} {sender:?} {payload_bytes} {seq} {class:?} {key:?} {opaque}"
+                    );
                 }
             }
         }
-        assert!(ReliableOutgoingLedger::new("r0p0", 0).is_err());
-        let reliable = ReliableOutgoingLedger::new("r0p0", 45).unwrap();
+    }
+
+    /// #1925: a float-heavy payload is exactly `payload_bytes` long for every
+    /// sequence, keeps sorted keys and shortest floats, and survives a parse
+    /// and re-serialization (the server's relay path) byte for byte.
+    #[test]
+    fn float_heavy_payload_is_exact_canonical_and_mostly_floats() {
+        for sender in ["r0p0", "r998p15"] {
+            for payload_bytes in [128_u32, 256, 1024, 4096] {
+                let entities = float_entities(sender, payload_bytes).expect("entities fit");
+                // The block leaves room for a 20-digit sequence, so a small
+                // payload holds few entities. From 256 B, floats fill most of it.
+                let entity_bytes = serde_json::to_string(&entities).unwrap().len();
+                assert!(
+                    payload_bytes < 256 || entity_bytes * 2 > count_usize(payload_bytes),
+                    "{sender} {payload_bytes}: entities take {entity_bytes} bytes"
+                );
+                for entity in entities.as_array().unwrap() {
+                    let fields = entity.as_object().unwrap();
+                    assert_eq!(fields.keys().collect::<Vec<_>>(), ["x", "y", "z"]);
+                    assert!(fields.values().all(serde_json::Value::is_f64), "{entity}");
+                }
+                for seq in [0, 9, 10, 12_345, u64::MAX] {
+                    let data = ledger_application_data(
+                        PayloadShape::FloatHeavy,
+                        sender,
+                        seq,
+                        payload_bytes,
+                    )
+                    .unwrap();
+                    assert_eq!(data["entities"], entities, "one fixed block per sender");
+                    let text = serde_json::to_string(&data).unwrap();
+                    assert_eq!(text.len(), count_usize(payload_bytes), "{text}");
+                    assert!(text.starts_with(r#"{"entities":[{"x":"#), "{text}");
+                    assert!(text.ends_with(&format!(r#","seq":{seq}}}"#)), "{text}");
+                    let reparsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(serde_json::to_string(&reparsed).unwrap(), text);
+                }
+            }
+        }
+        let error = ledger_application_data(PayloadShape::FloatHeavy, "r0p0", 0, 96).unwrap_err();
+        assert!(error.contains("no room for one float entity"), "{error}");
+    }
+
+    #[test]
+    fn reused_ledger_matches_canonical_frames_at_sequence_and_payload_boundaries() {
+        for (shape, payload_sizes) in [
+            (PayloadShape::Padding, &[96, 1024, 1069, 16_384, 65_536][..]),
+            (PayloadShape::FloatHeavy, &[256, 1024, 1069, 16_384][..]),
+        ] {
+            for sender in [
+                "r0p0",
+                "r998p15",
+                "r\"鱼\\\n",
+                r#"r"seq":0"#,
+                r#"r"padding":"""#,
+            ] {
+                for &payload_bytes in payload_sizes {
+                    assert_reused_ledgers_match(shape, sender, payload_bytes);
+                }
+            }
+        }
+        assert!(ReliableOutgoingLedger::new("r0p0", 96, PayloadShape::FloatHeavy).is_err());
+        assert!(OutgoingLedger::new("r0p0", 96, PayloadShape::FloatHeavy).is_err());
+
+        assert!(ReliableOutgoingLedger::new("r0p0", 0, PayloadShape::Padding).is_err());
+        let reliable = ReliableOutgoingLedger::new("r0p0", 45, PayloadShape::Padding).unwrap();
         assert!(reliable.encode(10).is_err());
         assert!(reliable.encode(0).is_ok());
 
-        assert!(OutgoingLedger::new("r0p0", 0).is_err());
-        let mut ledger = OutgoingLedger::new("r0p0", 45).unwrap();
+        assert!(OutgoingLedger::new("r0p0", 0, PayloadShape::Padding).is_err());
+        let mut ledger = OutgoingLedger::new("r0p0", 45, PayloadShape::Padding).unwrap();
         assert!(ledger.encode(10, None, None, false).is_err());
         assert!(ledger.encode(0, None, None, false).is_ok());
     }
 
     #[test]
     fn reused_ledger_keeps_sender_keys_and_padding_allocations() {
-        let mut ledger = OutgoingLedger::new("r0p0", 96).unwrap();
+        let mut ledger = OutgoingLedger::new("r0p0", 96, PayloadShape::Padding).unwrap();
         let pointers = |ledger: &OutgoingLedger| {
             let ClientMessage::GameData { data, .. } = &ledger.message else {
                 unreachable!()
@@ -5361,7 +5490,7 @@ mod session_poll_tests {
 
     #[test]
     fn reused_ledger_records_serialized_bytes_instead_of_the_requested_size() {
-        let mut ledger = OutgoingLedger::new("r0p0", 96).unwrap();
+        let mut ledger = OutgoingLedger::new("r0p0", 96, PayloadShape::Padding).unwrap();
         let ClientMessage::GameData { data, .. } = &mut ledger.message else {
             unreachable!()
         };
@@ -5420,6 +5549,7 @@ mod session_poll_tests {
                 encoding: Encoding::V2Json,
                 players_per_room: 4,
                 payload_bytes: 96,
+                payload_shape: PayloadShape::Padding,
                 delivery_class: DeliveryClass::Reliable,
                 latest_keys_per_sender: 1,
                 generator_lag_bound_us: 1_000_000,
@@ -5534,7 +5664,8 @@ mod session_poll_tests {
         let log = Arc::new(EventLog::new());
         let mut expected_bytes = Vec::new();
         for seq in 0..3 {
-            let mut data = ledger_application_data(&sender, seq, 96).expect("ledger");
+            let mut data =
+                ledger_application_data(PayloadShape::Padding, &sender, seq, 96).expect("ledger");
             if seq == 1 {
                 data["extra"] = json!({"escaped\"key": [null, "雪\n\t\\"]});
             }
@@ -5603,7 +5734,8 @@ mod session_poll_tests {
             for message in [
                 ServerMessage::GameData {
                     from_player: player,
-                    data: ledger_application_data(&sender, 0, 96).expect("ledger"),
+                    data: ledger_application_data(PayloadShape::Padding, &sender, 0, 96)
+                        .expect("ledger"),
                     seq: Some(1),
                     epoch: Some(1),
                     class: None,
@@ -6329,7 +6461,8 @@ mod session_poll_tests {
                     Ok(Message::Text(
                         serde_json::to_string(&ServerMessage::GameData {
                             from_player: player,
-                            data: ledger_application_data("r0p1", seq, 96).expect("ledger"),
+                            data: ledger_application_data(PayloadShape::Padding, "r0p1", seq, 96)
+                                .expect("ledger"),
                             seq: Some(seq + 1),
                             epoch: Some(1),
                             class: None,
@@ -6553,7 +6686,8 @@ mod session_poll_tests {
                 Message::Text(
                     serde_json::to_string(&ServerMessage::GameData {
                         from_player: player,
-                        data: ledger_application_data("r0p1", seq, 96).expect("ledger"),
+                        data: ledger_application_data(PayloadShape::Padding, "r0p1", seq, 96)
+                            .expect("ledger"),
                         seq: Some(seq + 1),
                         epoch: Some(1),
                         class: None,
@@ -6581,6 +6715,7 @@ mod session_poll_tests {
                     encoding: Encoding::V2Json,
                     players_per_room: 4,
                     payload_bytes: if saturated { 96 } else { 0 },
+                    payload_shape: PayloadShape::Padding,
                     delivery_class: DeliveryClass::Reliable,
                     latest_keys_per_sender: 1,
                     generator_lag_bound_us: if saturated { 0 } else { 1_000_000 },
@@ -6956,7 +7091,8 @@ mod session_poll_tests {
             Ok(Message::Text(
                 serde_json::to_string(&ServerMessage::GameData {
                     from_player: player,
-                    data: ledger_application_data("r0p0", seq, 96).expect("ledger"),
+                    data: ledger_application_data(PayloadShape::Padding, "r0p0", seq, 96)
+                        .expect("ledger"),
                     seq: Some(seq + 1),
                     epoch: Some(1),
                     class: None,
