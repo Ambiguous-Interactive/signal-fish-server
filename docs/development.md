@@ -636,12 +636,13 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    Save it as `profile-config.json`. Start the server with the production log
    settings (`RUST_LOG=info`, no `RUST_BACKTRACE`). The dev container sets
    `RUST_LOG=debug` and `RUST_BACKTRACE=1`, and a backtrace capture for each
-   error can add CPU time. Set `SERVER_CPUS` and `RUNNER_CPUS` to disjoint CPU
-   sets that exist on the host (`nproc` counts them); the example values need
-   12 CPUs. The example cell is 4 rooms x 4 players at 250 sends per sender
-   per second. Read `utime` and `stime` (fields 14 and 15 of
+   error can add CPU time. Set `SERVER_CPUS` and `RUNNER_CPUS` to disjoint
+   sets of the CPU IDs that `taskset -pc $$` lists as allowed. The example
+   values need CPUs 0-11. The example cell is 4 rooms x 4 players at 250 sends
+   per sender per second. Read `utime` and `stime` (fields 14 and 15 of
    `/proc/$PID/stat`, in clock ticks) before and after the cell. Their
-   difference is the CPU time of the cell.
+   difference is the CPU time of the cell. If the server does not start, the
+   block skips the cell and stops the server.
 
    ```bash
    SERVER_CPUS=0-7
@@ -667,21 +668,23 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH=profile-config.json \
      taskset -c "$SERVER_CPUS" target/profiling/signal-fish-server > server.log 2>&1 &
    PID=$!
-   wait_for_server "$PID"
-   perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
-     -o /tmp/server.perf.data &
-   PERF=$!
-   read -r ut0 st0 < <(awk '{print $14, $15}' "/proc/$PID/stat")
-   run_cell
-   read -r ut1 st1 < <(awk '{print $14, $15}' "/proc/$PID/stat")
-   kill "$PERF"; wait "$PERF" || true; kill "$PID"
-   echo "utime $((ut1 - ut0)) stime $((st1 - st0)) ticks at $(getconf CLK_TCK)/s"
-   perf script -i /tmp/server.perf.data > server.perf.txt
-   inferno-collapse-perf < server.perf.txt > server.folded
-   inferno-flamegraph < server.folded > server.svg
-   awk '/^[^[:space:]]/ {getline leaf; n++; if (leaf !~ /\[unknown\]/) ok++}
-     END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
-   grep ' valid: ' runner.log
+   if wait_for_server "$PID"; then
+     perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
+       -o /tmp/server.perf.data &
+     PERF=$!
+     read -r ut0 st0 < <(awk '{print $14, $15}' "/proc/$PID/stat")
+     run_cell
+     read -r ut1 st1 < <(awk '{print $14, $15}' "/proc/$PID/stat")
+     kill "$PERF"; wait "$PERF" || true
+     echo "utime $((ut1 - ut0)) stime $((st1 - st0)) ticks at $(getconf CLK_TCK)/s"
+     perf script -i /tmp/server.perf.data > server.perf.txt
+     inferno-collapse-perf < server.perf.txt > server.folded
+     inferno-flamegraph < server.folded > server.svg
+     awk '/^[^[:space:]]/ {getline leaf; n++; if (leaf !~ /\[unknown\]/) ok++}
+       END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
+     grep ' valid: ' runner.log
+   fi
+   kill "$PID" 2>/dev/null; wait "$PID"
    ```
 
    Write `perf.data` to a Linux file system. On WSL2, `perf record` fails with
@@ -717,8 +720,7 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
      taskset -c "$SERVER_CPUS" strace -f -c -o server.strace.txt \
      target/profiling/signal-fish-server > server.log 2>&1 &
    STRACE=$!
-   wait_for_server "$STRACE"
-   run_cell
+   if wait_for_server "$STRACE"; then run_cell; fi
    pkill -TERM -P "$STRACE"; wait "$STRACE"
    head -n 20 server.strace.txt
    ```
