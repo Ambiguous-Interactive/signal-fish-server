@@ -7,10 +7,10 @@
 //!      a Dockerfile `ENV NPM_CONFIG_PREFIX` leaks into devcontainer feature
 //!      installs, which run in layers appended AFTER the Dockerfile, and nvm
 //!      aborts when NPM_CONFIG_PREFIX is set — breaking every image build.
-//!   2. The terminal agent CLIs (OpenAI Codex, OpenCode, Nanocoder) and Z.AI
-//!      Vision MCP server installed at the latest npm version and refreshed on
-//!      every container start — through a registry version-check fast path, so
-//!      an ordinary launch never performs unconditional reinstalls.
+//!   2. Codex, Claude Code, and OpenCode use native installers/updaters backed
+//!      by one durable `${devcontainerId}-agent` volume; Nanocoder and the Z.AI
+//!      Vision MCP server remain npm-delivered. Post-create installs; post-start
+//!      performs only an offline path/version health check.
 //!   3. The pinned, checksum-verified GitHub MCP server wired into every
 //!      agent harness: Codex (`~/.codex/config.toml`, written idempotently by
 //!      `.devcontainer/lib-agent-tools.sh`), VS Code + Copilot
@@ -149,8 +149,9 @@ fn npm_global_installs_never_need_sudo() {
         &dockerfile,
         &[
             // Runtime wiring only — see build_time_env_never_breaks_the_nvm_node_feature.
-            "ENV PATH=\"/home/vscode/.npm-global/bin:${PATH}\"",
-            "RUN mkdir -p /home/vscode/.npm-global",
+            "ENV PATH=\"/home/vscode/.local/bin:/home/vscode/.npm-global/bin:${PATH}\"",
+            "ARG AGENT_HOME=/home/vscode/.agent",
+            "ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global",
         ],
         contract,
     );
@@ -229,20 +230,25 @@ fn build_time_env_never_breaks_the_nvm_node_feature() {
 }
 
 #[test]
-fn agent_clis_refresh_to_latest_on_every_launch() {
-    let contract = "Codex, OpenCode, Nanocoder, and the Z.AI Vision MCP server \
-                    must install/refresh to the latest npm version on container \
-                    create and on every start, best-effort and skippable, via \
-                    .devcontainer/lib-agent-tools.sh.";
+fn npm_refresh_is_limited_to_tools_without_native_channels() {
+    let contract = "Codex, Claude Code, and OpenCode are native. Only \
+                    Nanocoder and the Z.AI Vision MCP server may remain on the \
+                    npm refresh path, and the refresh must stay on create, not \
+                    on every launch.";
 
     let post_start = read_live(".devcontainer/post-start.sh");
     require_fragments(
         &post_start,
         &[
-            "refresh_agent_npm_tools",
+            "verify_agent_clis",
             "configure_codex_mcp_servers",
             "SIGNAL_FISH_SKIP_AGENT_REFRESH",
         ],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/post-start.sh"),
+        &["refresh_agent_npm_tools", "npm install"],
         contract,
     );
 
@@ -250,14 +256,215 @@ fn agent_clis_refresh_to_latest_on_every_launch() {
     require_fragments(
         &lib,
         &[
-            "@openai/codex@latest",
-            // OpenCode V2 ships in the @opencode/cli npm package; the legacy
-            // opencode-ai package still serves V1 1.x from npm's latest tag.
-            "@opencode/cli@latest",
-            "migrate_opencode_to_v2",
+            "local binaries=(nanocoder zai-mcp-server)",
             "@nanocollective/nanocoder@latest",
             "@z_ai/mcp-server@latest",
         ],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/lib-agent-tools.sh"),
+        &[
+            "@openai/codex@latest",
+            "@opencode/cli@latest",
+            "migrate_opencode_to_v2",
+        ],
+        contract,
+    );
+}
+
+#[test]
+fn agent_clis_use_native_channels_and_one_durable_volume() {
+    let contract = "Codex, Claude Code, and OpenCode must use their native \
+                    installers and updaters, backed by one durable \
+                    ${devcontainerId}-agent volume mounted at \
+                    /home/vscode/.agent. The vendor default paths must be \
+                    symlinked into that volume so the CLIs and VS Code \
+                    extensions resolve the same installed state.";
+
+    let devcontainer = read_live(".devcontainer/devcontainer.json");
+    require_fragments(
+        &devcontainer,
+        &[
+            "source=${devcontainerId}-agent,target=/home/vscode/.agent,type=volume",
+            "\"CLAUDE_CONFIG_DIR\": \"/home/vscode/.claude\"",
+            "\"CODEX_HOME\": \"/home/vscode/.codex\"",
+            "\"claudeCode.claudeProcessWrapper\": \"/home/vscode/.local/bin/claude-process-wrapper\"",
+        ],
+        contract,
+    );
+
+    let dockerfile = read_live(".devcontainer/Dockerfile");
+    require_fragments(
+        &dockerfile,
+        &[
+            "AGENT_HOME=/home/vscode/.agent",
+            "ln -s /home/vscode/.agent/bin /home/vscode/.local/bin",
+            "ln -s /home/vscode/.agent/codex /home/vscode/.codex",
+            "ln -s /home/vscode/.agent/claude /home/vscode/.claude",
+            "ln -s /home/vscode/.agent/claude-versions /home/vscode/.local/share/claude",
+            "ln -s /home/vscode/.agent/opencode-data /home/vscode/.local/share/opencode",
+            "ln -s /home/vscode/.agent/opencode-state /home/vscode/.local/state/opencode",
+            "ln -s /home/vscode/.agent/opencode-config /home/vscode/.config/opencode",
+            "ln -s /home/vscode/.agent/opencode /home/vscode/.opencode",
+            "ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global",
+            "COPY --chown=vscode:vscode .devcontainer/claude-process-wrapper.sh",
+        ],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/claude-process-wrapper.sh"),
+        &[
+            "resources/native-binary/claude",
+            "shift",
+            "exec \"$native_claude\" \"$@\"",
+        ],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/Dockerfile"),
+        &["ENV NPM_CONFIG_PREFIX", "ENV PREFIX="],
+        contract,
+    );
+
+    let lib = read_live(".devcontainer/lib-agent-tools.sh");
+    require_fragments(
+        &lib,
+        &[
+            "install_codex_native",
+            "install_claude_native",
+            "install_opencode_native",
+            "install_agent_clis_locked",
+            "install_claude_process_wrapper",
+            "prepare_agent_home",
+            "verify_agent_clis",
+            "migrate_agent_npm_packages",
+            "$AGENT_BIN/agent-cli",
+            "codex update",
+            "claude update",
+            "opencode upgrade --method curl",
+            "opencode service restart",
+            "elif ! opencode service restart",
+            "opencode_upgrade_failed",
+            "restoring the previous binary",
+            "flock",
+            "@nanocollective/nanocoder@latest",
+            "@z_ai/mcp-server@latest",
+        ],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/lib-agent-tools.sh"),
+        &[
+            "@openai/codex@latest",
+            "@opencode/cli@latest",
+            "migrate_opencode_to_v2",
+        ],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/verify-agent-tooling-runtime.sh"),
+        &["|| true"],
+        contract,
+    );
+
+    let post_create = read_live(".devcontainer/post-create.sh");
+    require_fragments(
+        &post_create,
+        &["prepare_agent_home", "install_agent_clis_locked"],
+        contract,
+    );
+    require_fragments(
+        &read_live("scripts/agent-cli.sh"),
+        &["install_agent_clis_locked", "refresh_agent_npm_tools"],
+        contract,
+    );
+
+    let post_start = read_live(".devcontainer/post-start.sh");
+    require_fragments(
+        &post_start,
+        &["verify_agent_clis", "SIGNAL_FISH_SKIP_AGENT_REFRESH"],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/post-start.sh"),
+        &["npm install", "refresh_agent_npm_tools"],
+        contract,
+    );
+}
+
+#[test]
+fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
+    let contract = "The GitHub CLI must auto-authenticate from the same \
+                    environment/.env.local credential that feeds the GitHub MCP \
+                    launcher. The token must only be piped to gh, never echoed \
+                    or logged, and the runtime check must prove authenticated \
+                    state when a token is present.";
+
+    let lib = read_live(".devcontainer/lib-agent-tools.sh");
+    require_fragments(
+        &lib,
+        &[
+            "github_token_from_env_or_file",
+            "configure_github_cli",
+            "GITHUB_MCP_PAT",
+            ".env.local",
+            "parseEnv",
+            "gh auth login --with-token",
+            "gh auth setup-git",
+        ],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/post-create.sh"),
+        &["configure_github_cli"],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/post-start.sh"),
+        &["configure_github_cli", "gh auth"],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/verify-agent-tooling-runtime.sh"),
+        &["gh auth status --hostname github.com"],
+        contract,
+    );
+    require_fragments(&lib, &[".find((value)"], contract);
+}
+
+#[test]
+fn first_rebuild_agent_state_migration_is_available() {
+    let contract = "The first rebuild replaces the old container home with a new \
+                    empty agent volume. A gitignored, 0700 workspace backup must \
+                    let users stage the old .codex/.claude/npm/OpenCode state \
+                    before removal, and post-create must restore it into an \
+                    empty agent volume.";
+
+    let script = read_live("scripts/migrate-agent-state.sh");
+    require_fragments(
+        &script,
+        &[
+            "export_state",
+            "restore_agent_state_backup",
+            "chmod 0700",
+            "clean",
+        ],
+        contract,
+    );
+    require_fragments(
+        &read_live(".devcontainer/lib-agent-tools.sh"),
+        &["restore_agent_state_backup", "migrated-from-backup"],
+        contract,
+    );
+    require_fragments(
+        &read_live(".gitignore"),
+        &[".devcontainer/agent-state-backup/"],
+        contract,
+    );
+    require_fragments(
+        &read_live(".dockerignore"),
+        &[".devcontainer/agent-state-backup/"],
         contract,
     );
 }
@@ -420,23 +627,44 @@ fn lifecycle_tooling_failures_never_block_container_attach() {
         &post_start,
         &[
             "if ! configure_codex_mcp_servers; then",
-            "if ! refresh_agent_npm_tools; then",
+            "if ! verify_agent_clis; then",
         ],
         contract,
     );
 }
 
 #[test]
-fn agent_cli_refresh_is_fast_by_default() {
-    let contract = "The post-start CLI refresh must be gated by a registry \
-                    version-check fast path: skip the reinstall when the \
-                    installed version is already current, and an unreachable \
-                    registry must never block startup — keep the installed \
-                    CLI and skip the otherwise-doomed install of an absent \
-                    CLI instead of paying the full retry/backoff cost on \
-                    every launch. An unconditional \
-                    `npm install -g <pkg>@latest` on every launch regresses \
-                    container open time.";
+fn post_start_is_an_offline_agent_health_check() {
+    let contract = "Post-start must perform only an offline path/version \
+                    health check. Installs and updates belong to post-create or \
+                    the explicit scripts/agent-cli.sh command; an unconditional \
+                    npm reinstall or a network probe on every launch regresses \
+                    container open time and can change tool versions under a \
+                    running session.";
+
+    let post_start = read_live(".devcontainer/post-start.sh");
+    require_fragments(
+        &post_start,
+        &[
+            "verify_agent_clis",
+            "SIGNAL_FISH_SKIP_AGENT_REFRESH",
+            "SIGNAL_FISH_AGENT_AUTOUPDATE",
+            "post-start performs no installs",
+        ],
+        contract,
+    );
+    forbid_fragments(
+        &read_raw(".devcontainer/post-start.sh"),
+        &[
+            "npm install",
+            "npm outdated",
+            "curl ",
+            "refresh_agent_npm_tools",
+            "configure_github_cli",
+            "gh auth",
+        ],
+        contract,
+    );
 
     let lib = read_live(".devcontainer/lib-agent-tools.sh");
     require_fragments(
@@ -445,10 +673,6 @@ fn agent_cli_refresh_is_fast_by_default() {
             "npm_registry_latest_version",
             "npm_global_installed_version",
             "npm outdated --global --json",
-            "refresh_agent_npm_tools",
-            "known_installed",
-            "[[ -z \"$latest\" ]]",
-            "[[ -n \"$latest\" && \"$latest\" = \"$installed\" ]]",
             "skipping reinstall",
             "Registry unreachable; keeping installed",
             "skipping install (rerun post-create when online)",
@@ -648,8 +872,11 @@ fn ci_enforces_the_agent_tooling_contract() {
         &parity,
         &[
             ".devcontainer/lib-agent-tools.sh",
-            "npm_registry_latest_version",
-            "npm_global_installed_version",
+            "install_codex_native",
+            "install_claude_native",
+            "install_opencode_native",
+            "verify_agent_clis",
+            "opencode upgrade --method curl",
             "\"transport\": \"stdio\"",
             "\"type\": \"local\"",
             "\"GITHUB_PERSONAL_ACCESS_TOKEN\": \"{env:GITHUB_PERSONAL_ACCESS_TOKEN}\"",
@@ -659,6 +886,7 @@ fn ci_enforces_the_agent_tooling_contract() {
             "https://api.z.ai/api/mcp/$endpoint/mcp",
             "verify-agent-tooling-runtime.sh",
             ".devcontainer/*.sh",
+            "scripts/agent-cli.sh",
             // The flipped npm-prefix guard lives in the parity script too.
             "ENV NPM_CONFIG_PREFIX",
         ],
@@ -688,6 +916,9 @@ fn ci_builds_the_devcontainer_image() {
             "cron:",
             "node --version",
             "/home/vscode/.npm-global",
+            "/home/vscode/.agent",
+            "agent volume owner",
+            "agent symlink layout verified",
             "verify-agent-tooling-runtime.sh",
         ],
         contract,
@@ -698,6 +929,8 @@ fn ci_builds_the_devcontainer_image() {
         &runtime_check,
         &[
             "npm install --global",
+            "for command_name in codex claude opencode",
+            "agent_home=\"/home/vscode/.agent\"",
             "zai-mcp-server",
             "scripts/test_zai_mcp.py",
         ],

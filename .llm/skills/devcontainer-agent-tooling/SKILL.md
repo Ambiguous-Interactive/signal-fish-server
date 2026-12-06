@@ -1,10 +1,10 @@
 ---
 name: devcontainer-agent-tooling
 description: >-
-  Maintain the devcontainer agent-tooling contract: sudo-free npm, fast
-  latest-version CLI/MCP refresh (Codex, OpenCode, Nanocoder, Z.AI Vision),
-  and GitHub/Z.AI MCP wiring for every agent harness. Use when touching
-  .devcontainer/, agent CLI installation, or any MCP config file.
+  Maintain the devcontainer agent-tooling contract: one durable agent volume,
+  native Codex/Claude/OpenCode installers and updaters, sudo-free npm for
+  Nanocoder/Z.AI, and GitHub/Z.AI MCP wiring for every agent harness. Use when
+  touching .devcontainer/, agent CLI installation, or any MCP config file.
 ---
 
 # Devcontainer Agent Tooling
@@ -34,29 +34,36 @@ description: >-
    NPM_CONFIG_PREFIX environment variable"), failing every image build.
    The root and browser-client `node_modules` named volumes must be writable by
    the remote user. `sudo npm install` (local or global) is always a bug.
-2. **Latest npm agent tools**: `@openai/codex@latest`, `@opencode/cli@latest`
-   (OpenCode V2), `@nanocollective/nanocoder@latest`, and
-   `@z_ai/mcp-server@latest` install on create and refresh on every start via
-   `.devcontainer/lib-agent-tools.sh`. npm runs lifecycle scripts by default
-   (OpenCode's postinstall selects its platform binary on its own); do not
-   add script-gating flags — `--allow-scripts` is an unknown,
-   deprecation-warned npm config. `--include=optional` ships the
-   per-platform binary packages. `migrate_opencode_to_v2` uninstalls the
-   legacy `opencode-ai` V1 package before `@opencode/cli` installs: both
-   packages own the `opencode` bin symlink, so a user-pinned
-   `OPENCODE_NPM_SPEC` is the only way to keep V1.
-3. **Fast launches**: the refresh is gated by a registry version-check fast
-   path — use one bulk `npm outdated -g --json` request with local
-   `npm ls -g --json` state, use `npm view` only for a missing tool, and skip
-   reinstalls when current. When the registry is unreachable, keep installed
-   tools and skip otherwise-doomed absent-tool installs (warn and continue;
-   rerun post-create when online). Never reintroduce an unconditional
-   `npm install -g <pkg>@latest` on the launch path.
-4. **Fast attach**: keep `waitFor: updateContentCommand` explicit so
-   post-create/start network refreshes run behind the editor attach point.
-5. **Best-effort lifecycle**: every step in post-create/post-start warns and
-   continues; a failure must never block the container from opening.
-   Bootstrap functions `return`, never `exit`.
+2. **One durable agent volume**: `${devcontainerId}-agent` mounts at
+   `/home/vscode/.agent`. The Dockerfile pre-creates the target directories as
+   `vscode` and symlinks `~/.local/bin`, `~/.codex`, `~/.claude`,
+   `~/.local/share/claude`, `~/.local/share/opencode`, `~/.opencode`, and
+   `~/.npm-global` into it. Do not replace this with per-vendor volumes or
+   create links only in post-create (the editor extensions can race and
+   create real directories first).
+3. **Native agent CLIs**: Codex uses the standalone installer and
+   `codex update`; Claude Code uses the native installer and `claude update`;
+   OpenCode V2 uses the native installer and
+   `opencode upgrade --method curl` followed by `opencode service restart`
+   (the explicit method is required because `~/.opencode` is a symlink).
+   Nanocoder and `@z_ai/mcp-server@latest` remain npm-delivered. Never
+   reintroduce npm installs of Codex, Claude Code, or OpenCode.
+4. **Fast launches**: `post-start.sh` performs only an offline path/version
+   health check. Network installs belong to post-create or the explicit
+   `scripts/agent-cli.sh update`; `SIGNAL_FISH_AGENT_AUTOUPDATE=1` is the opt-in
+   launch update. The npm-only refresh keeps its bulk `npm outdated -g --json`
+   fast path and remains offline-safe.
+5. **Migration**: the first rebuild starts an empty agent volume. In the old
+   container, `scripts/migrate-agent-state.sh export` stages state under the
+   gitignored `.devcontainer/agent-state-backup/`; post-create restores it into
+   empty targets. `clean` removes the credential-bearing backup after verify.
+
+6. **Fast attach and best effort**: keep `waitFor: updateContentCommand`
+   explicit so post-create work runs behind the editor attach point. Every
+   step in post-create/post-start warns and continues; a failure must never
+   block the container from opening. Bootstrap functions `return`, never
+   `exit`. The updater wrapper keeps `flock`, verifies versions, and retains an
+   OpenCode backup for rollback.
    Post-start also runs `scripts/dev-storage.py clean --apply` with an eight-second
    timeout before the agent-refresh opt-out. It removes only marker-owned project
    scratch runs. `SIGNAL_FISH_SKIP_STORAGE_CLEANUP=1` disables this independently.
@@ -67,7 +74,7 @@ description: >-
    Do not create session-named target trees or leave experiment trees in `/tmp`.
    Keep durable reports outside scratch; successful runs are removed immediately.
    See [storage maintenance](../../../docs/development/devcontainer-storage.md).
-6. **GitHub MCP everywhere**: the pinned, checksum-verified
+7. **GitHub MCP everywhere**: the pinned, checksum-verified
    `github-mcp-server` binary (`ARG GITHUB_MCP_VERSION` in the Dockerfile)
    is wired into every harness below through `.devcontainer/github-mcp.sh`.
    The launcher prefers the `GITHUB_PERSONAL_ACCESS_TOKEN`/`GITHUB_MCP_PAT`
@@ -75,9 +82,11 @@ description: >-
    (zai-mcp.mjs precedence) and falls back to the inherited value; with
    neither it starts unauthenticated (interactive device flow), so
    credential-free containers never hard-fail. Auth is never stored in
-   config.
+   config. The lifecycle also auto-authenticates `gh` from the same
+   environment/`.env.local` token via `gh auth login --with-token`; the token is
+   piped on stdin and never echoed, logged, or passed as an argument.
 
-7. **Z.AI MCP everywhere**: all frontends invoke `.devcontainer/zai-mcp.mjs`
+8. **Z.AI MCP everywhere**: all frontends invoke `.devcontainer/zai-mcp.mjs`
    over stdio. It parses repository `.env.local` at startup using Node `parseEnv`;
    file keys override inherited credentials, including explicit empty values.
    Missing files/keys fall back to `Z_AI_API_KEY`. Restart MCP servers after key
@@ -87,7 +96,7 @@ description: >-
    launcher paths and preserves custom tables. No keys are stored in config.
    Keep `.env*` out of Docker builds; empty `.env.local` is valid without MCP use.
    `check-zai-mcp.py --live` checks the exact launcher through tools/list.
-8. **The image builds and runs in CI**: `.github/workflows/devcontainer-build.yml`
+9. **The image builds and runs in CI**: `.github/workflows/devcontainer-build.yml`
    builds the devcontainer image via `devcontainers/ci` on `.devcontainer/**`
    changes and monthly (upstream base-image/feature drift). Feature installs
    only fail at image-build time, so this is the only check that catches
@@ -136,7 +145,8 @@ shell-environment inheritance for opencode-launched MCP processes.
 - `tests/agent_tooling_guards.rs` — live-view presence guards in the cargo
   test matrix (all OSes).
 - `scripts/check-tooling-parity.sh` — same contract in CI (ci.yml).
-- `scripts/validate-ci.sh` — shellchecks `.devcontainer/*.sh` on every run.
+- `scripts/validate-ci.sh` — shellchecks `.devcontainer/*.sh` and
+  `scripts/agent-cli.sh` on every run.
 - `.llm/context.md` — Tooling Parity Rules (Required).
 
 Changing the contract requires updating ALL of the above in the same commit.
@@ -146,17 +156,18 @@ Changing the contract requires updating ALL of the above in the same commit.
 ## Verification
 
 ```bash
-bash -n .devcontainer/*.sh
-shellcheck --severity=warning .devcontainer/*.sh
+for script in .devcontainer/*.sh scripts/agent-cli.sh; do bash -n "$script"; done
+shellcheck --severity=warning .devcontainer/*.sh scripts/agent-cli.sh
 bash scripts/check-tooling-parity.sh
 python3 scripts/test_zai_mcp.py
 node --test scripts/test-zai-mcp.mjs
 cargo nextest run -E 'test(agent_tooling_guards)'
 ```
 
-For runtime behavior, run `bash .devcontainer/post-start.sh`, then
-`bash .devcontainer/verify-agent-tooling-runtime.sh`. Current packages must
-print the fast-path skip and the smoke check must install its local fixture
+For runtime behavior, run `bash scripts/agent-cli.sh verify` (offline) or
+`bash scripts/agent-cli.sh update` (network), then
+`bash .devcontainer/verify-agent-tooling-runtime.sh`. The runtime check must
+prove native CLIs run without nvm on PATH and that the npm fixture installs
 globally without sudo.
 
 The full image build (features included) is validated by
@@ -167,7 +178,8 @@ every change, so rely on it in CI and on the static guards above.
 
 ## Common Regressions
 
-- Unconditional reinstall on launch → slow open; gate with the version check.
+- Installing or updating an agent CLI in `postStart` → slow open and
+  uncontrolled version changes; keep post-start to the offline health check.
 - `sudo npm install -g` in scripts or docs → breaks the prefix contract.
 - `ENV NPM_CONFIG_PREFIX` (or `ENV PREFIX=`) in `.devcontainer/Dockerfile` →
   the nvm Node feature aborts during image build ("nvm is not compatible with
@@ -188,11 +200,16 @@ every change, so rely on it in CI and on the static guards above.
 - Removing the `environment` pass-through from `opencode.json` → the OpenCode
   GitHub MCP server starts unauthenticated and prompts the OAuth device flow
   every session (issue #496).
-- Installing `@opencode/cli` while `opencode-ai` is present fails: npm
-  refuses the install (EEXIST on the shared `opencode` bin shim). And
-  uninstalling V1 after V2 installs deletes the bin link V2 owns, so
-  `opencode` vanishes. Always uninstall V1 first (`migrate_opencode_to_v2`),
-  and skip the V2 install whenever the uninstall fails.
+- Reintroducing an npm install of Codex, Claude Code, or OpenCode → two
+  binaries compete on PATH, the native update path is bypassed, and a rebuild
+  can silently fall back to a stale package. Keep one channel per tool; only
+  Nanocoder and Z.AI are npm-delivered.
+- Pointing `chatgpt.cliExecutable` at the terminal Codex binary → the Codex
+  extension treats that setting as development-only and some panel features
+  can break. Share `~/.codex` config/auth instead.
+- Creating the agent symlinks only in `postCreate` → VS Code can start an
+  extension first and create a real `~/.claude`/`~/.codex` directory, which
+  the later symlink repair must not overwrite. Bake the links into the image.
 - Adding lifecycle-script gates (such as `--allow-scripts`) to the npm
   global installs → npm treats the flag as unknown config and deprecation-
   warns on every install; scripts run by default anyway. Keep the plain

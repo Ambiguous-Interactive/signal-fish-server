@@ -77,3 +77,6 @@ GOAL.md
 
 # Local session work queue
 /PLAN.md
+
+# First-rebuild agent state migration (contains credentials)
+.devcontainer/agent-state-backup/

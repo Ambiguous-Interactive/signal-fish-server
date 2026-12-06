@@ -208,28 +208,33 @@ readers, operators under pressure, and automated tools.
   installs only fail at image-build time, so this workflow is the only check
   that catches devcontainer-only breakage and upstream base-image/feature
   drift.
-- Keep the terminal agent CLIs (OpenAI Codex, OpenCode via the `@opencode/cli`
-  V2 npm package, Nanocoder) and the Z.AI Vision MCP package
-  (`@z_ai/mcp-server@latest`) installed and refreshed through
-  `.devcontainer/lib-agent-tools.sh` (sourced by
-  `post-create.sh` on create and `post-start.sh` on every launch) and through
-  the user-owned npm prefix (`NPM_CONFIG_PREFIX=/home/vscode/.npm-global`) —
-  `npm install -g` must never require sudo. The legacy `opencode-ai` V1
-  package is removed by `migrate_opencode_to_v2` before `@opencode/cli`
-  installs: both own the `opencode` bin symlink, so a user-pinned
-  `OPENCODE_NPM_SPEC` is the only way to keep V1.
-- Keep the launch-path CLI refresh behind the registry version-check fast
-  path (one bulk `npm outdated -g --json` plus local installed state;
-  `npm view` only for a missing tool, offline-safe, skip when current) — never
-  reintroduce an unconditional `npm install -g <pkg>@latest` on container
-  start. Keep `waitFor: updateContentCommand` so network refreshes remain
-  behind the editor attach point. Every lifecycle step stays best-effort
+- Keep one `${devcontainerId}-agent` volume at `/home/vscode/.agent`, with
+  vendor-default paths (`~/.local/bin`, `~/.codex`, `~/.claude`,
+  `~/.local/share/{claude,opencode}`, `~/.opencode`, `~/.npm-global`) symlinked
+  into it by the Dockerfile. Pre-create targets as `vscode`; no per-vendor volumes.
+- Codex, Claude Code, and OpenCode use native channels:
+  Codex standalone (`codex update`), Claude native (`claude update`), and
+  OpenCode V2 native (`opencode upgrade --method curl` followed by
+  `opencode service restart`). Nanocoder and the Z.AI Vision MCP package
+  (`@z_ai/mcp-server@latest`) remain npm-delivered. Do not reintroduce npm
+  installs of Codex, Claude Code, or OpenCode.
+- `post-create.sh` installs native CLIs and removes old npm copies; `post-start.sh`
+  performs only an offline path/version check. Updates belong to create or
+  `scripts/agent-cli.sh update`; `SIGNAL_FISH_AGENT_AUTOUPDATE=1` opts into launch
+  updates. Keep `waitFor: updateContentCommand`; lifecycle steps stay best-effort
   (`return`, never `exit`) so optional setup cannot prevent a usable attach.
+- The updater wrapper must keep a lock (`flock`), verify the expected path and
+  `--version` after each update, and keep an OpenCode backup for rollback.
+  Never pin these three tools to a version; vendor `latest`/native update is
+  the contract.
+- Claude's VS Code panel uses `claudeCode.claudeProcessWrapper` pointing at
+  the native `~/.local/bin/claude-process-wrapper`. The Codex extension bundles
+  its own CLI; it shares `~/.codex` config/auth but `chatgpt.cliExecutable` is a
+  development-only override and must not be enabled by default.
 - Do not add lifecycle-script gates (such as `--allow-scripts`) to npm global
   installs: npm runs lifecycle scripts by default and treats that flag as an
-  unknown, deprecation-warned config. OpenCode's postinstall selects its
-  platform binary on its own; `--include=optional` ships the per-platform
-  package.
+  unknown, deprecation-warned config. Nanocoder and Z.AI use
+  `--include=optional` where needed.
 - Keep the pinned GitHub MCP server (`GITHUB_MCP_VERSION` in
   `.devcontainer/Dockerfile`) wired into every harness through the
   dotenv-aware launcher `.devcontainer/github-mcp.sh`:
@@ -244,7 +249,8 @@ readers, operators under pressure, and automated tools.
   (`{env:GITHUB_PERSONAL_ACCESS_TOKEN}`) — observed in #496,
   shell-environment inheritance must not be relied on. The shared
   `.mcp.json` must keep BOTH keys — `type` (Claude Code) and `transport`
-  (Nanocoder) — or one harness silently loses GitHub.
+  (Nanocoder) — or one harness silently loses GitHub. The lifecycle also
+  auto-authenticates `gh` from that same token via stdin.
 - Keep the official Z.AI MCP suite wired through `.devcontainer/zai-mcp.mjs`
   in all four harness configs. It reads `.env.local` at MCP startup, preferring
   file keys over inherited `Z_AI_API_KEY`; restart MCP servers after edits.
@@ -256,10 +262,11 @@ readers, operators under pressure, and automated tools.
 - Keep `.github/workflows/devcontainer-build.yml` running
   `.devcontainer/verify-agent-tooling-runtime.sh` after the real post-start
   path. It proves a local `npm install --global` succeeds as `vscode` without
-  sudo, verifies both project `node_modules` volumes are writable, and checks
-  all four npm-delivered agent tools are on PATH.
-- Any change to the agent-tooling contract (npm prefix, CLI refresh, MCP
-  wiring) must update `tests/agent_tooling_guards.rs`,
+  sudo, verifies both project `node_modules` volumes are writable, proves the
+  native Codex/Claude/OpenCode paths and Node-independent startup, and checks
+  the npm-delivered Nanocoder/Z.AI tools.
+- Any change to the agent-tooling contract (agent volume, native channels,
+  npm prefix, MCP wiring) must update `tests/agent_tooling_guards.rs`,
   `scripts/check-tooling-parity.sh`, and the
   `devcontainer-agent-tooling` skill together in the same commit.
 - Run `bash scripts/check-tooling-parity.sh` after tooling changes.

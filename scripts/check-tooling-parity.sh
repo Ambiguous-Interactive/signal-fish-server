@@ -9,16 +9,19 @@
 #   5. Workspace build/dependency outputs use fast named volumes.
 #   6. Devcontainer uses cargo-binstall for heavy cargo tools to keep rebuilds fast.
 #   7. Post-create keeps required Rust tool verification and opt-in warm-up behavior.
-#   8. Agent CLIs (Codex, OpenCode, Nanocoder) and the Z.AI Vision MCP server
-#      install/refresh without sudo on create and every launch. Every harness
-#      is wired to GitHub and the official Z.AI MCP suite — including OpenCode's explicit
+#   8. Codex, Claude Code, and OpenCode use native installers/updaters backed by
+#      one durable ${devcontainerId}-agent volume. Vendor-default paths are
+#      symlinked into it. Nanocoder and the Z.AI Vision MCP server remain
+#      npm-delivered without sudo. Every harness is wired to GitHub and the
+#      official Z.AI MCP suite — including OpenCode's explicit
 #      GITHUB_PERSONAL_ACCESS_TOKEN environment pass-through (observed in
 #      #496: the opencode-launched server device-flowed even with the token
 #      in the container shell). The npm prefix is runtime-only
 #      (containerEnv); exporting it via Dockerfile ENV breaks the nvm-based
 #      Node feature.
-#   9. Launch speed: the post-start CLI refresh is gated by a registry
-#      version-check fast path (no unconditional npm reinstall per launch).
+#   9. Launch speed: post-start performs only an offline path/version health
+#      check; installs and updates happen on create or through the explicit
+#      scripts/agent-cli.sh command.
 #  10. The devcontainer image itself is built in CI (devcontainer-build.yml):
 #      feature installs only fail at image-build time, so nothing else catches
 #      devcontainer-only breakage.
@@ -80,6 +83,8 @@ DEVCONTAINER_POST_START=".devcontainer/post-start.sh"
 DEVCONTAINER_AGENT_LIB=".devcontainer/lib-agent-tools.sh"
 DEVCONTAINER_ZAI_HEADER_HELPER=".devcontainer/zai-mcp-headers.sh"
 DEVCONTAINER_RUNTIME_CHECK=".devcontainer/verify-agent-tooling-runtime.sh"
+DEVCONTAINER_AGENT_CLI="scripts/agent-cli.sh"
+DEVCONTAINER_MIGRATION_SCRIPT="scripts/migrate-agent-state.sh"
 DEVCONTAINER_BUILD_WORKFLOW=".github/workflows/devcontainer-build.yml"
 VSCODE_MCP_JSON=".vscode/mcp.json"
 ROOT_MCP_JSON=".mcp.json"
@@ -195,6 +200,8 @@ require_file "$DEVCONTAINER_POST_START"
 require_file "$DEVCONTAINER_AGENT_LIB"
 require_file "$DEVCONTAINER_ZAI_HEADER_HELPER"
 require_file "$DEVCONTAINER_RUNTIME_CHECK"
+require_file "$DEVCONTAINER_AGENT_CLI"
+require_file "$DEVCONTAINER_MIGRATION_SCRIPT"
 require_file "$DEVCONTAINER_BUILD_WORKFLOW"
 require_file "$VSCODE_MCP_JSON"
 require_file "$ROOT_MCP_JSON"
@@ -304,7 +311,7 @@ assert_contains_literal "$DEVCONTAINER_POST_CREATE" "cargo mutants --version" "P
 assert_contains_literal "$DEVCONTAINER_POST_CREATE" "cargo fuzz --help" "Post-create validates cargo-fuzz via cargo plugin entrypoint"
 assert_contains_literal "$DEVCONTAINER_POST_CREATE" "SIGNAL_FISH_WARM_CARGO_CHECK" "Post-create uses opt-in cargo warm-up"
 
-# Agent CLIs + GitHub/Z.AI MCP wiring (no-sudo npm, refresh on every launch).
+# Agent CLIs + GitHub/Z.AI MCP wiring (one durable volume, native channels).
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ARG GITHUB_MCP_VERSION=" "Devcontainer pins the GitHub MCP server version"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "install -m 0755 github-mcp-server /usr/local/bin/github-mcp-server" "Devcontainer installs the GitHub MCP server binary"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "github-mcp-server --version" "Devcontainer smoke checks the GitHub MCP server"
@@ -316,23 +323,80 @@ assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "github-mcp-server --version"
 # at runtime only: devcontainer.json containerEnv + configure_user_npm_prefix.
 assert_not_contains_literal "$DEVCONTAINER_DOCKERFILE" "ENV NPM_CONFIG_PREFIX" "Devcontainer Dockerfile never exports NPM_CONFIG_PREFIX at build time (breaks the nvm Node feature install)"
 assert_not_contains_literal "$DEVCONTAINER_DOCKERFILE" "ENV PREFIX=" "Devcontainer Dockerfile never exports PREFIX at build time (breaks the nvm Node feature install)"
-assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "mkdir -p /home/vscode/.npm-global" "Devcontainer pre-creates the user-owned npm prefix directory"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ARG AGENT_HOME=/home/vscode/.agent" "Devcontainer defines one durable agent home"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/bin /home/vscode/.local/bin" "Devcontainer links launchers into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/codex /home/vscode/.codex" "Devcontainer links Codex home into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/claude /home/vscode/.claude" "Devcontainer links Claude config into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/claude-versions /home/vscode/.local/share/claude" "Devcontainer links Claude versions into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode-data /home/vscode/.local/share/opencode" "Devcontainer links OpenCode data into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode-state /home/vscode/.local/state/opencode" "Devcontainer links OpenCode state into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode-config /home/vscode/.config/opencode" "Devcontainer links OpenCode config into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/opencode /home/vscode/.opencode" "Devcontainer links OpenCode install into the agent volume"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "ln -s /home/vscode/.agent/npm-global /home/vscode/.npm-global" "Devcontainer links npm globals into the agent volume"
+assert_contains_literal "$DEVCONTAINER_JSON" 'source=${devcontainerId}-agent,target=/home/vscode/.agent,type=volume' "Devcontainer mounts one durable agent volume"
 assert_contains_literal "$DEVCONTAINER_JSON" '"NPM_CONFIG_PREFIX": "/home/vscode/.npm-global"' "Devcontainer containerEnv overrides the root-owned npm prefix"
-assert_contains_literal "$DEVCONTAINER_JSON" '"postStartCommand": "bash .devcontainer/post-start.sh"' "Devcontainer refreshes agent CLIs on every container start"
-assert_contains_literal "$DEVCONTAINER_JSON" '"waitFor": "updateContentCommand"' "Devcontainer attaches before post-create/start network work"
+assert_contains_literal "$DEVCONTAINER_JSON" '"CLAUDE_CONFIG_DIR": "/home/vscode/.claude"' "Claude config is rooted in the durable agent volume"
+assert_contains_literal "$DEVCONTAINER_JSON" '"CODEX_HOME": "/home/vscode/.codex"' "Codex home is rooted in the durable agent volume"
+assert_contains_literal "$DEVCONTAINER_JSON" '"claudeCode.claudeProcessWrapper": "/home/vscode/.local/bin/claude-process-wrapper"' "Claude VS Code uses the argument-adapting native wrapper"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "COPY --chown=vscode:vscode .devcontainer/claude-process-wrapper.sh" "Devcontainer ships the Claude VS Code wrapper"
+for fragment in 'resources/native-binary/claude' 'shift' 'exec "$native_claude" "$@"'; do
+    assert_contains_literal ".devcontainer/claude-process-wrapper.sh" "$fragment" "Claude wrapper adapts the extension argument"
+done
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_claude_process_wrapper" "Agent tooling library repairs the Claude wrapper"
+assert_contains_literal "$DEVCONTAINER_JSON" '"postStartCommand": "bash .devcontainer/post-start.sh"' "Devcontainer checks agent CLIs on every container start"
+assert_contains_literal "$DEVCONTAINER_JSON" '"waitFor": "updateContentCommand"' "Devcontainer attaches before post-create network work"
 assert_contains_literal "$DEVCONTAINER_JSON" '"GITHUB_PERSONAL_ACCESS_TOKEN"' "Devcontainer passes the GitHub token into the container environment"
 assert_contains_literal "$DEVCONTAINER_JSON" '"Z_AI_API_KEY"' "Devcontainer passes the Z.AI API key into the container environment"
 assert_contains_literal "$DEVCONTAINER_JSON" '"Z_AI_MODE": "ZAI"' "Devcontainer selects the Z.AI service mode"
-assert_contains_literal "$DEVCONTAINER_POST_START" "refresh_agent_npm_tools" "Post-start refreshes all npm-delivered agent tools"
+assert_contains_literal "$DEVCONTAINER_POST_CREATE" "prepare_agent_home" "Post-create prepares the durable agent home"
+assert_contains_literal "$DEVCONTAINER_POST_CREATE" "install_agent_clis_locked" "Post-create installs the native agent CLIs under the update lock"
+assert_contains_literal "$DEVCONTAINER_POST_START" "verify_agent_clis" "Post-start verifies agent CLIs offline"
+assert_not_contains_literal "$DEVCONTAINER_POST_START" "refresh_agent_npm_tools" "Post-start never reinstalls npm agent tools"
 assert_contains_literal "$DEVCONTAINER_POST_START" 'timeout 8s python3 "$SCRIPT_DIR/../scripts/dev-storage.py" clean --apply' "Post-start bounds owned scratch cleanup"
 assert_contains_literal "$DEVCONTAINER_POST_START" 'SIGNAL_FISH_SKIP_STORAGE_CLEANUP' "Scratch cleanup has an independent opt-out"
 assert_contains_literal "$DEVCONTAINER_POST_START" "configure_codex_mcp_servers" "Post-start re-applies the Codex GitHub and Z.AI MCP wiring"
-assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_opencode_cli" "Agent tooling library installs OpenCode"
-assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "@opencode/cli@latest" "Agent tooling library installs OpenCode V2 from @opencode/cli"
-assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "migrate_opencode_to_v2" "Agent tooling library removes legacy opencode-ai before installing V2"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_codex_native" "Agent tooling library installs native Codex"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_claude_native" "Agent tooling library installs native Claude Code"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_opencode_native" "Agent tooling library installs native OpenCode"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "prepare_agent_home" "Agent tooling library prepares the durable volume"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_agent_clis_locked" "Agent tooling library serializes one-shot installs"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "verify_agent_clis" "Agent tooling library verifies native paths offline"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "migrate_agent_npm_packages" "Agent tooling library removes old npm agent packages"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "codex update" "Agent tooling library updates Codex natively"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "claude update" "Agent tooling library updates Claude natively"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode upgrade --method curl" "Agent tooling library updates OpenCode natively"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode service restart" "Agent tooling library restarts the OpenCode service after update"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "elif ! opencode service restart" "Restart happens only after a successful OpenCode upgrade"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "opencode_upgrade_failed" "Agent tooling library restores OpenCode after a nonzero upgrade"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "restoring the previous binary" "Agent tooling library reports OpenCode rollback"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "flock" "Agent tooling library serializes updates"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" '$AGENT_BIN/agent-cli' "Agent tooling library exposes the maintenance command on PATH"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "github_token_from_env_or_file" "Agent tooling library reads the GitHub token without printing it"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "configure_github_cli" "Agent tooling library auto-wires the GitHub CLI"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "gh auth login --with-token" "GitHub CLI authentication uses stdin, not an argument"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "GITHUB_MCP_PAT" "GitHub CLI accepts the env-file token key"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "parseEnv" "GitHub CLI uses dotenv semantics for inline comments"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "gh auth setup-git" "GitHub CLI wires the git credential helper"
+assert_contains_literal "$DEVCONTAINER_POST_CREATE" "configure_github_cli" "Post-create auto-wires the GitHub CLI"
+assert_not_contains_literal "$DEVCONTAINER_POST_START" "configure_github_cli" "Post-start stays offline and does not authenticate GitHub"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "gh auth setup-git" "Authenticated gh installs also wire the git credential helper"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" ".find((value)" "GitHub token parsing selects the first non-empty key"
+assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "gh auth status --hostname github.com" "Runtime check verifies GitHub CLI authentication"
+assert_contains_literal "$DEVCONTAINER_AGENT_CLI" "update_agent_clis" "Agent CLI command exposes the locked updater"
+assert_contains_literal "$DEVCONTAINER_AGENT_CLI" "verify_agent_clis" "Agent CLI command exposes the offline health check"
+assert_contains_literal "$DEVCONTAINER_AGENT_CLI" "refresh_agent_npm_tools" "Agent CLI install also installs the npm-delivered tools"
+for fragment in 'export_state' 'restore_agent_state_backup' 'chmod 0700' 'clean'; do
+    assert_contains_literal "$DEVCONTAINER_MIGRATION_SCRIPT" "$fragment" "Agent state migration provides $fragment"
+done
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "restore_agent_state_backup" "Agent tooling library restores the first-rebuild backup"
+assert_contains_literal ".gitignore" ".devcontainer/agent-state-backup/" "Agent state backup stays out of Git"
+assert_contains_literal ".dockerignore" ".devcontainer/agent-state-backup/" "Agent state backup stays out of Docker builds"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "install_nanocoder_cli" "Agent tooling library installs Nanocoder"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" '@z_ai/mcp-server@latest' "Agent tooling library installs the latest Z.AI Vision MCP server"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "NPM_CONFIG_PREFIX" "Agent tooling library enforces the user-owned npm prefix"
+assert_not_contains_literal "$DEVCONTAINER_AGENT_LIB" "@openai/codex@latest" "Agent tooling library never installs Codex from npm"
+assert_not_contains_literal "$DEVCONTAINER_AGENT_LIB" "@opencode/cli@latest" "Agent tooling library never installs OpenCode from npm"
+assert_not_contains_literal "$DEVCONTAINER_AGENT_LIB" "migrate_opencode_to_v2" "Agent tooling library has no legacy OpenCode npm migration"
 assert_contains_literal "$VSCODE_MCP_JSON" '"github"' "VS Code/Copilot MCP config registers the GitHub server"
 assert_contains_literal "$VSCODE_MCP_JSON" "github-mcp.sh" "VS Code/Copilot launches GitHub MCP through the dotenv-aware launcher"
 assert_contains_literal "$ROOT_MCP_JSON" '"github"' "Claude Code/Nanocoder MCP config registers the GitHub server"
@@ -378,17 +442,18 @@ for endpoint in web_search_prime web_reader zread; do
 done
 assert_contains_literal "$DEVCONTAINER_ZAI_HEADER_HELPER" "Authorization" "Legacy header helper remains available"
 
-# Launch speed: post-start refreshes must be gated by a registry version-check
-# fast path, never by unconditional npm reinstalls on every container launch.
+# Launch speed: post-start is an offline health check. The npm-delivered tools
+# still use one bulk registry probe on create, never an unconditional reinstall.
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "npm_registry_latest_version" "Agent tooling library probes the npm registry for the latest version"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "npm_global_installed_version" "Agent tooling library reads the installed version via npm"
-assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "npm outdated --global --json" "Agent tooling library batches the ordinary launch registry check"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "npm outdated --global --json" "Agent tooling library batches the create-time registry check"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "known_installed" "Agent tooling library reuses bulk installed-version state"
-assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "skipping reinstall" "Agent tooling library skips reinstall when a CLI is current"
-assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "Registry unreachable; keeping installed" "Agent tooling library keeps installed CLIs when the registry is unreachable"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "skipping reinstall" "Agent tooling library skips reinstall when an npm tool is current"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "Registry unreachable; keeping installed" "Agent tooling library keeps installed npm tools when the registry is unreachable"
 assert_contains_literal "$DEVCONTAINER_AGENT_LIB" '[[ -z "$latest" ]]' "Agent tooling library gates every offline path behind a single registry probe"
-assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "skipping install (rerun post-create when online)" "Agent tooling library skips the doomed install of an absent CLI when offline"
-assert_contains_literal "$DEVCONTAINER_POST_START" "SIGNAL_FISH_SKIP_AGENT_REFRESH" "Post-start refresh stays skippable for constrained environments"
+assert_contains_literal "$DEVCONTAINER_AGENT_LIB" "skipping install (rerun post-create when online)" "Agent tooling library skips the doomed install of an absent npm tool when offline"
+assert_contains_literal "$DEVCONTAINER_POST_START" "SIGNAL_FISH_SKIP_AGENT_REFRESH" "Post-start health check stays skippable for constrained environments"
+assert_contains_literal "$DEVCONTAINER_POST_START" "SIGNAL_FISH_AGENT_AUTOUPDATE" "Automatic updates are explicit opt-in"
 
 # Nanocoder reads project .mcp.json via the `transport` key while Claude Code
 # requires `type`; both keys must stay present for the two harnesses to share
@@ -411,12 +476,19 @@ assert_contains_literal "$DEVCONTAINER_BUILD_WORKFLOW" "'.devcontainer/**'" "Dev
 assert_contains_literal "$DEVCONTAINER_BUILD_WORKFLOW" "cron:" "Devcontainer CI build runs on a schedule to catch upstream image/feature drift"
 assert_contains_literal "$DEVCONTAINER_BUILD_WORKFLOW" "node --version" "Devcontainer CI build smoke-checks the Node feature at runtime"
 assert_contains_literal "$DEVCONTAINER_BUILD_WORKFLOW" "/home/vscode/.npm-global" "Devcontainer CI build verifies the user-owned npm prefix directory"
+assert_contains_literal "$DEVCONTAINER_BUILD_WORKFLOW" "/home/vscode/.agent" "Devcontainer CI build verifies the durable agent volume"
+assert_contains_literal "$DEVCONTAINER_BUILD_WORKFLOW" "agent symlink layout verified" "Devcontainer CI build verifies the agent symlink layout"
 assert_contains_literal "$DEVCONTAINER_BUILD_WORKFLOW" "verify-agent-tooling-runtime.sh" "Devcontainer CI runs the agent-tooling runtime smoke check"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "npm install --global" "Runtime smoke check proves global npm installs work without sudo"
+assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "agent_home=\"/home/vscode/.agent\"" "Runtime smoke check verifies the durable agent volume"
+assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "for command_name in codex claude opencode" "Runtime smoke check verifies every native CLI path"
+assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "native agent CLIs cannot run without the nvm Node directory" "Runtime smoke check proves native CLIs are Node-independent"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" '$workspace_root/node_modules' "Runtime smoke check verifies the root local npm dependency volume"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" '$workspace_root/clients/browser/node_modules' "Runtime smoke check verifies the browser local npm dependency volume"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "scripts/test_zai_mcp.py" "Runtime smoke check exercises Z.AI auth regression tests"
 assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "zai-mcp-server" "Runtime smoke check verifies the Z.AI Vision MCP binary"
+assert_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "command -v zai-mcp-server" "Runtime smoke check handles zai-mcp-server without masking failures"
+assert_not_contains_literal "$DEVCONTAINER_RUNTIME_CHECK" "|| true" "Runtime smoke check never masks a command failure"
 
 if [ "$ERRORS" -gt 0 ]; then
     echo ""

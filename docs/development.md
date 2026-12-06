@@ -64,7 +64,7 @@ The devcontainer is expected to include the same core CLI tooling used by CI, pr
 - `rg` / ripgrep (search tooling)
 - `fd` (modern file discovery)
 - Docker CLI support in VS Code devcontainers
-- Latest Codex, OpenCode, and Nanocoder terminal clients
+- Latest native Codex, Claude Code, and OpenCode terminal clients, plus Nanocoder
 - GitHub and Z.AI MCP servers for every supported coding-agent frontend
 
 To keep rebuilds reliable on Windows + WSL + Docker Desktop and avoid known DNS failures in the feature install path:
@@ -72,8 +72,9 @@ To keep rebuilds reliable on Windows + WSL + Docker Desktop and avoid known DNS 
 - `.devcontainer/devcontainer.json` keeps `docker-outside-of-docker` configured with `"moby": false`.
 - `.devcontainer/Dockerfile` installs heavy cargo tools via `cargo-binstall`.
 - `.devcontainer/post-create.sh` skips `cargo check --all-features` warm-up by default for faster startup. Set `SIGNAL_FISH_WARM_CARGO_CHECK=1` to enable it.
-- Agent CLI refreshes use a version-check fast path and run behind the editor attach point. Set `SIGNAL_FISH_SKIP_AGENT_REFRESH=1` only when working in a constrained/offline
-  environment and an installed version is sufficient.
+- Agent CLIs use one durable `${devcontainerId}-agent` volume. `post-create` installs missing native tools; `post-start` performs only an offline health check. Set
+  `SIGNAL_FISH_SKIP_AGENT_REFRESH=1` to skip the health check in a constrained environment, or `SIGNAL_FISH_AGENT_AUTOUPDATE=1` to opt into the locked updater at launch.
+- See [Agent CLI installation](development/agent-cli-install.md) for the native channels, symlink layout, and update/rollback commands.
 
 Global npm packages use `/home/vscode/.npm-global`, owned by `vscode`. Run `npm install --global <package>` directly; do not use `sudo`. The root and browser-client `node_modules`
 named volumes are also initialized for the `vscode` user, so ordinary local `npm install` commands need no `sudo`.
