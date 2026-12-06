@@ -34598,7 +34598,7 @@ fn test_native_client_platform_matrix_live_smoke_and_ipv6_proof_are_pinned() {
     .into_iter()
     .map(|(package, selector)| {
         format!(
-            r#"cargo test --locked --manifest-path "${{REPO_ROOT}}/third_party/{package}/Cargo.toml" --target-dir "${{CLIENT_DIR}}/target" --lib {selector}"#
+            r#"cargo test --locked --manifest-path "${{REPO_ROOT}}/third_party/{package}/Cargo.toml" --target-dir "${{CLIENT_TARGET}}" --lib {selector}"#
         )
     })
     .collect();
@@ -34610,6 +34610,23 @@ fn test_native_client_platform_matrix_live_smoke_and_ipv6_proof_are_pinned() {
         "the interop runner must execute each mandatory vendor selector and \
          exactly one unnarrowed whole client suite; narrowing drops live \
          multi-process cells, including the IPv6 proof"
+    );
+    // The commands above share one target variable, so pin its assignments:
+    // a selector or flag would narrow the live proofs just as a per-command
+    // change would.
+    let client_target_assignments: Vec<&str> = runner
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("CLIENT_TARGET="))
+        .collect();
+    assert_eq!(
+        client_target_assignments,
+        vec![
+            r#"CLIENT_TARGET="${NESTED_CARGO_TARGET_DIR:-${CLIENT_DIR}/target}""#,
+            r#"CLIENT_TARGET="${SIGNAL_FISH_SCRATCH_DIR}/native-client""#,
+            r#"CLIENT_TARGET="${REPO_ROOT}/${CLIENT_TARGET}""#,
+        ],
+        "the interop runner must keep the client target a directory path"
     );
     // That pinned line expands an array, so pin the array too: `(--lib)` on an
     // existing assignment is the cheapest way to narrow the suite while the

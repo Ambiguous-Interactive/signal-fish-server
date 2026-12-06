@@ -4,6 +4,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
+if [[ -z "${CI:-}" && -z "${SIGNAL_FISH_SCRATCH_DIR:-}" &&
+    -z "${CARGO_TARGET_DIR:-}" && -z "${CARGO_BUILD_BUILD_DIR:-}" && "$(uname -s)" == Linux ]]; then
+    exec python3 "${REPO_ROOT}/scripts/dev-storage.py" run-scratch -- bash "${REPO_ROOT}/scripts/run-fortress-wasm-interop.sh" "$@"
+fi
+
 readonly FIXTURE_ROOT="${REPO_ROOT}/clients/fortress-wasm"
 readonly MANIFEST_PATH="${FIXTURE_ROOT}/Cargo.toml"
 readonly GODOT_PROJECT="${FIXTURE_ROOT}/project"
@@ -15,7 +20,8 @@ readonly TARGET="wasm32-unknown-emscripten"
 readonly EMSDK_VERSION="6.0.12"
 readonly GODOT_VERSION="4.7.2"
 readonly LIBRARY_NAME="signal_fish_fortress_wasm_interop"
-readonly TARGET_DIR="${REPO_ROOT}/target/fortress-wasm"
+readonly TARGET_DIR="${SIGNAL_FISH_SCRATCH_DIR:-${REPO_ROOT}/target}/fortress-wasm"
+readonly SERVER_TARGET="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 readonly COMMON_RUSTFLAGS="-Z unstable-options -C panic=immediate-abort -C link-arg=-sSIDE_MODULE=2 -C llvm-args=-enable-emscripten-cxx-exceptions=0 -Z default-visibility=hidden -Z link-native-libraries=no"
 
 node "${FIXTURE_ROOT}/harness.mjs" self-test
@@ -68,6 +74,9 @@ fi
 export BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--target=wasm32-unknown-emscripten --sysroot=${EMSDK}/upstream/emscripten/cache/sysroot -D__EMSCRIPTEN__"
 unset CARGO_ENCODED_RUSTFLAGS
 export RUSTFLAGS="${COMMON_RUSTFLAGS}"
+if [[ -n "${SIGNAL_FISH_SCRATCH_DIR:-}" ]]; then
+    export CARGO_BUILD_BUILD_DIR="${TARGET_DIR}"
+fi
 cargo +"${NIGHTLY}" build \
     --manifest-path "${MANIFEST_PATH}" \
     --locked \
@@ -83,8 +92,11 @@ cp "${TARGET_DIR}/${TARGET}/release/${LIBRARY_NAME}.wasm" \
     --export-release Web build/index.html
 
 unset RUSTFLAGS BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten
-cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --locked --bin signal-fish-server
-SERVER_BIN="$(cd "${REPO_ROOT}/target/debug" && pwd)/signal-fish-server"
+if [[ -n "${SIGNAL_FISH_SCRATCH_DIR:-}" ]]; then
+    export CARGO_BUILD_BUILD_DIR="${SERVER_TARGET}"
+fi
+(cd "${REPO_ROOT}" && cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --locked --bin signal-fish-server)
+SERVER_BIN="$(cd "${REPO_ROOT}" && cd "${SERVER_TARGET}/debug" && pwd)/signal-fish-server"
 readonly SERVER_BIN
 BUILD_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
 readonly BUILD_SHA

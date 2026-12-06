@@ -179,6 +179,8 @@ class Manager:
                 or metadata.get("repository") != str(self.repository)
                 or metadata.get("state") not in {"running", "failed", "complete"}):
             raise ValueError("Run ownership or state mismatch")
+        if os.path.lexists(root / ".keep"):
+            raise ValueError("Pinned run")
         if {entry.name for entry in root.iterdir()} - {"work", "run.json", "lease"}:
             raise ValueError("Contains unclassified files")
         actual_path = path if directory_fd is None else Path(os.readlink(root))
@@ -275,6 +277,7 @@ class Manager:
         print(f"[storage] Scratch: {work}", file=sys.stderr)
         environment = dict(os.environ, SIGNAL_FISH_SCRATCH_DIR=str(work), TMPDIR=str(work),
                            CARGO_TARGET_DIR=str(work / "target"),
+                           CARGO_BUILD_BUILD_DIR=str(work / "target"),
                            NESTED_CARGO_TARGET_DIR=str(work / "policy-target"))
         status = 127
         child = None

@@ -104,6 +104,13 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(run.exists())
         self.assertTrue(result["preserved"])
 
+    def test_pinned_run_survives_expiry_and_zero_budget(self):
+        run = self.run_fixture()
+        (run / ".keep").touch()
+        result = self.clean(apply=True, budget=0)
+        self.assertTrue(run.exists())
+        self.assertEqual(result["preserved"][0]["reason"], "Pinned run")
+
     def test_interrupted_unlocked_run_expires(self):
         run = self.run_fixture(state="running")
         self.clean(apply=True)
@@ -265,6 +272,7 @@ class StorageTests(unittest.TestCase):
         result = self.invoke("run-scratch", "--", sys.executable, "-c",
                              "import os,pathlib; p=pathlib.Path(os.environ['SIGNAL_FISH_SCRATCH_DIR']); "
                              "assert os.environ['CARGO_TARGET_DIR']==str(p/'target'); "
+                             "assert os.environ['CARGO_BUILD_BUILD_DIR']==str(p/'target'); "
                              "assert os.environ['TMPDIR']==str(p); (p/'proof').write_text('ok')")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(self.manager.base.glob("run-*")), [])
