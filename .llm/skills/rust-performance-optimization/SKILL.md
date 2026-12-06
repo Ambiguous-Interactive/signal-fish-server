@@ -242,6 +242,10 @@ See [Rust Idioms And Patterns](../rust-idioms-and-patterns/SKILL.md) for `clone_
       `cargo bench --locked --bench client_message_parse_allocations --features allocation-tracking`
       (same CI job; frozen corpus, per-case ceilings) and compare
       `client_message_parse` timings before and after (#1924)
+- [ ] Server CPU attribution: profile with "CPU Profiling" in
+      `docs/development.md` and bucket the samples with
+      `scripts/perf_cpu_buckets.py`. On the WSL2 host each clock read is a
+      syscall (0.5-0.8 us), so confirm clock and timer results on Graviton (#1926)
 
 ---
 

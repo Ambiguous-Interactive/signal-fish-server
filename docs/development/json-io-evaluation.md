@@ -376,7 +376,162 @@ Findings:
 
 ### #1926 baseline CPU attribution
 
-Pending.
+Decision: accepted on local aarch64. The kernel takes most server CPU, and
+each receipt takes one socket write. Slice #1928 goes first. serde_json meets
+the gate of #1929 in C4 only. Slice #1930 is rejected below threshold. The AWS
+runs (step 4) moved to #1939, because this session had no AWS access.
+
+Setup, 2026-12-06:
+
+- Host: local aarch64 WSL2, Qualcomm, 12 vCPU (one L2 per core), Linux
+  6.18.58.1, clocksource `hyperv_clocksource_tsc_page`. The container has no
+  `CAP_PERFMON` and a read-only `/sys`. So `perf` samples user space only, the
+  clocksource cannot change, and no cgroup memory limit is possible. Peak RSS
+  was at most 18.6 MiB, so a 4 GiB limit would not bind.
+- Source `1fbe14f4`, `--profile profiling --features tls`, server binary
+  SHA-256 `d649c414...`. The `profiling` profile is release codegen plus
+  symbols.
+- Each run starts a fresh server with the recipe configuration, `RUST_LOG=info`,
+  and `taskset -c 0-1`; the runner uses CPUs 4-11. C16 needs about 4 CPUs
+  (#1923), so its server uses CPUs 0-7 and its runner CPUs 8-11. Cells as in
+  #1925, seed 1, 2 s warm-up, 10 s window.
+- CPU and context switches (summed over `/proc/<pid>/task/*/status`) are over
+  the runner's lifetime, setup and drain included, divided by all receipts.
+  Socket calls are over the runner's sample window, divided by the receipts
+  in that window.
+- Run order: 5 rounds of C2, C4, C16; one `perf` run per cell; one `strace`
+  run per cell; the clock control; the saturation sweep; one clock-count run
+  per cell. All 43 runs and 2 smoke runs are kept under `progress/`. Every run
+  was valid except the 3 `strace` runs without the shim and rates of 360 and
+  above.
+
+Per receipt, median of 5 runs (min-max). CPU in us per receipt equals CPU
+seconds per 1M receipts.
+
+| Cell | CPU | User | System | Context switches | Socket writes | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| C2 | 37.2 (36.3-41.3) | 14.4 | 23.6 | 0.16 (0.11-0.29) | 1.001 | 5.1 (4.1-5.7) |
+| C4 | 22.7 (21.1-23.5) | 9.4 | 13.3 | 0.14 (0.06-0.17) | 1.001 | 5.3 (4.4-5.9) |
+| C16 | 18.1 (16.8-18.5) | 6.3 | 11.7 | 0.10 (0.09-0.11) | 1.000 | 12.7 (4.8-579) |
+
+- System time is 63% (C2), 59% (C4), and 65% (C16) of server CPU.
+- Each receipt takes one socket write, in every cell. Socket reads per
+  receipt are 1.00 (C2), 0.33 (C4), and 0.06 (C16): one read per send.
+- C16 matches #1923 (17.1 us) and #1909 (16.3 us). One valid C16 run had a
+  p99 of 579 ms with normal CPU and generator lag. It is kept.
+
+Buckets. `scripts/perf_cpu_buckets.py` classified one `perf` run per cell
+(`perf record -F 999 --call-graph dwarf`, named-leaf share 1.0000). The
+kernel row is the `stime` share plus user-side syscall stubs. Shares are of
+server CPU.
+
+| Bucket | C2 | C4 | C16 |
+| --- | ---: | ---: | ---: |
+| kernel network and syscalls | 65.9% | 59.5% | 66.7% |
+| tungstenite framing and copies | 3.4% | 3.0% | 2.8% |
+| serde_json decode | 1.9% | 4.3% | 0.4% |
+| serde_json encode | 0.9% | 1.3% | 0.2% |
+| serde_json `Value` tree (clone, drop, size walk) | 0.3% | 1.3% | 0.1% |
+| tokio scheduler | 2.3% | 2.1% | 1.6% |
+| tokio timer | 1.2% | 1.2% | 4.7% |
+| locks and atomics | 6.2% | 6.8% | 7.9% |
+| allocation and memcpy | 1.3% | 3.2% | 2.3% |
+| clock reads outside tokio | 5.5% | 5.2% | 5.1% |
+| tracing | 0.1% | 0.1% | 0.0% |
+| other (server code) | 10.9% | 12.0% | 8.2% |
+
+Clock control (H3). Each `clock_gettime` on this host is a syscall: 475 ns
+(21 ns user, 451 ns system) in a single-thread loop. A direct read of the ARM
+counter (`cntvct_el0`) costs about 300 ns, because the hypervisor traps it.
+So this host has no cheap clock.
+
+- Count: a preloaded library wrapped `clock_gettime` (`dlsym(RTLD_NEXT)`, one
+  relaxed atomic add per call) and wrote the calls per clock id at exit. In
+  valid runs the server read `CLOCK_MONOTONIC` 14.6 (C2), 7.4 (C4), and 5.3
+  (C16) times per receipt. `CLOCK_REALTIME` was below 0.04.
+- Shim: a second preloaded library served `CLOCK_MONOTONIC` from `cntvct_el0`.
+  Under `strace`, C2 `clock_gettime` syscalls fell from 611,625 to 2,511.
+  Without the shim the `strace` run fell behind (31,751 of 72,100 receipts,
+  invalid). With it the run was valid with all receipts.
+- ABBA on C2, 5 runs per arm (order A B B A A B B A A B, A = libc clock):
+
+  | Arm | CPU | User | System |
+  | --- | --- | --- | --- |
+  | libc clock | 32.5 (29.8-36.2) | 12.2 | 20.3 |
+  | counter shim | 27.6 (27.3-29.0) | 18.5 | 9.2 |
+
+  The shim cut CPU by 15%, outside the baseline range. It moved about
+  11 us of system time per receipt, not the 6.6 us that the single-thread cost
+  predicted. Minus the shim's own counter reads (14.6 x 310-425 ns), C2 needs
+  about 21-23 us per receipt without clock cost. So clock reads cost 29-34% of
+  C2 CPU on this host. At the same cost per call, they cost about 19-25% in C4
+  and C16.
+- On Graviton the vDSO reads the counter in user space, so this cost should
+  mostly go away there, and every other share should rise by about 1.3-1.5x.
+  #1939 measures that.
+
+Syscalls per receipt in the C2 shim `strace` run: `sendto` 1.006,
+`recvfrom` 1.008, `epoll_pwait` 0.075, `futex` 0.050, and `write` (eventfd
+wakeups) 0.032.
+
+Saturation (C4, server on 2 CPUs). The rate is sends per sender per second.
+
+| Rate | Receipts/s | Valid | p50 (ms) | p99 (ms) | Lag p99 (ms) | Generator CPUs |
+| --- | --- | --- | --- | --- | --- | --- |
+| 60 | 18,000 | yes | 2.2 | 4.8 | 2.4 | 0.24 |
+| 120 | 36,000 | yes | 2.6 | 5.0 | 2.2 | 0.60 |
+| 180 | 54,000 | yes | 2.8 | 10.2 | 2.3 | 1.03 |
+| 240 | 72,000 | yes | 2.9 | 5.7 | 2.2 | 1.40 |
+| 300 | 90,000 | yes | 3.8 | 86.0 | 2.1 | 1.71 |
+| 360 | 108,000 | no | 1,410 | 2,257 | 1.5 | 2.09 |
+
+The 420 and 480 rates also failed. The largest rate with p99 at 50 ms or less
+was 240 (72,000 receipts/s, about 1.4 server CPUs at about 20 us per
+receipt). At every step the generator negative control passed: lag p99 at
+most 2.4 ms and generator CPU at most 2.2 of its 8 CPUs. So the server sets
+the limit.
+
+Atomics (step 5). `objdump -d` of the measured binary finds 19,788 calls to
+outline-atomic helpers (`ldadd` 14,756, `cas` 3,430, `swp` 806, `ldset` 515,
+`ldclr` 161, `ldeor` 120) and 24 inline LSE instructions. Helper leaves are
+3.0% (C2), 3.5% (C4), and 8.0% (C16) of server CPU. #1931 uses these counts.
+
+Hot spots, as the share of server CPU in samples whose stack contains a frame:
+
+- `tokio::sync::notify`: 4.8% (C2), 4.7% (C4), 5.5% (C16). The callers are the
+  receive loop, `send_queued`, `try_enqueue_data_inner`, `wait_until`, and the
+  close listener. #1927 owns the watchdog and receive wakeups.
+- `MessageCoordinator` methods (the `#[async_trait]` boxes are a part):
+  4.1-4.3%.
+- `rate_limit`: 0.7-3.6%. `DashMap`: 0.8-1.8% (SipHash 0.8-1.2%).
+  `metrics`: 0.1-1.0%. `effective_player_id`: no samples.
+- No hot spot outside an open slice reached 5%, so no new slice was filed.
+- tungstenite stacks are 3.2-4.7%, far below the 15% trigger for a WebSocket
+  library swap.
+
+Hypotheses:
+
+- H1, partly rejected. The kernel takes more than serde_json in every cell.
+  In C4, serde_json (6.9%) takes more than tungstenite (3.0%) and more than
+  the tokio timer plus `Notify` (5.8%).
+- H2, partly confirmed. serde_json decode, encode, and `Value` tree are 6.9%
+  in C4 but 3.1% in C2.
+- H3, confirmed. Clock syscalls cost 29-34% of C2 CPU on this host.
+- The registered predictions held, except two. System time in C4 was 59%, not
+  60% or more, and serde_json in C2 was 3.1%, not 5% or more.
+
+Gate:
+
+- Order: #1928 (system time 59-65%, one write per receipt), then #1927
+  (samples in the tokio timer bucket or with a `Notify` frame: 5.7% C2, 5.8%
+  C4, 9.6% C16), then #1929.
+  #1931, #1939, and signal-fish-cloud#1320 run in parallel.
+- #1929: the gate is met in C4 (6.9%, or 10.6% with inlined serde frames).
+- #1930: rejected below threshold. serde_json decode is at most 4.3% of
+  server CPU in every cell, and a parser swap cannot save more than its
+  bucket. #1939 reopens it if decode is 5% or more on Graviton.
+- #1927 must still pass its Graviton check, because the clock cost here is a
+  host effect.
 
 ### #1927 timer and wakeup churn
 
@@ -392,13 +547,19 @@ Pending.
 
 ### #1930 SIMD JSON bake-off
 
-Pending.
+Rejected: below threshold (#1926). serde_json decode is at most 4.3% of
+server CPU in every cell, below the 5% gain that a new dependency needs.
+Reopen if #1939 measures decode at 5% or more on Graviton.
 
 ### #1931 tuned builds
 
 Pending.
 
 ### signal-fish-cloud#1320 nginx CPU on the origin
+
+Pending.
+
+### #1939 AWS confirmation of #1926
 
 Pending.
 

@@ -696,6 +696,8 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
      awk '/^[^[:space:]]/ {getline leaf; n++
          if (leaf ~ /^[[:space:]]+[0-9a-f]+ / && leaf !~ /\[unknown\]/) ok++}
        END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
+     python3 scripts/perf_cpu_buckets.py server.perf.txt \
+       --utime "$((ut1 - ut0))" --stime "$((st1 - st0))"
      grep ' valid: ' runner.log
    fi
    kill "$PID" 2>/dev/null; wait "$PID"
@@ -711,7 +713,14 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    Install the C library debug symbols (Debian `libc6-dbg`) before
    `perf script`. Without them, about 8% of samples end in unnamed `libc`
    code. The `awk` command prints the share of samples whose first frame
-   names a function. A sample with no frame counts as unnamed. The last command prints the runner's verdict. Use a profile only
+   names a function. A sample with no frame counts as unnamed.
+   `scripts/perf_cpu_buckets.py` prints the share of server CPU in each
+   bucket of issue #1926. It reads each stack from the leaf toward the root.
+   The first serde_json, tungstenite, tokio, socket I/O, or tracing frame
+   owns the sample. If server code comes first, the innermost clock read,
+   lock or atomic, allocation or copy, or syscall stub decides. `perf` prints
+   inlined frames without a module path, so the script uses physical frames
+   only. The kernel bucket is the `stime` share. The last command prints the runner's verdict. Use a profile only
    when that line ends in `valid: true`. After a whole-process pause the
    runner runs the cell again and adds a `retried` note to the line. Do not
    use such a profile: its samples and CPU time include the discarded first
