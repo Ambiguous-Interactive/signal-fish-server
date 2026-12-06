@@ -26,6 +26,10 @@ Resume an unfinished task before selecting a new one. One owner claims one issue
 These are bounded investigation tasks; ready does not mean a production defect is confirmed.
 Refresh issue comments and dependencies before claiming. Blocked tasks return to triage.
 
+First: [#1921][i1921], the JSON and I/O CPU campaign under [#636][i636].
+Reason: user-directed priority, 2026-12-06. Take its slices in checklist order.
+Remove this entry when #1921 closes.
+
 Slot 9 records bounded A01 nested version-branch evidence under [#826][i826].
 Six populated result vectors preserve version selection through nested results
 and reconnect replay arrays. Marker faults distinguish the new guard from the
@@ -435,6 +439,7 @@ keep campaigns open after child completion; link new blockers without expanding 
 [i1616]: https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1616
 [i1639]: https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1639
 [i1650]: https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1650
+[i1921]: https://github.com/Ambiguous-Interactive/signal-fish-server/issues/1921
 
 ## Post-trial session — populated spectator schema boundaries
 

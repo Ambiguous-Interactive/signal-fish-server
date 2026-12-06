@@ -580,12 +580,157 @@ RUST_LOG=signal_fish_server::websocket=debug cargo run
 
 ### CPU Profiling
 
-```bash
+Profile the `profiling` Cargo build. It is the release build with symbols and
+line tables (`[profile.profiling]` in `Cargo.toml`). The release build strips
+symbols, so a profile of it does not resolve. Record results for issue #1921
+in [the JSON and I/O evaluation](development/json-io-evaluation.md).
 
-cargo install flamegraph
-cargo flamegraph --bench benchmark_name
+1. Build the capacity runner first if you need it, then build the server
+   last. The server binary is `target/profiling/signal-fish-server`. The
+   first command saves the runner's path in `RUNNER` for step 3, so run both
+   steps in one shell.
 
-```
+   ```bash
+   RUNNER="$(cargo test --locked --profile profiling --features tls \
+     --test capacity_runner --no-run --message-format=json |
+     jq -r 'select(.target.name == "capacity_runner") | .executable // empty')"
+   cargo build --locked --profile profiling --features tls
+   ```
+
+   The runner's `CARGO_BIN_EXE_signal-fish-server` is the same path. The test
+   build writes a server binary there that has the test-only tokio features
+   (`process` and `test-util`). The last `cargo build` puts the release-feature
+   binary back. Start that binary yourself, as in step 3.
+
+2. Probe the hardware events. If this command fails, add `-e cpu-clock` to
+   `perf record` in step 3.
+
+   ```bash
+   perf stat -e cycles -- true
+   ```
+
+3. Start the server, sample it during a runner cell, and fold the stacks. This
+   configuration turns off app-ID and metrics authentication so the runner
+   can connect and read metrics. The server listens on all interfaces. Use it
+   only where other machines cannot reach port 3536: on an isolated host, or
+   with the port blocked by the host firewall.
+
+   ```json
+   {
+     "port": 3536,
+     "server": { "enable_reconnection": true, "reconnection_window": 300 },
+     "security": {
+       "enforce_app_id_allowlist": false,
+       "require_metrics_auth": false,
+       "cors_origins": "*",
+       "max_connections": 100000,
+       "max_connections_per_ip": 100000
+     },
+     "protocol": { "sdk_compatibility": { "enforce": false } },
+     "logging": { "enable_file_logging": false },
+     "session": { "default_topology": "relay" },
+     "rate_limit": { "max_room_creations": 1000000 }
+   }
+   ```
+
+   Save it as `profile-config.json`. Start the server with the production log
+   settings (`RUST_LOG=info`, no `RUST_BACKTRACE`). The dev container sets
+   `RUST_LOG=debug` and `RUST_BACKTRACE=1`, and a backtrace capture for each
+   error can add CPU time. Set `SERVER_CPUS` and `RUNNER_CPUS` to disjoint
+   sets of the CPU IDs that `taskset -pc $$` lists as allowed. The example
+   values need CPUs 0-11. The example cell is 4 rooms x 4 players at 250 sends
+   per sender per second. Read `utime` and `stime` (fields 14 and 15 of
+   `/proc/$PID/stat`, in clock ticks) before and after the cell. Their
+   difference is the CPU time of the cell. If the server does not start, the
+   block skips the cell and stops the server.
+
+   ```bash
+   SERVER_CPUS=0-7
+   RUNNER_CPUS=8-11
+   wait_for_server() {
+     local deadline=$((SECONDS + 30))
+     while ((SECONDS < deadline)) && kill -0 "$1" 2>/dev/null; do
+       if curl -sf --max-time 2 http://127.0.0.1:3536/v2/health >/dev/null; then
+         sleep 1; kill -0 "$1" 2>/dev/null && return 0; break
+       fi
+       sleep 0.2
+     done
+     echo "server did not start; see server.log" >&2; return 1
+   }
+   run_cell() {
+     CAPACITY_RUNNER_ENDPOINT=ws://127.0.0.1:3536 CAPACITY_RUNNER_ROOMS=4 \
+       CAPACITY_RUNNER_PLAYERS=4 CAPACITY_RUNNER_RATE_PER_SENDER=250 \
+       CAPACITY_RUNNER_DURATION_SECS=10 CAPACITY_RUNNER_WARMUP_SECS=1 \
+       CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_OUTPUT_DIR="$(mktemp -d)" \
+       taskset -c "$RUNNER_CPUS" "$RUNNER" --include-ignored --nocapture \
+       a_standalone_env_configured_run_writes_artifacts_and_replays 2>&1 | tee runner.log
+   }
+   env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH=profile-config.json \
+     taskset -c "$SERVER_CPUS" target/profiling/signal-fish-server > server.log 2>&1 &
+   PID=$!
+   if wait_for_server "$PID"; then
+     perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
+       -o /tmp/server.perf.data &
+     PERF=$!
+     read -r ut0 st0 < <(awk '{print $14, $15}' "/proc/$PID/stat")
+     run_cell
+     read -r ut1 st1 < <(awk '{print $14, $15}' "/proc/$PID/stat")
+     kill "$PERF"; wait "$PERF" || true
+     echo "utime $((ut1 - ut0)) stime $((st1 - st0)) ticks at $(getconf CLK_TCK)/s"
+     perf script -i /tmp/server.perf.data > server.perf.txt
+     inferno-collapse-perf < server.perf.txt > server.folded
+     inferno-flamegraph < server.folded > server.svg
+     awk '/^[^[:space:]]/ {getline leaf; n++
+         if (leaf ~ /^[[:space:]]+[0-9a-f]+ / && leaf !~ /\[unknown\]/) ok++}
+       END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
+     grep ' valid: ' runner.log
+   fi
+   kill "$PID" 2>/dev/null; wait "$PID"
+   ```
+
+   Write `perf.data` to a Linux file system. On WSL2, `perf record` fails with
+   "Bad address" on the 9p mount of a Windows drive. When
+   `/proc/sys/kernel/perf_event_paranoid` is 2, `perf` refuses call graphs
+   without `--user-callchains`, and samples user space only, so kernel time
+   comes from `stime`. `samply record -p "$PID"` also unwinds with DWARF, but
+   it needs `perf_event_paranoid` 1 or lower.
+
+   Install the C library debug symbols (Debian `libc6-dbg`) before
+   `perf script`. Without them, about 8% of samples end in unnamed `libc`
+   code. The `awk` command prints the share of samples whose first frame
+   names a function. A sample with no frame counts as unnamed. The last command prints the runner's verdict. Use a profile only
+   when that line ends in `valid: true`. After a whole-process pause the
+   runner runs the cell again and adds a `retried` note to the line. Do not
+   use such a profile: its samples and CPU time include the discarded first
+   attempt.
+
+4. Do not take CPU numbers from a build with `-C force-frame-pointers=yes`.
+   Frame pointers change the generated code.
+
+5. Record the environment with each profile: the instance type, `uname -r`,
+   and `/sys/devices/system/clocksource/clocksource0/current_clocksource`. On
+   a t4g instance, also record the CPU credit balance and the steal time.
+
+6. For a syscall breakdown, run the cell again with the server under
+   `strace`, in the same shell as step 3. `strace -p` needs
+   `/proc/sys/kernel/yama/ptrace_scope` 0 or `CAP_SYS_PTRACE`, so `strace`
+   starts the server. It writes the table when the server exits.
+
+   ```bash
+   env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH=profile-config.json \
+     taskset -c "$SERVER_CPUS" strace -f -c -o server.strace.txt \
+     target/profiling/signal-fish-server > server.log 2>&1 &
+   STRACE=$!
+   if wait_for_server "$STRACE"; then run_cell; fi
+   pkill -TERM -P "$STRACE"; wait "$STRACE"
+   head -n 20 server.strace.txt
+   ```
+
+   Use that run for syscall counts only. `strace` slows each syscall, and the
+   cell can fail its own checks. Do not take CPU numbers from it.
+
+Install the tools with the Debian `linux-perf` and `libc6-dbg` packages and
+`cargo install samply inferno`.
 
 ### Memory Profiling
 
