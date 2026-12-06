@@ -272,40 +272,50 @@ and send float-heavy payloads. #1926 and #1928 use the cells below.
   plus one seed-derived room phase below a tenth of the period. Each room has
   its own phase. `jittered`, the default, keeps the old per-send jitter and the
   old timeline. A tick-aligned run refuses churn, because a churn shift moves
-  a victim off its room tick.
+  a victim off its room tick. With more than one room it also needs a period
+  of at least 20 us, so that rooms can get different phases.
 - `CAPACITY_RUNNER_PAYLOAD_SHAPE=float-heavy`: an `entities` array of
   `{"x","y","z"}` objects fills the payload, and the `padding` string takes the
   remaining bytes. Each value is a whole number of ten-thousandths, so the
   server's parse and re-serialization keep every byte. The block leaves room
   for any u64 sequence. At 256 B the block holds 4 entities (12 floats). The
   block is 65% of the payload, and the float text alone is 38%. At 1 KiB the
-  block holds 22 entities: 91% of the payload, and 54% float text. `padding`,
-  the default, is the old shape.
+  block holds 22 entities: 91% of the payload, and 54% float text. The size
+  check compares the payload with one entity and never builds the block, so
+  replay of any manifest size stays cheap. `padding`, the default, is the old
+  shape.
 - The manifest records both settings. Replay rebuilds the schedule and the
   payload-size check from them, so the artifact schema is now 14 (15 with
   room spool).
 - The receiver's borrowed fast path reads only padding payloads. Float-heavy
   receipts use the full `Value` parse. This costs runner CPU, not server CPU.
 
-Cells. Every cell also sets `CAPACITY_RUNNER_ENCODING=v3-json`,
-`CAPACITY_RUNNER_CLASS=reliable`, and a fixed `CAPACITY_RUNNER_SEED`. Each slice
+Cells. Run the common line, one cell's line, and the runner. Each slice
 sets its own `WARMUP_SECS`, `DURATION_SECS`, `ENDPOINT`, and `OUTPUT_DIR`.
 
 ```bash
+# Common to every cell.
+export CAPACITY_RUNNER_ENCODING=v3-json CAPACITY_RUNNER_CLASS=reliable \
+  CAPACITY_RUNNER_SEED=1
+
 # C2: 50 rooms x 2 players, 256 B, 60 Hz, shared room tick.
-CAPACITY_RUNNER_ROOMS=50 CAPACITY_RUNNER_PLAYERS=2 \
-CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_PAYLOAD_SHAPE=padding \
-CAPACITY_RUNNER_RATE_PER_SENDER=60 CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned
+export CAPACITY_RUNNER_ROOMS=50 CAPACITY_RUNNER_PLAYERS=2 \
+  CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_PAYLOAD_SHAPE=padding \
+  CAPACITY_RUNNER_RATE_PER_SENDER=60 CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned
 
 # C4: 25 rooms x 4 players, 256 B float-heavy, 30 Hz, shared room tick.
-CAPACITY_RUNNER_ROOMS=25 CAPACITY_RUNNER_PLAYERS=4 \
-CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_PAYLOAD_SHAPE=float-heavy \
-CAPACITY_RUNNER_RATE_PER_SENDER=30 CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned
+export CAPACITY_RUNNER_ROOMS=25 CAPACITY_RUNNER_PLAYERS=4 \
+  CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_PAYLOAD_SHAPE=float-heavy \
+  CAPACITY_RUNNER_RATE_PER_SENDER=30 CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned
 
 # C16: 2 rooms x 16 players, 1 KiB, 500 sends per sender per second, jittered.
-CAPACITY_RUNNER_ROOMS=2 CAPACITY_RUNNER_PLAYERS=16 \
-CAPACITY_RUNNER_PAYLOAD_BYTES=1024 CAPACITY_RUNNER_PAYLOAD_SHAPE=padding \
-CAPACITY_RUNNER_RATE_PER_SENDER=500 CAPACITY_RUNNER_SEND_ALIGNMENT=jittered
+export CAPACITY_RUNNER_ROOMS=2 CAPACITY_RUNNER_PLAYERS=16 \
+  CAPACITY_RUNNER_PAYLOAD_BYTES=1024 CAPACITY_RUNNER_PAYLOAD_SHAPE=padding \
+  CAPACITY_RUNNER_RATE_PER_SENDER=500 CAPACITY_RUNNER_SEND_ALIGNMENT=jittered
+
+# Runner.
+cargo test --release --test capacity_runner \
+  a_standalone_env_configured_run_writes_artifacts_and_replays -- --ignored
 ```
 
 Saturation raises the C4 rate until p99 latency exceeds 50 ms or the

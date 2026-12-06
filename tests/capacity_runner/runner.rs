@@ -2378,15 +2378,32 @@ fn float_entity(index: u32) -> serde_json::Value {
     json!({"x": value(0), "y": value(1), "z": value(2)})
 }
 
+/// The smallest float-heavy payload of one sender: one entity beside the
+/// ledger fields of a u64::MAX sequence. A payload of at least this size
+/// holds the shape for every sequence. The check builds no entity block.
+fn float_heavy_minimum_bytes(sender: &str) -> Result<usize, String> {
+    json_byte_count(&json!({
+        "entities": [float_entity(0)], "ledger_sender": sender, "padding": "", "seq": u64::MAX,
+    }))
+    .map_err(|error| format!("serialize ledger metadata: {error}"))
+}
+
 /// The float-heavy `entities` block of one sender: as many entities as fit
 /// beside the ledger fields of any u64 sequence. The block depends only on
 /// the sender and the payload size. The padding string takes the remaining
 /// bytes and the sequence's digit growth.
 fn float_entities(sender: &str, payload_bytes: u32) -> Result<serde_json::Value, String> {
+    let budget = count_usize(payload_bytes);
+    let minimum = float_heavy_minimum_bytes(sender)?;
+    if budget < minimum {
+        return Err(format!(
+            "payload_bytes ({payload_bytes}) is below the float-heavy minimum ({minimum} bytes) \
+             for {sender}: one float entity and the ledger metadata"
+        ));
+    }
     let ledger = json!({"entities": [], "ledger_sender": sender, "padding": "", "seq": u64::MAX});
     let mut used =
         json_byte_count(&ledger).map_err(|error| format!("serialize ledger metadata: {error}"))?;
-    let budget = count_usize(payload_bytes);
     let mut entities = Vec::new();
     for index in 0..u32::MAX {
         let entity = float_entity(index);
@@ -2398,12 +2415,6 @@ fn float_entities(sender: &str, payload_bytes: u32) -> Result<serde_json::Value,
             _ => break,
         }
         entities.push(entity);
-    }
-    if entities.is_empty() {
-        return Err(format!(
-            "payload_bytes ({payload_bytes}) leaves no room for one float entity beside the \
-             ledger metadata ({used} bytes) of {sender}"
-        ));
     }
     Ok(serde_json::Value::Array(entities))
 }
@@ -2657,6 +2668,8 @@ impl ReliableOutgoingLedger {
 }
 
 /// Reject an undersized target for any scheduled sequence before run effects.
+/// The check is O(1) per sender: replay runs it on manifest input before any
+/// host budget applies, so it never builds a float-heavy entity block.
 pub(crate) fn validate_payload_size(
     plans: &[SenderPlan],
     payload_bytes: u32,
@@ -2664,9 +2677,13 @@ pub(crate) fn validate_payload_size(
 ) -> Result<(), String> {
     for plan in plans {
         if let Some(seq) = plan.sends.last().map(|send| send.seq) {
-            let data = ledger_metadata(shape, &plan.name, seq, payload_bytes)?;
-            let metadata_bytes = json_byte_count(&data)
-                .map_err(|error| format!("serialize ledger metadata: {error}"))?;
+            let metadata_bytes = match shape {
+                PayloadShape::Padding => {
+                    json_byte_count(&ledger_metadata(shape, &plan.name, seq, payload_bytes)?)
+                        .map_err(|error| format!("serialize ledger metadata: {error}"))?
+                }
+                PayloadShape::FloatHeavy => float_heavy_minimum_bytes(&plan.name)?,
+            };
             if count_usize(payload_bytes) < metadata_bytes {
                 return Err(format!("payload_bytes ({payload_bytes}) is below maximum scheduled ledger metadata size ({metadata_bytes}) for {} seq {seq}", plan.name));
             }
@@ -5429,7 +5446,22 @@ mod session_poll_tests {
             }
         }
         let error = ledger_application_data(PayloadShape::FloatHeavy, "r0p0", 0, 96).unwrap_err();
-        assert!(error.contains("no room for one float entity"), "{error}");
+        assert!(error.contains("float-heavy minimum"), "{error}");
+        // The size check agrees with the block at the exact minimum, and it
+        // never builds the block, even for a u32::MAX manifest size.
+        let mut config = crate::scenario_config(Encoding::V3Json);
+        config.payload_shape = PayloadShape::FloatHeavy;
+        let (plans, _) = crate::schedule::build_run_shape(&config).expect("plans");
+        let minimum = u32::try_from(float_heavy_minimum_bytes("r0p0").unwrap()).unwrap();
+        assert!(validate_payload_size(&plans, minimum - 1, PayloadShape::FloatHeavy).is_err());
+        assert!(ledger_application_data(PayloadShape::FloatHeavy, "r0p0", 0, minimum - 1).is_err());
+        assert!(validate_payload_size(&plans, minimum, PayloadShape::FloatHeavy).is_ok());
+        for seq in [0, u64::MAX] {
+            let data =
+                ledger_application_data(PayloadShape::FloatHeavy, "r0p0", seq, minimum).unwrap();
+            assert_eq!(data["entities"].as_array().map(Vec::len), Some(1));
+        }
+        assert!(validate_payload_size(&plans, u32::MAX, PayloadShape::FloatHeavy).is_ok());
     }
 
     #[test]

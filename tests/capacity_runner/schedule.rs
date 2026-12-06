@@ -625,6 +625,12 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     // Jitter and room phase both stay below this bound, so the overflow
     // checks below cover the largest offset of either alignment.
     let jitter_bound = jitter_bound_micros(period);
+    if tick_aligned && config.rooms > 1 && jitter_bound < 2 {
+        return Err(format!(
+            "tick-aligned rooms need a send period of at least 20 µs (got {period} µs): a \
+             shorter period leaves one room phase, so every room shares one tick"
+        ));
+    }
     let total = warmup_sends
         .checked_add(measured_sends)
         .ok_or_else(|| "scheduled send count overflows".to_string())?;
@@ -1081,7 +1087,24 @@ mod tests {
         config.churn = ChurnSchedule::reconnect_burst_default();
         assert!(build_run_shape(&config)
             .expect_err("a churn shift would move a victim off its room tick")
-            .contains("tick-aligned"),);
+            .contains("tick-aligned"));
+        // A 19 µs period leaves one phase; 20 µs leaves two. One room needs none.
+        config.churn = ChurnSchedule::None;
+        config.warmup = Duration::ZERO;
+        config.duration = Duration::from_millis(1);
+        for (rate, rooms, accepted) in [
+            (1_000_000.0 / 19.0, 2, false),
+            (1_000_000.0 / 19.0, 1, true),
+            (50_000.0, 2, true),
+        ] {
+            config.send_rate_per_sender = rate;
+            config.rooms = rooms;
+            let result = build_plans(&config);
+            assert_eq!(result.is_ok(), accepted, "{rate} Hz, {rooms} rooms");
+            if let Err(error) = result {
+                assert!(error.contains("one room phase"), "{error}");
+            }
+        }
     }
 
     #[test]
