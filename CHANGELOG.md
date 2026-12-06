@@ -9,8 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Let a finalized relay-floor room promote to mesh with one fresh reciprocal WebRTC generation when every routed seat supports it (#1889).
-- Export accepted-socket read and write call and byte counters on `/metrics/prom`: `signal_fish_socket_writes_total`, `signal_fish_socket_write_bytes_total`,
-  `signal_fish_socket_reads_total`, and `signal_fish_socket_read_bytes_total` (#1923).
+- Export counters of accepted-socket read and write calls that move data, and their bytes, on `/metrics/prom`: `signal_fish_socket_writes_total`,
+  `signal_fish_socket_write_bytes_total`, `signal_fish_socket_reads_total`, and `signal_fish_socket_read_bytes_total` (#1923).
 
 ### Changed
 

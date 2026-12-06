@@ -461,7 +461,7 @@ pub(crate) fn render_prometheus_metrics(
     for (name, help, value) in [
         (
             "signal_fish_socket_writes_total",
-            "Successful write calls on accepted TCP sockets in this process, below TLS, HTTP, and WebSocket framing; a partial write counts once",
+            "Write calls that wrote at least one byte on accepted TCP sockets in this process, below TLS, HTTP, and WebSocket framing; a partial write counts once",
             socket_io.writes,
         ),
         (
@@ -471,7 +471,7 @@ pub(crate) fn render_prometheus_metrics(
         ),
         (
             "signal_fish_socket_reads_total",
-            "Successful read calls that returned data on accepted TCP sockets in this process, below TLS, HTTP, and WebSocket framing",
+            "Read calls that returned at least one byte on accepted TCP sockets in this process, below TLS, HTTP, and WebSocket framing; end of stream does not count",
             socket_io.reads,
         ),
         (

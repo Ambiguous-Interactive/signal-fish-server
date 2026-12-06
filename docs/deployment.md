@@ -466,8 +466,9 @@ Protocol-v3 delivery outcomes are exported as `signal_fish_websocket_delivery_cl
 `abandoned`, `dropped_full`, or `unsupported_format` values deserve operator attention, while `superseded` and `dropped` may be intentional class policy.
 
 Socket I/O is exported as `signal_fish_socket_writes_total`, `signal_fish_socket_write_bytes_total`, `signal_fish_socket_reads_total`, and `signal_fish_socket_read_bytes_total`.
-They count successful read and write calls on the TCP sockets that this process accepts, below TLS and WebSocket framing. All HTTP traffic counts, including metrics scrapes. A
-partial write counts once. Embedders that serve through `bind_serve_listener` and `axum::serve` are not counted.
+They count read and write calls that move at least one byte on the TCP sockets that this process accepts, below TLS and WebSocket framing. End-of-stream reads and
+zero-byte writes do not count. All HTTP traffic counts, including metrics scrapes. A partial write counts once. Embedders that serve through `bind_serve_listener`
+and `axum::serve` are not counted.
 
 ### Rate-Limit Rejection Forensics
 

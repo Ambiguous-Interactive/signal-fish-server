@@ -642,9 +642,16 @@ async fn small_reliable_relay_scenario_passes_and_artifacts_replay_to_the_same_s
     );
     let socket_writes = resources.socket_writes.expect("socket write delta");
     assert!(socket_writes > 0 && socket_writes <= lifetime_writes);
-    assert!(resources.socket_write_bytes.expect("write bytes") >= egress_bytes);
+    // Socket bytes carry framing and HTTP on top of payload bytes. Compare
+    // lifetime totals with lifetime totals.
+    let lifetime = |name: &str| last.counters[name].as_u64().expect(name);
+    assert!(lifetime("signal_fish_socket_write_bytes_total") >= egress_bytes);
+    assert!(lifetime("signal_fish_socket_read_bytes_total") >= relay_bytes);
     assert!(resources.socket_reads.expect("socket read delta") > 0);
-    assert!(resources.socket_read_bytes.expect("read bytes") >= relay_bytes);
+    assert!(
+        resources.socket_write_bytes.expect("write bytes")
+            <= lifetime("signal_fish_socket_write_bytes_total")
+    );
     #[cfg(target_os = "linux")]
     {
         let cpu_ms =

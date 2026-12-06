@@ -516,10 +516,11 @@ pub fn server_resources(samples: &[IntervalSample]) -> Option<ServerResources> {
         last_t_us: last.t_us,
         user_cpu_ms: cpu_ms(|sample| sample.server_user_cpu_seconds),
         system_cpu_ms: cpu_ms(|sample| sample.server_system_cpu_seconds),
-        context_switches: context_switch_delta(
-            first.server_scheduling.as_ref()?,
-            last.server_scheduling.as_ref()?,
-        ),
+        context_switches: first
+            .server_scheduling
+            .as_ref()
+            .zip(last.server_scheduling.as_ref())
+            .and_then(|(first, last)| context_switch_delta(first, last)),
         socket_writes: counter("signal_fish_socket_writes_total"),
         socket_write_bytes: counter("signal_fish_socket_write_bytes_total"),
         socket_reads: counter("signal_fish_socket_reads_total"),
@@ -2328,10 +2329,18 @@ mod tests {
         let mut unknown = last.clone();
         unknown.server_scheduling.as_mut().unwrap().threads[0].context_switches = None;
         unknown.counters["signal_fish_socket_writes_total"] = 1.into();
-        let resources = server_resources(&[first, unknown]).unwrap();
+        let resources = server_resources(&[first.clone(), unknown]).unwrap();
         assert_eq!(resources.context_switches, None);
         assert_eq!(resources.socket_writes, None);
         assert_eq!(resources.user_cpu_ms, Some(200));
+        // An external endpoint or non-Linux host has no server threads: only
+        // the context switches are unknown.
+        let mut unscheduled = last;
+        unscheduled.server_scheduling = None;
+        let resources = server_resources(&[first, unscheduled]).unwrap();
+        assert_eq!(resources.context_switches, None);
+        assert_eq!(resources.user_cpu_ms, Some(200));
+        assert_eq!(resources.socket_writes, Some(20));
     }
 
     #[test]
