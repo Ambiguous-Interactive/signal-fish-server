@@ -37044,6 +37044,42 @@ fn test_mutation_workflow_uses_optimized_build_profile() {
 }
 
 #[test]
+fn test_profiling_profile_is_release_codegen_with_symbols() {
+    // Issue #1922: [profile.release] sets `strip = true`, so release builds have
+    // no symbols to profile. [profile.profiling] adds symbols and line tables
+    // only. Any other key (lto, codegen-units, opt-level, a package override)
+    // would make the profiled code differ from the shipped release build.
+    let manifest: toml::Table = toml::from_str(&read_file(&repo_root().join("Cargo.toml")))
+        .expect("Cargo.toml must parse as TOML");
+    let profile = manifest
+        .get("profile")
+        .and_then(|profiles| profiles.get("profiling"))
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| {
+            panic!(
+                "Cargo.toml is missing the [profile.profiling] section.\n\
+                 Fix: add it with `inherits = \"release\"`, `strip = false`, and \
+                 `debug = \"line-tables-only\"`. See the CPU profiling recipe in \
+                 docs/development.md."
+            )
+        });
+    let expected = toml::Table::from_iter([
+        ("inherits".to_owned(), toml::Value::from("release")),
+        ("strip".to_owned(), toml::Value::from(false)),
+        ("debug".to_owned(), toml::Value::from("line-tables-only")),
+    ]);
+
+    assert_eq!(
+        profile, &expected,
+        "[profile.profiling] must be the release build plus symbols and line tables, with \
+         no other overrides.\n\
+         Fix: keep exactly `inherits = \"release\"`, `strip = false`, and \
+         `debug = \"line-tables-only\"`. Put codegen changes in [profile.release].\n\
+         File: Cargo.toml"
+    );
+}
+
+#[test]
 fn test_mutation_shard_matrix_is_complete_contiguous_partition() {
     // cargo-mutants shard indices are 0-based: --shard k/N spans k = 0..N-1.
     // The matrix list must be exactly that contiguous partition, and EVERY

@@ -580,12 +580,73 @@ RUST_LOG=signal_fish_server::websocket=debug cargo run
 
 ### CPU Profiling
 
-```bash
+Profile the `profiling` Cargo build. It is the release build with symbols and
+line tables (`[profile.profiling]` in `Cargo.toml`). The release build strips
+symbols, so a profile of it does not resolve. Record results for issue #1921
+in [the JSON and I/O evaluation](development/json-io-evaluation.md).
 
-cargo install flamegraph
-cargo flamegraph --bench benchmark_name
+1. Build the capacity runner first if you need it, then build the server
+   last. The server binary is `target/profiling/signal-fish-server`.
 
-```
+   ```bash
+   cargo test --locked --profile profiling --features tls \
+     --test capacity_runner --no-run
+   cargo build --locked --profile profiling --features tls
+   ```
+
+   The runner's `CARGO_BIN_EXE_signal-fish-server` is the same path. The test
+   build writes a server binary there that has the test-only tokio features
+   (`process` and `test-util`). The last `cargo build` puts the release-feature
+   binary back. Start that binary yourself and point the runner at it with
+   `CAPACITY_RUNNER_ENDPOINT`.
+
+2. Probe the hardware events. If this command fails, add `-e cpu-clock` to
+   `perf record` in step 3.
+
+   ```bash
+   perf stat -e cycles -- true
+   ```
+
+3. Sample the running server and fold the stacks with inferno. Write
+   `perf.data` to a Linux file system. On WSL2, `perf record` fails with
+   "Bad address" on the 9p mount of a Windows drive.
+
+   ```bash
+   perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
+     -o /tmp/server.perf.data -- sleep 10
+   perf script -i /tmp/server.perf.data | inferno-collapse-perf > server.folded
+   inferno-flamegraph < server.folded > server.svg
+   ```
+
+   When `/proc/sys/kernel/perf_event_paranoid` is 2, `perf` refuses call
+   graphs without `--user-callchains`, and samples user space only. Take
+   kernel time from `stime` in `/proc/$PID/stat`. `samply record -p "$PID"`
+   also unwinds with DWARF, but it needs `perf_event_paranoid` 1 or lower.
+
+   Install the C library debug symbols (Debian `libc6-dbg`) before
+   `perf script`. Without them, about 8% of samples end in unnamed `libc`
+   code.
+
+4. Do not take CPU numbers from a build with `-C force-frame-pointers=yes`.
+   Frame pointers change the generated code.
+
+5. Record the environment with each profile: the instance type, `uname -r`,
+   and `/sys/devices/system/clocksource/clocksource0/current_clocksource`. On
+   a t4g instance, also record the CPU credit balance and the steal time.
+
+6. For a syscall breakdown, start the server under `strace` in a separate
+   run. `strace -p` needs `/proc/sys/kernel/yama/ptrace_scope` 0 or
+   `CAP_SYS_PTRACE`.
+
+   ```bash
+   strace -f -c -o server.strace.txt target/profiling/signal-fish-server
+   ```
+
+   Use that run for syscall counts only. `strace` slows each syscall, and the
+   cell can fail its own checks. Do not take CPU numbers from it.
+
+Install the tools with the Debian `linux-perf` and `libc6-dbg` packages and
+`cargo install samply inferno`.
 
 ### Memory Profiling
 

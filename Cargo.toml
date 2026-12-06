@@ -399,6 +399,15 @@ lto = "thin"
 strip = true
 codegen-units = 1
 
+# CPU profiling build (#1922): release codegen plus symbols and line tables.
+# Add no codegen overrides here, so profiles describe the shipped code. See
+# "CPU Profiling" in docs/development.md. Enforced by
+# tests/ci_config_tests.rs::test_profiling_profile_is_release_codegen_with_symbols.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
+
 [[test]]
 name = "allocation_harness_contracts"
 path = "tests/allocation_harness_contracts.rs"
