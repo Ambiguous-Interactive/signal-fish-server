@@ -245,7 +245,7 @@ See [Rust Idioms And Patterns](../rust-idioms-and-patterns/SKILL.md) for `clone_
 - [ ] Server CPU attribution: profile with "CPU Profiling" in
       `docs/development.md` and bucket the samples with
       `scripts/perf_cpu_buckets.py`. On the WSL2 host each clock read is a
-      syscall (0.5-0.8 us), so confirm clock and timer results on Graviton (#1926)
+      syscall (0.4-0.8 us), so confirm clock and timer results on Graviton (#1926)
 
 ---
 

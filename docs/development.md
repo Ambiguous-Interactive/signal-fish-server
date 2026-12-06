@@ -682,7 +682,7 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
      taskset -c "$SERVER_CPUS" target/profiling/signal-fish-server > server.log 2>&1 &
    PID=$!
    if wait_for_server "$PID"; then
-     perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
+     perf record -F 999 --all-user --call-graph dwarf --user-callchains -p "$PID" \
        -o /tmp/server.perf.data &
      PERF=$!
      read -r ut0 st0 < <(awk '{print $14, $15}' "/proc/$PID/stat")
@@ -691,12 +691,13 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
      kill "$PERF"; wait "$PERF" || true
      echo "utime $((ut1 - ut0)) stime $((st1 - st0)) ticks at $(getconf CLK_TCK)/s"
      perf script -i /tmp/server.perf.data > server.perf.txt
+     perf script --no-inline -i /tmp/server.perf.data > server.noinline.txt
      inferno-collapse-perf < server.perf.txt > server.folded
      inferno-flamegraph < server.folded > server.svg
      awk '/^[^[:space:]]/ {getline leaf; n++
          if (leaf ~ /^[[:space:]]+[0-9a-f]+ / && leaf !~ /\[unknown\]/) ok++}
        END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
-     python3 scripts/perf_cpu_buckets.py server.perf.txt \
+     python3 scripts/perf_cpu_buckets.py server.noinline.txt \
        --utime "$((ut1 - ut0))" --stime "$((st1 - st0))"
      grep ' valid: ' runner.log
    fi
@@ -718,9 +719,16 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    bucket of issue #1926. It reads each stack from the leaf toward the root.
    The first serde_json, tungstenite, tokio, socket I/O, or tracing frame
    owns the sample. If server code comes first, the innermost clock read,
-   lock or atomic, allocation or copy, or syscall stub decides. `perf` prints
-   inlined frames without a module path, so the script uses physical frames
-   only. The kernel bucket is the `stime` share. The last command prints the runner's verdict. Use a profile only
+   lock or atomic, allocation or copy, or syscall stub decides. A server
+   `std::io::Write` impl does not stop the search, because serde_json encodes
+   through it. Give the script `--no-inline` output: with inline expansion,
+   `perf` prints some addresses only as inlined frames, which have no module
+   path, so their code goes to the caller. The script warns when it sees
+   inlined frames. To count every stack that holds a function, inlined or
+   not, give `--stack-contains` the `server.perf.txt` output. The kernel
+   bucket is the `stime` share. `--all-user` keeps kernel samples out where
+   the host allows them; the script refuses kernel frames.
+   The last command prints the runner's verdict. Use a profile only
    when that line ends in `valid: true`. After a whole-process pause the
    runner runs the cell again and adds a `retried` note to the line. Do not
    use such a profile: its samples and CPU time include the discarded first

@@ -1,10 +1,12 @@
 """Controls for the #1926 CPU bucket classifier."""
 
+import contextlib
 import importlib.util
 import io
 import math
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -137,6 +139,53 @@ CASES = [
         [("tracing_subscriber::fmt::format::Format<F,T>::format_event", BINARY), (SERVER_TASK, BINARY)],
         "tracing",
     ),
+    # Stacks copied from a real `perf script --no-inline` capture (#1926, C4).
+    (
+        "real socket send through tungstenite",
+        [
+            ("__send@GLIBC_2.17", LIBC),
+            ("tokio::net::tcp::stream::TcpStream::poll_write_priv", BINARY),
+            ("<hyper_util::common::rewind::Rewind<T> as hyper::rt::io::Write>::poll_write", BINARY),
+            ("tungstenite::protocol::frame::FrameCodec::write_out_buffer", BINARY),
+            ("signal_fish_server::websocket::sending::send_materialized_frame::{{closure}}", BINARY),
+        ],
+        "socket_io",
+    ),
+    (
+        "real send stub directly under server code",
+        [("__send@GLIBC_2.17", LIBC), (SERVER_TASK, BINARY)],
+        "syscall",
+    ),
+    (
+        "copy inside the server writer that serde_json encodes into",
+        [
+            ("__memcpy_generic", LIBC),
+            ("<signal_fish_server::websocket::sending::FallibleVecWriter as std::io::Write>::write_all", BINARY),
+            ("serde_json::ser::format_escaped_str", BINARY),
+            (SERVER_TASK, BINARY),
+        ],
+        "json_encode",
+    ),
+    (
+        "glibc internal realloc name",
+        [("__GI___libc_realloc", LIBC), (SERVER_TASK, BINARY)],
+        "alloc_memcpy",
+    ),
+    (
+        "glibc low-level lock",
+        [("__lll_lock_wait_private", LIBC), (SERVER_TASK, BINARY)],
+        "locks_atomics",
+    ),
+    (
+        "outbound size estimate walks the Value tree",
+        [("signal_fish_server::websocket::sending::estimated_json_value_len_bounded", BINARY), (SERVER_TASK, BINARY)],
+        "json_value",
+    ),
+    (
+        "tokio I/O driver readiness",
+        [("tokio::runtime::io::registration::Registration::poll_ready", BINARY), (SERVER_TASK, BINARY)],
+        "tokio_scheduler",
+    ),
     ("unresolved leaf", [("[unknown]", LIBC)], "other"),
     ("sample with no frames", [], "other"),
 ]
@@ -167,13 +216,27 @@ class ParseTests(unittest.TestCase):
         )
         [frames] = list(buckets.parse_samples(io.StringIO(text)))
         self.assertEqual([frame.inlined for frame in frames], [True, True, False])
-        self.assertEqual(buckets.classify(frames), "socket_io")
+        self.assertEqual(buckets.classify(frames), "tokio_scheduler")
         result = buckets.attribute(io.StringIO(text), ["Sip13Rounds"])
         self.assertEqual(result.patterns, {"Sip13Rounds": 1})
 
     def test_samples_split_on_headers_without_blank_lines(self):
         text = sample(("malloc", LIBC)).rstrip("\n") + "\n" + sample(("free", LIBC))
         self.assertEqual(len(list(buckets.parse_samples(io.StringIO(text)))), 2)
+
+    def test_header_padded_with_leading_spaces_keeps_its_frames(self):
+        text = sample(("malloc", LIBC), (SERVER_TASK, BINARY)).replace("tokio-rt-worker", " short-name", 1)
+        [frames] = list(buckets.parse_samples(io.StringIO(text)))
+        self.assertEqual([frame.symbol for frame in frames], ["malloc", SERVER_TASK])
+
+    def test_header_without_call_chain_gives_its_leaf_frame(self):
+        text = (
+            " tokio-rt-worker 4242 100.000001:          1 cycles:u:      9e1adb "
+            "serde_json::de::Deserializer<R>::parse_any+0x10 (/srv/signal-fish-server)\n"
+            "signal-fish-ser 4241 100.000002:          1 cycles:u:      ec0f4 malloc+0x4 (/usr/lib/libc.so.6)\n"
+        )
+        parsed = list(buckets.parse_samples(io.StringIO(text)))
+        self.assertEqual([buckets.classify(frames) for frames in parsed], ["json_decode", "alloc_memcpy"])
 
 
 class ShareTests(unittest.TestCase):
@@ -183,7 +246,7 @@ class ShareTests(unittest.TestCase):
         )
         result = buckets.attribute(io.StringIO(text), ["tungstenite"])
         shares = buckets.bucket_shares(result, utime=25, stime=75)
-        self.assertAlmostEqual(shares["kernel network and syscalls"], 0.75)
+        self.assertAlmostEqual(shares["kernel network and syscalls (stime)"], 0.75)
         self.assertAlmostEqual(shares["tungstenite framing and copies"], 0.125)
         self.assertAlmostEqual(shares["serde_json encode"], 0.125)
         self.assertTrue(math.isclose(sum(shares.values()), 1.0))
@@ -193,7 +256,62 @@ class ShareTests(unittest.TestCase):
         result = buckets.attribute(io.StringIO(sample(("malloc", LIBC))))
         shares = buckets.bucket_shares(result, utime=0, stime=0)
         self.assertEqual(shares["allocation and memcpy"], 1.0)
-        self.assertEqual(shares["kernel network and syscalls"], 0.0)
+        self.assertEqual(shares["kernel network and syscalls (stime)"], 0.0)
+        out = io.StringIO()
+        buckets.render(result, 0, 0, False, out)
+        self.assertIn("| Bucket | Share of user samples |", out.getvalue())
+        self.assertNotIn("server CPU", out.getvalue())
+
+    def test_user_side_socket_samples_stay_out_of_the_kernel_row(self):
+        text = sample(("mio::io_source::IoSource<T>::do_io", BINARY))
+        shares = buckets.bucket_shares(buckets.attribute(io.StringIO(text)), utime=25, stime=75)
+        self.assertAlmostEqual(shares["kernel network and syscalls (stime)"], 0.75)
+        self.assertAlmostEqual(shares["socket I/O and syscall stubs (user space)"], 0.25)
+
+    def test_a_repeated_pattern_counts_each_sample_once(self):
+        result = buckets.attribute(io.StringIO(sample(("malloc", LIBC))), ["malloc", "malloc"])
+        self.assertEqual(result.patterns, {"malloc": 1})
+
+    def test_a_pattern_with_no_match_reports_zero(self):
+        result = buckets.attribute(io.StringIO(sample(("malloc", LIBC))), ["effective_player_id"])
+        self.assertEqual(result.patterns, {"effective_player_id": 0})
+
+
+class MainTests(unittest.TestCase):
+    def test_kernel_frames_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "perf.txt"
+            path.write_text(sample(("tcp_sendmsg", "[kernel.kallsyms]"), ("__libc_sendto", LIBC)))
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                code = buckets.main([str(path), "--utime", "1", "--stime", "1"])
+        self.assertEqual(code, 2)
+        self.assertIn("--all-user", error.getvalue())
+
+    def test_inlined_frames_give_a_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "perf.txt"
+            path.write_text(sample(("malloc", "inlined"), ("malloc", LIBC)))
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                code = buckets.main([str(path)])
+        self.assertEqual(code, 0)
+        self.assertIn("--no-inline", error.getvalue())
+
+    def test_a_bad_pattern_is_a_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            buckets.main(["-", "--stack-contains", "("])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_user_samples_print_the_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "perf.txt"
+            path.write_text(sample(("malloc", LIBC)))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = buckets.main([str(path), "--utime", "1", "--stime", "3"])
+        self.assertEqual(code, 0)
+        self.assertIn("| allocation and memcpy | 25.0% |", out.getvalue())
 
 
 if __name__ == "__main__":

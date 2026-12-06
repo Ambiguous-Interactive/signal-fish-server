@@ -7,13 +7,15 @@ sample, so a `memcpy` inside tungstenite counts as tungstenite. When the walk
 reaches server code or the root first, the innermost primitive below that
 point decides: a clock read, a lock or atomic, an allocation or copy, or a
 syscall stub. Server code with no primitive below it counts as `other`.
-`perf` prints inlined frames without a module path, so only physical frames
-decide the bucket: inlined code belongs to the function that holds it.
-`--stack-contains` patterns also match inlined frames.
+Classify `perf script --no-inline` output. With inline expansion, `perf`
+prints inlined frames without a module path, and some addresses get only
+inlined lines. The script skips inlined frames for the bucket and warns when
+it sees them. `--stack-contains` patterns also match inlined frames.
 
-`perf` samples user space only when `perf_event_paranoid` is 2. Pass the
-server's `utime` and `stime` ticks over the same interval: the kernel bucket
-is the `stime` share, and user buckets are scaled by the `utime` share.
+The model needs user-space samples only (`perf record --all-user`); the
+script refuses samples with kernel frames. Pass the server's `utime` and
+`stime` ticks over the same interval: the kernel bucket is the `stime` share,
+and user buckets are scaled by the `utime` share.
 """
 
 from __future__ import annotations
@@ -43,20 +45,25 @@ COMPONENTS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "json_value",
-        re.compile(r"serde_json::(value|map)::|<serde_json::value::Value>|game_data_json_len"),
+        re.compile(
+            r"serde_json::(value|map)::|<serde_json::value::Value>"
+            r"|game_data_json_len|estimated_json_value_len"
+        ),
     ),
     ("tungstenite", re.compile(r"\btungstenite::|tokio_tungstenite::|axum::extract::ws::")),
     ("tokio_timer", re.compile(r"tokio::(runtime::)?time::")),
     (
         "tokio_scheduler",
-        re.compile(r"tokio::runtime::(scheduler|task|park|driver|context|coop|blocking)"),
+        re.compile(r"tokio::runtime::(scheduler|task|park|driver|io|context|coop|blocking)"),
     ),
-    ("socket_io", re.compile(r"tokio::(net|io)::|tokio::runtime::io::|\bmio::")),
+    ("socket_io", re.compile(r"tokio::(net|io)::|\bmio::")),
     ("tracing", re.compile(r"\btracing(_core|_subscriber)?::")),
 )
 
-# A frame of the server crate ends the owner search.
+# A frame of the server crate ends the owner search, except a server
+# `std::io::Write` impl: serde_json encodes through `FallibleVecWriter`.
 BOUNDARY = re.compile(r"signal_fish_server::")
+TRANSPARENT = re.compile(r" as std::io::Write>::")
 
 # Primitives, tested on each frame in this order.
 PRIMITIVES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -69,7 +76,7 @@ PRIMITIVES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "locks_atomics",
         re.compile(
-            r"^__aarch64_(ldadd|ldclr|ldeor|ldset|swp|cas)|futex|parking_lot|lock_api::"
+            r"^__aarch64_(ldadd|ldclr|ldeor|ldset|swp|cas)|futex|^__lll_lock|parking_lot|lock_api::"
             r"|std::sync::|std::sys::sync::|tokio::sync::|dashmap::lock"
         ),
     ),
@@ -79,12 +86,13 @@ PRIMITIVES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"^(__)?(libc_)?(malloc|calloc|realloc|free|cfree|memcpy|memmove|memset)\b"
             r"|^_int_(malloc|free|realloc)|^__memcpy|^__memmove|^__memset|^malloc_consolidate"
             r"|^tcache_|^unlink_chunk|__rust_(alloc|dealloc|realloc)|alloc::alloc::"
+            r"|^__GI___libc_(malloc|calloc|realloc|free)|^sysmalloc|^posix_memalign|^__rdl_"
         ),
     ),
     (
         "syscall",
         re.compile(
-            r"^(__GI_)?(__libc_)?(write|writev|read|readv|send|sendmsg|sendto|recv|recvmsg"
+            r"^(__GI_)?(__libc_|__)?(write|writev|read|readv|send|sendmsg|sendto|recv|recvmsg"
             r"|recvfrom|epoll_wait|epoll_pwait|epoll_ctl|syscall|sched_yield|close|accept4)\b"
             r"|^__GI___(libc_)?(write|writev|read|send|sendmsg|recv|recvfrom|epoll_wait|close)"
         ),
@@ -93,7 +101,8 @@ PRIMITIVES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Report rows: issue #1926 buckets plus three named parts of `other`.
 BUCKETS: tuple[str, ...] = (
-    "kernel network and syscalls",
+    "kernel network and syscalls (stime)",
+    "socket I/O and syscall stubs (user space)",
     "tungstenite framing and copies",
     "serde_json decode",
     "serde_json encode",
@@ -108,8 +117,8 @@ BUCKETS: tuple[str, ...] = (
 )
 
 CLASS_TO_BUCKET: dict[str, str] = {
-    "socket_io": "kernel network and syscalls",
-    "syscall": "kernel network and syscalls",
+    "socket_io": "socket I/O and syscall stubs (user space)",
+    "syscall": "socket I/O and syscall stubs (user space)",
     "tungstenite": "tungstenite framing and copies",
     "json_decode": "serde_json decode",
     "json_encode": "serde_json encode",
@@ -124,6 +133,15 @@ CLASS_TO_BUCKET: dict[str, str] = {
 }
 
 FRAME = re.compile(r"^\s+[0-9a-f]+\s+(?P<symbol>.*?)(?:\+0x[0-9a-f]+)?\s+\((?P<dso>[^)]*)\)\s*$")
+# A sample header: `comm tid[/pid] [cpu] seconds.micros:`. `perf script`
+# pads short command names with leading spaces.
+HEADER = re.compile(r"^\s*\S.*?\s\d+(?:/\d+)?\s+(?:\[\d+\]\s+)?\d+\.\d+:")
+# Without call chains, the header line ends with the sampled address after the
+# period and the event name (`1 cycles:u:`).
+HEADER_LEAF = re.compile(
+    r"\s\d+\s+[A-Za-z][\w.:-]*:\s+[0-9a-f]+\s+(?P<symbol>\S.*?)(?:\+0x[0-9a-f]+)?"
+    r"\s+\((?P<dso>[^)]*)\)\s*$"
+)
 
 
 @dataclass(frozen=True)
@@ -135,10 +153,16 @@ class Frame:
     def inlined(self) -> bool:
         return self.dso == "inlined"
 
+    @property
+    def kernel(self) -> bool:
+        return self.dso.startswith("[kernel")
+
 
 @dataclass
 class Attribution:
     samples: int = 0
+    kernel_samples: int = 0
+    inlined_samples: int = 0
     classes: dict[str, int] = field(default_factory=dict)
     patterns: dict[str, int] = field(default_factory=dict)
 
@@ -152,10 +176,11 @@ def parse_samples(lines: Iterable[str]) -> Iterator[list[Frame]]:
             if frames is not None:
                 yield frames
             frames = None
-        elif not line[0].isspace():
+        elif HEADER.match(line):
             if frames is not None:
                 yield frames
-            frames = []
+            leaf = HEADER_LEAF.search(line)
+            frames = [Frame(leaf["symbol"], leaf["dso"])] if leaf else []
         elif frames is not None:
             match = FRAME.match(line)
             if match:
@@ -180,7 +205,7 @@ def classify(frames: Sequence[Frame]) -> str:
         component = _first(COMPONENTS, frame.symbol)
         if component is not None:
             return component
-        if BOUNDARY.search(frame.symbol):
+        if BOUNDARY.search(frame.symbol) and not TRANSPARENT.search(frame.symbol):
             break
         found = _first(PRIMITIVES, frame.symbol)
         # A syscall stub is explained by the lock or clock that made it.
@@ -191,14 +216,19 @@ def classify(frames: Sequence[Frame]) -> str:
 
 def attribute(lines: Iterable[str], patterns: Sequence[str] = ()) -> Attribution:
     result = Attribution()
-    compiled = [(text, re.compile(text)) for text in patterns]
+    compiled = [(text, re.compile(text)) for text in dict.fromkeys(patterns)]
+    result.patterns = dict.fromkeys(dict.fromkeys(patterns), 0)
     for frames in parse_samples(lines):
         result.samples += 1
+        if any(frame.kernel for frame in frames):
+            result.kernel_samples += 1
+        if any(frame.inlined for frame in frames):
+            result.inlined_samples += 1
         name = classify(frames)
         result.classes[name] = result.classes.get(name, 0) + 1
         for text, pattern in compiled:
             if any(pattern.search(frame.symbol) for frame in frames):
-                result.patterns[text] = result.patterns.get(text, 0) + 1
+                result.patterns[text] += 1
     return result
 
 
@@ -208,7 +238,7 @@ def bucket_shares(result: Attribution, utime: int, stime: int) -> dict[str, floa
     user_part = utime / total_ticks if total_ticks else 1.0
     shares = dict.fromkeys(BUCKETS, 0.0)
     if total_ticks:
-        shares["kernel network and syscalls"] = stime / total_ticks
+        shares["kernel network and syscalls (stime)"] = stime / total_ticks
     for name, count in result.classes.items():
         if result.samples:
             shares[CLASS_TO_BUCKET[name]] += user_part * count / result.samples
@@ -238,12 +268,13 @@ def render(result: Attribution, utime: int, stime: int, as_json: bool, out: Text
         )
         out.write("\n")
         return
+    unit = "server CPU" if utime + stime else "user samples"
     out.write(f"samples {result.samples}, utime {utime}, stime {stime} ticks\n\n")
-    out.write("| Bucket | Share of server CPU |\n| --- | ---: |\n")
+    out.write(f"| Bucket | Share of {unit} |\n| --- | ---: |\n")
     for bucket in BUCKETS:
         out.write(f"| {bucket} | {100 * shares[bucket]:.1f}% |\n")
     for text, share in pattern_shares.items():
-        out.write(f"stack contains {text!r}: {100 * share:.1f}% of server CPU\n")
+        out.write(f"stack contains {text!r}: {100 * share:.1f}% of {unit}\n")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -262,6 +293,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.utime < 0 or args.stime < 0:
         parser.error("ticks must not be negative")
+    for text in args.stack_contains:
+        try:
+            re.compile(text)
+        except re.error as error:
+            parser.error(f"bad --stack-contains pattern {text!r}: {error}")
     if args.script == "-":
         result = attribute(sys.stdin, args.stack_contains)
     else:
@@ -270,6 +306,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result.samples == 0:
         print("no samples", file=sys.stderr)
         return 1
+    if result.kernel_samples:
+        print(
+            f"{result.kernel_samples} samples have kernel frames; "
+            "record with `perf record --all-user`",
+            file=sys.stderr,
+        )
+        return 2
+    if result.inlined_samples:
+        print(
+            f"warning: {result.inlined_samples} samples have inlined frames; "
+            "use `perf script --no-inline` for the buckets",
+            file=sys.stderr,
+        )
     render(result, args.utime, args.stime, args.json, sys.stdout)
     return 0
 
