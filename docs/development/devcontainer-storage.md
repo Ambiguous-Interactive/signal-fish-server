@@ -40,13 +40,19 @@ python3 scripts/dev-storage.py clean --apply
 ```
 
 The wrapper runs from the repository root. It sets `CARGO_TARGET_DIR`,
-`NESTED_CARGO_TARGET_DIR`, `TMPDIR`, and `SIGNAL_FISH_SCRATCH_DIR` inside
+`CARGO_BUILD_BUILD_DIR`, `NESTED_CARGO_TARGET_DIR`, `TMPDIR`, and `SIGNAL_FISH_SCRATCH_DIR` inside
 `target/managed-scratch/run-<id>/work`. Commands that explicitly override these
 paths remain responsible for their own output. Use the wrapper for temporary
 sanitizer, Miri, tool-download, and isolated-build experiments. Use the normal
 target directory for daily builds and scoped tests.
 
-The wrapper removes successful work. Copy evidence that must survive to a
+On Linux, the native WebRTC and Fortress WASM interop scripts use managed
+scratch for Cargo builds by default. CI and explicit target-directory
+overrides keep using their selected caches. The WASM runner keeps its reports
+at the documented artifact path.
+
+The wrapper removes successful work. Add a `.keep` file beside the run's
+`work` directory to preserve that run. Copy evidence that must survive to a
 durable report before the command exits. Keep raw local evidence in ignored
 `progress/`. Failed runs remain for seven days. Completed runs also share a
 20 GiB retention budget. Cleanup removes the oldest eligible runs first.
