@@ -470,7 +470,7 @@ jobs:
 
   # These optimized builds have a separate graph from the unoptimized test
   # suite. Run them beside nextest; serial execution added 224 seconds to the
-  # cold #1495 lane. Keep both allocation checks and their release profile.
+  # cold #1495 lane. Keep every allocation check and its release profile.
   relay-allocations:
     name: Relay Allocation Ceilings
     needs: quick-check
@@ -508,6 +508,7 @@ jobs:
         run: |
           cargo bench --locked --bench relay_allocations --features allocation-tracking
           cargo bench --locked --bench relay_serialization_allocations --features allocation-tracking
+          cargo bench --locked --bench client_message_parse_allocations --features allocation-tracking
 
   doc-consistency:
     name: Doc Consistency

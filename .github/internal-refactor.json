@@ -1,11 +1,41 @@
 {
-  "base": "fa6fdd611cbd84e4aea0e8f52e502f21b71bc8cb",
-  "reason": "Add a dev-only profiling Cargo profile for CPU profiles. The release profile, dependencies, and runtime behavior do not change; Cargo uses the new profile only when a developer selects it.",
+  "base": "b2096c21cf9e97fb5c172f6231c603bd18ef702f",
+  "reason": "Add dev-only inbound parse benches, a frozen corpus, and an allocation-tracking parse hook. ClientMessage Debug now reads its name from a shared type_name helper with the same names. The release binary, protocol, and runtime behavior do not change; the benches and hook need the existing allocation-tracking feature.",
   "files": [
     {
       "path": "Cargo.toml",
-      "before": "e284d4d7bbd2a6bf1036f2e2a41d7ac8bbf1fdd5",
-      "after": "17a2560d8fb8bdbe4830e37c636b6d4f10329756"
+      "before": "9baccf167407c7f3ca19e39f4092957d2d45ed8d",
+      "after": "880328893ff2bc3894241401540138bbf0b99eda"
+    },
+    {
+      "path": "benches/client_message_parse.rs",
+      "before": null,
+      "after": "eb8cdbd3856e57dbe4f29356c8f80bc41424baaa"
+    },
+    {
+      "path": "benches/client_message_parse_allocations.rs",
+      "before": null,
+      "after": "d7d25c39bc70b53f8bd378291266e12447f75d69"
+    },
+    {
+      "path": "benches/fixtures/client_message_parse_corpus.tsv",
+      "before": null,
+      "after": "37964efae2f353e05002313de2f703172f210114"
+    },
+    {
+      "path": "benches/support/client_message_corpus.rs",
+      "before": null,
+      "after": "3b7bf9cbcdafa886335327f13958b4d7274bb34f"
+    },
+    {
+      "path": "src/protocol/messages.rs",
+      "before": "4612187c1314ba86e3f5bbdcee1a930a5d4f871a",
+      "after": "30bb3bce73638471f37f2bc0b9fd359a56820234"
+    },
+    {
+      "path": "src/websocket/mod.rs",
+      "before": "177c21d59a86d67cfdbc8125127799d37df34cda",
+      "after": "0c74fce5cac21ace95e02e36aabe1e560f2c4096"
     }
   ]
 }

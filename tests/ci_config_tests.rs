@@ -2493,7 +2493,7 @@ fn test_ci_enforces_relay_allocation_ceilings() {
         .expect("allocation check step");
     assert!(
         check.as_mapping_get("if").is_none(),
-        "both ceilings must always run in the admitted job"
+        "every ceiling must always run in the admitted job"
     );
     assert_ne!(
         check
@@ -2515,8 +2515,9 @@ fn test_ci_enforces_relay_allocation_ceilings() {
         [
             "cargo bench --locked --bench relay_allocations --features allocation-tracking",
             "cargo bench --locked --bench relay_serialization_allocations --features allocation-tracking",
+            "cargo bench --locked --bench client_message_parse_allocations --features allocation-tracking",
         ],
-        "keep both complete optimized allocation budgets; do not add filters or change profiles"
+        "keep every complete optimized allocation budget; do not add filters or change profiles"
     );
 }
 

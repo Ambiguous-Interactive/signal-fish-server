@@ -377,6 +377,19 @@ This required CI benchmark checks five identical samples per 2-, 8-, and 16-play
 allocation-operation, reallocation, and allocated- byte ceilings. When projection work repeats within a relay's recipient set, it uses one 472-byte lazy frame cache;
 single-recipient, non-repeating, and frozen-v2 raw-passthrough relays do not allocate it.
 
+Measure the production inbound text-frame decode (parse, payload size, drop) on a frozen corpus:
+
+```bash
+
+cargo bench --locked --bench client_message_parse_allocations --features allocation-tracking
+cargo bench --locked --bench client_message_parse --features allocation-tracking
+
+```
+
+The corpus is `benches/fixtures/client_message_parse_corpus.tsv`. Both benches check its SHA-256 and each case's parse result before they measure. The allocation bench is a required
+CI gate: it checks five identical samples per case and fails above the per-case operation, reallocation, or byte ceiling. The Criterion bench reports time per parse and frame bytes
+per second. Record parser changes in `docs/development/json-io-evaluation.md`.
+
 The ignored real-WebSocket saturation diagnostic retains the exact 16-player rates used for release-profile comparisons without adding them to default CI:
 
 ```bash
