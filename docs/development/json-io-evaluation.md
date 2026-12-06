@@ -20,9 +20,12 @@ The full list is in #1921. The main points:
   2 rooms x 16 players). The in-process relay and JSON loop is about
   0.7-1.4 us per send.
 - `send_materialized_frame` (`src/websocket/sending.rs:1733`) sends each
-  outbound frame with `SinkExt::send` (feed, then flush). That is one flush,
-  so at least one socket write, per frame per recipient. A partial write can
-  add more writes; #1923 counts the real writes.
+  relayed frame with `SinkExt::send` (feed, then flush). Refusal, teardown,
+  and protocol-error frames go through `send_immediate_server_message`
+  (`src/websocket/sending.rs:728`), which also calls `SinkExt::send`. Both
+  paths flush once per frame per recipient, so each frame takes at least one
+  socket write. A partial write can add more writes; #1923 counts the real
+  writes.
 - Each message creates and drops tokio timers, per write, per inbound frame,
   and per reliable enqueue.
 - The server builds a `serde_json::Value` from `GameData.data` and
@@ -89,8 +92,9 @@ Proof run, 2026-12-06:
   The runner build wrote a server binary with the test-only tokio features to
   `target/profiling/signal-fish-server`. A second `cargo build` put the
   release-feature binary back in 0.3 s.
-- Commands: the step 1 and step 3 blocks of the recipe, run as written in
-  one shell. Its example cell is this run's cell: 4 rooms x 4 players, 250 sends
+- Commands: the recipe's step 1 and step 3 blocks in one shell. Later review
+  fixes changed only how the blocks find the runner, wait for the server, and
+  stop `perf`. The example cell is this run's cell: 4 rooms x 4 players, 250 sends
   per sender per second, 256 B, 1 s warm-up, 10 s window, external endpoint,
   server on CPUs 0-7, runner on CPUs 8-11, `RUST_LOG=info`.
 - Result: `valid: true`, 132,000 receipts, p99 2,807 us, 6,102 samples.
@@ -103,9 +107,10 @@ First look. This is not a baseline: `perf` was attached, and #1926 owns the
 attribution.
 
 - Kernel time was 73% of server CPU (`stime` 2.15 s, `utime` 0.81 s).
-- Shares of sampled user-space cycles: `__kernel_clock_gettime` (vDSO) 18.6%,
-  outline atomics (`__aarch64_*`) 9.7%, `memcpy` 6.0%. Stacks that contain
-  `tungstenite` 11.2%, and stacks that contain `serde_json` 9.9%.
+- Shares of `cycles:u` samples (the `perf record` default event on this
+  host): `__kernel_clock_gettime` (vDSO) 18.6%, outline atomics
+  (`__aarch64_*`) 9.7%, `memcpy` 6.0%. Stacks that contain `tungstenite`
+  11.2%, and stacks that contain `serde_json` 9.9%.
 - A separate run under `strace` counted 163,029 `clock_gettime` syscalls in a
   5 s cell, so the vDSO falls back to the kernel on this host. `strace` made
   that cell invalid (12,483 receipts). Use it for counts only.

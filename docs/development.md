@@ -609,9 +609,11 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    perf stat -e cycles -- true
    ```
 
-3. Start the server, sample it during a runner cell, and fold the stacks. Use
-   this local-only configuration. It turns off app-ID and metrics
-   authentication so the runner can connect and read metrics.
+3. Start the server, sample it during a runner cell, and fold the stacks. This
+   configuration turns off app-ID and metrics authentication so the runner
+   can connect and read metrics. The server listens on all interfaces. Use it
+   only where other machines cannot reach port 3536: on an isolated host, or
+   with the port blocked by the host firewall.
 
    ```json
    {
@@ -634,26 +636,43 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    Save it as `profile-config.json`. Start the server with the production log
    settings (`RUST_LOG=info`, no `RUST_BACKTRACE`). The dev container sets
    `RUST_LOG=debug` and `RUST_BACKTRACE=1`, and a backtrace capture for each
-   error can add CPU time. The example cell is 4 rooms x 4 players at 250 sends
-   per sender per second. Read `utime` and `stime` (fields 14 and
-   15 of `/proc/$PID/stat`, in clock ticks) before and after the cell. Their
+   error can add CPU time. Set `SERVER_CPUS` and `RUNNER_CPUS` to disjoint CPU
+   sets that exist on the host (`nproc` counts them); the example values need
+   12 CPUs. The example cell is 4 rooms x 4 players at 250 sends per sender
+   per second. Read `utime` and `stime` (fields 14 and 15 of
+   `/proc/$PID/stat`, in clock ticks) before and after the cell. Their
    difference is the CPU time of the cell.
 
    ```bash
+   SERVER_CPUS=0-7
+   RUNNER_CPUS=8-11
+   wait_for_server() {
+     for _ in $(seq 150); do
+       kill -0 "$1" 2>/dev/null || break
+       if curl -sf http://127.0.0.1:3536/v2/health >/dev/null; then
+         sleep 1; kill -0 "$1" 2>/dev/null && return 0; break
+       fi
+       sleep 0.2
+     done
+     echo "server did not start; see server.log" >&2; return 1
+   }
+   run_cell() {
+     CAPACITY_RUNNER_ENDPOINT=ws://127.0.0.1:3536 CAPACITY_RUNNER_ROOMS=4 \
+       CAPACITY_RUNNER_PLAYERS=4 CAPACITY_RUNNER_RATE_PER_SENDER=250 \
+       CAPACITY_RUNNER_DURATION_SECS=10 CAPACITY_RUNNER_WARMUP_SECS=1 \
+       CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_OUTPUT_DIR="$(mktemp -d)" \
+       taskset -c "$RUNNER_CPUS" "$RUNNER" --include-ignored --nocapture \
+       a_standalone_env_configured_run_writes_artifacts_and_replays 2>&1 | tee runner.log
+   }
    env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH=profile-config.json \
-     taskset -c 0-7 target/profiling/signal-fish-server > server.log 2>&1 &
+     taskset -c "$SERVER_CPUS" target/profiling/signal-fish-server > server.log 2>&1 &
    PID=$!
-   until curl -sf http://127.0.0.1:3536/v2/health >/dev/null; do sleep 0.2; done
+   wait_for_server "$PID"
    perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
      -o /tmp/server.perf.data &
    PERF=$!
    read -r ut0 st0 < <(awk '{print $14, $15}' "/proc/$PID/stat")
-   CAPACITY_RUNNER_ENDPOINT=ws://127.0.0.1:3536 CAPACITY_RUNNER_ROOMS=4 \
-     CAPACITY_RUNNER_PLAYERS=4 CAPACITY_RUNNER_RATE_PER_SENDER=250 \
-     CAPACITY_RUNNER_DURATION_SECS=10 CAPACITY_RUNNER_WARMUP_SECS=1 \
-     CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_OUTPUT_DIR="$(mktemp -d)" \
-     taskset -c 8-11 "$RUNNER" \
-     --include-ignored --nocapture a_standalone_env_configured_run_writes_artifacts_and_replays
+   run_cell
    read -r ut1 st1 < <(awk '{print $14, $15}' "/proc/$PID/stat")
    kill "$PERF"; wait "$PERF" || true; kill "$PID"
    echo "utime $((ut1 - ut0)) stime $((st1 - st0)) ticks at $(getconf CLK_TCK)/s"
@@ -662,6 +681,7 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    inferno-flamegraph < server.folded > server.svg
    awk '/^[^[:space:]]/ {getline leaf; n++; if (leaf !~ /\[unknown\]/) ok++}
      END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
+   grep ' valid: ' runner.log
    ```
 
    Write `perf.data` to a Linux file system. On WSL2, `perf record` fails with
@@ -673,8 +693,12 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
 
    Install the C library debug symbols (Debian `libc6-dbg`) before
    `perf script`. Without them, about 8% of samples end in unnamed `libc`
-   code. The last command prints the share of samples with a named leaf
-   function. Use a profile only when the runner prints `valid: true`.
+   code. The `awk` command prints the share of samples with a named leaf
+   function. The last command prints the runner's verdict. Use a profile only
+   when that line ends in `valid: true`. After a whole-process pause the
+   runner runs the cell again and adds a `retried` note to the line. Do not
+   use such a profile: its samples and CPU time include the discarded first
+   attempt.
 
 4. Do not take CPU numbers from a build with `-C force-frame-pointers=yes`.
    Frame pointers change the generated code.
@@ -683,13 +707,20 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    and `/sys/devices/system/clocksource/clocksource0/current_clocksource`. On
    a t4g instance, also record the CPU credit balance and the steal time.
 
-6. For a syscall breakdown, start the server under `strace` in a separate
-   run. `strace -p` needs `/proc/sys/kernel/yama/ptrace_scope` 0 or
-   `CAP_SYS_PTRACE`.
+6. For a syscall breakdown, run the cell again with the server under
+   `strace`, in the same shell as step 3. `strace -p` needs
+   `/proc/sys/kernel/yama/ptrace_scope` 0 or `CAP_SYS_PTRACE`, so `strace`
+   starts the server. It writes the table when the server exits.
 
    ```bash
    env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH=profile-config.json \
-     strace -f -c -o server.strace.txt target/profiling/signal-fish-server
+     taskset -c "$SERVER_CPUS" strace -f -c -o server.strace.txt \
+     target/profiling/signal-fish-server > server.log 2>&1 &
+   STRACE=$!
+   wait_for_server "$STRACE"
+   run_cell
+   pkill -TERM -P "$STRACE"; wait "$STRACE"
+   head -n 20 server.strace.txt
    ```
 
    Use that run for syscall counts only. `strace` slows each syscall, and the
