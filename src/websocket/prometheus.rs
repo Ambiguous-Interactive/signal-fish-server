@@ -1,5 +1,6 @@
 use crate::metrics::{MetricsSnapshot, OperationLatencyMetrics};
 use crate::server::{LiveStateSample, OutboundQueueSample};
+use crate::websocket::SocketIoSample;
 use jiff::Timestamp;
 
 /// Render unified metrics snapshot into Prometheus text exposition format.
@@ -9,12 +10,14 @@ use jiff::Timestamp;
 /// (rooms, occupants, pending publications, pending reconnections, replay
 /// rings), and `now` the scrape instant the queue age is measured against:
 /// these gauges are sampled when the endpoint is hit and never maintained
-/// on the write path. Rendered for every caller so an endpoint cannot drop
+/// on the write path. `socket_io` is the process-wide accepted-socket
+/// counter read. Rendered for every caller so an endpoint cannot drop
 /// them.
 pub(crate) fn render_prometheus_metrics(
     snapshot: &MetricsSnapshot,
     queue_sample: &OutboundQueueSample,
     live: &LiveStateSample,
+    socket_io: &SocketIoSample,
     now: tokio::time::Instant,
 ) -> String {
     use std::fmt::{Display, Write};
@@ -455,6 +458,30 @@ pub(crate) fn render_prometheus_metrics(
         "Recipient-side application payload bytes written to client sockets: the fan-out twin of signal_fish_relay_bytes_total, charged per successfully written application frame (control frames carry no application payload)",
         snapshot.connections.websocket_egress_bytes,
     );
+    for (name, help, value) in [
+        (
+            "signal_fish_socket_writes_total",
+            "Write calls that wrote at least one byte on accepted TCP sockets in this process, below TLS, HTTP, and WebSocket framing; a partial write counts once",
+            socket_io.writes,
+        ),
+        (
+            "signal_fish_socket_write_bytes_total",
+            "Bytes written by the calls counted in signal_fish_socket_writes_total",
+            socket_io.write_bytes,
+        ),
+        (
+            "signal_fish_socket_reads_total",
+            "Read calls that returned at least one byte on accepted TCP sockets in this process, below TLS, HTTP, and WebSocket framing; end of stream does not count",
+            socket_io.reads,
+        ),
+        (
+            "signal_fish_socket_read_bytes_total",
+            "Bytes read by the calls counted in signal_fish_socket_reads_total",
+            socket_io.read_bytes,
+        ),
+    ] {
+        counter(&mut buf, name, help, value);
+    }
     // Per-application attribution (issue #530). Labeled series over a map
     // bounded by the configured allowlist (open-mode IDs are client-chosen
     // labels and are never attributed), so cardinality is deployment-bounded.
@@ -798,6 +825,7 @@ mod tests {
             snapshot,
             &OutboundQueueSample::default(),
             &LiveStateSample::default(),
+            &SocketIoSample::default(),
             tokio::time::Instant::now(),
         )
     }
@@ -807,7 +835,13 @@ mod tests {
         queue_sample: &OutboundQueueSample,
         now: tokio::time::Instant,
     ) -> String {
-        render_prometheus_metrics(snapshot, queue_sample, &LiveStateSample::default(), now)
+        render_prometheus_metrics(
+            snapshot,
+            queue_sample,
+            &LiveStateSample::default(),
+            &SocketIoSample::default(),
+            now,
+        )
     }
 
     fn rendered_u64(rendered: &str, name: &str) -> u64 {
@@ -942,6 +976,36 @@ mod tests {
         );
     }
 
+    /// The socket counters render as counters with the exact sampled values.
+    /// The capacity runner divides them by receipts (issue #1923).
+    #[tokio::test]
+    async fn socket_io_counters_render_exact_values() {
+        let rendered = render_prometheus_metrics(
+            &ServerMetrics::new().snapshot().await,
+            &OutboundQueueSample::default(),
+            &LiveStateSample::default(),
+            &SocketIoSample {
+                writes: 7,
+                write_bytes: 700,
+                reads: 3,
+                read_bytes: 90,
+            },
+            tokio::time::Instant::now(),
+        );
+        for (name, value) in [
+            ("signal_fish_socket_writes_total", 7),
+            ("signal_fish_socket_write_bytes_total", 700),
+            ("signal_fish_socket_reads_total", 3),
+            ("signal_fish_socket_read_bytes_total", 90),
+        ] {
+            assert_eq!(rendered_u64(&rendered, name), value, "{name}");
+            assert!(
+                rendered.contains(&format!("# TYPE {name} counter")),
+                "{name} must be a counter: {rendered}"
+            );
+        }
+    }
+
     /// The queue gauges are the scrape-time posture exactly: an empty sample
     /// renders zeros (a gauge must exist so a scrape gap is distinguishable
     /// from a missing series), and a populated sample renders its depth plus
@@ -1013,6 +1077,7 @@ mod tests {
             &ServerMetrics::new().snapshot().await,
             &OutboundQueueSample::default(),
             &populated_live,
+            &SocketIoSample::default(),
             tokio::time::Instant::now(),
         );
         for (name, value) in [

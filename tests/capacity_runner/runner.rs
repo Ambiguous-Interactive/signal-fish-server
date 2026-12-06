@@ -1523,7 +1523,7 @@ pub(super) async fn run_with_capture(
     } else {
         None
     };
-    let (summary, histogram) = match bounded {
+    let (mut summary, histogram) = match bounded {
         Some(evaluation) => (evaluation.summary, Some(evaluation.histogram)),
         None => (
             oracle::summarize(
@@ -1540,6 +1540,7 @@ pub(super) async fn run_with_capture(
         ),
     };
 
+    summary.server_resources = artifacts::server_resources(&interval_samples);
     if spool_budget.is_none() {
         artifacts::write_json(config.output_dir.join("peer-progress.json"), &lifecycle)?;
     }
@@ -1673,10 +1674,13 @@ fn take_interval_samples(samples: &std::sync::Mutex<Vec<IntervalSample>>) -> Vec
 fn interval_evidence(sample: &IntervalSample) -> serde_json::Value {
     json!({"t_us": sample.t_us, "timing": sample.timing, "scrape_failed": sample.scrape_error.is_some(),
         "server_cpu_seconds": sample.server_cpu_seconds,
+        "server_user_cpu_seconds": sample.server_user_cpu_seconds,
+        "server_system_cpu_seconds": sample.server_system_cpu_seconds,
         "generator_cpu_seconds": sample.generator_cpu_seconds,
         "server_cgroup_cpu": sample.server_cgroup_cpu,
         "generator_cgroup_cpu": sample.generator_cgroup_cpu,
         "generator_scheduling": sample.generator_scheduling,
+        "server_scheduling": sample.server_scheduling,
         "server_rss_bytes": sample.server_rss_bytes,
         "generator_rss_bytes": sample.generator_rss_bytes})
 }
@@ -3603,18 +3607,23 @@ async fn collect_interval_sample(
     };
     let scrape_finished_us = micros(epoch.elapsed());
     let sockets = pid.and_then(diagnostics::socket_memory_pages);
+    // One stat read serves the total and both parts.
+    let server_cpu = pid.and_then(diagnostics::process_cpu_ticks);
     let sample = IntervalSample {
         t_us: micros(epoch.elapsed()),
         timing: None,
         counters,
         server_rss_bytes: pid.and_then(diagnostics::resident_memory_bytes),
-        server_cpu_seconds: pid.and_then(diagnostics::process_cpu_seconds),
+        server_cpu_seconds: server_cpu.map(diagnostics::CpuTicks::total_seconds),
+        server_user_cpu_seconds: server_cpu.map(diagnostics::CpuTicks::user_seconds),
+        server_system_cpu_seconds: server_cpu.map(diagnostics::CpuTicks::system_seconds),
         cgroup_memory_bytes: pid.and_then(diagnostics::cgroup_memory_bytes),
         generator_rss_bytes: diagnostics::resident_memory_bytes(std::process::id()),
         generator_cpu_seconds: diagnostics::process_cpu_seconds(std::process::id()),
         server_cgroup_cpu: pid.and_then(diagnostics::cgroup_cpu_stats),
         generator_cgroup_cpu: diagnostics::cgroup_cpu_stats(std::process::id()),
         generator_scheduling: diagnostics::process_scheduling(std::process::id()),
+        server_scheduling: pid.and_then(diagnostics::process_scheduling),
         // One procfs read serves the whole pair, so both fields always
         // come from the same scrape instant (the parser's contract is
         // all-or-nothing per family).
@@ -6274,6 +6283,9 @@ mod session_poll_tests {
                 assert!(sample.get("scrape_error").is_none());
                 for field in [
                     "server_cpu_seconds",
+                    "server_user_cpu_seconds",
+                    "server_system_cpu_seconds",
+                    "server_scheduling",
                     "generator_cpu_seconds",
                     "server_rss_bytes",
                     "generator_rss_bytes",

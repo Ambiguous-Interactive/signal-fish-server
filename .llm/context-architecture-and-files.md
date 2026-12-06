@@ -113,6 +113,11 @@ This complements (does not conflict with) the bounded-send-buffer
 control-priority contract in `bind_tcp_listener`. Known gap: the optional
 `legacy-fullmesh` matchbox port exposes no nodelay knob.
 
+Accepted sockets are counted: the same two seams wrap each accepted stream in
+`websocket::CountingIo`, below TLS, so the process-wide `signal_fish_socket_*`
+counters see real socket calls (#1923). The `bind_serve_listener` seam is not
+counted, because its public return type is the raw `TapIo` listener.
+
 The outbound batch timer must never delay latency-sensitive traffic. Batching is
 opt-in (`websocket.enable_batching` defaults to `false`). When enabled, only
 `DeliveryClass::Latest` may wait for a fuller batch (to coalesce same-key

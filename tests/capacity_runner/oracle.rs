@@ -410,6 +410,11 @@ pub struct OutcomeSummary {
     /// recipients (always 0 outside the unsupported-format experiment).
     #[serde(default)]
     pub unsupported_notices: u64,
+    /// Server CPU, context switches, and socket calls over the sampled run,
+    /// derived from the interval samples (`None` before the runner or replay
+    /// attaches them, and in old artifacts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_resources: Option<crate::artifacts::ServerResources>,
 }
 
 /// Category accumulator: total count plus the first offending key.
@@ -2938,6 +2943,7 @@ pub(super) fn summarize_with_foreign(
         payload_bytes,
         experiment: experiment.map(Experiment::label).map(str::to_string),
         unsupported_notices: count_u64(records.unsupported_notices.len()),
+        server_resources: None,
     };
     (summary, raw_positions, latency.histogram)
 }
