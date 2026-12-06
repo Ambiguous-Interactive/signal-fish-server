@@ -10,7 +10,7 @@ publication before commit leaves the old metadata intact and returns an error to
 
 ```toml
 [dependencies]
-signal-fish-server = "0.14.0"
+signal-fish-server = "0.15.0"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 axum = "0.8"
@@ -420,7 +420,7 @@ Enable optional features:
 
 ```toml
 [dependencies]
-signal-fish-server = { version = "0.14.0", features = ["tls", "legacy-fullmesh"] }
+signal-fish-server = { version = "0.15.0", features = ["tls", "legacy-fullmesh"] }
 
 ```
 
