@@ -269,9 +269,11 @@ and send float-heavy payloads. #1926 and #1928 use the cells below.
 
 - `CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned`: send k of every sender in a
   room is due at the same instant. That instant is the send's unjittered base
-  plus one seed-derived room phase below a tenth of the period. Each room has
-  its own phase. `jittered`, the default, keeps the old per-send jitter and the
-  old timeline. A tick-aligned run refuses churn, because a churn shift moves
+  plus the room's phase, below a tenth of the period. Room r's phase is a
+  seed-derived base plus r times a stride near bound/φ that is coprime with
+  the bound. So up to `bound` rooms take distinct phases, spread across the
+  window; at 60 Hz the bound is 1,666 us. `jittered`, the default, keeps the
+  old per-send jitter and the old timeline. A tick-aligned run refuses churn, because a churn shift moves
   a victim off its room tick. With more than one room it also needs a period
   of at least 20 us, so that rooms can get different phases.
 - `CAPACITY_RUNNER_PAYLOAD_SHAPE=float-heavy`: an `entities` array of
@@ -328,7 +330,8 @@ test `tick_aligned_float_heavy_run_keeps_exact_bytes_and_replays` relays
 exactly 256 B, and replay reproduces the summary. A manifest edited back to
 `Jittered` fails replay with an `intended_time` mismatch.
 
-Local check, 2026-12-06. Host: local aarch64 WSL2. Release server built
+Local check, 2026-12-06. Host: local aarch64 WSL2. Runner built with the
+final phase rule. Release server built
 from `44d96fec` (this slice does not change server source), started fresh
 for each run on CPUs 0-1 with `taskset`; runner on CPUs 4-11; no memory
 limit. Seed 1, 2 s warm-up, 10 s window. Order per cell: jittered, aligned,
@@ -337,21 +340,23 @@ aligned, jittered. Lag and latency are in ms. Ticks are the server's
 
 | Run | Cell | Alignment | Receipts | Lag p99 | Lag max | Latency p50 | Latency p99 | Latency max | Window socket writes | Ticks |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | C2 | jittered | 72,100 | 2.4 | 4.0 | 1.9 | 4.2 | 6.2 | 70,656 | 250 |
-| 2 | C2 | tick-aligned | 72,100 | 2.3 | 4.3 | 1.8 | 4.2 | 9.0 | 70,682 | 228 |
-| 3 | C2 | tick-aligned | 72,100 | 2.7 | 22.1 | 1.8 | 4.6 | 24.3 | 70,656 | 232 |
-| 4 | C2 | jittered | 72,100 | 2.5 | 5.6 | 1.8 | 4.3 | 7.2 | 70,656 | 240 |
-| 5 | C4 | jittered | 108,300 | 2.2 | 15.7 | 1.8 | 4.4 | 17.8 | 106,256 | 219 |
-| 6 | C4 | tick-aligned | 108,300 | 2.1 | 11.5 | 1.7 | 3.8 | 6.2 | 106,256 | 208 |
-| 7 | C4 | tick-aligned | 108,300 | 2.1 | 4.7 | 1.8 | 4.0 | 8.2 | 106,256 | 210 |
-| 8 | C4 | jittered | 108,300 | 2.4 | 14.6 | 1.8 | 4.8 | 16.8 | 106,256 | 205 |
+| 1 | C2 | jittered | 72,100 | 2.4 | 8.1 | 1.8 | 4.3 | 10.6 | 70,668 | 241 |
+| 2 | C2 | tick-aligned | 72,100 | 2.3 | 4.8 | 1.8 | 4.1 | 7.9 | 70,669 | 233 |
+| 3 | C2 | tick-aligned | 72,100 | 2.3 | 18.7 | 1.8 | 4.2 | 21.1 | 70,656 | 240 |
+| 4 | C2 | jittered | 72,100 | 2.3 | 6.1 | 1.8 | 4.2 | 8.2 | 70,656 | 231 |
+| 5 | C4 | jittered | 108,300 | 2.1 | 3.8 | 1.8 | 4.4 | 7.7 | 106,256 | 211 |
+| 6 | C4 | tick-aligned | 108,300 | 2.1 | 7.1 | 1.6 | 4.2 | 10.6 | 106,256 | 208 |
+| 7 | C4 | tick-aligned | 108,300 | 2.1 | 4.2 | 1.7 | 3.6 | 5.5 | 106,256 | 203 |
+| 8 | C4 | jittered | 108,300 | 2.6 | 9.0 | 1.9 | 5.8 | 10.7 | 106,256 | 240 |
 
 Findings:
 
 - **Generator lag.** All eight runs are valid, with no generator-lag failure.
-  Aligned bursts did not raise p99 lag: 2.1-2.7 ms aligned and 2.2-2.5 ms
-  jittered, far below the 250 ms bound. Single maxima of 11-22 ms occurred in
-  both modes, so they are host stalls, not bursts. C2 holds 60 Hz on this host.
+  Aligned bursts did not raise p99 lag: 2.1-2.3 ms aligned and 2.1-2.6 ms
+  jittered, far below the 250 ms bound. Single maxima reached 18.7 ms aligned
+  and 9.0 ms jittered. An earlier set, before the phase rule changed, reached
+  22.1 ms aligned and 15.7 ms jittered. Both modes have them, so they are host
+  stalls, not bursts. C2 holds 60 Hz on this host.
 - **Timer resolution.** The runner wakes each sender with a tokio timer,
   which has 1 ms resolution. Every offset, jitter or room phase, is below a
   tenth of the period: 1.67 ms at 60 Hz. So in both modes, send k of every
@@ -361,7 +366,7 @@ Findings:
 - **Socket writes.** The sample window starts at the first sample, about
   252 ms after the epoch. Window writes equal the receipts due after that
   point (C2: 70,600; C4: 106,200) plus one write per metrics scrape (56).
-  Only run 2 differs, by 26 writes. So the server writes each frame alone in
+  Only runs 1 and 2 differ, by 12 and 13 writes. So the server writes each frame alone in
   both modes, even when a room's frames arrive on the same tick. This is the
   starting point for #1928.
 - **CPU.** Two runs per arm is below the five that the decision rules need,

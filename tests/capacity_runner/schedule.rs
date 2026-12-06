@@ -580,11 +580,48 @@ fn jitter_bound_micros(period_micros: u64) -> u64 {
 /// sender and churn salts, so no two streams share draws.
 const ROOM_PHASE_SALT: u64 = 0x7A11_C0DE_0000_0001;
 
-/// The seed-derived phase of one room's tick, below `jitter_bound`.
-fn room_phase_micros(seed: u64, room: u32, jitter_bound: u64) -> u64 {
-    let mut state =
-        (seed ^ ROOM_PHASE_SALT).wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(room.into()));
-    splitmix64(&mut state) % jitter_bound
+/// The tick phases of the rooms of one run, each below `bound`. Room `r`
+/// takes `(base + r * stride) mod bound`. The base comes from the seed. The
+/// stride is the first value at or above `bound / φ` that is coprime with
+/// `bound`, so the first `bound` rooms take distinct phases and every prefix
+/// of rooms spreads across the window. Independent draws per room can give
+/// every room one phase.
+struct RoomPhases {
+    base: u64,
+    stride: u64,
+    bound: u64,
+}
+
+impl RoomPhases {
+    fn new(seed: u64, bound: u64) -> Self {
+        let mut state = seed ^ ROOM_PHASE_SALT;
+        let base = splitmix64(&mut state) % bound;
+        // 0x9E37_79B9_7F4A_7C15 / 2^64 is 1/φ, so this is below `bound`.
+        let golden = (u128::from(bound) * 0x9E37_79B9_7F4A_7C15u128) >> 64;
+        let mut stride = u64::try_from(golden).expect("bound / φ fits u64").max(1);
+        // `bound - 1` is coprime with `bound`, so the search stops below it.
+        while gcd(stride, bound) != 1 {
+            stride += 1;
+        }
+        Self {
+            base,
+            stride,
+            bound,
+        }
+    }
+
+    fn phase(&self, room: u32) -> u64 {
+        let bound = u128::from(self.bound);
+        let phase = (u128::from(self.base) + u128::from(self.stride) * u128::from(room)) % bound;
+        u64::try_from(phase).expect("a phase is below the u64 bound")
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 /// Build every sender's schedule.
@@ -653,10 +690,10 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     let capacity = usize::try_from(u64::from(config.rooms) * u64::from(config.players_per_room))
         .map_err(|_| "peer count exceeds this host".to_string())?;
 
+    let room_phases = RoomPhases::new(config.seed, jitter_bound);
     let mut plans = Vec::with_capacity(capacity);
     for room in 0..config.rooms {
-        let room_phase_us =
-            tick_aligned.then(|| room_phase_micros(config.seed, room, jitter_bound));
+        let room_phase_us = tick_aligned.then(|| room_phases.phase(room));
         for player in 0..config.players_per_room {
             let name = RunConfig::peer_name(room, player);
             // Seed the per-sender stream from the name so renaming a sender
@@ -1080,10 +1117,7 @@ mod tests {
             }
             phases.insert(phase);
         }
-        assert!(
-            phases.len() > 1,
-            "rooms must not share one global tick: {phases:?}"
-        );
+        assert_eq!(phases.len(), 8, "every room needs its own tick: {phases:?}");
         config.churn = ChurnSchedule::reconnect_burst_default();
         assert!(build_run_shape(&config)
             .expect_err("a churn shift would move a victim off its room tick")
@@ -1104,6 +1138,48 @@ mod tests {
             if let Err(error) = result {
                 assert!(error.contains("one room phase"), "{error}");
             }
+        }
+        // With two phases, the two rooms take both for every seed.
+        config.rooms = 2;
+        for seed in 0..32 {
+            config.seed = seed;
+            let plans = build_plans(&config).expect("two-phase plans");
+            let first = |room| {
+                plans
+                    .iter()
+                    .find(|plan| plan.room == room)
+                    .and_then(|plan| plan.sends.iter().next())
+                    .map(|send| send.intended_us)
+            };
+            assert_ne!(first(0), first(1), "seed {seed}: rooms share one tick");
+        }
+    }
+
+    /// The first `bound` rooms take distinct phases below the bound for every
+    /// seed. At 60 Hz and 30 Hz, rooms 0 and 1 are at least a quarter of the
+    /// window apart.
+    #[test]
+    fn room_phases_are_distinct_for_up_to_bound_rooms() {
+        for bound in [1, 2, 3, 4, 6, 10, 12, 997, 1_666, 3_333] {
+            for seed in 0..16 {
+                let phases = RoomPhases::new(seed, bound);
+                let rooms = u32::try_from(bound.min(999)).expect("rooms fit u32");
+                let distinct: BTreeSet<_> = (0..rooms).map(|room| phases.phase(room)).collect();
+                assert_eq!(
+                    crate::config::count_u64(distinct.len()),
+                    u64::from(rooms),
+                    "bound {bound}, seed {seed}"
+                );
+                assert!(distinct.iter().all(|&phase| phase < bound));
+            }
+        }
+        for bound in [1_666, 3_333] {
+            let phases = RoomPhases::new(1, bound);
+            let gap = phases.phase(1).abs_diff(phases.phase(0));
+            assert!(
+                gap.min(bound - gap) * 4 >= bound,
+                "bound {bound}: gap {gap}"
+            );
         }
     }
 
