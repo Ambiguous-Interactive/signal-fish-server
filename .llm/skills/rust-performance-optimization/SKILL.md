@@ -32,7 +32,7 @@ description: >-
 - Use `with_capacity()` for all collections where the size is known or estimable.
 - Prefer `SmallVec`, `Bytes`, and `Arc<str>` over heap-heavy alternatives.
 - Use `DashMap`/`FxHashMap` over `HashMap` in hot paths.
-- Profile before optimizing — use `criterion` for benchmarks, `flamegraph` for profiling.
+- Profile before optimizing — use `criterion` for benchmarks and the `profiling` build with `perf` for CPU profiles.
 - Avoid cloning in hot paths; use `Bytes` for zero-copy network data.
 
 ---
@@ -186,9 +186,8 @@ struct Players { ids: Vec<PlayerId>, positions: Vec<Position>, health: Vec<u16> 
 | Tool | Purpose | Command |
 |------|---------|---------|
 | `criterion` | Micro-benchmarks | `cargo bench` |
-| `flamegraph` | CPU profiling | `cargo flamegraph` |
+| `perf` + `inferno` | Whole-process CPU profile | `cargo build --profile profiling`, then [CPU Profiling](../../../docs/development.md#cpu-profiling) |
 | `DHAT` | Heap profiling | `valgrind --tool=dhat` |
-| `perf` | Linux system-level | `perf record -g ./target/release/bin` |
 | `cargo-bloat` | Binary size analysis | `cargo bloat --release` |
 
 ```rust
