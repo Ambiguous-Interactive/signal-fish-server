@@ -545,9 +545,10 @@ Gate:
   signal-fish-cloud#1320 run in parallel.
 - #1928: system time is 58-65% of server CPU, and about 45-55% without the
   clock syscalls. It is the largest bucket. Each receipt takes one write.
-  Coalescing can cut writes by at most 3x in C4 (3 frames per receiver per
-  tick) and not at all in C2 (1 frame). C16 has the most room, so #1928 sets
-  its frames-per-flush target per cell.
+  If each flush stays in one room tick, coalescing can cut writes by at most
+  3x in C4 (3 frames per receiver per tick) and not at all in C2 (1 frame).
+  This record does not rule out a flush that spans ticks. C16 has the most
+  room, so #1928 sets its frames-per-flush target per cell.
 - #1929: the gate is met in C4. serde_json is 10.4% (3.8% in C2, 1.0% in
   C16). Samples with any serde_json frame are at most 10.6%.
 - #1927: samples in the tokio timer bucket or with an in-scope `Notify` frame

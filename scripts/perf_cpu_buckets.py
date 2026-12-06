@@ -143,6 +143,10 @@ HEADER_LEAF = re.compile(
     r"\s+\((?P<dso>[^)]*)\)\s*$"
 )
 
+# Bracketed DSOs that are user-space mappings. Any other bracketed DSO, such
+# as `[kernel.kallsyms]` or a module like `[ext4]`, is kernel code.
+USER_SPACE_DSO = re.compile(r"^\[(vdso|vsyscall|vectors|sigpage|uprobes|heap|stack|unknown|anon.*|jit.*)\]$")
+
 
 @dataclass(frozen=True)
 class Frame:
@@ -155,7 +159,7 @@ class Frame:
 
     @property
     def kernel(self) -> bool:
-        return self.dso.startswith("[kernel")
+        return self.dso.startswith("[") and not USER_SPACE_DSO.match(self.dso)
 
 
 @dataclass

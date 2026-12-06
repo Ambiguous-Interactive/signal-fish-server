@@ -279,14 +279,20 @@ class ShareTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def test_kernel_frames_are_refused(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "perf.txt"
-            path.write_text(sample(("tcp_sendmsg", "[kernel.kallsyms]"), ("__libc_sendto", LIBC)))
-            error = io.StringIO()
-            with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
-                code = buckets.main([str(path), "--utime", "1", "--stime", "1"])
-        self.assertEqual(code, 2)
-        self.assertIn("--all-user", error.getvalue())
+        for dso in ("[kernel.kallsyms]", "[ext4]"):
+            with self.subTest(dso), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "perf.txt"
+                path.write_text(sample(("tcp_sendmsg", dso), ("__libc_sendto", LIBC)))
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                    code = buckets.main([str(path), "--utime", "1", "--stime", "1"])
+                self.assertEqual(code, 2)
+                self.assertIn("--all-user", error.getvalue())
+
+    def test_user_space_bracketed_mappings_are_not_kernel(self):
+        for dso in ("[vdso]", "[unknown]", "[heap]", "[anon:tokio]"):
+            with self.subTest(dso):
+                self.assertFalse(buckets.Frame("__kernel_clock_gettime", dso).kernel)
 
     def test_inlined_frames_give_a_warning(self):
         with tempfile.TemporaryDirectory() as directory:
