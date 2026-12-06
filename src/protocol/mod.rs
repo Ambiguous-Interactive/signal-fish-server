@@ -898,4 +898,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn client_message_type_name_is_the_wire_tag() {
+        const PEER: &str = "00000000-0000-0000-0000-00000000000b";
+        let frames = [
+            r#"{"type":"Authenticate","data":{"app_id":"mb_app_abc123"}}"#.to_string(),
+            r#"{"type":"JoinRoom","data":{"game_name":"g","room_code":null,"player_name":"p","max_players":null,"supports_authority":null}}"#.to_string(),
+            r#"{"type":"LeaveRoom"}"#.to_string(),
+            r#"{"type":"GameData","data":{"data":{"x":1}}}"#.to_string(),
+            format!(r#"{{"type":"Signal","data":{{"to":"{PEER}","generation":"{PEER}","signal":{{"Offer":"v=0"}}}}}}"#),
+            r#"{"type":"AuthorityRequest","data":{"become_authority":true}}"#.to_string(),
+            r#"{"type":"PlayerReady"}"#.to_string(),
+            r#"{"type":"StartGame"}"#.to_string(),
+            r#"{"type":"ProvideConnectionInfo","data":{"connection_info":{"type":"direct","host":"127.0.0.1","port":7777}}}"#.to_string(),
+            r#"{"type":"Ping"}"#.to_string(),
+            format!(r#"{{"type":"Reconnect","data":{{"player_id":"{PEER}","room_id":"{PEER}","auth_token":"t"}}}}"#),
+            r#"{"type":"JoinAsSpectator","data":{"game_name":"g","room_code":"ABC123","spectator_name":"s"}}"#.to_string(),
+            r#"{"type":"LeaveSpectator"}"#.to_string(),
+            format!(r#"{{"type":"RoomOperation","data":{{"operation_id":"{PEER}","operation":{{"type":"LeaveRoom"}}}}}}"#),
+            r#"{"type":"TransportStatus","data":{"transport":"webrtc","connected":true}}"#.to_string(),
+        ];
+        for frame in frames {
+            let wire: serde_json::Value = serde_json::from_str(&frame).expect("frame JSON");
+            let message: ClientMessage = serde_json::from_str(&frame).expect("client message");
+            assert_eq!(Some(message.type_name()), wire["type"].as_str(), "{frame}");
+            assert!(
+                format!("{message:?}").starts_with(message.type_name()),
+                "Debug must name the wire tag: {frame}"
+            );
+        }
+    }
 }

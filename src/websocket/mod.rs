@@ -77,7 +77,8 @@ pub(super) fn deadline_after(start: Instant, duration: Duration) -> Option<Insta
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DeadlineElapsed;
 
-/// Narrow, dev-only exports used by the relay serialization benchmarks.
+/// Narrow, dev-only exports used by the relay serialization and client-message
+/// parse benchmarks.
 ///
 /// The benchmark drives the production projector immediately upstream of the
 /// socket write. It receives the exact Axum frame plus explicit codec work
@@ -89,8 +90,27 @@ pub mod allocation_benchmark {
         materialize_game_data_frame, preflight_binary_fallback, GameDataMaterializationError,
     };
     use crate::coordination::allocation_benchmark::DeliveryMessage;
-    use crate::protocol::GameDataEncoding;
+    use crate::protocol::{ClientMessage, GameDataEncoding};
+    use crate::server::allocation_benchmark::game_data_json_len;
     use axum::extract::ws::Message;
+
+    /// Decode one inbound text frame on the production path, without token
+    /// binding.
+    ///
+    /// Returns the wire `type` tag and the payload size the server charges:
+    /// the canonical JSON length of `GameData.data` or `Signal.signal`, or zero
+    /// for other messages. The message is dropped before return, so a timed
+    /// call covers the parse, the size walk, and the drop.
+    pub fn parse_client_text(text: &str) -> Result<(&'static str, usize), String> {
+        let message = super::token_binding::parse_client_message(text, None)
+            .map_err(|error| error.to_string())?;
+        let payload_len = match &message {
+            ClientMessage::GameData { data, .. } => game_data_json_len(data),
+            ClientMessage::Signal { signal, .. } => game_data_json_len(signal),
+            _ => 0,
+        };
+        Ok((message.type_name(), payload_len))
+    }
 
     pub struct MaterializedFrame {
         pub frame: Message,

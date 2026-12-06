@@ -353,6 +353,16 @@ name = "relay_compression_frames"
 harness = false
 required-features = ["allocation-tracking"]
 
+[[bench]]
+name = "client_message_parse"
+harness = false
+required-features = ["allocation-tracking"]
+
+[[bench]]
+name = "client_message_parse_allocations"
+harness = false
+required-features = ["allocation-tracking"]
+
 [profile.dev]
 # Line tables instead of full debug info (issue #512, session 266): backtraces
 # keep file:line resolution, but emitting and linking debuginfo shrinks, which

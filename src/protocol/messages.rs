@@ -249,10 +249,10 @@ pub enum ClientMessage {
     },
 }
 
-// Debug omits command bodies, which can carry credentials. Serde retains the wire fields.
-impl std::fmt::Debug for ClientMessage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
+impl ClientMessage {
+    /// The wire `type` tag of this message.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
             Self::Authenticate { .. } => "Authenticate",
             Self::JoinRoom { .. } => "JoinRoom",
             Self::LeaveRoom => "LeaveRoom",
@@ -268,8 +268,14 @@ impl std::fmt::Debug for ClientMessage {
             Self::LeaveSpectator => "LeaveSpectator",
             Self::RoomOperation { .. } => "RoomOperation",
             Self::TransportStatus { .. } => "TransportStatus",
-        };
-        let mut debug = f.debug_struct(name);
+        }
+    }
+}
+
+// Debug omits command bodies, which can carry credentials. Serde retains the wire fields.
+impl std::fmt::Debug for ClientMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct(self.type_name());
         match self {
             Self::Authenticate {
                 app_id,

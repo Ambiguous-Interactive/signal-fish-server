@@ -171,7 +171,96 @@ server for the runner's lifetime. Every run was valid.
 
 ### #1924 inbound parse bench and allocation gate
 
-Pending.
+Decision: accepted. Two benches now measure the production inbound decode.
+Slices #1929 and #1930 use them.
+
+- `websocket::allocation_benchmark::parse_client_text` (feature
+  `allocation-tracking`) calls the production `parse_client_message` with
+  token binding off. It sizes the payload with the production
+  `game_data_json_len` and drops the message. The server runs that size walk
+  for every Signal and for every GameData relayed in a room (the relay byte
+  charge). So the timed region is parse, size, and drop.
+- `benches/fixtures/client_message_parse_corpus.tsv` holds 28 frozen frames:
+  GameData payloads of exactly 64 B, 256 B, 1 KiB, and 4 KiB, in two shapes
+  (float arrays, and one padding string), each with `type` first and with
+  `data` first; a Signal whose `signal` value is 3,190 bytes (an SDP offer
+  with `\r\n` escapes); and the 11 frames of `v3-client-messages.jsonl`. Both benches
+  check the SHA-256 (`be38e7cf...5e4392`) and each case's type and payload
+  size before they measure.
+- `client_message_parse` (Criterion) reports time per parse and frame bytes
+  per second.
+- `client_message_parse_allocations` is a required gate in the
+  `Relay Allocation Ceilings` CI job. It takes five identical 256-parse
+  samples per case, requires every allocation to be freed in the sample, and
+  fails above the per-case ceilings. Each ceiling equals the value measured
+  here.
+
+Red controls: one changed corpus byte (a frame that still parses) failed the
+digest check. One ceiling set one below its value failed the gate with
+`used 15 allocation operations per parse; the ceiling is 14`.
+
+Baseline, 2026-12-06. Host: local aarch64 WSL2, Qualcomm CPU (implementer
+`0x51`, not Neoverse), Linux 6.18.58.1. Source: `0fc1d341` plus this slice.
+Rust 1.94.0, `bench` profile (release: thin LTO, one codegen unit),
+serde_json 1.0.154. Two full Criterion passes, each pinned to CPU 3 with
+`taskset`. Times are Criterion's middle estimate. MiB/s uses the mean of the
+two passes. Allocation counts are per parse and are the same on every run.
+
+| Case | Frame B | Time run 1 | Time run 2 | MiB/s | Alloc ops | Reallocs | Bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `game_data_float_64_type_first` | 100 | 633 ns | 584 ns | 157 | 6 | 1 | 1021 |
+| `game_data_float_64_data_first` | 100 | 922 ns | 884 ns | 106 | 11 | 2 | 1917 |
+| `game_data_float_256_type_first` | 292 | 2.02 µs | 1.99 µs | 139 | 15 | 6 | 2173 |
+| `game_data_float_256_data_first` | 292 | 2.76 µs | 2.82 µs | 100 | 29 | 12 | 4221 |
+| `game_data_float_1024_type_first` | 1060 | 7.14 µs | 7.18 µs | 141 | 48 | 23 | 6909 |
+| `game_data_float_1024_data_first` | 1060 | 10.29 µs | 10.08 µs | 99 | 95 | 46 | 13693 |
+| `game_data_float_4096_type_first` | 4132 | 29.36 µs | 28.84 µs | 135 | 177 | 89 | 26237 |
+| `game_data_float_4096_data_first` | 4132 | 39.34 µs | 39.05 µs | 101 | 353 | 178 | 52349 |
+| `game_data_padding_64_type_first` | 100 | 322 ns | 317 ns | 299 | 4 | 0 | 681 |
+| `game_data_padding_64_data_first` | 100 | 383 ns | 398 ns | 244 | 6 | 0 | 1193 |
+| `game_data_padding_256_type_first` | 292 | 362 ns | 357 ns | 775 | 4 | 0 | 873 |
+| `game_data_padding_256_data_first` | 292 | 428 ns | 430 ns | 649 | 6 | 0 | 1385 |
+| `game_data_padding_1024_type_first` | 1060 | 552 ns | 561 ns | 1817 | 4 | 0 | 1641 |
+| `game_data_padding_1024_data_first` | 1060 | 617 ns | 638 ns | 1611 | 6 | 0 | 2153 |
+| `game_data_padding_4096_type_first` | 4132 | 1.28 µs | 1.32 µs | 3033 | 4 | 0 | 4713 |
+| `game_data_padding_4096_data_first` | 4132 | 1.38 µs | 1.38 µs | 2862 | 6 | 0 | 5225 |
+| `signal_sdp_offer` | 3322 | 2.21 µs | 2.34 µs | 1393 | 12 | 8 | 9747 |
+| `v3_sample_01_Authenticate` | 285 | 480 ns | 494 ns | 558 | 7 | 0 | 153 |
+| `v3_sample_02_RoomOperation` | 127 | 280 ns | 284 ns | 430 | 3 | 0 | 176 |
+| `v3_sample_03_RoomOperation` | 191 | 383 ns | 415 ns | 456 | 3 | 0 | 176 |
+| `v3_sample_04_RoomOperation` | 136 | 286 ns | 325 ns | 425 | 3 | 0 | 176 |
+| `v3_sample_05_GameData` | 101 | 390 ns | 453 ns | 229 | 5 | 0 | 1274 |
+| `v3_sample_06_GameData` | 83 | 253 ns | 271 ns | 302 | 3 | 0 | 646 |
+| `v3_sample_07_Signal` | 189 | 428 ns | 466 ns | 403 | 6 | 2 | 723 |
+| `v3_sample_08_Signal` | 212 | 345 ns | 382 ns | 556 | 3 | 0 | 696 |
+| `v3_sample_09_TransportStatus` | 79 | 159 ns | 175 ns | 451 | 0 | 0 | 0 |
+| `v3_sample_10_Authenticate` | 281 | 451 ns | 452 ns | 594 | 7 | 0 | 153 |
+| `v3_sample_11_RoomOperation` | 131 | 290 ns | 281 ns | 438 | 3 | 0 | 176 |
+
+Findings:
+
+- **Key order.** A frame with `data` before `type` costs 6-48% more time and
+  up to twice the allocations and bytes. The adjacently tagged enum must
+  buffer the content until it reads the tag. The extra cost is largest for
+  float payloads (35-48%). A client that writes `type` first avoids it.
+- **Float payloads.** Float arrays decode at 135-157 MiB/s with `type`
+  first (about 7 ns per byte) and 99-106 MiB/s with `data` first. A 256 B float payload costs about 2.0 µs per send. Half of the
+  allocation operations are reallocations as arrays grow (89 of 177 at 4 KiB).
+- **String payloads.** One padding string decodes at 0.3-3.0 GiB/s. The cost
+  is mostly fixed: about 320 ns at 64 B and 1.3 µs at 4 KiB, with four
+  allocation operations at every size (six with `data` first). For the C16 cell (1 KiB, 15 recipients), the
+  decode is about 0.04 µs per receipt, below 1% of the 17 µs measured in
+  #1923.
+- **SDP offer.** The 3.1 KiB `signal` value costs about 2.3 µs and eight
+  reallocations.
+  The escaped string grows its buffer step by step.
+- **Noise.** Eight of the nine cases at 1 µs or more agree within 3%
+  between the passes; the SDP case moved 5.8%. Cases below 1 µs moved
+  between -7.9% and +16.3%. Compare parser changes with ABBA pairs, not
+  with this table.
+
+No x86-64 host was available for timing. The CI gate runs on x86-64 and
+enforces these ceilings there.
 
 ### #1925 tick-aligned sends and float-heavy payloads
 
