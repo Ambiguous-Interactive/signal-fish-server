@@ -19,8 +19,10 @@ The full list is in #1921. The main points:
 - In #1909, end-to-end server CPU was about 16.3 us per receipt (aarch64,
   2 rooms x 16 players). The in-process relay and JSON loop is about
   0.7-1.4 us per send.
-- Each outbound frame goes through `SinkExt::send` (feed, then flush): one
-  socket write per frame per recipient (`src/websocket/sending.rs:1733`).
+- `send_materialized_frame` (`src/websocket/sending.rs:1733`) sends each
+  outbound frame with `SinkExt::send` (feed, then flush). That is one flush,
+  so at least one socket write, per frame per recipient. A partial write can
+  add more writes; #1923 counts the real writes.
 - Each message creates and drops tokio timers, per write, per inbound frame,
   and per reliable enqueue.
 - The server builds a `serde_json::Value` from `GameData.data` and
@@ -87,22 +89,23 @@ Proof run, 2026-12-06:
   The runner build wrote a server binary with the test-only tokio features to
   `target/profiling/signal-fish-server`. A second `cargo build` put the
   release-feature binary back in 0.3 s.
-- Cell: 4 rooms x 4 players, 250 sends per sender per second, 256 B, 1 s
-  warm-up, 10 s window, external endpoint. The server ran on CPUs 0-7 and the
-  runner on CPUs 8-11. The run was valid: 132,000 receipts, p99 2,695 us.
-- Sampling: `perf record -F 999 --call-graph dwarf --user-callchains -p`,
-  2,268 samples.
-- Resolved share: 100% of samples have a named leaf function, and 100% of
-  43,563 frames have a name. Without `libc6-dbg`, 92.2% of leaves and 98.5%
-  of frames had a name; all unnamed leaves were in `libc`.
+- Commands: the step 3 block of the recipe, unchanged except for the runner
+  hash. Its example cell is this run's cell: 4 rooms x 4 players, 250 sends
+  per sender per second, 256 B, 1 s warm-up, 10 s window, external endpoint,
+  server on CPUs 0-7, runner on CPUs 8-11, `RUST_LOG=info`.
+- Result: `valid: true`, 132,000 receipts, p99 2,807 us, 6,102 samples.
+- Resolved share: the recipe's last command printed 1.0000. Every sample has
+  a named leaf function. Three runs of the same block gave 1.0000 each. An
+  earlier run without `libc6-dbg` named 92.2% of leaves; all unnamed leaves
+  were in `libc`.
 
 First look. This is not a baseline: `perf` was attached, and #1926 owns the
 attribution.
 
-- Kernel time was 75% of server CPU (`stime` 1.82 s, `utime` 0.61 s).
-- Shares of sampled user-space cycles: `__kernel_clock_gettime` (vDSO) 18.0%,
-  outline atomics (`__aarch64_*`) 9.9%, `memcpy` 5.7%. Stacks that contain
-  `serde_json` 12.3%, and stacks that contain `tungstenite` 6.0%.
+- Kernel time was 73% of server CPU (`stime` 2.15 s, `utime` 0.81 s).
+- Shares of sampled user-space cycles: `__kernel_clock_gettime` (vDSO) 18.6%,
+  outline atomics (`__aarch64_*`) 9.7%, `memcpy` 6.0%. Stacks that contain
+  `tungstenite` 11.2%, and stacks that contain `serde_json` 9.9%.
 - A separate run under `strace` counted 163,029 `clock_gettime` syscalls in a
   5 s cell, so the vDSO falls back to the kernel on this host. `strace` made
   that cell invalid (12,483 receipts). Use it for counts only.

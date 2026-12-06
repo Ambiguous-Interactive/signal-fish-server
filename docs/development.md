@@ -586,7 +586,9 @@ symbols, so a profile of it does not resolve. Record results for issue #1921
 in [the JSON and I/O evaluation](development/json-io-evaluation.md).
 
 1. Build the capacity runner first if you need it, then build the server
-   last. The server binary is `target/profiling/signal-fish-server`.
+   last. The server binary is `target/profiling/signal-fish-server`. The
+   runner build prints the runner path
+   (`target/profiling/deps/capacity_runner-<hash>`).
 
    ```bash
    cargo test --locked --profile profiling --features tls \
@@ -597,8 +599,7 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    The runner's `CARGO_BIN_EXE_signal-fish-server` is the same path. The test
    build writes a server binary there that has the test-only tokio features
    (`process` and `test-util`). The last `cargo build` puts the release-feature
-   binary back. Start that binary yourself and point the runner at it with
-   `CAPACITY_RUNNER_ENDPOINT`.
+   binary back. Start that binary yourself, as in step 3.
 
 2. Probe the hardware events. If this command fails, add `-e cpu-clock` to
    `perf record` in step 3.
@@ -607,25 +608,72 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    perf stat -e cycles -- true
    ```
 
-3. Sample the running server and fold the stacks with inferno. Write
-   `perf.data` to a Linux file system. On WSL2, `perf record` fails with
-   "Bad address" on the 9p mount of a Windows drive.
+3. Start the server, sample it during a runner cell, and fold the stacks. Use
+   this local-only configuration. It turns off app-ID and metrics
+   authentication so the runner can connect and read metrics.
 
-   ```bash
-   perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
-     -o /tmp/server.perf.data -- sleep 10
-   perf script -i /tmp/server.perf.data | inferno-collapse-perf > server.folded
-   inferno-flamegraph < server.folded > server.svg
+   ```json
+   {
+     "port": 3536,
+     "server": { "enable_reconnection": true, "reconnection_window": 300 },
+     "security": {
+       "enforce_app_id_allowlist": false,
+       "require_metrics_auth": false,
+       "cors_origins": "*",
+       "max_connections": 100000,
+       "max_connections_per_ip": 100000
+     },
+     "protocol": { "sdk_compatibility": { "enforce": false } },
+     "logging": { "enable_file_logging": false },
+     "session": { "default_topology": "relay" },
+     "rate_limit": { "max_room_creations": 1000000 }
+   }
    ```
 
-   When `/proc/sys/kernel/perf_event_paranoid` is 2, `perf` refuses call
-   graphs without `--user-callchains`, and samples user space only. Take
-   kernel time from `stime` in `/proc/$PID/stat`. `samply record -p "$PID"`
-   also unwinds with DWARF, but it needs `perf_event_paranoid` 1 or lower.
+   Save it as `profile-config.json`. Start the server with the production log
+   settings (`RUST_LOG=info`, no `RUST_BACKTRACE`). The dev container sets
+   `RUST_LOG=debug` and `RUST_BACKTRACE=1`, and a backtrace capture for each
+   error can add CPU time. The example cell is 4 rooms x 4 players at 250 sends
+   per sender per second. Read `utime` and `stime` (fields 14 and
+   15 of `/proc/$PID/stat`, in clock ticks) before and after the cell. Their
+   difference is the CPU time of the cell.
+
+   ```bash
+   env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH=profile-config.json \
+     taskset -c 0-7 target/profiling/signal-fish-server > server.log 2>&1 &
+   PID=$!
+   until curl -sf http://127.0.0.1:3536/v2/health >/dev/null; do sleep 0.2; done
+   perf record -F 999 --call-graph dwarf --user-callchains -p "$PID" \
+     -o /tmp/server.perf.data &
+   PERF=$!
+   read -r ut0 st0 < <(awk '{print $14, $15}' "/proc/$PID/stat")
+   CAPACITY_RUNNER_ENDPOINT=ws://127.0.0.1:3536 CAPACITY_RUNNER_ROOMS=4 \
+     CAPACITY_RUNNER_PLAYERS=4 CAPACITY_RUNNER_RATE_PER_SENDER=250 \
+     CAPACITY_RUNNER_DURATION_SECS=10 CAPACITY_RUNNER_WARMUP_SECS=1 \
+     CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_OUTPUT_DIR="$(mktemp -d)" \
+     taskset -c 8-11 target/profiling/deps/capacity_runner-<hash> \
+     --include-ignored --nocapture a_standalone_env_configured_run_writes_artifacts_and_replays
+   read -r ut1 st1 < <(awk '{print $14, $15}' "/proc/$PID/stat")
+   kill -INT "$PERF"; wait "$PERF"; kill "$PID"
+   echo "utime $((ut1 - ut0)) stime $((st1 - st0)) ticks at $(getconf CLK_TCK)/s"
+   perf script -i /tmp/server.perf.data > server.perf.txt
+   inferno-collapse-perf < server.perf.txt > server.folded
+   inferno-flamegraph < server.folded > server.svg
+   awk '/^[^[:space:]]/ {getline leaf; n++; if (leaf !~ /\[unknown\]/) ok++}
+     END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
+   ```
+
+   Write `perf.data` to a Linux file system. On WSL2, `perf record` fails with
+   "Bad address" on the 9p mount of a Windows drive. When
+   `/proc/sys/kernel/perf_event_paranoid` is 2, `perf` refuses call graphs
+   without `--user-callchains`, and samples user space only, so kernel time
+   comes from `stime`. `samply record -p "$PID"` also unwinds with DWARF, but
+   it needs `perf_event_paranoid` 1 or lower.
 
    Install the C library debug symbols (Debian `libc6-dbg`) before
    `perf script`. Without them, about 8% of samples end in unnamed `libc`
-   code.
+   code. The last command prints the share of samples with a named leaf
+   function. Use a profile only when the runner prints `valid: true`.
 
 4. Do not take CPU numbers from a build with `-C force-frame-pointers=yes`.
    Frame pointers change the generated code.
@@ -639,7 +687,8 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    `CAP_SYS_PTRACE`.
 
    ```bash
-   strace -f -c -o server.strace.txt target/profiling/signal-fish-server
+   env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH=profile-config.json \
+     strace -f -c -o server.strace.txt target/profiling/signal-fish-server
    ```
 
    Use that run for syscall counts only. `strace` slows each syscall, and the
