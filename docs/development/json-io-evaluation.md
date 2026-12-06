@@ -378,9 +378,10 @@ Findings:
 
 Decision: accepted on local aarch64. The kernel takes most server CPU, and
 each receipt takes one socket write, so #1928 goes first. serde_json meets
-the gate of #1929 in C4. #1930 waits for #1939: decode is below 5% here, but
-above 5% when the projection removes the clock cost of this host. The AWS
-runs (step 4) moved to #1939, because this session had no AWS access.
+the gate of #1929 in C4. #1927 and #1930 are rejected below threshold: their
+target buckets are below 5% in every cell. The `Notify` hot spot (5.5% of
+C16) gets a new slice, #1941. The AWS runs (step 4) moved to #1939, because
+this session had no AWS access. #1939 can reopen #1927 and #1930.
 
 Setup, 2026-12-06:
 
@@ -515,16 +516,16 @@ read-modify-write goes through a helper. Helper leaves are 3.0% (C2), 3.5%
 Hot spots, as the share of server CPU in samples whose stack contains a frame
 (inlined frames included):
 
-- `tokio::sync::notify`: 4.8% (C2), 4.7% (C4), 5.5% (C16). #1927 owns the
-  watchdog and receive-queue wakeups (0.6-0.9%) and the receive loop
-  (1.6-2.0%). The rest (2.1-2.8%) comes from the close listener,
-  `send_queued`, `InboundProbeActivityGuard::begin`, and drop glue.
+- `tokio::sync::notify`: 4.8% (C2), 4.7% (C4), 5.5% (C16). The callers are
+  the receive loop (1.6-2.0%), the watchdog and receive-queue wakeups
+  (0.6-0.9%), and the close listener, `send_queued`,
+  `InboundProbeActivityGuard::begin`, and drop glue (2.1-2.8% together).
 - `MessageCoordinator` methods (the `#[async_trait]` boxes are a part):
   4.1-4.3%.
 - `rate_limit`: 0.7-3.6%. `DashMap`: 0.8-1.8% (SipHash 0.8-1.2%).
   `metrics`: 0.1-1.0%. `effective_player_id`: 0 samples.
-- No hot spot outside an open slice reached 5%: `Notify` outside the scope
-  of #1927 is at most 2.8%. So this record files no new slice.
+- `Notify` is the only hot spot outside an open slice that reached 5% (in
+  C16), so this record files #1941 for it.
 - tungstenite stacks are 3.2-4.7%, far below the 15% trigger for a WebSocket
   library swap.
 
@@ -541,7 +542,7 @@ Hypotheses:
 
 Gate:
 
-- Order by measured share: #1928, then #1929, then #1927. #1931, #1939, and
+- Order by measured share: #1928, then #1929, then #1941. #1931, #1939, and
   signal-fish-cloud#1320 run in parallel.
 - #1928: system time is 58-65% of server CPU, and about 45-55% without the
   clock syscalls. It is the largest bucket. Each receipt takes one write.
@@ -551,20 +552,22 @@ Gate:
   room, so #1928 sets its frames-per-flush target per cell.
 - #1929: the gate is met in C4. serde_json is 10.4% (3.8% in C2, 1.0% in
   C16). Samples with any serde_json frame are at most 10.6%.
-- #1927: samples in the tokio timer bucket or with an in-scope `Notify` frame
-  are 5.8% in C16 (2.0% in C2, 1.9% in C4). This changes the registered rule,
-  which names the timer bucket alone (4.8% in C16). Two reasons: the scope of
-  #1927 includes those wakeups, and without the clock cost of this host the
-  timer bucket alone projects to 5.8-6.2%. #1939 checks it on Graviton.
-- #1930: deferred to #1939, not closed. serde_json decode is at most 4.3% of
-  server CPU in every cell (4.5% with inlined frames). The gate closes a slice
-  below 5%, but the clock cost of this host hides part of the share: without
-  it, C4 decode projects to 5.4-5.9%. If #1939 measures decode below 5% on
-  Graviton, #1930 closes as rejected below threshold.
+- #1941: `Notify` wakeups are 5.5% of C16 (4.8% C2, 4.7% C4), as samples
+  with a `Notify` frame.
+- #1927: rejected below threshold. Its rule skips the slice when the tokio
+  timer bucket is below 5%. The bucket is 1.2% (C2), 1.3% (C4), and 4.8%
+  (C16). Without the clock cost of this host, C16 projects to 5.8-6.2%. So
+  #1939 reopens #1927 if Graviton shows the timer bucket at 5% or more.
+- #1930: rejected below threshold. serde_json decode is at most 4.3% of
+  server CPU in every cell (4.5% with inlined frames). Without the clock cost
+  of this host, C4 decode projects to 5.4-5.9%. So #1939 reopens #1930 if
+  Graviton shows decode at 5% or more.
 
 ### #1927 timer and wakeup churn
 
-Pending.
+Rejected: below threshold (#1926). The tokio timer bucket is 1.2% (C2), 1.3%
+(C4), and 4.8% (C16) of server CPU. Reopen if #1939 measures it at 5% or
+more on Graviton. The `Notify` wakeups moved to #1941.
 
 ### #1928 coalesced flushes
 
@@ -576,17 +579,20 @@ Pending.
 
 ### #1930 SIMD JSON bake-off
 
-Deferred to #1939 (#1926). serde_json decode is at most 4.5% of server CPU
-here, inlined frames included. Without the clock cost of this host, C4 decode
-projects to 5.4-5.9%. A new dependency needs a gain of 5% or more. If #1939
-measures decode below 5% on Graviton, this slice closes as rejected below
-threshold.
+Rejected: below threshold (#1926). serde_json decode is at most 4.5% of
+server CPU in every cell, inlined frames included. A new dependency needs a
+gain of 5% or more. Reopen if #1939 measures decode at 5% or more on
+Graviton.
 
 ### #1931 tuned builds
 
 Pending.
 
 ### signal-fish-cloud#1320 nginx CPU on the origin
+
+Pending.
+
+### #1941 Notify wakeups
 
 Pending.
 
