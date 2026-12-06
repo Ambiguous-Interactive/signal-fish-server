@@ -89,13 +89,13 @@ Proof run, 2026-12-06:
   The runner build wrote a server binary with the test-only tokio features to
   `target/profiling/signal-fish-server`. A second `cargo build` put the
   release-feature binary back in 0.3 s.
-- Commands: the step 3 block of the recipe, unchanged except for the runner
-  hash. Its example cell is this run's cell: 4 rooms x 4 players, 250 sends
+- Commands: the step 1 and step 3 blocks of the recipe, run as written in
+  one shell. Its example cell is this run's cell: 4 rooms x 4 players, 250 sends
   per sender per second, 256 B, 1 s warm-up, 10 s window, external endpoint,
   server on CPUs 0-7, runner on CPUs 8-11, `RUST_LOG=info`.
 - Result: `valid: true`, 132,000 receipts, p99 2,807 us, 6,102 samples.
 - Resolved share: the recipe's last command printed 1.0000. Every sample has
-  a named leaf function. Three runs of the same block gave 1.0000 each. An
+  a named leaf function. Four runs of the block gave 1.0000 each. An
   earlier run without `libc6-dbg` named 92.2% of leaves; all unnamed leaves
   were in `libc`.
 

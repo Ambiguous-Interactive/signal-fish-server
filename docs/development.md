@@ -587,12 +587,13 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
 
 1. Build the capacity runner first if you need it, then build the server
    last. The server binary is `target/profiling/signal-fish-server`. The
-   runner build prints the runner path
-   (`target/profiling/deps/capacity_runner-<hash>`).
+   first command saves the runner's path in `RUNNER` for step 3, so run both
+   steps in one shell.
 
    ```bash
-   cargo test --locked --profile profiling --features tls \
-     --test capacity_runner --no-run
+   RUNNER="$(cargo test --locked --profile profiling --features tls \
+     --test capacity_runner --no-run --message-format=json |
+     jq -r 'select(.target.name == "capacity_runner") | .executable // empty')"
    cargo build --locked --profile profiling --features tls
    ```
 
@@ -651,10 +652,10 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
      CAPACITY_RUNNER_PLAYERS=4 CAPACITY_RUNNER_RATE_PER_SENDER=250 \
      CAPACITY_RUNNER_DURATION_SECS=10 CAPACITY_RUNNER_WARMUP_SECS=1 \
      CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_OUTPUT_DIR="$(mktemp -d)" \
-     taskset -c 8-11 target/profiling/deps/capacity_runner-<hash> \
+     taskset -c 8-11 "$RUNNER" \
      --include-ignored --nocapture a_standalone_env_configured_run_writes_artifacts_and_replays
    read -r ut1 st1 < <(awk '{print $14, $15}' "/proc/$PID/stat")
-   kill -INT "$PERF"; wait "$PERF"; kill "$PID"
+   kill "$PERF"; wait "$PERF" || true; kill "$PID"
    echo "utime $((ut1 - ut0)) stime $((st1 - st0)) ticks at $(getconf CLK_TCK)/s"
    perf script -i /tmp/server.perf.data > server.perf.txt
    inferno-collapse-perf < server.perf.txt > server.folded
