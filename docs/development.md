@@ -648,9 +648,9 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
    SERVER_CPUS=0-7
    RUNNER_CPUS=8-11
    wait_for_server() {
-     for _ in $(seq 150); do
-       kill -0 "$1" 2>/dev/null || break
-       if curl -sf http://127.0.0.1:3536/v2/health >/dev/null; then
+     local deadline=$((SECONDS + 30))
+     while ((SECONDS < deadline)) && kill -0 "$1" 2>/dev/null; do
+       if curl -sf --max-time 2 http://127.0.0.1:3536/v2/health >/dev/null; then
          sleep 1; kill -0 "$1" 2>/dev/null && return 0; break
        fi
        sleep 0.2
@@ -680,7 +680,8 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
      perf script -i /tmp/server.perf.data > server.perf.txt
      inferno-collapse-perf < server.perf.txt > server.folded
      inferno-flamegraph < server.folded > server.svg
-     awk '/^[^[:space:]]/ {getline leaf; n++; if (leaf !~ /\[unknown\]/) ok++}
+     awk '/^[^[:space:]]/ {getline leaf; n++
+         if (leaf ~ /^[[:space:]]+[0-9a-f]+ / && leaf !~ /\[unknown\]/) ok++}
        END {printf "named leaf share: %.4f of %d samples\n", ok / n, n}' server.perf.txt
      grep ' valid: ' runner.log
    fi
@@ -696,8 +697,8 @@ in [the JSON and I/O evaluation](development/json-io-evaluation.md).
 
    Install the C library debug symbols (Debian `libc6-dbg`) before
    `perf script`. Without them, about 8% of samples end in unnamed `libc`
-   code. The `awk` command prints the share of samples with a named leaf
-   function. The last command prints the runner's verdict. Use a profile only
+   code. The `awk` command prints the share of samples whose first frame
+   names a function. A sample with no frame counts as unnamed. The last command prints the runner's verdict. Use a profile only
    when that line ends in `valid: true`. After a whole-process pause the
    runner runs the cell again and adds a `retried` note to the line. Do not
    use such a profile: its samples and CPU time include the discarded first
