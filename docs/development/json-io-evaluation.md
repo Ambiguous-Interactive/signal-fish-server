@@ -293,7 +293,7 @@ and send float-heavy payloads. #1926 and #1928 use the cells below.
   receipts use the full `Value` parse. This costs runner CPU, not server CPU.
 
 Cells. Run the common line, one cell's line, and the runner. Each slice
-sets its own `WARMUP_SECS`, `DURATION_SECS`, `ENDPOINT`, and `OUTPUT_DIR`.
+sets its own `WARMUP_SECS`, `DURATION_SECS`, and `ENDPOINT`.
 
 ```bash
 # Common to every cell.
@@ -315,8 +315,9 @@ export CAPACITY_RUNNER_ROOMS=2 CAPACITY_RUNNER_PLAYERS=16 \
   CAPACITY_RUNNER_PAYLOAD_BYTES=1024 CAPACITY_RUNNER_PAYLOAD_SHAPE=padding \
   CAPACITY_RUNNER_RATE_PER_SENDER=500 CAPACITY_RUNNER_SEND_ALIGNMENT=jittered
 
-# Runner.
-cargo test --release --test capacity_runner \
+# Runner. Each run writes to a fresh output directory.
+CAPACITY_RUNNER_OUTPUT_DIR="$(mktemp -d)" cargo test --release \
+  --test capacity_runner \
   a_standalone_env_configured_run_writes_artifacts_and_replays -- --ignored
 ```
 
@@ -364,11 +365,12 @@ Findings:
   room, which explains the equal lag. If #1926 or #1928 needs rooms spread
   across the period, widen the room phase bound.
 - **Socket writes.** The sample window starts at the first sample, about
-  252 ms after the epoch. Window writes equal the receipts due after that
-  point (C2: 70,600; C4: 106,200) plus one write per metrics scrape (56).
-  Only runs 1 and 2 differ, by 12 and 13 writes. So the server writes each frame alone in
-  both modes, even when a room's frames arrive on the same tick. This is the
-  starting point for #1928.
+  252 ms after the epoch. Window write calls equal the receipts due after
+  that point (C2: 70,600; C4: 106,200) plus one per metrics scrape (56),
+  within 13 in every run, in both modes. The counter counts write calls, not
+  frames. So the totals are consistent with one write per frame, even on a
+  shared room tick, but do not prove it. #1928 starts from these totals and
+  measures frames per write.
 - **CPU.** Two runs per arm is below the five that the decision rules need,
   and the ticks include setup and drain. #1926 measures CPU.
 
