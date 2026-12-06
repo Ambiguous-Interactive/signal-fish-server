@@ -3,11 +3,12 @@
 //! The schedule is a pure function of `(seed, RunConfig)`: identical inputs
 //! produce byte-identical intended-send timelines on every host, which is what
 //! makes a manifest-replayable run and paired A/B comparisons possible. Every
-//! sender starts inside the warm-up window (with seed-derived jitter so
-//! senders do not emit in lockstep) and then walks its period through the
-//! measured window.
+//! sender starts inside the warm-up window and then walks its period through
+//! the measured window. Jittered senders add seed-derived jitter to each send
+//! so they do not emit in lockstep. Tick-aligned senders add one seed-derived
+//! phase per room, so every sender in a room sends on the same tick.
 
-use crate::config::{micros, ChurnSchedule, RunConfig};
+use crate::config::{micros, ChurnSchedule, RunConfig, SendAlignment};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -48,6 +49,8 @@ pub struct SendSchedule {
     warmup_us: u64,
     period_us: u64,
     initial_state: u64,
+    /// Tick-aligned room phase. `Some` replaces the per-send jitter.
+    room_phase_us: Option<u64>,
     shifts: Vec<(u64, u64)>,
 }
 
@@ -86,10 +89,12 @@ impl SendSchedule {
             return None;
         }
         let seq = u64::try_from(index).expect("validated schedule index");
-        let mut state = self
-            .initial_state
-            .wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seq));
-        let jitter = splitmix64(&mut state) % jitter_bound_micros(self.period_us);
+        let offset = self.room_phase_us.unwrap_or_else(|| {
+            let mut state = self
+                .initial_state
+                .wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seq));
+            splitmix64(&mut state) % jitter_bound_micros(self.period_us)
+        });
         let (base, phase) = if seq < self.warmup_count {
             (
                 (self.warmup_us / (self.warmup_count + 1)) * (seq + 1),
@@ -103,7 +108,7 @@ impl SendSchedule {
         };
         Some(ScheduledSend {
             seq,
-            intended_us: base + jitter,
+            intended_us: base + offset,
             phase,
         })
     }
@@ -565,18 +570,67 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Per-sender jitter bound: at most one tenth of the send period, so jitter
-/// never reorders a sender's own schedule.
+/// Per-send offset bound for jitter and room phase: at most one tenth of the
+/// send period, so an offset never reorders a sender's own schedule.
 fn jitter_bound_micros(period_micros: u64) -> u64 {
     (period_micros / 10).max(1)
+}
+
+/// Seed salt for the tick-aligned room phase stream. It is distinct from the
+/// sender and churn salts, so no two streams share draws.
+const ROOM_PHASE_SALT: u64 = 0x7A11_C0DE_0000_0001;
+
+/// The tick phases of the rooms of one run, each below `bound`. Room `r`
+/// takes `(base + r * stride) mod bound`. The base comes from the seed. The
+/// stride is the first value at or above `bound / φ` that is coprime with
+/// `bound`, so the first `bound` rooms take distinct phases and every prefix
+/// of rooms spreads across the window. Independent draws per room can give
+/// every room one phase.
+struct RoomPhases {
+    base: u64,
+    stride: u64,
+    bound: u64,
+}
+
+impl RoomPhases {
+    fn new(seed: u64, bound: u64) -> Self {
+        let mut state = seed ^ ROOM_PHASE_SALT;
+        let base = splitmix64(&mut state) % bound;
+        // 0x9E37_79B9_7F4A_7C15 / 2^64 is 1/φ, so this is below `bound`.
+        let golden = (u128::from(bound) * 0x9E37_79B9_7F4A_7C15u128) >> 64;
+        let mut stride = u64::try_from(golden).expect("bound / φ fits u64").max(1);
+        // `bound - 1` is coprime with `bound`, so the search stops below it.
+        while gcd(stride, bound) != 1 {
+            stride += 1;
+        }
+        Self {
+            base,
+            stride,
+            bound,
+        }
+    }
+
+    fn phase(&self, room: u32) -> u64 {
+        let bound = u128::from(self.bound);
+        let phase = (u128::from(self.base) + u128::from(self.stride) * u128::from(room)) % bound;
+        u64::try_from(phase).expect("a phase is below the u64 bound")
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 /// Build every sender's schedule.
 ///
 /// Warm-up sends are spread across the warm-up window; measured sends start
-/// exactly at the window boundary plus one period (plus jitter) and then
-/// advance by the period. Jitter is derived per sender from the seed, so the
-/// stream each sender sees is stable across replays and hosts.
+/// exactly at the window boundary plus one period (plus an offset) and then
+/// advance by the period. The offset is per-send jitter derived per sender
+/// from the seed, or one room phase for tick-aligned sends, so the stream each
+/// sender sees is stable across replays and hosts.
 pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     if !config.send_rate_per_sender.is_finite() || config.send_rate_per_sender <= 0.0 {
         return Err("send rate must be finite and positive".to_string());
@@ -589,6 +643,13 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     if config.players_per_room < 2 {
         return Err("schedule needs at least two players per room".to_string());
     }
+    let tick_aligned = config.send_alignment == SendAlignment::TickAligned;
+    if tick_aligned && config.churn != ChurnSchedule::None {
+        return Err(
+            "tick-aligned sends need churn none: a churn shift moves a victim off its room tick"
+                .to_string(),
+        );
+    }
     if config.warmup.as_micros() > u128::from(u64::MAX)
         || config.duration.as_micros() > u128::from(u64::MAX)
     {
@@ -598,7 +659,15 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     let warmup_sends = config.warmup_sends_per_sender();
     let measured_sends = config.measured_sends_per_sender();
     let warmup_micros = micros(config.warmup);
+    // Jitter and room phase both stay below this bound, so the overflow
+    // checks below cover the largest offset of either alignment.
     let jitter_bound = jitter_bound_micros(period);
+    if tick_aligned && config.rooms > 1 && jitter_bound < 2 {
+        return Err(format!(
+            "tick-aligned rooms need a send period of at least 20 µs (got {period} µs): a \
+             shorter period leaves one room phase, so every room shares one tick"
+        ));
+    }
     let total = warmup_sends
         .checked_add(measured_sends)
         .ok_or_else(|| "scheduled send count overflows".to_string())?;
@@ -621,8 +690,10 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     let capacity = usize::try_from(u64::from(config.rooms) * u64::from(config.players_per_room))
         .map_err(|_| "peer count exceeds this host".to_string())?;
 
+    let room_phases = RoomPhases::new(config.seed, jitter_bound);
     let mut plans = Vec::with_capacity(capacity);
     for room in 0..config.rooms {
+        let room_phase_us = tick_aligned.then(|| room_phases.phase(room));
         for player in 0..config.players_per_room {
             let name = RunConfig::peer_name(room, player);
             // Seed the per-sender stream from the name so renaming a sender
@@ -643,6 +714,7 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
                 warmup_us: warmup_micros,
                 period_us: period,
                 initial_state: state,
+                room_phase_us,
                 shifts: Vec::new(),
             };
             plans.push(SenderPlan {
@@ -998,6 +1070,116 @@ mod tests {
                 assert_eq!(digest, expected_digest);
                 println!("schedule-iteration attempt={attempt} indexed={indexed} sends={} windows={} elapsed_us={} digest={digest}", schedule.len(), schedule.shifts.len(), start.elapsed().as_micros());
             }
+        }
+    }
+
+    /// #1925: game traffic sends on a shared room tick. Send k of every sender
+    /// in a room is due at the same instant: its unjittered base plus one
+    /// seed-derived room phase below a tenth of the period. Rooms do not
+    /// share one global tick.
+    #[test]
+    fn tick_aligned_senders_in_a_room_share_each_intended_instant() {
+        let mut config = crate::scenario_config(crate::config::Encoding::V3Json);
+        config.rooms = 8;
+        config.players_per_room = 4;
+        config.send_rate_per_sender = 60.0;
+        config.send_alignment = crate::config::SendAlignment::TickAligned;
+        let period = config.period_micros();
+        let warmup_sends = config.warmup_sends_per_sender();
+        let warmup_us = micros(config.warmup);
+        let base_us = |seq: u64| {
+            if seq < warmup_sends {
+                warmup_us / (warmup_sends + 1) * (seq + 1)
+            } else {
+                warmup_us + period * (seq - warmup_sends + 1)
+            }
+        };
+        let plans = build_plans(&config).expect("aligned plans");
+        let mut phases = BTreeSet::new();
+        for room in 0..config.rooms {
+            let members: Vec<_> = plans.iter().filter(|plan| plan.room == room).collect();
+            assert_eq!(members.len(), 4);
+            let leader: Vec<_> = members[0].sends.iter().collect();
+            assert!(crate::config::count_u64(leader.len()) > warmup_sends);
+            for member in &members[1..] {
+                assert_eq!(
+                    member.sends.iter().collect::<Vec<_>>(),
+                    leader,
+                    "{} must share the room tick of {}",
+                    member.name,
+                    members[0].name
+                );
+            }
+            let phase = leader[0].intended_us - base_us(0);
+            assert!(phase < period / 10, "room {room} phase {phase} µs");
+            for send in &leader {
+                assert_eq!(send.intended_us, base_us(send.seq) + phase, "{send:?}");
+            }
+            phases.insert(phase);
+        }
+        assert_eq!(phases.len(), 8, "every room needs its own tick: {phases:?}");
+        config.churn = ChurnSchedule::reconnect_burst_default();
+        assert!(build_run_shape(&config)
+            .expect_err("a churn shift would move a victim off its room tick")
+            .contains("tick-aligned"));
+        // A 19 µs period leaves one phase; 20 µs leaves two. One room needs none.
+        config.churn = ChurnSchedule::None;
+        config.warmup = Duration::ZERO;
+        config.duration = Duration::from_millis(1);
+        for (rate, rooms, accepted) in [
+            (1_000_000.0 / 19.0, 2, false),
+            (1_000_000.0 / 19.0, 1, true),
+            (50_000.0, 2, true),
+        ] {
+            config.send_rate_per_sender = rate;
+            config.rooms = rooms;
+            let result = build_plans(&config);
+            assert_eq!(result.is_ok(), accepted, "{rate} Hz, {rooms} rooms");
+            if let Err(error) = result {
+                assert!(error.contains("one room phase"), "{error}");
+            }
+        }
+        // With two phases, the two rooms take both for every seed.
+        config.rooms = 2;
+        for seed in 0..32 {
+            config.seed = seed;
+            let plans = build_plans(&config).expect("two-phase plans");
+            let first = |room| {
+                plans
+                    .iter()
+                    .find(|plan| plan.room == room)
+                    .and_then(|plan| plan.sends.iter().next())
+                    .map(|send| send.intended_us)
+            };
+            assert_ne!(first(0), first(1), "seed {seed}: rooms share one tick");
+        }
+    }
+
+    /// The first `bound` rooms take distinct phases below the bound for every
+    /// seed. At 60 Hz and 30 Hz, rooms 0 and 1 are at least a quarter of the
+    /// window apart.
+    #[test]
+    fn room_phases_are_distinct_for_up_to_bound_rooms() {
+        for bound in [1, 2, 3, 4, 6, 10, 12, 997, 1_666, 3_333] {
+            for seed in 0..16 {
+                let phases = RoomPhases::new(seed, bound);
+                let rooms = u32::try_from(bound.min(999)).expect("rooms fit u32");
+                let distinct: BTreeSet<_> = (0..rooms).map(|room| phases.phase(room)).collect();
+                assert_eq!(
+                    crate::config::count_u64(distinct.len()),
+                    u64::from(rooms),
+                    "bound {bound}, seed {seed}"
+                );
+                assert!(distinct.iter().all(|&phase| phase < bound));
+            }
+        }
+        for bound in [1_666, 3_333] {
+            let phases = RoomPhases::new(1, bound);
+            let gap = phases.phase(1).abs_diff(phases.phase(0));
+            assert!(
+                gap.min(bound - gap) * 4 >= bound,
+                "bound {bound}: gap {gap}"
+            );
         }
     }
 

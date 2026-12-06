@@ -264,7 +264,115 @@ enforces these ceilings there.
 
 ### #1925 tick-aligned sends and float-heavy payloads
 
-Pending.
+Decision: accepted. The capacity runner can now send on a shared room tick
+and send float-heavy payloads. #1926 and #1928 use the cells below.
+
+- `CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned`: send k of every sender in a
+  room is due at the same instant. That instant is the send's unjittered base
+  plus the room's phase, below a tenth of the period. Room r's phase is a
+  seed-derived base plus r times a stride near bound/φ that is coprime with
+  the bound. So up to `bound` rooms take distinct phases, spread across the
+  window; at 60 Hz the bound is 1,666 us. `jittered`, the default, keeps the
+  old per-send jitter and the old timeline. A tick-aligned run refuses churn, because a churn shift moves
+  a victim off its room tick. With more than one room it also needs a period
+  of at least 20 us, so that rooms can get different phases.
+- `CAPACITY_RUNNER_PAYLOAD_SHAPE=float-heavy`: an `entities` array of
+  `{"x","y","z"}` objects fills the payload, and the `padding` string takes the
+  remaining bytes. Each value is a whole number of ten-thousandths, so the
+  server's parse and re-serialization keep every byte. The block leaves room
+  for any u64 sequence. At 256 B the block holds 4 entities (12 floats). The
+  block is 65% of the payload, and the float text alone is 38%. At 1 KiB the
+  block holds 22 entities: 91% of the payload, and 54% float text. The size
+  check compares the payload with one entity and never builds the block, so
+  replay of any manifest size stays cheap. `padding`, the default, is the old
+  shape.
+- The manifest records both settings. Replay rebuilds the schedule and the
+  payload-size check from them, so the artifact schema is now 14 (15 with
+  room spool).
+- The receiver's borrowed fast path reads only padding payloads. Float-heavy
+  receipts use the full `Value` parse. This costs runner CPU, not server CPU.
+
+Cells. Run the common line, one cell's line, and the runner. Each slice
+sets its own `WARMUP_SECS`, `DURATION_SECS`, and `ENDPOINT`.
+
+```bash
+# Common to every cell.
+export CAPACITY_RUNNER_ENCODING=v3-json CAPACITY_RUNNER_CLASS=reliable \
+  CAPACITY_RUNNER_SEED=1
+
+# C2: 50 rooms x 2 players, 256 B, 60 Hz, shared room tick.
+export CAPACITY_RUNNER_ROOMS=50 CAPACITY_RUNNER_PLAYERS=2 \
+  CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_PAYLOAD_SHAPE=padding \
+  CAPACITY_RUNNER_RATE_PER_SENDER=60 CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned
+
+# C4: 25 rooms x 4 players, 256 B float-heavy, 30 Hz, shared room tick.
+export CAPACITY_RUNNER_ROOMS=25 CAPACITY_RUNNER_PLAYERS=4 \
+  CAPACITY_RUNNER_PAYLOAD_BYTES=256 CAPACITY_RUNNER_PAYLOAD_SHAPE=float-heavy \
+  CAPACITY_RUNNER_RATE_PER_SENDER=30 CAPACITY_RUNNER_SEND_ALIGNMENT=tick-aligned
+
+# C16: 2 rooms x 16 players, 1 KiB, 500 sends per sender per second, jittered.
+export CAPACITY_RUNNER_ROOMS=2 CAPACITY_RUNNER_PLAYERS=16 \
+  CAPACITY_RUNNER_PAYLOAD_BYTES=1024 CAPACITY_RUNNER_PAYLOAD_SHAPE=padding \
+  CAPACITY_RUNNER_RATE_PER_SENDER=500 CAPACITY_RUNNER_SEND_ALIGNMENT=jittered
+
+# Runner. Each run writes to a fresh output directory.
+CAPACITY_RUNNER_OUTPUT_DIR="$(mktemp -d)" cargo test --release \
+  --test capacity_runner \
+  a_standalone_env_configured_run_writes_artifacts_and_replays -- --ignored
+```
+
+Saturation raises the C4 rate until p99 latency exceeds 50 ms or the
+generator-lag check fails.
+
+Red control: with the setting plumbed but the schedule unchanged, the
+alignment test failed with `r0p1 must share the room tick of r0p0`. The live
+test `tick_aligned_float_heavy_run_keeps_exact_bytes_and_replays` relays
+256 B float-heavy payloads through a spawned server. Every send and receipt is
+exactly 256 B, and replay reproduces the summary. A manifest edited back to
+`Jittered` fails replay with an `intended_time` mismatch.
+
+Local check, 2026-12-06. Host: local aarch64 WSL2. Runner built with the
+final phase rule. Release server built
+from `44d96fec` (this slice does not change server source), started fresh
+for each run on CPUs 0-1 with `taskset`; runner on CPUs 4-11; no memory
+limit. Seed 1, 2 s warm-up, 10 s window. Order per cell: jittered, aligned,
+aligned, jittered. Lag and latency are in ms. Ticks are the server's
+`utime + stime` (10 ms) over the runner's lifetime, setup and drain included.
+
+| Run | Cell | Alignment | Receipts | Lag p99 | Lag max | Latency p50 | Latency p99 | Latency max | Window socket writes | Ticks |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | C2 | jittered | 72,100 | 2.4 | 8.1 | 1.8 | 4.3 | 10.6 | 70,668 | 241 |
+| 2 | C2 | tick-aligned | 72,100 | 2.3 | 4.8 | 1.8 | 4.1 | 7.9 | 70,669 | 233 |
+| 3 | C2 | tick-aligned | 72,100 | 2.3 | 18.7 | 1.8 | 4.2 | 21.1 | 70,656 | 240 |
+| 4 | C2 | jittered | 72,100 | 2.3 | 6.1 | 1.8 | 4.2 | 8.2 | 70,656 | 231 |
+| 5 | C4 | jittered | 108,300 | 2.1 | 3.8 | 1.8 | 4.4 | 7.7 | 106,256 | 211 |
+| 6 | C4 | tick-aligned | 108,300 | 2.1 | 7.1 | 1.6 | 4.2 | 10.6 | 106,256 | 208 |
+| 7 | C4 | tick-aligned | 108,300 | 2.1 | 4.2 | 1.7 | 3.6 | 5.5 | 106,256 | 203 |
+| 8 | C4 | jittered | 108,300 | 2.6 | 9.0 | 1.9 | 5.8 | 10.7 | 106,256 | 240 |
+
+Findings:
+
+- **Generator lag.** All eight runs are valid, with no generator-lag failure.
+  Aligned bursts did not raise p99 lag: 2.1-2.3 ms aligned and 2.1-2.6 ms
+  jittered, far below the 250 ms bound. Single maxima reached 18.7 ms aligned
+  and 9.0 ms jittered. An earlier set, before the phase rule changed, reached
+  22.1 ms aligned and 15.7 ms jittered. Both modes have them, so they are host
+  stalls, not bursts. C2 holds 60 Hz on this host.
+- **Timer resolution.** The runner wakes each sender with a tokio timer,
+  which has 1 ms resolution. Every offset, jitter or room phase, is below a
+  tenth of the period: 1.67 ms at 60 Hz. So in both modes, send k of every
+  sender wakes on one or two timer ticks. The modes differ mainly inside a
+  room, which explains the equal lag. If #1926 or #1928 needs rooms spread
+  across the period, widen the room phase bound.
+- **Socket writes.** The sample window starts at the first sample, about
+  252 ms after the epoch. Window write calls equal the receipts due after
+  that point (C2: 70,600; C4: 106,200) plus one per metrics scrape (56),
+  within 13 in every run, in both modes. The counter counts write calls, not
+  frames. So the totals are consistent with one write per frame, even on a
+  shared room tick, but do not prove it. #1928 starts from these totals and
+  measures frames per write.
+- **CPU.** Two runs per arm is below the five that the decision rules need,
+  and the ticks include setup and drain. #1926 measures CPU.
 
 ### #1926 baseline CPU attribution
 
