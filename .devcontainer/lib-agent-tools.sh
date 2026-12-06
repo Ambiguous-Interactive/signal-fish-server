@@ -24,6 +24,9 @@ AGENT_HOME="${SIGNAL_FISH_AGENT_HOME:-${HOME:-}/.agent}"
 AGENT_BIN="${AGENT_HOME}/bin"
 AGENT_STATE="${AGENT_HOME}/state"
 
+# shellcheck source=github-token.sh
+. "${AGENT_TOOLS_LIB_DIR}/github-token.sh"
+
 run_with_retries() {
     local max_attempts="$1"
     local initial_delay_seconds="$2"
@@ -985,106 +988,42 @@ refresh_agent_npm_tools() {
     ((failures == 0))
 }
 
-# Read one key from a dotenv-style file without printing the value. Only the
-# fallback path uses this; Node parseEnv is preferred because it handles quotes
-# and inline comments exactly like the Z.AI launcher.
-read_github_token_key() {
-    local key="$1"
-    local env_file="$2"
-    local value
+# Route `gh` and git's github.com credentials through the live .env.local
+# wrapper (gh-env.sh). The link sits in the durable agent volume and git calls
+# `<link> auth git-credential`, so the token is read on each use and never
+# stored. Offline and idempotent: post-create and post-start both run it, so a
+# rebuild, a lost ~/.gitconfig, or a deleted link regenerates the wiring.
+wire_github_cli() {
+    local wrapper="${AGENT_TOOLS_LIB_DIR}/gh-env.sh"
+    local link="${HOME:-}/.local/bin/gh"
+    local host
 
-    value="$(
-        grep -E "^(export )?${key}=" "$env_file" 2>/dev/null |
-            tail -n 1 | cut -d= -f2- | tr -d '\r' || true
-    )"
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
-    if [[ "$value" == \"*\" ]]; then
-        value="${value#\"}"
-        value="${value%%\"*}"
-    elif [[ "$value" == \'*\' ]]; then
-        value="${value#\'}"
-        value="${value%%\'*}"
-    else
-        value="${value%%[[:space:]]#*}"
-        value="${value%"${value##*[![:space:]]}"}"
-    fi
-    printf '%s' "$value"
-}
-
-# Read a GitHub token from the environment or .env.local into a private shell
-# variable. It is never printed, logged, or passed as a command-line argument.
-SIGNAL_FISH_GITHUB_CLI_TOKEN=""
-github_token_from_env_or_file() {
-    local token="${GITHUB_PERSONAL_ACCESS_TOKEN:-${GITHUB_MCP_PAT:-}}"
-    local env_file="${AGENT_TOOLS_LIB_DIR}/../.env.local"
-    local file_token=""
-
-    if [[ -f "$env_file" ]]; then
-        if command -v node >/dev/null 2>&1; then
-            # Match the Z.AI launcher's dotenv semantics (quotes and inline
-            # comments). The value is captured by the caller, never printed.
-            file_token="$(
-                node -e '
-                    const { parseEnv } = require("node:util");
-                    const { readFileSync } = require("node:fs");
-                    const values = parseEnv(readFileSync(process.argv[1], "utf8"));
-                    const token = [
-                        values.GITHUB_PERSONAL_ACCESS_TOKEN,
-                        values.GITHUB_MCP_PAT,
-                    ].find((value) => typeof value === "string" && value.length > 0);
-                    process.stdout.write(token ?? "");
-                ' "$env_file" 2>/dev/null || true
-            )"
-        else
-            local primary
-            local fallback
-            primary="$(read_github_token_key GITHUB_PERSONAL_ACCESS_TOKEN "$env_file")"
-            fallback="$(read_github_token_key GITHUB_MCP_PAT "$env_file")"
-            if [[ -n "$primary" ]]; then
-                file_token="$primary"
-            elif [[ -n "$fallback" ]]; then
-                file_token="$fallback"
-            fi
-        fi
-        if [[ -n "$file_token" ]]; then
-            token="$file_token"
-        fi
-    fi
-    SIGNAL_FISH_GITHUB_CLI_TOKEN="$token"
-}
-
-# Wire the GitHub CLI from the same env-file credential that feeds the MCP
-# launcher. gh stores the token in its 0600 hosts.yml; nothing is printed.
-configure_github_cli() {
-    local token
-
-    if ! command -v gh >/dev/null 2>&1; then
+    if [[ -z "${HOME:-}" ]]; then
         return 0
     fi
-
-    github_token_from_env_or_file
-    token="$SIGNAL_FISH_GITHUB_CLI_TOKEN"
-    SIGNAL_FISH_GITHUB_CLI_TOKEN=""
-
-    if [[ -z "$token" ]]; then
-        if gh auth status --hostname github.com >/dev/null 2>&1; then
-            gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
-        else
-            echo "[setup] GitHub CLI is not authenticated; no token in the environment or .env.local."
-        fi
-        return 0
+    if [[ ! -f "$wrapper" ]]; then
+        echo "[setup] Warning: $wrapper is missing; gh and git push are not wired."
+        return 1
     fi
-
-    # A configured token always wins over a stale gh login.
-    if printf '%s\n' "$token" | gh auth login --with-token --hostname github.com >/dev/null 2>&1; then
-        # Make plain `git push` use the same credential helper as gh.
-        gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
-        echo "[setup] GitHub CLI authenticated from the environment or .env.local."
-        return 0
+    # The link runs the wrapper directly. Git records it as 100755, but a
+    # checkout without file modes can drop the bit.
+    if [[ ! -x "$wrapper" ]]; then
+        chmod +x "$wrapper" || return 1
     fi
-    echo "[setup] Warning: GitHub CLI authentication failed."
-    return 1
+    mkdir -p "${HOME}/.local/bin" || return 1
+    if [[ "$(readlink "$link" 2>/dev/null || true)" != "$wrapper" ]]; then
+        ln -sfn "$wrapper" "$link" || return 1
+    fi
+    for host in github.com gist.github.com; do
+        # An empty entry first clears helpers inherited from other config files.
+        git config --global --replace-all "credential.https://${host}.helper" "" || return 1
+        git config --global --add "credential.https://${host}.helper" "!${link} auth git-credential" || return 1
+    done
+    if ! "$link" --version >/dev/null 2>&1; then
+        echo "[setup] Warning: the GitHub CLI is not installed; rebuild the dev container."
+        return 1
+    fi
+    return 0
 }
 
 install_zai_mcp_header_helper() {

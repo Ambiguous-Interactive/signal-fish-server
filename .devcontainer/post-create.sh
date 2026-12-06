@@ -158,7 +158,7 @@ if ! prepare_agent_home; then
     echo "[setup] Warning: durable agent home setup failed; continuing setup."
 fi
 
-if ! configure_github_cli; then
+if ! wire_github_cli; then
     echo "[setup] Warning: GitHub CLI auto-wiring failed; continuing setup."
 fi
 

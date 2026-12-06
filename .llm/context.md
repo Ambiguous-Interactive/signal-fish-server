@@ -249,8 +249,8 @@ readers, operators under pressure, and automated tools.
   (`{env:GITHUB_PERSONAL_ACCESS_TOKEN}`) — observed in #496,
   shell-environment inheritance must not be relied on. The shared
   `.mcp.json` must keep BOTH keys — `type` (Claude Code) and `transport`
-  (Nanocoder) — or one harness silently loses GitHub. The lifecycle also
-  auto-authenticates `gh` from that same token via stdin.
+  (Nanocoder) — or one harness silently loses GitHub. `gh` and `git push` read the
+  same token on each use via `.devcontainer/gh-env.sh` (`~/.local/bin/gh`, re-linked each start).
 - Keep the official Z.AI MCP suite wired through `.devcontainer/zai-mcp.mjs`
   in all four harness configs. It reads `.env.local` at MCP startup, preferring
   file keys over inherited `Z_AI_API_KEY`; restart MCP servers after edits.

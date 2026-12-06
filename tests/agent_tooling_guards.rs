@@ -395,42 +395,323 @@ fn agent_clis_use_native_channels_and_one_durable_volume() {
 
 #[test]
 fn github_cli_auto_wires_from_the_env_file_without_printing_it() {
-    let contract = "The GitHub CLI must auto-authenticate from the same \
-                    environment/.env.local credential that feeds the GitHub MCP \
-                    launcher. The token must only be piped to gh, never echoed \
-                    or logged, and the runtime check must prove authenticated \
-                    state when a token is present.";
+    let contract = "The GitHub CLI and git's github.com credentials must use the \
+                    same environment/.env.local resolver as the GitHub MCP \
+                    launcher, on each use. The token goes only into the real gh's \
+                    environment: never echoed, logged, or stored. Post-create and \
+                    post-start regenerate the wiring offline, and the runtime check \
+                    proves the wrapper, the git helper, and gh itself.";
 
-    let lib = read_live(".devcontainer/lib-agent-tools.sh");
     require_fragments(
-        &lib,
+        &read_live(".devcontainer/github-token.sh"),
         &[
             "github_token_from_env_or_file",
-            "configure_github_cli",
             "GITHUB_MCP_PAT",
             ".env.local",
             "parseEnv",
-            "gh auth login --with-token",
-            "gh auth setup-git",
+            ".find((value)",
         ],
         contract,
     );
     require_fragments(
-        &read_live(".devcontainer/post-create.sh"),
-        &["configure_github_cli"],
+        &read_live(".devcontainer/gh-env.sh"),
+        &["github-token.sh", "export GH_TOKEN", "exec \"$real_gh\""],
         contract,
     );
+    let index = std::process::Command::new("git")
+        .args(["ls-files", "-s", "--", ".devcontainer/gh-env.sh"])
+        .current_dir(repo_root())
+        .output()
+        .expect("run git ls-files");
+    assert!(
+        String::from_utf8_lossy(&index.stdout).starts_with("100755 "),
+        "{contract}\n\n.devcontainer/gh-env.sh must be committed as 100755: \
+         ~/.local/bin/gh links to it and runs it directly.\n\
+         Fix: git update-index --chmod=+x .devcontainer/gh-env.sh"
+    );
+    require_fragments(
+        &read_live(".devcontainer/lib-agent-tools.sh"),
+        &[
+            "github-token.sh",
+            "wire_github_cli",
+            "gh-env.sh",
+            "auth git-credential",
+        ],
+        contract,
+    );
+    // A stored login would pin a copy of the token that goes stale.
     forbid_fragments(
-        &read_raw(".devcontainer/post-start.sh"),
-        &["configure_github_cli", "gh auth"],
+        &read_raw(".devcontainer/lib-agent-tools.sh"),
+        &["gh auth login", "gh auth setup-git", "configure_github_cli"],
+        contract,
+    );
+    for hook in [
+        ".devcontainer/post-create.sh",
+        ".devcontainer/post-start.sh",
+    ] {
+        require_fragments(&read_live(hook), &["wire_github_cli"], contract);
+    }
+    require_fragments(
+        &read_live(".devcontainer/devcontainer.json"),
+        &["ghcr.io/devcontainers/features/github-cli:1"],
         contract,
     );
     require_fragments(
         &read_live(".devcontainer/verify-agent-tooling-runtime.sh"),
-        &["gh auth status --hostname github.com"],
+        &[
+            "gh-env.sh",
+            "gh --version",
+            "auth git-credential",
+            "gh auth status --hostname github.com",
+        ],
         contract,
     );
-    require_fragments(&lib, &[".find((value)"], contract);
+}
+
+/// Find `name` on this test process's PATH.
+#[cfg(unix)]
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Run `command` with only the given environment, so no inherited token,
+/// git config, or system `gh` can leak into a case.
+#[cfg(unix)]
+fn run_isolated(
+    mut command: std::process::Command,
+    home: &Path,
+    path: &str,
+    extra_env: &[(&str, &str)],
+    stdin: &str,
+) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", path)
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(extra_env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn isolated command");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(stdin.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for isolated command")
+}
+
+#[cfg(unix)]
+#[test]
+fn gh_wrapper_and_git_helper_read_the_env_file_on_each_use() {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Command;
+
+    let temp = common::unique_temp_dir("gh-env");
+    let devcontainer = temp.path().join("repo/.devcontainer");
+    fs::create_dir_all(&devcontainer).expect("create .devcontainer");
+    for name in ["gh-env.sh", "github-token.sh", "lib-agent-tools.sh"] {
+        fs::copy(
+            repo_root().join(".devcontainer").join(name),
+            devcontainer.join(name),
+        )
+        .unwrap_or_else(|error| panic!("copy {name}: {error}"));
+    }
+    // Drop the exec bit, as a checkout without file modes can.
+    // wire_github_cli must restore it.
+    fs::set_permissions(
+        devcontainer.join("gh-env.sh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .expect("drop the wrapper exec bit");
+    let env_file = temp.path().join("repo/.env.local");
+
+    // The stub stands in for the real gh and reports only the GH_TOKEN it got.
+    let real_bin = temp.path().join("real-bin");
+    common::write_file(
+        &real_bin.join("gh"),
+        "#!/bin/sh\n\
+         if [ \"$1 $2\" = 'auth git-credential' ]; then\n\
+         \x20 cat >/dev/null\n\
+         \x20 printf 'username=x-access-token\\npassword=%s\\n' \"${GH_TOKEN-}\"\n\
+         else\n\
+         \x20 printf '%s\\n' \"${GH_TOKEN-<unset>}\"\n\
+         fi\n",
+    );
+    fs::set_permissions(real_bin.join("gh"), fs::Permissions::from_mode(0o755))
+        .expect("make the stub executable");
+
+    let home = temp.path().join("home");
+    let link = home.join(".local/bin/gh");
+    let link_dir = link
+        .parent()
+        .expect("link has a parent")
+        .display()
+        .to_string();
+    let base_path = format!("{link_dir}:{}:/usr/bin:/bin", real_bin.display());
+
+    // Wiring twice must leave one link and exactly one helper pair per host.
+    let mut wire = common::bash_command();
+    wire.args([
+        "-c",
+        "source \"$1/lib-agent-tools.sh\" && wire_github_cli && wire_github_cli",
+        "wire",
+    ])
+    .arg(&devcontainer);
+    let wired = run_isolated(wire, &home, &base_path, &[], "");
+    assert!(
+        wired.status.success(),
+        "wire_github_cli failed: {}",
+        String::from_utf8_lossy(&wired.stdout)
+    );
+    assert_eq!(
+        fs::canonicalize(&link).expect("the gh link resolves"),
+        fs::canonicalize(devcontainer.join("gh-env.sh")).expect("wrapper path"),
+        "~/.local/bin/gh must link to .devcontainer/gh-env.sh"
+    );
+    let expected_helper = format!("!{} auth git-credential", link.display());
+    for host in ["github.com", "gist.github.com"] {
+        let mut get = Command::new("git");
+        get.args([
+            "config",
+            "--global",
+            "--get-all",
+            &format!("credential.https://{host}.helper"),
+        ]);
+        let helpers = run_isolated(get, &home, &base_path, &[], "");
+        assert_eq!(
+            String::from_utf8_lossy(&helpers.stdout),
+            format!("\n{expected_helper}\n"),
+            "git must clear inherited helpers, then use the wrapper for {host}"
+        );
+    }
+
+    // Cover the Node parseEnv path and the shell fallback parser.
+    let mut paths = vec![base_path.clone()];
+    if let Some(node) = find_on_path("node") {
+        let node_dir = node.parent().expect("node has a parent");
+        paths.push(format!("{base_path}:{}", node_dir.display()));
+    }
+    struct TokenCase {
+        name: &'static str,
+        file: Option<&'static str>,
+        env: &'static [(&'static str, &'static str)],
+        expected: &'static str,
+    }
+    let cases = [
+        TokenCase {
+            name: "the file key wins over the environment",
+            file: Some("GITHUB_PERSONAL_ACCESS_TOKEN=\"file-token\" # note\n"),
+            env: &[("GITHUB_PERSONAL_ACCESS_TOKEN", "env-token")],
+            expected: "file-token",
+        },
+        TokenCase {
+            name: "GITHUB_MCP_PAT in the file is accepted",
+            file: Some("GITHUB_MCP_PAT=pat-token\n"),
+            env: &[],
+            expected: "pat-token",
+        },
+        TokenCase {
+            name: "the environment is the fallback",
+            file: None,
+            env: &[("GITHUB_MCP_PAT", "env-pat")],
+            expected: "env-pat",
+        },
+        TokenCase {
+            name: "no token leaves GH_TOKEN unset",
+            file: None,
+            env: &[],
+            expected: "<unset>",
+        },
+        TokenCase {
+            name: "an explicit GH_TOKEN wins",
+            file: Some("GITHUB_PERSONAL_ACCESS_TOKEN=file-token\n"),
+            env: &[("GH_TOKEN", "caller-token")],
+            expected: "caller-token",
+        },
+    ];
+    for path in &paths {
+        for case in &cases {
+            match case.file {
+                Some(content) => fs::write(&env_file, content).expect("write .env.local"),
+                None => {
+                    let _ = fs::remove_file(&env_file);
+                }
+            }
+            let output = run_isolated(Command::new(&link), &home, path, case.env, "");
+            assert!(
+                output.status.success(),
+                "{}: gh wrapper failed: {}",
+                case.name,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                case.expected,
+                "{} (PATH={path})",
+                case.name
+            );
+        }
+    }
+
+    // A changed .env.local applies to the next call and to git push.
+    fs::write(&env_file, "GITHUB_PERSONAL_ACCESS_TOKEN=first-token\n").expect("write");
+    let first = run_isolated(Command::new(&link), &home, &base_path, &[], "");
+    assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "first-token");
+    fs::write(&env_file, "GITHUB_PERSONAL_ACCESS_TOKEN=second-token\n").expect("write");
+    let mut fill = Command::new("git");
+    fill.args(["credential", "fill"]);
+    let filled = run_isolated(
+        fill,
+        &home,
+        &base_path,
+        &[],
+        "protocol=https\nhost=github.com\n\n",
+    );
+    assert!(
+        filled.status.success(),
+        "git credential fill failed: {}",
+        String::from_utf8_lossy(&filled.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&filled.stdout).contains("password=second-token\n"),
+        "git must read the current .env.local token through the wrapper"
+    );
+
+    // With no real gh, the wrapper must fail clearly instead of calling itself.
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(&tools).expect("create tools dir");
+    for tool in ["bash", "readlink", "dirname"] {
+        let target = find_on_path(tool)
+            .or_else(|| Some(Path::new("/usr/bin").join(tool)).filter(|path| path.is_file()))
+            .unwrap_or_else(|| panic!("{tool} is required for this test"));
+        symlink(target, tools.join(tool)).expect("link tool");
+    }
+    let missing = run_isolated(
+        Command::new(&link),
+        &home,
+        &format!("{link_dir}:{}", tools.display()),
+        &[],
+        "",
+    );
+    assert_eq!(missing.status.code(), Some(127), "a missing gh exits 127");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("GitHub CLI is not installed"),
+        "a missing gh must name the fix: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
 }
 
 #[test]
@@ -827,15 +1108,15 @@ fn every_harness_is_wired_to_the_github_mcp_server() {
         contract,
     );
 
-    // The launcher is the single credential seam: file key first, inherited
-    // env second, and the pinned binary reached only through `exec` so no
-    // extra shell process outlives the handshake.
+    // The launcher shares the one resolver with the gh wrapper: file key first,
+    // inherited env second. The pinned binary is reached only through `exec`
+    // so no extra shell process outlives the handshake.
     require_fragments(
         &read_live(".devcontainer/github-mcp.sh"),
         &[
-            "../.env.local",
-            "GITHUB_PERSONAL_ACCESS_TOKEN|GITHUB_MCP_PAT",
-            "GITHUB_PERSONAL_ACCESS_TOKEN:-",
+            "github-token.sh",
+            "github_token_from_env_or_file",
+            "export GITHUB_PERSONAL_ACCESS_TOKEN=",
             "exec github-mcp-server",
         ],
         contract,

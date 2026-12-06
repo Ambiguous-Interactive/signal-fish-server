@@ -41,7 +41,12 @@ if ! configure_user_npm_prefix; then
     echo "[post-start] Warning: could not configure the user-owned npm prefix."
 fi
 
-# GitHub CLI authentication is create-time only; post-start stays offline.
+# Regenerate the gh wrapper link and git's github.com credential helper. This
+# is offline: the wrapper reads .env.local on each use and stores no token.
+if ! wire_github_cli; then
+    echo "[post-start] Warning: GitHub CLI wiring failed; gh and git push may prompt."
+fi
+
 if ! configure_codex_mcp_servers; then
     echo "[post-start] Warning: Codex MCP configuration failed; continuing."
 fi

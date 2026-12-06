@@ -100,12 +100,16 @@ paths and versions, and restores the previous OpenCode binary on failure.
 
 ## GitHub CLI
 
-`post-create` auto-authenticates `gh` from `GITHUB_PERSONAL_ACCESS_TOKEN` or
-`GITHUB_MCP_PAT` in the environment or `.env.local`. The token is piped to
-`gh auth login --with-token`; it is never echoed, logged, or passed as a
-command-line argument. `gh` stores it in its `0600` `hosts.yml`, and
-`gh auth setup-git` wires the same credential for `git push`. Post-start stays
-offline and does not re-run authentication.
+The image installs `gh`. Post-create and post-start link
+`~/.local/bin/gh` (the durable agent volume) to `.devcontainer/gh-env.sh` and
+set git's `github.com` credential helper to that link. Both steps are offline.
+
+On each call, the wrapper reads `GITHUB_PERSONAL_ACCESS_TOKEN` or
+`GITHUB_MCP_PAT` from `.env.local` or the environment, with the same resolver
+as the GitHub MCP launcher (`.devcontainer/github-token.sh`). It passes the
+token to the real `gh` only as `GH_TOKEN`. Nothing is stored, echoed, or
+logged. A changed `.env.local` applies to the next `gh` command or `git push`
+without a rebuild. An explicit `GH_TOKEN` or `GITHUB_TOKEN` wins.
 
 ## Migration
 

@@ -82,9 +82,14 @@ description: >-
    (zai-mcp.mjs precedence) and falls back to the inherited value; with
    neither it starts unauthenticated (interactive device flow), so
    credential-free containers never hard-fail. Auth is never stored in
-   config. The lifecycle also auto-authenticates `gh` from the same
-   environment/`.env.local` token via `gh auth login --with-token`; the token is
-   piped on stdin and never echoed, logged, or passed as an argument.
+   config. `.devcontainer/github-token.sh` is the one resolver for this
+   launcher and for `gh`. The image installs `gh` (devcontainer feature).
+   Post-create and post-start, offline, link `~/.local/bin/gh` (durable
+   volume) to `.devcontainer/gh-env.sh` and set git's `github.com` credential
+   helper to `<link> auth git-credential`. The wrapper reads the token on each
+   call and passes it only as `GH_TOKEN` to the real `gh`, so a changed
+   `.env.local` applies to the next `gh` or `git push` without a rebuild. An
+   explicit `GH_TOKEN` or `GITHUB_TOKEN` wins. No login copy is stored.
 
 8. **Z.AI MCP everywhere**: all frontends invoke `.devcontainer/zai-mcp.mjs`
    over stdio. It parses repository `.env.local` at startup using Node `parseEnv`;

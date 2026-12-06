@@ -105,6 +105,22 @@ if ! env -i PATH="/home/vscode/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/u
     exit 1
 fi
 
+# gh must exist without a token, so a credential-free CI build catches a
+# missing binary. The PATH entry must be the live .env.local wrapper, and git
+# must take github.com credentials from it.
+if [[ "$(readlink -f "$(command -v gh)")" != "$(readlink -f "$workspace_root/.devcontainer/gh-env.sh")" ]]; then
+    echo "ERROR: gh on PATH is not the .devcontainer/gh-env.sh wrapper." >&2
+    exit 1
+fi
+if ! gh --version >/dev/null 2>&1; then
+    echo "ERROR: the GitHub CLI is not installed behind the gh wrapper." >&2
+    exit 1
+fi
+if ! git config --global --get-all credential.https://github.com.helper |
+    grep -qxF '!/home/vscode/.local/bin/gh auth git-credential'; then
+    echo "ERROR: git does not use the gh wrapper for github.com credentials." >&2
+    exit 1
+fi
 if [[ -n "${GITHUB_PERSONAL_ACCESS_TOKEN:-${GITHUB_MCP_PAT:-}}" ]]; then
     if ! gh auth status --hostname github.com >/dev/null 2>&1; then
         echo "ERROR: gh is not authenticated even though a GitHub token is present." >&2
