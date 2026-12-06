@@ -7078,6 +7078,7 @@ mod relay_projection_cache_tests {
             &snapshot,
             &crate::server::OutboundQueueSample::default(),
             &crate::server::LiveStateSample::default(),
+            &crate::websocket::SocketIoSample::default(),
             tokio::time::Instant::now(),
         );
         for expected in [
@@ -7169,6 +7170,7 @@ mod relay_projection_cache_tests {
             &server.metrics.snapshot().await,
             &crate::server::OutboundQueueSample::default(),
             &crate::server::LiveStateSample::default(),
+            &crate::websocket::SocketIoSample::default(),
             tokio::time::Instant::now(),
         );
         assert!(

@@ -83,14 +83,15 @@ impl<A> VerifiedClientCertificateAcceptor<A> {
 }
 
 #[cfg(feature = "tls")]
-impl<A, S> Accept<TcpStream, S> for VerifiedClientCertificateAcceptor<A>
+impl<A, S, I> Accept<TcpStream, S> for VerifiedClientCertificateAcceptor<A>
 where
-    A: Accept<TcpStream, S, Stream = TlsStream<TcpStream>> + Clone + Send + Sync + 'static,
+    A: Accept<TcpStream, S, Stream = TlsStream<I>> + Clone + Send + Sync + 'static,
     A::Future: Send + 'static,
     A::Service: Send + 'static,
     S: Send + 'static,
+    I: Send + 'static,
 {
-    type Stream = TlsStream<TcpStream>;
+    type Stream = TlsStream<I>;
     type Service = AddExtension<A::Service, VerifiedClientCertificate>;
     type Future = BoxFuture<'static, io::Result<(Self::Stream, Self::Service)>>;
 

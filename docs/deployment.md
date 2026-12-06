@@ -465,6 +465,10 @@ Protocol-v3 delivery outcomes are exported as `signal_fish_websocket_delivery_cl
 `/metrics?includeSnapshot=true` at `metricsSnapshot.connections.delivery_by_class`. At quiescence, each class's `attempted` count equals the sum of its terminal outcomes; sustained
 `abandoned`, `dropped_full`, or `unsupported_format` values deserve operator attention, while `superseded` and `dropped` may be intentional class policy.
 
+Socket I/O is exported as `signal_fish_socket_writes_total`, `signal_fish_socket_write_bytes_total`, `signal_fish_socket_reads_total`, and `signal_fish_socket_read_bytes_total`.
+They count successful read and write calls on the TCP sockets that this process accepts, below TLS and WebSocket framing. All HTTP traffic counts, including metrics scrapes. A
+partial write counts once. Embedders that serve through `bind_serve_listener` and `axum::serve` are not counted.
+
 ### Rate-Limit Rejection Forensics
 
 The global rejection counters say that the server rejects. The server log says who. Each limiter writes two info lines per affected player or room per window:

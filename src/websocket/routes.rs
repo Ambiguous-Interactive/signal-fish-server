@@ -256,7 +256,7 @@ pub async fn serve_with_http_header_deadline(
 
                     tokio::pin!(connection_shutdown);
                     let conn = builder.serve_connection_with_upgrades(
-                        TokioIo::new(stream),
+                        TokioIo::new(super::CountingIo::new(stream)),
                         hyper_service,
                     );
                     tokio::pin!(conn);
@@ -302,20 +302,21 @@ fn is_accept_connection_error(error: &std::io::Error) -> bool {
 /// `axum_server` acceptor that applies `configure_accepted_socket` to the raw
 /// TCP stream before the TLS handshake, so the TLS serve path shares the exact
 /// accepted-socket configuration (and warn-and-continue semantics) of the plain
-/// `tap_io` path (issue #197).
+/// `tap_io` path (issue #197). It wraps the raw stream in [`super::CountingIo`]
+/// below TLS, so the socket counters see each socket write (issue #1923).
 #[cfg(feature = "tls")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConfiguredAcceptor;
 
 #[cfg(feature = "tls")]
 impl<S> axum_server::accept::Accept<TcpStream, S> for ConfiguredAcceptor {
-    type Stream = TcpStream;
+    type Stream = super::CountingIo<TcpStream>;
     type Service = S;
-    type Future = std::future::Ready<std::io::Result<(TcpStream, S)>>;
+    type Future = std::future::Ready<std::io::Result<(Self::Stream, S)>>;
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         configure_accepted_socket(&stream);
-        std::future::ready(Ok((stream, service)))
+        std::future::ready(Ok((super::CountingIo::new(stream), service)))
     }
 }
 
@@ -880,11 +881,18 @@ mod tests {
         let addr = listener.local_addr().expect("read listener address");
         let accept = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept loopback client");
-            let (stream, ()) = ConfiguredAcceptor
+            let (mut stream, ()) = ConfiguredAcceptor
                 .accept(stream, ())
                 .await
                 .expect("configured acceptor");
+            // The TLS path counts raw socket writes below TLS (issue #1923).
+            let before = crate::websocket::ACCEPTED_SOCKET_IO.sample().writes;
+            tokio::io::AsyncWriteExt::write_all(&mut stream, b"x")
+                .await
+                .expect("write through the counted stream");
+            assert!(crate::websocket::ACCEPTED_SOCKET_IO.sample().writes > before);
             stream
+                .get_ref()
                 .nodelay()
                 .expect("read TCP_NODELAY on accepted socket")
         });
@@ -977,11 +985,10 @@ mod tests {
             HttpServeTimeouts::production(Duration::from_secs(5)),
             shutdown_rx,
         ));
+        let socket_io_before = crate::websocket::ACCEPTED_SOCKET_IO.sample();
+        let request = b"GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let mut client = TcpStream::connect(addr).await.unwrap();
-        client
-            .write_all(b"GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
+        client.write_all(request).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("the real request must reach its held response");
@@ -1008,6 +1015,13 @@ mod tests {
         assert!(!completed_early, "shutdown must retain the active request");
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
         assert!(response.ends_with(b"finished"));
+        // The plain path counts accepted-socket I/O (issue #1923). Other tests
+        // share the process-wide counters, so only lower bounds hold.
+        let socket_io = crate::websocket::ACCEPTED_SOCKET_IO.sample();
+        assert!(socket_io.writes > socket_io_before.writes);
+        assert!(socket_io.write_bytes - socket_io_before.write_bytes >= response.len() as u64);
+        assert!(socket_io.reads > socket_io_before.reads);
+        assert!(socket_io.read_bytes - socket_io_before.read_bytes >= request.len() as u64);
     }
 
     /// Issue #553: an HTTP/2 client that completes the connection preface and

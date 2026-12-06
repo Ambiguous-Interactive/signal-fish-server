@@ -724,6 +724,7 @@ pub async fn prometheus_metrics_handler(
         &snapshot,
         &queue_sample,
         &live_sample,
+        &super::ACCEPTED_SOCKET_IO.sample(),
         tokio::time::Instant::now(),
     );
     let headers = [(

@@ -11,6 +11,7 @@
 // - routes: HTTP route setup (health, metrics, etc.)
 // - metrics: Metrics endpoints and authentication
 // - prometheus: Prometheus metrics rendering
+// - socket_io: Socket read and write counters for accepted connections
 
 use std::{future::Future, time::Duration};
 use tokio::time::Instant;
@@ -22,10 +23,13 @@ mod metrics;
 pub(crate) mod prometheus;
 mod routes;
 mod sending;
+mod socket_io;
 mod token_binding;
 mod upgrade_rejection_log;
 
 pub(crate) use sending::{project_reconnect_payload_for_v3, RelayFrameCache};
+pub use socket_io::CountingIo;
+pub(crate) use socket_io::{SocketIoSample, ACCEPTED_SOCKET_IO};
 
 /// Run an operation only while its exclusive deadline remains live.
 ///
