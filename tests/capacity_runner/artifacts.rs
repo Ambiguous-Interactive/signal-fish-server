@@ -59,8 +59,13 @@ use crate::schedule::build_run_shape;
 /// sends and receipts, validates the configured application size, and reports
 /// byte totals by phase and direction. Receipt timestamps precede decoding.
 /// Version 10 embeds host-declared external config and binary evidence.
-pub const SCHEMA_VERSION: u64 = 10;
-const ROOM_SPOOL_SCHEMA_VERSION: u64 = 11;
+/// Version 11 is version 10 with room-spool capture. Version 12 splits server
+/// CPU into user and system time, records server thread context switches and
+/// accepted-socket counters in every interval sample, and adds the
+/// replay-derived `server_resources` summary. Version 13 is version 12 with
+/// room-spool capture.
+pub const SCHEMA_VERSION: u64 = 12;
+const ROOM_SPOOL_SCHEMA_VERSION: u64 = 13;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DELIVERIES_FILE: &str = "deliveries.jsonl";
@@ -427,6 +432,12 @@ pub struct IntervalSample {
     pub server_rss_bytes: Option<u64>,
     /// Cumulative CPU seconds (user + system) the server process consumed.
     pub server_cpu_seconds: Option<f64>,
+    /// The user and system parts of `server_cpu_seconds`, from the same
+    /// `/proc/<pid>/stat` read. Null in old artifacts.
+    #[serde(default)]
+    pub server_user_cpu_seconds: Option<f64>,
+    #[serde(default)]
+    pub server_system_cpu_seconds: Option<f64>,
     /// Cgroup memory usage of the server process.
     pub cgroup_memory_bytes: Option<u64>,
     /// Resident set size of the generator (this runner process).
@@ -445,6 +456,10 @@ pub struct IntervalSample {
     /// hosts retain null. Reads occur within the resource timing boundary.
     #[serde(default)]
     pub generator_scheduling: Option<diagnostics::ProcessScheduling>,
+    /// The server's OS threads, with context switches summed over every
+    /// thread. Null for an external endpoint and in old artifacts.
+    #[serde(default)]
+    pub server_scheduling: Option<diagnostics::ProcessScheduling>,
     /// Kernel TCP socket-buffer memory of the server process, in pages
     /// (TCP + TCP6 `mem` from `/proc/<pid>/net/sockstat`).
     pub server_socket_tcp_mem_pages: Option<u64>,
@@ -455,6 +470,95 @@ pub struct IntervalSample {
     /// as an explicit event, not skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrape_error: Option<String>,
+}
+
+/// Server resource use between the first and last interval samples whose
+/// scrape succeeded. Replay derives it from `intervals.jsonl`. A field is
+/// null when either end lacks its value. The first sample comes one sample
+/// interval after the run epoch, so the window can miss early warm-up
+/// traffic: divide only by receipts inside the same window.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServerResources {
+    pub first_t_us: u64,
+    pub last_t_us: u64,
+    /// User and system CPU time, in exact 10 ms kernel ticks.
+    pub user_cpu_ms: Option<u64>,
+    pub system_cpu_ms: Option<u64>,
+    /// Context switches of the threads alive at the last sample, matched by
+    /// thread id and start time. A thread that exits in the window drops out.
+    pub context_switches: Option<diagnostics::ContextSwitches>,
+    /// Accepted-socket read and write calls and bytes (all HTTP traffic on
+    /// accepted sockets, including metrics scrapes).
+    pub socket_writes: Option<u64>,
+    pub socket_write_bytes: Option<u64>,
+    pub socket_reads: Option<u64>,
+    pub socket_read_bytes: Option<u64>,
+}
+
+/// Derive [`ServerResources`] from interval samples. `None` with fewer than
+/// two successful scrapes.
+pub fn server_resources(samples: &[IntervalSample]) -> Option<ServerResources> {
+    let mut scraped = samples
+        .iter()
+        .filter(|sample| sample.scrape_error.is_none());
+    let first = scraped.next()?;
+    let last = scraped.next_back()?;
+    let cpu_ms = |read: fn(&IntervalSample) -> Option<f64>| {
+        let ticks = |sample: &IntervalSample| read(sample).and_then(cpu_ticks);
+        ticks(last)?.checked_sub(ticks(first)?)?.checked_mul(10)
+    };
+    let counter = |name: &str| {
+        let value = |sample: &IntervalSample| sample.counters.get(name)?.as_u64();
+        value(last)?.checked_sub(value(first)?)
+    };
+    Some(ServerResources {
+        first_t_us: first.t_us,
+        last_t_us: last.t_us,
+        user_cpu_ms: cpu_ms(|sample| sample.server_user_cpu_seconds),
+        system_cpu_ms: cpu_ms(|sample| sample.server_system_cpu_seconds),
+        context_switches: context_switch_delta(
+            first.server_scheduling.as_ref()?,
+            last.server_scheduling.as_ref()?,
+        ),
+        socket_writes: counter("signal_fish_socket_writes_total"),
+        socket_write_bytes: counter("signal_fish_socket_write_bytes_total"),
+        socket_reads: counter("signal_fish_socket_reads_total"),
+        socket_read_bytes: counter("signal_fish_socket_read_bytes_total"),
+    })
+}
+
+/// Whole 10 ms kernel ticks from recorded CPU seconds. Ticks are exact
+/// integers, so rounding absorbs float parse error. `None` for a negative,
+/// non-finite, or out-of-range value.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is a finite whole number in the u64 range"
+)]
+fn cpu_ticks(seconds: f64) -> Option<u64> {
+    const U64_LIMIT: f64 = 18_446_744_073_709_551_616.0;
+    let ticks = (seconds * 100.0).round();
+    (ticks.is_finite() && (0.0..U64_LIMIT).contains(&ticks)).then_some(ticks as u64)
+}
+
+/// Sum each last-sample thread's switches since the first sample. A thread
+/// absent from the first sample, or one whose id was reused, started inside
+/// the window, so all its switches count.
+fn context_switch_delta(
+    first: &diagnostics::ProcessScheduling,
+    last: &diagnostics::ProcessScheduling,
+) -> Option<diagnostics::ContextSwitches> {
+    last.threads
+        .iter()
+        .try_fold(diagnostics::ContextSwitches::default(), |total, thread| {
+            let now = thread.context_switches?;
+            let start = thread.start_time_ticks?;
+            let before = match first.threads.iter().find(|old| old.tid == thread.tid) {
+                Some(old) if old.start_time_ticks? == start => old.context_switches?,
+                _ => diagnostics::ContextSwitches::default(),
+            };
+            total.checked_add(now.checked_sub(before)?)
+        })
 }
 
 /// Everything a replay needs besides the deliveries file.
@@ -734,18 +838,23 @@ fn visit_jsonl_with_limits(
 
 /// Read the interval samples back from an output directory.
 pub fn read_intervals(output_dir: &Path) -> Result<Vec<IntervalSample>, String> {
+    let mut samples = Vec::new();
+    visit_intervals(output_dir, |sample| samples.push(sample))?;
+    Ok(samples)
+}
+
+/// Stream the interval samples within the replay limits.
+fn visit_intervals(output_dir: &Path, mut visit: impl FnMut(IntervalSample)) -> Result<(), String> {
     let path = output_dir.join(INTERVALS_FILE);
     let file =
         fs::File::open(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let mut samples = Vec::new();
     visit_jsonl(BufReader::new(file), &path, |line| {
-        samples.push(
+        visit(
             serde_json::from_slice(line)
                 .map_err(|error| format!("parse an {} line: {error}", path.display()))?,
         );
         Ok(())
-    })?;
-    Ok(samples)
+    })
 }
 
 fn read_delivery_event(line: &[u8], path: &Path) -> Result<DeliveryEvent<String>, String> {
@@ -972,7 +1081,30 @@ fn read_records_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<R
 /// re-summarize the recorded events. The result must equal the recorded
 /// summary — the run summary is never authoritative over its raw events.
 pub fn replay(output_dir: &Path) -> Result<OutcomeSummary, String> {
-    replay_with_limits(output_dir, ReplayLimits::from_env()?)
+    let mut summary = replay_with_limits(output_dir, ReplayLimits::from_env()?)?;
+    // Fixtures without interval samples have no resource window. A run always
+    // writes the file, so its recorded summary still pins the window.
+    let intervals = output_dir.join(INTERVALS_FILE);
+    if !intervals
+        .try_exists()
+        .map_err(|error| format!("inspect {}: {error}", intervals.display()))?
+    {
+        return Ok(summary);
+    }
+    // Keep only the window ends: a long run has many samples.
+    let mut window = Vec::with_capacity(2);
+    visit_intervals(output_dir, |sample| {
+        if sample.scrape_error.is_some() {
+            return;
+        }
+        if window.len() == 2 {
+            window[1] = sample;
+        } else {
+            window.push(sample);
+        }
+    })?;
+    summary.server_resources = server_resources(&window);
+    Ok(summary)
 }
 
 fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<OutcomeSummary, String> {
@@ -2125,25 +2257,118 @@ mod tests {
     }
 
     #[test]
+    fn server_resources_take_exact_deltas_across_thread_churn() {
+        let thread = |tid, start, voluntary, nonvoluntary| {
+            serde_json::json!({"tid":tid,"name":null,"start_time_ticks":start,"state":null,
+                "wait_channel":null,"counters":null,"context_switches":
+                {"voluntary":voluntary,"nonvoluntary":nonvoluntary}})
+        };
+        let sample = |t_us: u64, user: f64, writes: u64, threads: Vec<Value>| {
+            serde_json::from_value::<IntervalSample>(serde_json::json!({
+                "t_us": t_us,
+                "counters": {"signal_fish_socket_writes_total": writes,
+                    "signal_fish_socket_write_bytes_total": writes * 100,
+                    "signal_fish_socket_reads_total": 2,
+                    "signal_fish_socket_read_bytes_total": 50},
+                "server_user_cpu_seconds": user,
+                "server_system_cpu_seconds": 0.07,
+                "server_scheduling": {"schedstats_enabled": null, "threads": threads,
+                    "context_switches": null},
+            }))
+            .unwrap()
+        };
+        // Thread 1 persists, thread 2 exits, thread 3 starts in the window,
+        // and thread 4's id is reused by a new thread.
+        let first = sample(
+            10,
+            0.1,
+            5,
+            vec![
+                thread(1, 100, 10, 1),
+                thread(2, 100, 50, 5),
+                thread(4, 100, 70, 7),
+            ],
+        );
+        let mut failed = sample(20, 9.0, 999, Vec::new());
+        failed.scrape_error = Some("timeout".into());
+        // 0.3 - 0.1 is not exact in binary; ticks round to 20 exactly.
+        let last = sample(
+            30,
+            0.3,
+            25,
+            vec![
+                thread(1, 100, 15, 3),
+                thread(3, 200, 4, 0),
+                thread(4, 300, 6, 1),
+            ],
+        );
+        let resources = server_resources(&[first.clone(), failed.clone(), last.clone()]).unwrap();
+        assert_eq!(
+            resources,
+            ServerResources {
+                first_t_us: 10,
+                last_t_us: 30,
+                user_cpu_ms: Some(200),
+                system_cpu_ms: Some(0),
+                context_switches: Some(diagnostics::ContextSwitches {
+                    // Thread 3 has no nonvoluntary switches.
+                    voluntary: 5 + 4 + 6,
+                    nonvoluntary: 2 + 1,
+                }),
+                socket_writes: Some(20),
+                socket_write_bytes: Some(2_000),
+                socket_reads: Some(0),
+                socket_read_bytes: Some(0),
+            }
+        );
+        // Fewer than two successful scrapes give no window.
+        assert_eq!(server_resources(&[first.clone(), failed]), None);
+        // A matched thread with unknown counts, or a counter that went back,
+        // makes that field unknown without hiding the others.
+        let mut unknown = last.clone();
+        unknown.server_scheduling.as_mut().unwrap().threads[0].context_switches = None;
+        unknown.counters["signal_fish_socket_writes_total"] = 1.into();
+        let resources = server_resources(&[first, unknown]).unwrap();
+        assert_eq!(resources.context_switches, None);
+        assert_eq!(resources.socket_writes, None);
+        assert_eq!(resources.user_cpu_ms, Some(200));
+    }
+
+    #[test]
     fn interval_thread_scheduling_preserves_raw_counters_and_unknown_kernel_switch() {
         let mut input = serde_json::json!({"t_us":9,"counters":{}});
         let old: IntervalSample = serde_json::from_value(input.clone()).unwrap();
         assert!(old.generator_scheduling.is_none());
+        assert!(old.server_scheduling.is_none());
+        assert!(old.server_user_cpu_seconds.is_none());
+        assert!(old.server_system_cpu_seconds.is_none());
+        // Schema 11 and older scheduling has no context switches: unknown.
+        let schema_11 = serde_json::json!({"schedstats_enabled":null,"threads":[
+            {"tid":17,"name":"w","start_time_ticks":1,"state":"S",
+             "wait_channel":null,"counters":null}]});
+        let schema_11: diagnostics::ProcessScheduling = serde_json::from_value(schema_11).unwrap();
+        assert_eq!(schema_11.context_switches, None);
+        assert_eq!(schema_11.threads[0].context_switches, None);
         let scheduling = serde_json::json!({"schedstats_enabled":null,"threads":[
             {"tid":17,"name":"tokio-runtime-w","start_time_ticks":123,"state":"S",
              "wait_channel":"futex_wait_queue","counters":{"runtime_ns":10,
-             "runqueue_wait_ns":20,"timeslices":30}},
+             "runqueue_wait_ns":20,"timeslices":30},
+             "context_switches":{"voluntary":40,"nonvoluntary":5}},
             {"tid":18,"name":null,"start_time_ticks":null,"state":null,
-             "wait_channel":null,"counters":null}]});
+             "wait_channel":null,"counters":null,"context_switches":null}],
+            "context_switches":null});
         input["generator_scheduling"] = scheduling.clone();
+        input["server_scheduling"] = scheduling.clone();
+        input["server_user_cpu_seconds"] = 0.52.into();
+        input["server_system_cpu_seconds"] = 0.07.into();
         let parsed: IntervalSample = serde_json::from_value(input).unwrap();
         let output = tempfile::tempdir().unwrap();
         write_intervals(output.path(), &[parsed]).unwrap();
-        let restored = read_intervals(output.path()).unwrap();
-        assert_eq!(
-            serde_json::to_value(&restored[0]).unwrap()["generator_scheduling"],
-            scheduling
-        );
+        let restored = serde_json::to_value(&read_intervals(output.path()).unwrap()[0]).unwrap();
+        assert_eq!(restored["generator_scheduling"], scheduling);
+        assert_eq!(restored["server_scheduling"], scheduling);
+        assert_eq!(restored["server_user_cpu_seconds"], 0.52);
+        assert_eq!(restored["server_system_cpu_seconds"], 0.07);
     }
 
     #[test]

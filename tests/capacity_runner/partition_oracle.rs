@@ -82,6 +82,7 @@ pub(super) fn evaluate_rooms(
         payload_bytes: Default::default(),
         experiment: None,
         unsupported_notices: count_u64(control.unsupported_notices.len()),
+        server_resources: None,
     };
     let mut histogram = oracle::latency_histogram([]);
     let mut lags = BTreeMap::<u64, u64>::new();

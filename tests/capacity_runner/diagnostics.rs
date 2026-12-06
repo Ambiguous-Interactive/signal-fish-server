@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 /// delivery-contract counters, the ingress/egress byte pair (the fan-out
 /// amplification pair), the scrape-time outbound-queue posture gauges, the
 /// scrape-time live-state gauges (rooms, occupants, pending publications,
-/// pending reconnections, replay rings), and the maintenance-sweep pair
-/// (same names the strict delivery suites assert on, parsed leniently
-/// here).
+/// pending reconnections, replay rings), the maintenance-sweep pair (same
+/// names the strict delivery suites assert on, parsed leniently here), and
+/// the accepted-socket read and write counters.
 pub const TRACKED_COUNTERS: &[&str] = &[
     "signal_fish_websocket_delivery_attempts_total",
     "signal_fish_websocket_deliveries_enqueued_total",
@@ -39,6 +39,10 @@ pub const TRACKED_COUNTERS: &[&str] = &[
     "signal_fish_replay_events_retained",
     "signal_fish_maintenance_sweeps_total",
     "signal_fish_maintenance_last_duration_milliseconds",
+    "signal_fish_socket_writes_total",
+    "signal_fish_socket_write_bytes_total",
+    "signal_fish_socket_reads_total",
+    "signal_fish_socket_read_bytes_total",
 ];
 
 /// SHA-256 of a file, hex-encoded (server binary and config overlay hashes).
@@ -208,39 +212,66 @@ pub fn cgroup_cpu_stats(_pid: u32) -> Option<CgroupCpuStats> {
     None
 }
 
-/// Cumulative CPU seconds (user + system) a process has consumed
-/// (`utime + stime` from `/proc/<pid>/stat`, normalized by the kernel's
-/// fixed `USER_HZ = 100` stub — Linux has reported these fields in 100
-/// ticks-per-second units on every proc(5) release since 2.6). `None`
-/// elsewhere or when the process is gone — recorded as unavailable, never
-/// guessed.
-#[cfg(target_os = "linux")]
-pub fn process_cpu_seconds(pid: u32) -> Option<f64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    cpu_seconds_from_stat(&stat)
+/// Cumulative user and system CPU ticks of a process (`utime` and `stime`
+/// from `/proc/<pid>/stat`), in the kernel's fixed `USER_HZ = 100` units —
+/// Linux has reported these fields in 100 ticks-per-second units on every
+/// proc(5) release since 2.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTicks {
+    pub user: u64,
+    pub system: u64,
 }
 
-/// Parse `utime + stime` (CPU seconds at the kernel's fixed `USER_HZ = 100`
-/// stub) out of a `/proc/<pid>/stat` body.
-#[cfg(target_os = "linux")]
-fn cpu_seconds_from_stat(stat: &str) -> Option<f64> {
+impl CpuTicks {
     const USER_HZ: f64 = 100.0;
+
+    pub fn user_seconds(self) -> f64 {
+        self.user as f64 / Self::USER_HZ
+    }
+
+    pub fn system_seconds(self) -> f64 {
+        self.system as f64 / Self::USER_HZ
+    }
+
+    /// User plus system seconds, summed in ticks before the division.
+    pub fn total_seconds(self) -> f64 {
+        self.user.saturating_add(self.system) as f64 / Self::USER_HZ
+    }
+}
+
+/// Cumulative CPU ticks of a process. `None` elsewhere or when the process is
+/// gone — recorded as unavailable, never guessed.
+#[cfg(target_os = "linux")]
+pub fn process_cpu_ticks(pid: u32) -> Option<CpuTicks> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    cpu_ticks_from_stat(&stat)
+}
+
+/// Parse `utime` and `stime` out of a `/proc/<pid>/stat` body.
+#[cfg(target_os = "linux")]
+fn cpu_ticks_from_stat(stat: &str) -> Option<CpuTicks> {
     // The second field (comm) is parenthesized and may contain spaces, so
     // scan past its closing parenthesis before splitting on whitespace.
     let after_comm = stat.rsplit_once(')').map(|(_, rest)| rest)?;
     let fields = after_comm.split_whitespace().collect::<Vec<_>>();
     // Fields after comm are 1-based in proc(5); utime is 14, stime is 15, so
     // the 0-based positions in this slice are 11 and 12.
-    let utime = fields.get(11)?.parse::<u64>().ok()?;
-    let stime = fields.get(12)?.parse::<u64>().ok()?;
-    Some((utime + stime) as f64 / USER_HZ)
+    Some(CpuTicks {
+        user: fields.get(11)?.parse().ok()?,
+        system: fields.get(12)?.parse().ok()?,
+    })
 }
 
-/// Cumulative CPU seconds of a process (`None` off-Linux — recorded as
+/// Cumulative CPU ticks of a process (`None` off-Linux — recorded as
 /// unavailable).
 #[cfg(not(target_os = "linux"))]
-pub fn process_cpu_seconds(_pid: u32) -> Option<f64> {
+pub fn process_cpu_ticks(_pid: u32) -> Option<CpuTicks> {
     None
+}
+
+/// Cumulative CPU seconds (user + system) a process has consumed.
+pub fn process_cpu_seconds(pid: u32) -> Option<f64> {
+    process_cpu_ticks(pid).map(CpuTicks::total_seconds)
 }
 
 /// A non-atomic snapshot of the generator's OS threads. Match a thread by
@@ -252,6 +283,36 @@ pub struct ProcessScheduling {
     /// Kernel switch when exposed; `None` means unknown, not enabled.
     pub schedstats_enabled: Option<bool>,
     pub threads: Vec<ThreadScheduling>,
+    /// Sum of every current thread's context switches. `/proc/<pid>/status`
+    /// counts the main thread only. `None` when a thread's counts are
+    /// unreadable, and in old artifacts. Exited threads drop out of the sum.
+    #[serde(default)]
+    pub context_switches: Option<ContextSwitches>,
+}
+
+/// Cumulative context switches from a thread's `status` file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextSwitches {
+    /// `voluntary_ctxt_switches`: the thread blocked or yielded.
+    pub voluntary: u64,
+    /// `nonvoluntary_ctxt_switches`: the scheduler preempted the thread.
+    pub nonvoluntary: u64,
+}
+
+impl ContextSwitches {
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            voluntary: self.voluntary.checked_add(other.voluntary)?,
+            nonvoluntary: self.nonvoluntary.checked_add(other.nonvoluntary)?,
+        })
+    }
+
+    pub fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(Self {
+            voluntary: self.voluntary.checked_sub(other.voluntary)?,
+            nonvoluntary: self.nonvoluntary.checked_sub(other.nonvoluntary)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -265,6 +326,10 @@ pub struct ThreadScheduling {
     pub wait_channel: Option<String>,
     /// Raw schedstat counters; an unreadable or malformed file stays null.
     pub counters: Option<ThreadSchedulingCounters>,
+    /// Context switches from `status`; null when unreadable and in old
+    /// artifacts.
+    #[serde(default)]
+    pub context_switches: Option<ContextSwitches>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -292,7 +357,7 @@ fn process_scheduling_from(pid: u32, proc_root: &Path) -> Option<ProcessScheduli
     let threads = tids
         .into_iter()
         .map(|tid| thread_scheduling_at(tid, &task_root.join(tid.to_string())))
-        .collect();
+        .collect::<Vec<_>>();
     let schedstats_enabled = std::fs::read_to_string(proc_root.join("sys/kernel/sched_schedstats"))
         .ok()
         .and_then(|text| match text.trim() {
@@ -300,9 +365,15 @@ fn process_scheduling_from(pid: u32, proc_root: &Path) -> Option<ProcessScheduli
             "0" => Some(false),
             _ => None,
         });
+    let context_switches = threads
+        .iter()
+        .try_fold(ContextSwitches::default(), |total, thread| {
+            total.checked_add(thread.context_switches?)
+        });
     Some(ProcessScheduling {
         schedstats_enabled,
         threads,
+        context_switches,
     })
 }
 
@@ -338,7 +409,36 @@ fn thread_scheduling_at(tid: u32, task: &Path) -> ThreadScheduling {
         counters: std::fs::read_to_string(task.join("schedstat"))
             .ok()
             .and_then(|text| thread_scheduling_counters(&text)),
+        context_switches: std::fs::read_to_string(task.join("status"))
+            .ok()
+            .and_then(|text| context_switches_from_status(&text)),
     }
+}
+
+/// Parse both context-switch lines out of a task `status` body. A missing,
+/// repeated, or malformed line makes the pair unavailable.
+#[cfg(target_os = "linux")]
+fn context_switches_from_status(text: &str) -> Option<ContextSwitches> {
+    let mut voluntary = None;
+    let mut nonvoluntary = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let target = match key {
+            "voluntary_ctxt_switches" => &mut voluntary,
+            "nonvoluntary_ctxt_switches" => &mut nonvoluntary,
+            _ => continue,
+        };
+        if target.is_some() {
+            return None;
+        }
+        *target = Some(value.trim().parse().ok()?);
+    }
+    Some(ContextSwitches {
+        voluntary: voluntary?,
+        nonvoluntary: nonvoluntary?,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -645,6 +745,81 @@ mod tests {
         assert_eq!(process_scheduling_from(42, proc_root.path()), None);
     }
 
+    /// `/proc/<pid>/status` counts the main thread only, so the process total
+    /// sums `task/*/status` (issue #1923).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn context_switches_sum_the_main_thread_and_its_workers() {
+        let proc_root = tempfile::tempdir().unwrap();
+        let tasks = proc_root.path().join("42/task");
+        for (tid, voluntary, nonvoluntary) in [(42, 100, 7), (43, 2_000, 30)] {
+            let task = tasks.join(tid.to_string());
+            std::fs::create_dir_all(&task).unwrap();
+            std::fs::write(
+                task.join("status"),
+                format!(
+                    "Name:\tsignal-fish\nState:\tS (sleeping)\nThreads:\t2\n\
+                     voluntary_ctxt_switches:\t{voluntary}\n\
+                     nonvoluntary_ctxt_switches:\t{nonvoluntary}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let snapshot = process_scheduling_from(42, proc_root.path()).unwrap();
+        assert_eq!(
+            snapshot
+                .threads
+                .iter()
+                .map(|thread| thread.context_switches)
+                .collect::<Vec<_>>(),
+            [
+                Some(ContextSwitches {
+                    voluntary: 100,
+                    nonvoluntary: 7
+                }),
+                Some(ContextSwitches {
+                    voluntary: 2_000,
+                    nonvoluntary: 30
+                }),
+            ]
+        );
+        assert_eq!(
+            snapshot.context_switches,
+            Some(ContextSwitches {
+                voluntary: 2_100,
+                nonvoluntary: 37
+            })
+        );
+        // A thread without readable counts makes the process total unknown.
+        std::fs::remove_file(tasks.join("43/status")).unwrap();
+        let partial = process_scheduling_from(42, proc_root.path()).unwrap();
+        assert_eq!(partial.threads[1].context_switches, None);
+        assert_eq!(partial.context_switches, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn context_switches_reject_missing_duplicate_and_malformed_fields() {
+        let both = "voluntary_ctxt_switches:\t5\nnonvoluntary_ctxt_switches:\t6\n";
+        assert_eq!(
+            context_switches_from_status(both),
+            Some(ContextSwitches {
+                voluntary: 5,
+                nonvoluntary: 6
+            })
+        );
+        for text in [
+            "",
+            "voluntary_ctxt_switches:\t5\n",
+            "nonvoluntary_ctxt_switches:\t6\n",
+            "voluntary_ctxt_switches:\tx\nnonvoluntary_ctxt_switches:\t6\n",
+            "voluntary_ctxt_switches:\t5\nvoluntary_ctxt_switches:\t5\nnonvoluntary_ctxt_switches:\t6\n",
+            "voluntary_ctxt_switches:\t5 6\nnonvoluntary_ctxt_switches:\t6\n",
+        ] {
+            assert_eq!(context_switches_from_status(text), None, "{text:?}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn thread_scheduling_rejects_malformed_and_overflowed_kernel_fields() {
@@ -807,20 +982,45 @@ mod tests {
     // the USER_HZ=100 stub is exactly 0.59 CPU seconds.
     #[cfg(target_os = "linux")]
     #[test]
-    fn cpu_seconds_from_stat_sums_utime_and_stime_past_a_spaced_comm_name() {
+    fn cpu_ticks_from_stat_sums_utime_and_stime_past_a_spaced_comm_name() {
         let stat = "4242 (signal-fish-serve) S 1 4242 4242 0 -1 4194560 \
                     12345 0 0 0 52 7 0 0 20 0 8 0 1234567 123456789 9999 \
                     18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0\n";
-        assert_eq!(cpu_seconds_from_stat(stat), Some(0.59));
+        assert_eq!(
+            cpu_ticks_from_stat(stat).map(CpuTicks::total_seconds),
+            Some(0.59)
+        );
         // A body missing the CPU fields (truncated read) is unavailable.
-        assert_eq!(cpu_seconds_from_stat("1 (x) S 1 1 1 0 -1 0"), None);
+        assert_eq!(cpu_ticks_from_stat("1 (x) S 1 1 1 0 -1 0"), None);
         // Non-numeric CPU fields are unavailable, never guessed.
         assert_eq!(
-            cpu_seconds_from_stat(
+            cpu_ticks_from_stat(
                 "1 (x) S 1 1 1 0 -1 0 0 0 0 0 x y 0 0 20 0 1 0 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
             ),
             None
         );
+    }
+
+    /// The user and system halves stay separate: the #1921 primary measure
+    /// records them apart (issue #1923).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_ticks_from_stat_keeps_user_and_system_time_apart() {
+        let stat = "4242 (signal-fish-serve) S 1 4242 4242 0 -1 4194560 \
+                    12345 0 0 0 52 7 0 0 20 0 8 0 1234567 123456789 9999 \
+                    18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0\n";
+        let ticks = cpu_ticks_from_stat(stat).unwrap();
+        assert_eq!(
+            ticks,
+            CpuTicks {
+                user: 52,
+                system: 7
+            }
+        );
+        assert_eq!(ticks.user_seconds(), 0.52);
+        assert_eq!(ticks.system_seconds(), 0.07);
+        assert_eq!(ticks.total_seconds(), 0.59);
+        assert_eq!(cpu_ticks_from_stat("1 (x) S 1 1 1 0 -1 0"), None);
     }
 
     #[cfg(target_os = "linux")]

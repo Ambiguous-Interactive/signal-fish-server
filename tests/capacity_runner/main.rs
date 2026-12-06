@@ -582,6 +582,92 @@ async fn small_reliable_relay_scenario_passes_and_artifacts_replay_to_the_same_s
             assert!(sample.server_socket_udp_mem_pages.is_none());
         }
     }
+
+    // The CPU split, server context switches, and socket counters ride every
+    // interval sample, and the summary carries their run deltas (#1923).
+    for sample in &intervals {
+        for name in [
+            "signal_fish_socket_writes_total",
+            "signal_fish_socket_write_bytes_total",
+            "signal_fish_socket_reads_total",
+            "signal_fish_socket_read_bytes_total",
+        ] {
+            assert!(
+                sample
+                    .counters
+                    .get(name)
+                    .is_some_and(serde_json::Value::is_u64),
+                "{name} must be a recorded u64 in every interval sample, got {}",
+                sample.counters
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let ticks = |seconds: Option<f64>| (seconds.expect("server CPU") * 100.0).round();
+            assert_eq!(
+                ticks(sample.server_user_cpu_seconds) + ticks(sample.server_system_cpu_seconds),
+                ticks(sample.server_cpu_seconds),
+                "user plus system CPU must equal the total from the same read"
+            );
+            let scheduling = sample.server_scheduling.as_ref().expect("server threads");
+            assert!(
+                scheduling
+                    .threads
+                    .iter()
+                    .any(|thread| thread.context_switches.is_some()),
+                "server thread context switches must be recorded: {scheduling:?}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(sample.server_scheduling.is_none());
+    }
+    let resources = outcome
+        .summary
+        .server_resources
+        .as_ref()
+        .expect("summary server resources");
+    assert_eq!(resources.first_t_us, intervals[0].t_us);
+    assert_eq!(resources.last_t_us, last.t_us);
+    // The spawned server is fresh, so its lifetime count covers every
+    // receipt. The summary window starts at the first sample, one interval
+    // after the epoch, so it can miss early warm-up receipts.
+    let lifetime_writes = last.counters["signal_fish_socket_writes_total"]
+        .as_u64()
+        .expect("lifetime socket writes");
+    assert!(
+        lifetime_writes >= outcome.summary.totals.receipts,
+        "each relayed frame takes at least one socket write: {lifetime_writes} writes, \
+         {} receipts",
+        outcome.summary.totals.receipts
+    );
+    let socket_writes = resources.socket_writes.expect("socket write delta");
+    assert!(socket_writes > 0 && socket_writes <= lifetime_writes);
+    assert!(resources.socket_write_bytes.expect("write bytes") >= egress_bytes);
+    assert!(resources.socket_reads.expect("socket read delta") > 0);
+    assert!(resources.socket_read_bytes.expect("read bytes") >= relay_bytes);
+    #[cfg(target_os = "linux")]
+    {
+        let cpu_ms =
+            resources.user_cpu_ms.expect("user CPU") + resources.system_cpu_ms.expect("system CPU");
+        assert!(
+            cpu_ms > 0,
+            "a relay run must burn server CPU: {resources:?}"
+        );
+        let switches = resources.context_switches.expect("context switch delta");
+        assert!(
+            switches.voluntary > 0,
+            "server workers must block between frames: {switches:?}"
+        );
+    }
+    let recorded: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(output.path().join(artifacts::SUMMARY_FILE)).expect("summary file"),
+    )
+    .expect("summary JSON");
+    assert_eq!(
+        recorded["server_resources"],
+        serde_json::to_value(resources).expect("resources JSON"),
+        "summary.json must carry the resource deltas"
+    );
 }
 
 /// A paused generator shows up as scheduled-send latency — the pause lands
@@ -635,7 +721,7 @@ async fn injected_send_pause_lands_in_scheduled_send_latency_without_reducing_of
     );
     let manifest_path = output.path().join(artifacts::MANIFEST_FILE);
     let mut manifest = artifacts::read_manifest(output.path()).expect("read pause manifest");
-    assert_eq!(manifest.schema_version, 10);
+    assert_eq!(manifest.schema_version, 12);
     manifest.schema_version = 8;
     std::fs::write(
         manifest_path,
@@ -644,7 +730,7 @@ async fn injected_send_pause_lands_in_scheduled_send_latency_without_reducing_of
     .expect("write old-schema manifest");
     assert_eq!(
         artifacts::replay(output.path()).expect_err("reject old latency semantics"),
-        "unsupported artifact schema 8 (expected 10)"
+        "unsupported artifact schema 8 (expected 12)"
     );
 }
 
@@ -6987,7 +7073,7 @@ async fn room_spool_live_capture_preserves_reliable_replay() {
         .unwrap()
         .restore_hot_records(&mut reference, 32_000, u64::MAX)
         .unwrap();
-    let expected = oracle::summarize(
+    let mut expected = oracle::summarize(
         &plans,
         &roster,
         &reference,
@@ -6997,6 +7083,9 @@ async fn room_spool_live_capture_preserves_reliable_replay() {
         &churn,
         None,
     );
+    expected.server_resources =
+        artifacts::server_resources(&artifacts::read_intervals(&outcome.output_dir).unwrap());
+    assert!(expected.server_resources.is_some());
     assert_eq!(
         serde_json::to_value(&outcome.summary).unwrap(),
         serde_json::to_value(expected).unwrap(),

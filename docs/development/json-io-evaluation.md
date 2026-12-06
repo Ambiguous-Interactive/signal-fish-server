@@ -117,7 +117,57 @@ attribution.
 
 ### #1923 runner CPU split, context switches, socket writes
 
-Pending.
+Decision: accepted. Capacity runs now record the signals that #1926-#1928
+need.
+
+- Every interval sample records server user and system CPU from one
+  `/proc/<pid>/stat` read, beside the old total.
+- `server_scheduling` records each server thread and the sum of its
+  `voluntary_ctxt_switches` and `nonvoluntary_ctxt_switches`.
+  `/proc/<pid>/status` counts the main thread only.
+- The server wraps each accepted socket in `CountingIo`, below TLS, HTTP, and
+  WebSocket framing. `/metrics/prom` exports
+  `signal_fish_socket_{writes,write_bytes,reads,read_bytes}_total`. The
+  counters are process-wide, because the accept paths have no server handle.
+  They count every HTTP request, metrics scrapes too. The
+  `bind_serve_listener` seam is not counted.
+- `summary.json` gains `server_resources`: CPU in exact milliseconds, context
+  switches matched per thread, and socket calls between the first and last
+  successful samples. Replay derives it from `intervals.jsonl`. The artifact
+  schema is 12 (13 with room spool).
+
+Live finding: the small runner cell (336 receipts) made 372 server socket
+writes over the server lifetime, one write per relayed frame plus HTTP. The
+sample window held 293 writes: the first sample comes one sample interval
+(250 ms) after the epoch, and 48 warm-up receipts arrived before it. Divide
+window counts only by receipts inside the same window.
+
+Wrapper cost, 2026-12-06. Source `17374805` (A) against this slice (B).
+Release builds; C16 (2 rooms x 16 players, 500 sends per sender per second,
+1 KiB, 1 s warm-up, 4 s window, seed 1, 1,200,000 receipts per run); order
+A B B A A B; server on CPUs 0-7 and runner on CPUs 8-11, as in #1909. At
+about 17 us per receipt this cell needs about 4 CPUs, so the 2-CPU rule
+would saturate it. Server CPU is `utime + stime` ticks (10 ms) over the run.
+Rounds 3 and 4 also ran `perf stat -e instructions:u,cycles:u -p` on the
+server for the runner's lifetime. Every run was valid.
+
+| Round | B variant | A ticks (median) | B ticks (median) | A user insns (median) | B user insns (median) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | shared counters | 2050, 2077, 2049 (2050) | 2087, 2103, 2074 (2087) | - | - |
+| 2 | per-thread shards | 2048, 1970, 2018 (2018) | 2060, 2081, 2055 (2060) | - | - |
+| 3 | per-thread shards | 2038, 1973, 1976 (1976) | 1973, 2012, 1992 (1992) | 15.892 G | 15.975 G |
+| 4 | shared counters | 1891, 2038, 2033 (2033) | 1982, 2162, 1917 (1982) | 15.862 G | 15.854 G |
+
+- 2,050 ticks is 17.1 us of server CPU per receipt. About 66% is `stime`.
+- Shared counters (rounds 1 and 4): round 1 was 1.8% above A, 10 ticks
+  outside A's range. Round 4 was inside noise on CPU, user instructions
+  (-0.05%), and cycles. The A medians moved 4% between rounds, so a 2%
+  single-round difference is within host drift.
+- Per-thread shards were a test of cache-line contention. They added about
+  69 user instructions per receipt (+0.5%, thread-local lookup) and saved
+  nothing, so the shipped counters use one shared set.
+- The decision rules call a code change a gain only at 3% or more. The
+  counter cost is below that resolution.
 
 ### #1924 inbound parse bench and allocation gate
 
