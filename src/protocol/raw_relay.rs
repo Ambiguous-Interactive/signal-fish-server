@@ -15,10 +15,11 @@
 //! - It skips unknown envelope keys with `IgnoredAny`, as serde does.
 //! - It reads the content with the same field rules as the typed variant:
 //!   the same field types, unknown fields skipped, and duplicates refused.
-//! - It checks the payload once with a visitor that builds nothing. That
-//!   check applies the rules that the typed `Value` decode applies and the
+//! - It checks the payload with a visitor that builds nothing. That check
+//!   applies the rules that the typed `Value` decode applies and the
 //!   `RawValue` skip does not: the number range, lone surrogates, and the
-//!   nesting depth.
+//!   nesting depth. serde_json 1.0.157 also scans each borrowed `RawValue`
+//!   once more when it creates it, so the payload is scanned three times.
 //!
 //! It leaves these cases to the typed parse:
 //!
@@ -26,7 +27,8 @@
 //!   which also checks the unknown content fields.
 //! - An array envelope, and a tag that is not a JSON string.
 //! - Any other message type.
-//! - A payload object key equal to serde_json's raw-value token (#1960).
+//! - A payload object key that starts with `$serde_json::private::`, such as
+//!   the raw-value token (#1960).
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -48,6 +50,11 @@ const PAYLOAD_MAX_DEPTH: u8 = 125;
 /// The object key that serde_json's `Value` decode reads as an embedded raw
 /// value instead of a member (serde_json `raw_value` feature).
 const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// The prefix of every serde_json private key. With other serde_json
+/// features (`arbitrary_precision`), the `Value` decode reads more of these
+/// keys specially, so the fast path refuses all of them.
+const SERDE_JSON_PRIVATE_KEY_PREFIX: &str = "$serde_json::private::";
 
 /// A `GameData` or `Signal` client frame with its payload kept as raw JSON.
 #[derive(Debug, Clone, Copy)]
@@ -123,10 +130,13 @@ enum EnvelopeKey {
     Other,
 }
 
-impl<'de> DeserializeSeed<'de> for EnvelopeKey {
-    type Value = Self;
+/// Reads one envelope key as an [`EnvelopeKey`].
+struct EnvelopeKeySeed;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self, D::Error>
+impl<'de> DeserializeSeed<'de> for EnvelopeKeySeed {
+    type Value = EnvelopeKey;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<EnvelopeKey, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -134,21 +144,21 @@ impl<'de> DeserializeSeed<'de> for EnvelopeKey {
     }
 }
 
-impl Visitor<'_> for EnvelopeKey {
-    type Value = Self;
+impl Visitor<'_> for EnvelopeKeySeed {
+    type Value = EnvelopeKey;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a client message field name")
     }
 
-    fn visit_str<E>(self, key: &str) -> Result<Self, E>
+    fn visit_str<E>(self, key: &str) -> Result<EnvelopeKey, E>
     where
         E: de::Error,
     {
         Ok(match key {
-            "type" => Self::Tag,
-            "data" => Self::Content,
-            _ => Self::Other,
+            "type" => EnvelopeKey::Tag,
+            "data" => EnvelopeKey::Content,
+            _ => EnvelopeKey::Other,
         })
     }
 }
@@ -159,7 +169,7 @@ fn next_relevant_key<'de, A>(map: &mut A) -> Result<Option<EnvelopeKey>, A::Erro
 where
     A: MapAccess<'de>,
 {
-    while let Some(key) = map.next_key_seed(EnvelopeKey::Other)? {
+    while let Some(key) = map.next_key_seed(EnvelopeKeySeed)? {
         match key {
             EnvelopeKey::Other => {
                 map.next_value::<IgnoredAny>()?;
@@ -176,10 +186,13 @@ enum RelayKind {
     Signal,
 }
 
-impl<'de> DeserializeSeed<'de> for RelayKind {
-    type Value = Self;
+/// Reads the `type` value as a [`RelayKind`]. Any other type is an error.
+struct RelayKindSeed;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self, D::Error>
+impl<'de> DeserializeSeed<'de> for RelayKindSeed {
+    type Value = RelayKind;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<RelayKind, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -187,20 +200,20 @@ impl<'de> DeserializeSeed<'de> for RelayKind {
     }
 }
 
-impl Visitor<'_> for RelayKind {
-    type Value = Self;
+impl Visitor<'_> for RelayKindSeed {
+    type Value = RelayKind;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("the GameData or Signal message type")
     }
 
-    fn visit_str<E>(self, tag: &str) -> Result<Self, E>
+    fn visit_str<E>(self, tag: &str) -> Result<RelayKind, E>
     where
         E: de::Error,
     {
         match tag {
-            "GameData" => Ok(Self::GameData),
-            "Signal" => Ok(Self::Signal),
+            "GameData" => Ok(RelayKind::GameData),
+            "Signal" => Ok(RelayKind::Signal),
             _ => Err(E::custom("not a relayed message type")),
         }
     }
@@ -258,7 +271,7 @@ impl<'de> Visitor<'de> for Envelope {
         if !matches!(next_relevant_key(&mut map)?, Some(EnvelopeKey::Tag)) {
             return Err(de::Error::custom("the fast path needs `type` first"));
         }
-        let kind = map.next_value_seed(RelayKind::GameData)?;
+        let kind = map.next_value_seed(RelayKindSeed)?;
         if !matches!(next_relevant_key(&mut map)?, Some(EnvelopeKey::Content)) {
             return Err(de::Error::custom("the fast path needs `data` after `type`"));
         }
@@ -375,7 +388,7 @@ impl<'de> Visitor<'de> for PayloadCheck {
 
 /// Check one payload object key. The typed `Value` decode reads the
 /// raw-value token key as embedded JSON with its own rules, so the fast path
-/// refuses that key anywhere.
+/// refuses that key, and every other serde_json private key, anywhere.
 struct PayloadKey;
 
 impl<'de> DeserializeSeed<'de> for PayloadKey {
@@ -400,8 +413,8 @@ impl Visitor<'_> for PayloadKey {
     where
         E: de::Error,
     {
-        if key == SERDE_JSON_RAW_VALUE_TOKEN {
-            return Err(E::custom("the payload uses the raw-value token key"));
+        if key.starts_with(SERDE_JSON_PRIVATE_KEY_PREFIX) {
+            return Err(E::custom("the payload uses a serde_json private key"));
         }
         Ok(())
     }
@@ -480,7 +493,7 @@ mod tests {
         let cases: &[(String, &str)] = &[
             (game_data(r#"{"b":1, "a":[1.50,2]}"#), r#"{"b":1, "a":[1.50,2]}"#),
             (game_data("null"), "null"),
-            (game_data(r#""é""#), r#""é""#),
+            (game_data(r#""\u00e9""#), r#""\u00e9""#),
             (
                 r#"{"type":"GameData","data":{"key":7,"class":"latest","data":[1e2]}}"#.to_owned(),
                 "[1e2]",
@@ -491,8 +504,12 @@ mod tests {
                 r#"{ "x" : 1 }"#,
             ),
             (
-                r#"{"type":"GameData","data":{"data":1}}"#.to_owned(),
+                r#"{"type":"Game\u0044ata","data":{"data":1}}"#.to_owned(),
                 "1",
+            ),
+            (
+                r#"{"\u0074ype":"GameData","dat\u0061":{"dat\u0061":2}}"#.to_owned(),
+                "2",
             ),
             (signal(r#"{"Offer":"v=0"}"#), r#"{"Offer":"v=0"}"#),
             (
@@ -509,6 +526,18 @@ mod tests {
             let typed = typed(frame).expect("the typed parse accepts the frame");
             same_meaning(fast, &typed).expect("same meaning");
         }
+    }
+
+    /// The escaped test inputs keep their backslashes, so they test escapes
+    /// and not the characters that the escapes stand for.
+    #[test]
+    fn escaped_test_inputs_keep_their_backslashes() {
+        let tag = Tag::GameDataEscaped.text();
+        assert!(tag.contains('\\'), "{tag} must keep its escape");
+        assert!(
+            include_str!("raw_relay.rs").is_ascii(),
+            "this file must stay ASCII, so escapes cannot turn into characters"
+        );
     }
 
     /// Unknown keys are skipped without the payload checks, as serde does
@@ -549,6 +578,7 @@ mod tests {
             // The typed parse reads the token's string as embedded JSON.
             (game_data(&token_payload), true),
             (game_data(&late_token_payload), true),
+            (game_data(r#"{"$serde_json::private::Number":"1"}"#), true),
             // Rejected by the typed parse too.
             (
                 game_data(&format!(
@@ -601,6 +631,11 @@ mod tests {
             (r#"{"type":"GameData"}"#.to_owned(), false),
             (r#"{"type":"gamedata","data":{"data":1}}"#.to_owned(), false),
             (signal("1").replace(TO, "not-a-uuid"), false),
+            (
+                format!(r#"{{"type":"Signal","data":["{TO}","{GENERATION}",{{"Offer":"x"}}]}}"#),
+                false,
+            ),
+            (signal("1").replace(r#""Signal""#, r#""signal""#), false),
         ];
         for (frame, typed_accepts) in cases {
             assert!(
@@ -685,7 +720,7 @@ mod tests {
                 Just("123456789012345678901234567890".to_owned()),
                 Just(r#""\ud800""#.to_owned()),
                 Just(r#""\udc00\ud800""#.to_owned()),
-                Just(r#""😀""#.to_owned()),
+                Just(r#""\ud83d\ude00""#.to_owned()),
                 Just(r#""\u0000\n\"\\\/""#.to_owned()),
                 Just(format!(r#"{{"{SERDE_JSON_RAW_VALUE_TOKEN}":"[1]"}}"#)),
                 Just(format!(r#"{{"{SERDE_JSON_RAW_VALUE_TOKEN}":"1e400"}}"#)),
@@ -701,7 +736,7 @@ mod tests {
             let keys = prop_oneof![
                 Just(r#""a""#),
                 Just(r#""b""#),
-                Just(r#""a""#),
+                Just(r#""\u0061""#),
                 Just(r#""\ud800""#),
                 Just(r#""""#),
             ];
@@ -737,6 +772,7 @@ mod tests {
         GameData,
         GameDataEscaped,
         Signal,
+        SignalLowercase,
         LeaveRoom,
         ObjectForm,
     }
@@ -745,8 +781,9 @@ mod tests {
         fn text(self) -> &'static str {
             match self {
                 Self::GameData => r#""GameData""#,
-                Self::GameDataEscaped => r#""GameData""#,
+                Self::GameDataEscaped => r#""Game\u0044ata""#,
                 Self::Signal => r#""Signal""#,
+                Self::SignalLowercase => r#""signal""#,
                 Self::LeaveRoom => r#""LeaveRoom""#,
                 Self::ObjectForm => r#"{"GameData":null}"#,
             }
@@ -866,6 +903,7 @@ mod tests {
                     Tag::GameDataEscaped,
                     Tag::Signal,
                     Tag::Signal,
+                    Tag::SignalLowercase,
                     Tag::LeaveRoom,
                     Tag::ObjectForm,
                 ][..],
@@ -907,7 +945,7 @@ mod tests {
                     let text = format!("{space}{}{space}", object(keys, space));
                     let complete = type_first
                         && tag.is_relay_string()
-                        && !text.contains(SERDE_JSON_RAW_VALUE_TOKEN);
+                        && !text.contains(SERDE_JSON_PRIVATE_KEY_PREFIX);
                     Frame { text, complete }
                 },
             )

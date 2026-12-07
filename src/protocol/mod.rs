@@ -6,9 +6,9 @@ pub mod error_codes;
 pub mod messages;
 #[cfg_attr(
     not(test),
-    allow(
+    expect(
         dead_code,
-        reason = "the JSON ingress (#1929 step 5) is the production caller"
+        reason = "the JSON ingress wiring (#1929 part 5) is the production caller"
     )
 )]
 pub(crate) mod raw_relay;

@@ -845,8 +845,11 @@ part has no CPU measurement.
   - With the `raw_value` feature, which axum enables, the `Value` decode
     reads an object whose first key is `$serde_json::private::RawValue` as
     embedded JSON. 1.0.157 refuses a second embedded layer (#1958). The
-    fast path refuses that key at any position; #1960 tracks refusing it
-    on the typed path too.
+    fast path refuses every `$serde_json::private::` key at any position;
+    #1960 tracks refusing the raw-value key on the typed path too.
+  - 1.0.157 also scans each borrowed `RawValue` once more when it creates
+    it. So the fast path scans the payload three times: the skip, that
+    check, and the payload check. Part 2 measures the cost per size.
   - The typed parse refuses array content, because untagged struct
     variants have no `visit_seq`. It accepts an array envelope and a
     `{"GameData":null}` tag; the fast path leaves both to it.
@@ -855,13 +858,20 @@ part has no CPU measurement.
     unknown keys, duplicates, class and key forms, `1e400`, lone
     surrogates, and nesting depth. Each fast-path result must have the
     meaning of the typed result. When `type` comes first, the tag is a
-    relay string, and the frame has no raw-value token, the fast path must
-    accept exactly the frames that the typed parse accepts. In a sample of
-    4,096 frames, 989 took the fast path, and 232 of them were `Signal`.
+    relay string, and the frame has no serde_json private key, the fast
+    path must accept exactly the frames that the typed parse accepts. In a
+    sample of 4,096 frames, 880 took the fast path, and 216 of them were
+    `Signal`.
   - A table test pins the depth limit for 120 to 130 levels.
-  - Six of seven hand mutations make the tests fail. The seventh removes
-    the explicit duplicate check after `data`. serde_json's `end_map` still
-    refuses the unread member, so the result does not change.
+  - The independent review ran about 24 million fuzzed frames against the
+    typed parse and found no difference.
+  - Nine hand mutations make the tests fail, with the review's two
+    `Signal` mutations among them. One more mutation reads the next key
+    after `data` but drops the duplicate error. serde_json's `end_map`
+    then refuses the unread value, so the result does not change.
+  - For the part 5 client assessment: equal `Value`s do not mean equal
+    bytes. Duplicate payload keys and number spellings pass through as
+    sent.
 
 ### #1930 SIMD JSON bake-off
 
