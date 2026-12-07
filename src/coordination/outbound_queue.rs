@@ -362,7 +362,7 @@ impl QueuedOutbound {
     /// the wire frontier at write time, binary data in another format needs a
     /// fallback that often ends in a report, and control is rare and can be
     /// protocol-v3-only.
-    fn is_coalescible(&self, recipient_format: GameDataEncoding) -> bool {
+    pub(crate) fn is_coalescible(&self, recipient_format: GameDataEncoding) -> bool {
         let message = match &self.payload {
             OutboundPayload::Message(message) => message.as_ref(),
             OutboundPayload::Data(delivery) => delivery.message(),
@@ -2661,6 +2661,20 @@ impl OutboundReceiver {
     /// an ambiguous socket position must not be re-emitted. `wire_counters` advances only
     /// on commit, so emitting any other report first would advertise an
     /// `unsupported_format` counter delta whose exact ranges had not been sent.
+    /// Whether unsupported-format ranges are waiting for their report. That
+    /// report goes before any other frame, so the coalesced writer leaves
+    /// such a write to the single-item path.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+        )
+    )]
+    pub(crate) fn has_pending_unsupported_report(&self) -> bool {
+        !self.shared.state().pending_unsupported.is_empty()
+    }
+
     pub fn pending_unsupported_report(&self) -> Option<DeliveryReportPayload> {
         let state = self.shared.state();
         state.pending_unsupported.peek(state.wire_counters)

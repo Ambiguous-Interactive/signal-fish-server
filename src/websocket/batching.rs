@@ -15,8 +15,10 @@ use crate::server::EnhancedGameServer;
 
 use super::connection::{record_outbound_probe_activity, PingProbeState};
 use super::sending::{
-    preflight_binary_fallback_limited, send_single_message, send_single_message_ref,
-    write_pending_unsupported_report, BinaryFallbackPreflight, SendAccounting, SendDisposition,
+    charge_egress_bytes, feedable_payload_len, flush_outbound_frames, outbound_sink_ready,
+    preflight_binary_fallback_limited, project_outbound_frame, send_single_message,
+    send_single_message_ref, start_send_outbound_frame, write_pending_unsupported_report,
+    BatchAccounting, BinaryFallbackPreflight, OutboundProjection, SendAccounting, SendDisposition,
     SendMessageError,
 };
 use super::{complete_before_optional_deadline, deadline_after};
@@ -282,6 +284,188 @@ pub(super) fn classify_send_error(
             QueueWriteError::SocketClosed
         }
     }
+}
+
+/// Most application payload bytes one coalesced write carries (#1928).
+/// This is far below the transport's 128 KiB write buffer, so feeding a frame
+/// does not start a socket write before the batch's one flush.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+pub(super) const MAX_COALESCED_BYTES: usize = 32 * 1024;
+
+/// The frame and payload length that a queued item adds to a coalesced write,
+/// or `None` when the item must take the single-item path.
+fn coalescible_frame(
+    queued: &QueuedOutbound,
+    receiver: &OutboundReceiver,
+    player_id: &PlayerId,
+    max_outbound_message_size: usize,
+) -> Option<(Message, usize)> {
+    let recipient_format = receiver.game_data_format();
+    if !queued.is_coalescible(recipient_format) {
+        return None;
+    }
+    let (message, relay_cache) = match &queued.payload {
+        OutboundPayload::Message(message) => (message.as_ref(), None),
+        OutboundPayload::Data(delivery) => (delivery.message(), delivery.relay_frame_cache()),
+        OutboundPayload::DeliveryReport(_) => return None,
+    };
+    let preflight = preflight_binary_fallback_limited(
+        message,
+        recipient_format,
+        relay_cache,
+        max_outbound_message_size,
+    );
+    if !matches!(preflight, BinaryFallbackPreflight::NotNeeded) {
+        return None;
+    }
+    let Ok(OutboundProjection::Frame(frame)) = project_outbound_frame(
+        message,
+        relay_cache,
+        player_id,
+        receiver.supports_v3(),
+        recipient_format,
+        preflight,
+        max_outbound_message_size,
+    ) else {
+        return None;
+    };
+    let payload_len = feedable_payload_len(&frame, max_outbound_message_size)?;
+    Some((frame, payload_len))
+}
+
+/// Write a selected data item and the coalescible items queued behind it
+/// with one socket flush (#1928).
+///
+/// The caller selected `first` and drained queued control first, as
+/// [`send_batch`] does, and `batcher` holds nothing older than `first`. The
+/// writer never waits for more items: it takes only items already queued,
+/// stops at queued control, and stops at
+/// [`MAX_COALESCED_FRAMES`](super::sending::MAX_COALESCED_FRAMES) items or
+/// [`MAX_COALESCED_BYTES`]. The sink is ready before each pop, so an item
+/// stays queued until the sink can take it.
+///
+/// `first` takes the single-item path ([`send_queued`]) when it is not
+/// coalescible, or when a pending unsupported-format report must go first.
+/// A later item that cannot join goes to `batcher` before the flush awaits;
+/// the caller writes it next, and teardown counts it if the flush is
+/// cancelled. Accounting is [`BatchAccounting`]: one flush resolves every
+/// item, and a cancelled write fences the queue and abandons every item.
+///
+/// The delivery trace models one in-flight write, so a connection with a
+/// trace recorder must not use this writer until #1928 step 5.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_coalesced(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    batcher: &mut MessageBatcher,
+    receiver: &OutboundReceiver,
+    first: QueuedOutbound,
+    player_id: &PlayerId,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+    ping_probe_state: &watch::Sender<PingProbeState>,
+    max_sojourn: Duration,
+) -> Result<(), QueueWriteError> {
+    let max_outbound_message_size = server.config().max_outbound_message_size;
+    let first_frame = if receiver.has_pending_unsupported_report() {
+        None
+    } else {
+        coalescible_frame(&first, receiver, player_id, max_outbound_message_size)
+    };
+    let Some((first_frame, first_len)) = first_frame else {
+        return send_queued(
+            sender,
+            first,
+            batcher.oldest_reliable_enqueued_at(),
+            receiver,
+            player_id,
+            server,
+            close_signal,
+            ping_probe_state,
+            max_sojourn,
+            WritePhase::Live,
+        )
+        .await;
+    };
+    let batch_started_at = Instant::now();
+    // Every later item of this batch is still queued here, so this deadline
+    // already covers the oldest reliable item the batch can own. A later lossy
+    // item has the same write-progress deadline.
+    let deadline = queued_write_deadline(
+        &first,
+        batcher.oldest_reliable_enqueued_at(),
+        receiver,
+        max_sojourn,
+        batch_started_at,
+        false,
+    );
+    let mut batch = BatchAccounting::new(receiver, server, *player_id);
+    let owned = batch.push(first.class(), first_len);
+    debug_assert!(owned, "a new batch has room");
+    drop(first);
+    let recipient_format = receiver.game_data_format();
+    let write = async {
+        outbound_sink_ready(sender, player_id).await?;
+        start_send_outbound_frame(sender, first_frame, player_id)?;
+        let mut payload_bytes = first_len;
+        while batch.has_room() && payload_bytes < MAX_COALESCED_BYTES {
+            outbound_sink_ready(sender, player_id).await?;
+            // Queued control, a barrier, and an accountability failure all
+            // end the batch. The writer loop's next receive handles them.
+            let Ok(Some(item)) = receiver.try_recv_coalescible(recipient_format) else {
+                break;
+            };
+            match coalescible_frame(&item, receiver, player_id, max_outbound_message_size) {
+                Some((frame, payload_len))
+                    if payload_bytes.saturating_add(payload_len) <= MAX_COALESCED_BYTES =>
+                {
+                    let owned = batch.push(item.class(), payload_len);
+                    debug_assert!(owned, "the batch had room before the pop");
+                    start_send_outbound_frame(sender, frame, player_id)?;
+                    payload_bytes = payload_bytes.saturating_add(payload_len);
+                }
+                _ => {
+                    batcher.queue(item);
+                    break;
+                }
+            }
+        }
+        flush_outbound_frames(sender, player_id).await
+    };
+    let result = if max_sojourn.is_zero() {
+        write.await
+    } else {
+        complete_selected_write(
+            deadline,
+            write,
+            player_id,
+            server,
+            close_signal,
+            max_sojourn,
+        )
+        .await?
+    };
+    result.map_err(|error| classify_send_error(error, player_id, close_signal))?;
+    let frames = batch.len();
+    let payload_bytes = batch.complete_written();
+    charge_egress_bytes(&server.metrics(), Some(payload_bytes));
+    record_outbound_probe_activity(ping_probe_state, Instant::now());
+    if frames > 1 {
+        tracing::trace!(%player_id, frames, payload_bytes, "Flushed coalesced write");
+    }
+    Ok(())
 }
 
 /// Whether a queued item belongs to the live writer loop or the bounded final
