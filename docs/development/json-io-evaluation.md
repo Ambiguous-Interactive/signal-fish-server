@@ -574,10 +574,10 @@ more on Graviton. The `Notify` wakeups moved to #1941.
 In progress. Step 1 is a refactor with no behavior change. It prepares the
 writer to feed several frames before one flush:
 
-- `project_outbound_frame` (`src/websocket/sending.rs`) decides, without I/O,
-  what a queued message becomes for one recipient: a frame, a drop before
-  write (a v3-only message on a pre-v3 connection), or an undeliverable
-  binary payload to report.
+- `project_outbound_frame` (`src/websocket/sending.rs`) decides, without
+  socket I/O, what a queued message becomes for one recipient: a frame, a
+  drop before write (a v3-only message on a pre-v3 connection), or an
+  undeliverable binary payload to report. It can still write log events.
 - `send_materialized_frame` is now a size check and `feed`, then `flush`,
   then the egress byte charge. In futures-util 0.3.34, `SinkExt::send` is
   `feed` followed by `poll_flush`, so the await points do not change.

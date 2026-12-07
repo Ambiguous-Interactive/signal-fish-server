@@ -839,8 +839,8 @@ pub(super) async fn send_single_message_ref(
 
 /// What one queued server message becomes on one recipient's wire.
 ///
-/// Projection does no I/O and resolves no accounting, so a writer can project
-/// a message before it decides how to write it.
+/// Projection does no socket I/O and resolves no accounting, so a writer can
+/// project a message before it decides how to write it. It can still log.
 #[derive(Debug)]
 pub(super) enum OutboundProjection {
     /// The frame to write.
