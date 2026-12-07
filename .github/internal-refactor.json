@@ -1,26 +1,21 @@
 {
-  "base": "61edb41d13bbce0dc81dbfc1227dc1666a236407",
-  "reason": "Add the coalesced socket writer of #1928 (step 3, part 1) without a behavior change. send_coalesced and its sink helpers have no production caller until send_batch calls them in part 2. The queue gains a pending-report check and a crate-visible coalescible predicate; the egress charge and flush helpers become module-visible.",
+  "base": "53d8bea1a02407d5b9085dbca5d7eb7848be100c",
+  "reason": "Add the fast JSON ingress parser of #1929 (part 1) without a behavior change. parse_raw_relay has no production caller until the ingress wiring in part 5; its tests compare it with the typed ClientMessage parse. deserialize_present_optional becomes visible to the new protocol module.",
   "files": [
     {
-      "path": "src/coordination/outbound_queue.rs",
-      "before": "97dd0a1dc65813a8b6cd30ab6f7cb37a6038362f",
-      "after": "f0db92477962cc15a26f860e6d5704780713de25"
+      "path": "src/protocol/messages.rs",
+      "before": "30bb3bce73638471f37f2bc0b9fd359a56820234",
+      "after": "e4410ad8c25ebb9f18bd149e327c6f08a8088e87"
     },
     {
-      "path": "src/websocket/batching.rs",
-      "before": "9ff2df625f40ea6a62eeb869f25715b89f460659",
-      "after": "80569c0ae7a43e39eeb604ca24635566a84fadb6"
+      "path": "src/protocol/mod.rs",
+      "before": "4e81793912cc9899e80c75094cd7fb639eb361b7",
+      "after": "d89fc5e1467dca660360f36ddfe57ca2809d3073"
     },
     {
-      "path": "src/websocket/connection.rs",
-      "before": "c634b11a7eb04309fccc230f7c075ec74a30a4f1",
-      "after": "76c838ab3f5f0c6717967c525aefff2585cba949"
-    },
-    {
-      "path": "src/websocket/sending.rs",
-      "before": "c2c6bdd5e6f78f2f649a238b25334fc1221fd55c",
-      "after": "4f4851273723aeb23cfbcbbb6536d4032c715231"
+      "path": "src/protocol/raw_relay.rs",
+      "before": null,
+      "after": "6218109b95bf38536bc661e13bff993f2082fa30"
     }
   ]
 }

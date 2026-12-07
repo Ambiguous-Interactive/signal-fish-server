@@ -825,7 +825,54 @@ match B's C2 control at 1.00 frames per flush.
 
 ### #1929 raw JSON relay
 
-Pending.
+Gate met: serde_json is 10.4% of C4 (#1926). The work uses six PRs. The
+split is in the #1929 plan comment.
+
+Part 1 adds the fast ingress parser `parse_raw_relay`
+(`src/protocol/raw_relay.rs`). It has no production caller yet, so this
+part has no CPU measurement.
+
+- It takes only a `GameData` or `Signal` frame with `type` before `data`.
+  It keeps the payload as a borrowed `RawValue`. Every other frame, and
+  every frame that it cannot parse, goes to the typed parse
+  (`serde_json::from_str::<ClientMessage>`). So the typed parse alone
+  decides each rejection and its error text.
+- A visitor that builds nothing checks the payload with the rules of the
+  typed `Value` decode: the f64 number range, no lone surrogates, and at
+  most 125 levels of nesting inside the envelope and content objects.
+- Facts found in serde_json 1.0.157 and serde_derive 1.0.229:
+  - The `RawValue` skip has no depth limit and does not check surrogates.
+  - With the `raw_value` feature, which axum enables, the `Value` decode
+    reads an object whose first key is `$serde_json::private::RawValue` as
+    embedded JSON. 1.0.157 refuses a second embedded layer (#1958). The
+    fast path refuses every `$serde_json::private::` key at any position
+    inside the relay payload. Like the typed parse, it skips unknown
+    envelope and content fields without that check. #1960 tracks refusing
+    the raw-value key on the typed path too.
+  - 1.0.157 also scans each borrowed `RawValue` once more when it creates
+    it. So the fast path scans the payload three times: the skip, that
+    check, and the payload check. Part 2 measures the cost per size.
+  - The typed parse refuses array content, because untagged struct
+    variants have no `visit_seq`. It accepts an array envelope and a
+    `{"GameData":null}` tag; the fast path leaves both to it.
+- Tests:
+  - A differential proptest of 1,024 frames varies key order, whitespace,
+    unknown keys, duplicates, class and key forms, `1e400`, lone surrogates, and
+    nesting depth. Each fast-path result must have the meaning of the typed
+    result. When `type` comes first, the tag is a relay string, and the relay
+    payload has no serde_json private key, the fast path must accept exactly the
+    frames that the typed parse accepts. In a sample of 4,096 frames, 880 took
+    the fast path, and 216 of them were `Signal`.
+  - A table test pins the depth limit for 120 to 130 levels.
+  - The independent review ran about 24 million fuzzed frames against the
+    typed parse and found no difference.
+  - Nine hand mutations make the tests fail, with the review's two
+    `Signal` mutations among them. One more mutation reads the next key
+    after `data` but drops the duplicate error. serde_json's `end_map`
+    then refuses the unread value, so the result does not change.
+  - For the part 5 client assessment: equal `Value`s do not mean equal
+    bytes. Duplicate payload keys and number spellings pass through as
+    sent.
 
 ### #1930 SIMD JSON bake-off
 

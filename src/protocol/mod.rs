@@ -4,6 +4,14 @@ pub mod binary;
 pub mod delivery;
 pub mod error_codes;
 pub mod messages;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the JSON ingress wiring (#1929 part 5) is the production caller"
+    )
+)]
+pub(crate) mod raw_relay;
 pub mod room_codes;
 pub mod room_state;
 pub mod types;
