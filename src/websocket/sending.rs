@@ -1958,13 +1958,15 @@ pub(super) const MAX_COALESCED_FRAMES: usize = 16;
 
 /// Accounting for the items of one coalesced socket write (#1928).
 ///
-/// The writer adds each popped item before its next await, feeds the item's
-/// frame, and resolves the whole batch after one flush. Until then the write
-/// owns every item. If the write future is dropped first, the sink may hold
-/// any prefix of the batch, so no item's wire position is known. The drop then
-/// fences the queue once and counts every item as abandoned. With one item,
-/// the drop does exactly what an unresolved [`SendAccounting`] drop does.
-/// The items live inline, so a batch allocates nothing.
+/// The writer checks [`Self::has_room`] before it pops an item, adds the item
+/// before its next await, feeds the item's frame, and resolves the whole batch
+/// after one flush. Until then the write owns every item. If the write future
+/// is dropped first, the sink may hold any prefix of the batch, so no item's
+/// wire position is known. The drop then fences the queue once and counts
+/// every item as abandoned. With one item, the drop does exactly what an
+/// unresolved [`SendAccounting`] drop does. An item rejected before write
+/// (for example, too large) never enters the batch. The items live inline,
+/// so a batch allocates nothing.
 #[cfg_attr(
     not(test),
     allow(
@@ -1976,7 +1978,8 @@ pub(super) struct BatchAccounting<'a> {
     receiver: &'a OutboundReceiver,
     server: &'a Arc<EnhancedGameServer>,
     player_id: PlayerId,
-    /// Class and frame length of each unresolved item, in write order.
+    /// Class and application payload length of each unresolved item, in
+    /// write order.
     items: [(Option<crate::protocol::DeliveryClass>, usize); MAX_COALESCED_FRAMES],
     len: usize,
 }
@@ -2003,18 +2006,25 @@ impl<'a> BatchAccounting<'a> {
         }
     }
 
-    /// Make the write own one popped item. A full batch takes nothing and
-    /// returns `false`.
+    /// Whether the batch can own one more item. Check this before popping:
+    /// a popped item that no accounting owns would leave an untracked hole.
+    pub(super) const fn has_room(&self) -> bool {
+        self.len < MAX_COALESCED_FRAMES
+    }
+
+    /// Make the write own one popped item. `payload_len` is the application
+    /// payload length that [`charge_egress_bytes`] charges. A full batch takes
+    /// nothing and returns `false`.
     #[must_use]
     pub(super) fn push(
         &mut self,
         class: Option<crate::protocol::DeliveryClass>,
-        frame_len: usize,
+        payload_len: usize,
     ) -> bool {
         let Some(slot) = self.items.get_mut(self.len) else {
             return false;
         };
-        *slot = (class, frame_len);
+        *slot = (class, payload_len);
         self.len = self.len.saturating_add(1);
         true
     }
@@ -2023,18 +2033,20 @@ impl<'a> BatchAccounting<'a> {
         self.len
     }
 
-    /// Frame bytes of the unresolved items, for the egress charge after the
-    /// flush.
-    pub(super) fn frame_bytes(&self) -> usize {
+    /// Application payload bytes of the unresolved items.
+    pub(super) fn payload_bytes(&self) -> usize {
         self.pending()
             .iter()
-            .fold(0_usize, |total, (_, frame_len)| {
-                total.saturating_add(*frame_len)
+            .fold(0_usize, |total, (_, payload_len)| {
+                total.saturating_add(*payload_len)
             })
     }
 
     /// Resolve every item as written, after the batch's flush succeeds.
-    pub(super) fn complete_written(&mut self) {
+    /// Returns the payload bytes to charge as egress.
+    #[must_use]
+    pub(super) fn complete_written(&mut self) -> usize {
+        let payload_bytes = self.payload_bytes();
         let mut written = [0_u64; 3];
         for (count, class) in written.iter_mut().zip(WRITTEN_CLASS_ORDER) {
             let items = self
@@ -2048,6 +2060,7 @@ impl<'a> BatchAccounting<'a> {
             self.receiver.record_written_by_class(written);
         }
         self.len = 0;
+        payload_bytes
     }
 
     fn pending(&self) -> &[(Option<crate::protocol::DeliveryClass>, usize)] {
@@ -3412,24 +3425,51 @@ mod tests {
     }
 
     /// What one accounting outcome left behind: the teardown fence, the
-    /// per-class delivery metrics, and the dropped-message count.
+    /// per-class delivery metrics, the dropped-message count, and the
+    /// connection's `dropped_for_you` count.
     fn accounting_outcome(
         rx: &OutboundReceiver,
         server: &EnhancedGameServer,
-    ) -> (bool, crate::metrics::DeliveryMetricsByClass, u64) {
+        player_id: PlayerId,
+    ) -> (
+        bool,
+        crate::metrics::DeliveryMetricsByClass,
+        u64,
+        Option<u64>,
+    ) {
         let metrics = server.metrics();
         (
             rx.abandoned_in_flight_write(),
             metrics.delivery_metrics_by_class(),
             metrics.websocket_messages_dropped.load(Ordering::Relaxed),
+            metrics
+                .connection_delivery_stats(&player_id)
+                .map(|stats| stats.dropped_for_you.load(Ordering::Relaxed)),
         )
+    }
+
+    /// A server whose metrics track `player_id`'s connection, and a queue
+    /// that reports into the same metrics.
+    async fn tracked_accounting_queue(
+        player_id: PlayerId,
+    ) -> (
+        Arc<EnhancedGameServer>,
+        crate::coordination::outbound_queue::OutboundSender,
+        OutboundReceiver,
+    ) {
+        let server = accounting_test_server().await;
+        let _stats = server
+            .metrics()
+            .register_connection_delivery_stats(player_id);
+        let (tx, rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(1, 1, server.metrics());
+        (server, tx, rx)
     }
 
     /// An unresolved one-item batch leaves exactly what an unresolved
     /// `SendAccounting` leaves, for every class and for control.
     #[tokio::test]
     async fn one_item_batch_drop_matches_the_single_write_drop() {
-        use crate::coordination::outbound_queue::channel_with_metrics;
         use crate::protocol::DeliveryClass;
 
         for class in [
@@ -3441,8 +3481,7 @@ mod tests {
             let player_id = PlayerId::from_u128(1);
             let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
 
-            let single_server = accounting_test_server().await;
-            let (_single_tx, single_rx) = channel_with_metrics(1, 1, single_server.metrics());
+            let (single_server, _single_tx, single_rx) = tracked_accounting_queue(player_id).await;
             drop(SendAccounting::new(
                 &single_rx,
                 &single_server,
@@ -3451,16 +3490,20 @@ mod tests {
                 class,
             ));
 
-            let batch_server = accounting_test_server().await;
-            let (_batch_tx, batch_rx) = channel_with_metrics(1, 1, batch_server.metrics());
+            let (batch_server, _batch_tx, batch_rx) = tracked_accounting_queue(player_id).await;
             let mut batch = BatchAccounting::new(&batch_rx, &batch_server, player_id);
             assert!(batch.push(class, 64));
             drop(batch);
 
-            let single = accounting_outcome(&single_rx, &single_server);
+            let single = accounting_outcome(&single_rx, &single_server, player_id);
             assert!(single.0, "{class:?}: the single write must fence");
             assert_eq!(
-                accounting_outcome(&batch_rx, &batch_server),
+                single.3,
+                Some(1),
+                "{class:?}: the single write counts one drop for the connection"
+            );
+            assert_eq!(
+                accounting_outcome(&batch_rx, &batch_server, player_id),
                 single,
                 "{class:?}: a one-item batch must drop like a single write"
             );
@@ -3471,18 +3514,21 @@ mod tests {
     /// as abandoned. An empty batch owns nothing and leaves no trace.
     #[tokio::test]
     async fn dropped_batch_abandons_every_item_it_owned() {
-        use crate::coordination::outbound_queue::channel_with_metrics;
         use crate::protocol::DeliveryClass;
 
         let player_id = PlayerId::from_u128(1);
-        let server = accounting_test_server().await;
-        let (_tx, rx) = channel_with_metrics(1, 1, server.metrics());
+        let (server, _tx, rx) = tracked_accounting_queue(player_id).await;
         drop(BatchAccounting::new(&rx, &server, player_id));
-        let (fenced, by_class, dropped) = accounting_outcome(&rx, &server);
+        let (fenced, by_class, dropped, dropped_for_you) =
+            accounting_outcome(&rx, &server, player_id);
         assert!(!fenced, "an empty batch must not fence");
         assert_eq!(
-            (by_class, dropped),
-            (crate::metrics::DeliveryMetricsByClass::default(), 0)
+            (by_class, dropped, dropped_for_you),
+            (
+                crate::metrics::DeliveryMetricsByClass::default(),
+                0,
+                Some(0)
+            )
         );
 
         let mut batch = BatchAccounting::new(&rx, &server, player_id);
@@ -3494,7 +3540,8 @@ mod tests {
             assert!(batch.push(Some(class), 64));
         }
         drop(batch);
-        let (fenced, by_class, dropped) = accounting_outcome(&rx, &server);
+        let (fenced, by_class, dropped, dropped_for_you) =
+            accounting_outcome(&rx, &server, player_id);
         assert!(fenced, "a dropped batch must fence the queue behind it");
         assert_eq!(
             (
@@ -3504,34 +3551,45 @@ mod tests {
             ),
             (2, 0, 1)
         );
-        assert_eq!(dropped, 3, "each abandoned item counts as one drop");
+        assert_eq!(
+            (dropped, dropped_for_you),
+            (3, Some(3)),
+            "each abandoned item counts as one drop for the server and the connection"
+        );
     }
 
-    /// A written batch counts each item as delivered by class, charges its
-    /// frame bytes, and no longer fences or abandons anything on drop.
+    /// A written batch counts each classed item as delivered, returns its
+    /// payload bytes for the egress charge, and does not fence or abandon
+    /// anything on drop. A class-less item counts nothing, as in
+    /// `SendAccounting`. After it resolves, the batch owns only new items.
     #[tokio::test]
     async fn written_batch_counts_each_item_and_does_not_fence() {
-        use crate::coordination::outbound_queue::channel_with_metrics;
         use crate::protocol::DeliveryClass;
 
         let player_id = PlayerId::from_u128(1);
-        let server = accounting_test_server().await;
-        let (_tx, rx) = channel_with_metrics(1, 1, server.metrics());
+        let (server, _tx, rx) = tracked_accounting_queue(player_id).await;
         let mut batch = BatchAccounting::new(&rx, &server, player_id);
-        for (class, frame_len) in [
-            (DeliveryClass::Reliable, 100),
-            (DeliveryClass::Latest, 20),
-            (DeliveryClass::Reliable, 3),
+        for (class, payload_len) in [
+            (Some(DeliveryClass::Reliable), 100),
+            (Some(DeliveryClass::Latest), 20),
+            (None, 7),
+            (Some(DeliveryClass::Reliable), 3),
         ] {
-            assert!(batch.push(Some(class), frame_len));
+            assert!(batch.push(class, payload_len));
         }
-        assert_eq!(batch.len(), 3);
-        assert_eq!(batch.frame_bytes(), 123);
-        batch.complete_written();
-        assert_eq!(batch.len(), 0);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch.payload_bytes(), 130);
+        assert_eq!(batch.complete_written(), 130);
+        assert_eq!((batch.len(), batch.payload_bytes()), (0, 0));
+
+        // Reuse: only the new item is owned, then written.
+        assert!(batch.push(Some(DeliveryClass::Volatile), 5));
+        assert_eq!(batch.payload_bytes(), 5);
+        assert_eq!(batch.complete_written(), 5);
         drop(batch);
 
-        let (fenced, by_class, dropped) = accounting_outcome(&rx, &server);
+        let (fenced, by_class, dropped, dropped_for_you) =
+            accounting_outcome(&rx, &server, player_id);
         assert!(!fenced, "a written batch must not fence");
         assert_eq!(
             (
@@ -3539,37 +3597,39 @@ mod tests {
                 by_class.latest.delivered,
                 by_class.volatile.delivered
             ),
-            (2, 1, 0)
+            (2, 1, 1)
         );
         assert_eq!(
             (
                 by_class.reliable.abandoned,
                 by_class.latest.abandoned,
                 by_class.volatile.abandoned,
-                dropped
+                dropped,
+                dropped_for_you
             ),
-            (0, 0, 0, 0)
+            (0, 0, 0, 0, Some(0))
         );
     }
 
-    /// A full batch takes no more items, so the writer flushes before it pops
-    /// another one.
+    /// A full batch has no room and takes no more items, so the writer
+    /// flushes before it pops another one.
     #[tokio::test]
     async fn full_batch_refuses_another_item() {
-        use crate::coordination::outbound_queue::channel_with_metrics;
         use crate::protocol::DeliveryClass;
 
-        let server = accounting_test_server().await;
-        let (_tx, rx) = channel_with_metrics(1, 1, server.metrics());
-        let mut batch = BatchAccounting::new(&rx, &server, PlayerId::from_u128(1));
+        let player_id = PlayerId::from_u128(1);
+        let (server, _tx, rx) = tracked_accounting_queue(player_id).await;
+        let mut batch = BatchAccounting::new(&rx, &server, player_id);
         for _ in 0..MAX_COALESCED_FRAMES {
+            assert!(batch.has_room());
             assert!(batch.push(Some(DeliveryClass::Reliable), 1));
         }
+        assert!(!batch.has_room());
         assert!(!batch.push(Some(DeliveryClass::Volatile), 1));
         assert_eq!(batch.len(), MAX_COALESCED_FRAMES);
-        assert_eq!(batch.frame_bytes(), MAX_COALESCED_FRAMES);
-        batch.complete_written();
-        let (_, by_class, _) = accounting_outcome(&rx, &server);
+        assert_eq!(batch.complete_written(), MAX_COALESCED_FRAMES);
+        assert!(batch.has_room(), "a resolved batch has room again");
+        let (_, by_class, _, _) = accounting_outcome(&rx, &server, player_id);
         assert_eq!(
             by_class.reliable.delivered,
             u64::try_from(MAX_COALESCED_FRAMES).unwrap_or(u64::MAX)

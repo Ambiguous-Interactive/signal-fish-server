@@ -5,7 +5,7 @@
     {
       "path": "src/websocket/sending.rs",
       "before": "7752f82ef8471192378b299bc0cc5f273bef96e0",
-      "after": "8b89086f8f679d4f5c1f63efcc6282afb33a211b"
+      "after": "c2c6bdd5e6f78f2f649a238b25334fc1221fd55c"
     }
   ]
 }
