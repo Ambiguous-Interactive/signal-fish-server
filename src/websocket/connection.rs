@@ -5835,6 +5835,17 @@ mod tests {
 
         assert_eq!(pair.read_game_data(8).await.0, (1..=8).collect::<Vec<_>>());
         assert_eq!(transport_writes, 1, "one flush for the queued data");
+        let flushes = server
+            .metrics()
+            .snapshot()
+            .await
+            .connections
+            .websocket_flush_frames;
+        assert_eq!(
+            (flushes.count, flushes.frames),
+            (1, 8),
+            "one live write that flushed 8 frames"
+        );
         assert_eq!(
             server
                 .metrics()
@@ -5937,6 +5948,17 @@ mod tests {
 
         assert_eq!(pair.read_game_data(1).await.0, vec![1]);
         assert_eq!(rx.len(), 2, "seq 2 and 3 stay queued");
+        let flushes = server
+            .metrics()
+            .snapshot()
+            .await
+            .connections
+            .websocket_flush_frames;
+        assert_eq!(
+            (flushes.count, flushes.frames),
+            (1, 1),
+            "timer batching flushes each frame on its own"
+        );
         pair.shutdown().await;
     }
 
@@ -5975,6 +5997,17 @@ mod tests {
 
         assert_eq!(pair.read_game_data(1).await.0, vec![1]);
         assert_eq!(rx.len(), 2, "the close flush writes the rest one by one");
+        assert_eq!(
+            server
+                .metrics()
+                .snapshot()
+                .await
+                .connections
+                .websocket_flush_frames
+                .count,
+            0,
+            "a close flush is not a live write"
+        );
         pair.shutdown().await;
     }
 

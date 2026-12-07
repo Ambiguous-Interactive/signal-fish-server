@@ -292,6 +292,24 @@ pub(crate) fn render_prometheus_metrics(
             .connections
             .websocket_ping_probes_cancelled_activity,
     );
+    {
+        let flushes = &snapshot.connections.websocket_flush_frames;
+        let name = "signal_fish_websocket_flush_frames";
+        let _ = writeln!(
+            buf,
+            "# HELP {name} Frames each live write of queued items flushed to the socket; a coalesced write carries up to 16 frames, a single-item write 1, and close flushes do not count"
+        );
+        let _ = writeln!(buf, "# TYPE {name} histogram");
+        for (bound, cumulative) in crate::metrics::FLUSH_FRAME_BUCKETS
+            .iter()
+            .zip(flushes.cumulative_buckets)
+        {
+            let _ = writeln!(buf, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+        }
+        let _ = writeln!(buf, "{name}_bucket{{le=\"+Inf\"}} {}", flushes.count);
+        let _ = writeln!(buf, "{name}_sum {}", flushes.frames);
+        let _ = writeln!(buf, "{name}_count {}", flushes.count);
+    }
     emit_latency_metrics(
         &mut buf,
         "signal_fish_websocket_ping_rtt",
@@ -858,6 +876,35 @@ mod tests {
     /// parked message was still delivered (a parked wait can also resolve as a
     /// channel-closed, fail-closed, or cancelled loss), and the drop counter
     /// must enumerate every cause, including cancelled backpressured waits.
+    /// #1928: frames per live flush is a standard Prometheus histogram with
+    /// cumulative `le` buckets, `+Inf`, `_sum` and `_count`.
+    #[tokio::test]
+    async fn flush_frames_render_as_a_histogram() {
+        let metrics = ServerMetrics::new();
+        for frames in [1, 3, 8] {
+            metrics.record_websocket_flush_frames(frames);
+        }
+
+        let rendered = render(&metrics.snapshot().await);
+
+        for line in [
+            "# TYPE signal_fish_websocket_flush_frames histogram",
+            "signal_fish_websocket_flush_frames_bucket{le=\"1\"} 1",
+            "signal_fish_websocket_flush_frames_bucket{le=\"2\"} 1",
+            "signal_fish_websocket_flush_frames_bucket{le=\"4\"} 2",
+            "signal_fish_websocket_flush_frames_bucket{le=\"8\"} 3",
+            "signal_fish_websocket_flush_frames_bucket{le=\"16\"} 3",
+            "signal_fish_websocket_flush_frames_bucket{le=\"+Inf\"} 3",
+            "signal_fish_websocket_flush_frames_sum 12",
+            "signal_fish_websocket_flush_frames_count 3",
+        ] {
+            assert!(
+                rendered.lines().any(|rendered_line| rendered_line == line),
+                "missing {line:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn delivery_loss_help_lines_match_their_accounted_semantics() {

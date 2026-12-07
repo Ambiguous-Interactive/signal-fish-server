@@ -707,8 +707,18 @@ progress owns, and traced connections coalesce:
   socket test sends no game data. The captured fixture is the
   deterministic evidence instead.
 
-Next: step 6 (frames-per-flush metric and docs), then the CPU
-measurement.
+In step 6, `signal_fish_websocket_flush_frames` counts each live write of
+queued items by the frames it flushed, with buckets at 1, 2, 4, 8 and 16.
+A coalesced write records its batch size, and a single-item live write
+records 1. Close flushes, Pings, close frames and report-only flushes are
+not counted. With timer batching on, every write records 1 frame, because
+timer batching holds `Latest` frames but flushes each one alone.
+`docs/architecture/scaling.md` explains the difference. The metric's mean
+is the frames-per-flush figure for the measurement.
+
+Next: the CPU measurement (frames per flush ≥ 1.5 on jittered C16 and ≥ 4
+on tick-aligned cells; CPU per receipt and system time down by ≥ 5%; p99
+no worse).
 
 ### #1929 raw JSON relay
 

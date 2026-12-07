@@ -64,6 +64,62 @@ impl DeliveryClassAtomicCounters {
 }
 
 /// Comprehensive metrics collection for in-memory signaling server
+/// Upper bounds of the frames-per-flush histogram buckets (#1928). A live
+/// write carries at most 16 frames.
+pub const FLUSH_FRAME_BUCKETS: [u64; 5] = [1, 2, 4, 8, 16];
+
+/// Live writes of queued items by the frames each one flushed (#1928). A
+/// coalesced write records the frames it carried and a single-item write
+/// records 1. Close flushes, pings, close frames and report-only flushes do
+/// not count.
+#[derive(Debug, Default)]
+pub struct FlushFramesHistogram {
+    /// Writes per bucket, not cumulative: 1, 2, 3-4, 5-8 and 9-16 frames.
+    buckets: [AtomicU64; 5],
+    count: AtomicU64,
+    frames: AtomicU64,
+}
+
+impl FlushFramesHistogram {
+    fn record(&self, frames: usize) {
+        let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+        if let Some((_, bucket)) = FLUSH_FRAME_BUCKETS
+            .iter()
+            .zip(&self.buckets)
+            .find(|(bound, _)| frames <= **bound)
+        {
+            bucket.fetch_add(1, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> FlushFramesMetrics {
+        let mut cumulative_buckets = [0; 5];
+        let mut running = 0_u64;
+        for (cumulative, bucket) in cumulative_buckets.iter_mut().zip(&self.buckets) {
+            running = running.saturating_add(bucket.load(Ordering::Relaxed));
+            *cumulative = running;
+        }
+        FlushFramesMetrics {
+            cumulative_buckets,
+            count: self.count.load(Ordering::Relaxed),
+            frames: self.frames.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Snapshot of [`FlushFramesHistogram`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct FlushFramesMetrics {
+    /// Live writes with at most `FLUSH_FRAME_BUCKETS[i]` frames.
+    pub cumulative_buckets: [u64; 5],
+    /// Every live write, including any above the largest bucket.
+    pub count: u64,
+    /// Frames those writes flushed.
+    pub frames: u64,
+}
+
 #[derive(Debug)]
 pub struct ServerMetrics {
     /// Per-connection delivery statistics keyed by player id (see
@@ -141,6 +197,8 @@ pub struct ServerMetrics {
     /// Outstanding liveness probes cancelled when a non-Pong inbound frame
     /// proved the connection active after the Ping write began.
     pub websocket_ping_probes_cancelled_activity: AtomicU64,
+    /// Live writes of queued items by the frames each one flushed (#1928).
+    pub websocket_flush_frames: FlushFramesHistogram,
     /// Delivery attempts routed through the reliable server delivery and
     /// reservation paths: one per message per recipient, counted before the
     /// outcome is known. Together with
@@ -438,6 +496,9 @@ pub struct ConnectionMetrics {
     pub websocket_ping_timeouts: u64,
     pub websocket_ping_probes_skipped_activity: u64,
     pub websocket_ping_probes_cancelled_activity: u64,
+    /// Live writes of queued items by the frames each one flushed (#1928).
+    #[serde(default)]
+    pub websocket_flush_frames: FlushFramesMetrics,
     pub websocket_ping_rtt: OperationLatencyMetrics,
     pub websocket_delivery_attempts: u64,
     pub websocket_deliveries_enqueued: u64,
@@ -699,6 +760,7 @@ impl ServerMetrics {
             websocket_ping_timeouts: AtomicU64::new(0),
             websocket_ping_probes_skipped_activity: AtomicU64::new(0),
             websocket_ping_probes_cancelled_activity: AtomicU64::new(0),
+            websocket_flush_frames: FlushFramesHistogram::default(),
             websocket_delivery_attempts: AtomicU64::new(0),
             websocket_deliveries_enqueued: AtomicU64::new(0),
             websocket_deliveries_channel_closed: AtomicU64::new(0),
@@ -883,6 +945,12 @@ impl ServerMetrics {
     pub fn increment_websocket_ping_probes_cancelled_activity(&self) {
         self.websocket_ping_probes_cancelled_activity
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one live write of queued items that flushed `frames` frames
+    /// (#1928).
+    pub fn record_websocket_flush_frames(&self, frames: usize) {
+        self.websocket_flush_frames.record(frames);
     }
 
     pub async fn record_websocket_ping_rtt(&self, duration: Duration) {
@@ -1648,6 +1716,7 @@ impl ServerMetrics {
                 websocket_ping_probes_cancelled_activity: self
                     .websocket_ping_probes_cancelled_activity
                     .load(Ordering::Relaxed),
+                websocket_flush_frames: self.websocket_flush_frames.snapshot(),
                 websocket_ping_rtt,
                 websocket_delivery_attempts: self
                     .websocket_delivery_attempts
@@ -2485,6 +2554,23 @@ mod tests {
     /// zero attempts exist, so alert thresholds like `< 0.9` cannot see a
     /// healthy 100% for a server that has never retried. The first recorded
     /// attempt makes the rate defined and honest.
+    /// #1928: each live write of queued items lands in one bucket by the
+    /// frames it flushed. Buckets are cumulative, a count above the largest
+    /// bound reaches only the total, and `frames` sums every write.
+    #[tokio::test]
+    async fn flush_frames_histogram_counts_live_writes_by_frames() {
+        let metrics = ServerMetrics::new();
+        for frames in [1, 1, 3, 16, 17] {
+            metrics.record_websocket_flush_frames(frames);
+        }
+
+        let flushes = metrics.snapshot().await.connections.websocket_flush_frames;
+
+        assert_eq!(flushes.cumulative_buckets, [2, 2, 3, 3, 4]);
+        assert_eq!(flushes.count, 5);
+        assert_eq!(flushes.frames, 38);
+    }
+
     #[tokio::test]
     async fn retry_success_rates_are_null_until_an_attempt_exists() {
         let metrics = ServerMetrics::new();

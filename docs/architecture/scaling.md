@@ -166,6 +166,12 @@ socket flush: up to 16 frames, with up to 32 KiB after the first frame. It never
 that arrives during a flush waits behind that flush, and the connection can keep up to 32 KiB more write buffer. When the oldest item has less than half of its sojourn budget
 left, the writer writes it alone, so a nearly expired item cannot expire a flush of fresh items.
 
+The two mechanisms do different work. Coalescing merges flushes: it never holds a frame, and it puts the frames that are already queued into one socket write. Timer batching
+holds frames: it lets `Latest` values wait so that a newer value with the same key can supersede an older one, but each frame it releases still goes out in its own flush. The
+`signal_fish_websocket_flush_frames` histogram shows the difference. It counts each live write of queued items by the frames that write flushed, with buckets at 1, 2, 4, 8 and 16
+frames. With timer batching enabled, every write records 1 frame. With batching off, a busy receiver records more than 1 frame per flush. Its mean (`_sum / _count`) is the
+frames-per-flush figure that the #1928 measurement uses. Close flushes, Pings, close frames and report-only flushes are not counted.
+
 When batching is enabled for bulk/throughput deployments, only `DeliveryClass::Latest` waits — up to `websocket.batch_interval_ms` (16 ms by default) — for a fuller batch so
 same-key values can coalesce; control, `Reliable`, and `Volatile` are still released immediately. A full `batch_size` flushes earlier. Enabling batching therefore adds at most one
 `batch_interval_ms` per hop, and only to `Latest` traffic. Raise the interval only after measuring the syscall/throughput tradeoff, keep it at or below the 60000 ms startup
