@@ -1,16 +1,11 @@
 {
-  "base": "2caa821fdca60fc1ef66a7f0356414d8507b146e",
-  "reason": "Add the queue half of #1928 without a behavior change. A new coalescible pop and a batch write count have no production caller until the coalesced writer lands. The unbatched pop and the new pop share one selection, and all three pops share one legacy-lane rule. The selected item, lane refresh, generation change, and wakeup do not change. The delivered metric gains an add-count form.",
+  "base": "ae0aace39590a61611a8427978e883763fae188e",
+  "reason": "Add the batch accounting of #1928 without a behavior change. BatchAccounting has no production caller until the coalesced writer lands. The SendAccounting drop metrics move into a shared helper that records the same counters.",
   "files": [
     {
-      "path": "src/coordination/outbound_queue.rs",
-      "before": "d5b12e7f9847162edbb3843038011556fa316aa3",
-      "after": "97dd0a1dc65813a8b6cd30ab6f7cb37a6038362f"
-    },
-    {
-      "path": "src/metrics.rs",
-      "before": "d3725a28c78c8f77ae766c77c63b1132b87e9037",
-      "after": "66192f5eb522541558f5f6292e3145d3c72e3853"
+      "path": "src/websocket/sending.rs",
+      "before": "7752f82ef8471192378b299bc0cc5f273bef96e0",
+      "after": "c2c6bdd5e6f78f2f649a238b25334fc1221fd55c"
     }
   ]
 }

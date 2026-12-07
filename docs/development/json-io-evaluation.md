@@ -603,6 +603,17 @@ Step 2 adds the queue half, with no behavior change:
   lock.
 
 No production code calls the new pop yet, so step 2 has no CPU measurement.
+
+The batch accounting (issue step 4) lands before the writer, because the
+writer needs it:
+
+- `BatchAccounting` (`src/websocket/sending.rs`) owns up to 16 popped items
+  inline, with no allocation. After the flush, it counts them as written with
+  one queue lock.
+- If the write is cancelled first, the drop fences the queue once and counts
+  each item as abandoned. With one item, this equals the `SendAccounting`
+  drop.
+
 Next: step 3, the coalesced writer.
 
 ### #1929 raw JSON relay
