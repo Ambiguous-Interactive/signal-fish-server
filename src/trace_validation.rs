@@ -473,6 +473,11 @@ impl DeliveryTraceRecorder {
                 Some(delivery_id),
                 Some(detail),
             );
+            if join == WriteJoin::Feed {
+                // The socket write still owns the refused item, but the
+                // projection no longer does, so stop projecting.
+                state.projection_diverged = true;
+            }
             return None;
         }
         if join == WriteJoin::Feed && state.in_flight_phase != InFlightPhase::Live {
@@ -1293,6 +1298,14 @@ mod tests {
         assert_eq!(
             unsupported_details(&recorder),
             vec!["live-feed-after-close-request"]
+        );
+        assert!(
+            recorder
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .projection_diverged,
+            "the write owns an item the projection lost, so the projection ends"
         );
     }
 

@@ -6058,9 +6058,16 @@ mod tests {
         trace
             .write_jsonl_to(&mut captured)
             .expect("serialize captured trace");
+        // Read at run time: the published package has no formal/ directory,
+        // and its lib tests still compile with every feature.
+        let fixture = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/formal/traces/recorder-coalesced-capture.jsonl"
+        ))
+        .expect("read the replayed fixture");
         assert_eq!(
             String::from_utf8(captured).expect("trace JSONL is UTF-8"),
-            include_str!("../../formal/traces/recorder-coalesced-capture.jsonl"),
+            fixture,
             "the recorder's coalesced-write trace drifted from the replayed fixture"
         );
         assert_eq!(pair.read_game_data(3).await.0, vec![1, 2, 3]);
