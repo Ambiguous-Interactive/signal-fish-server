@@ -13,6 +13,18 @@
 (* remains accountable in inFlight until a matching drain completes or   *)
 (* CloseFinish abandons it with the connection. inFlightPhase prevents a  *)
 (* hostile trace from relabeling a live drain as a close-flush drain.      *)
+(*                                                                         *)
+(* A live write can coalesce queued items (#1928): WriterFeed appends the *)
+(* queue head to inFlight while the write is still feeding, up to         *)
+(* MaxBatch items. The write's one flush then drains them in FIFO order,  *)
+(* one WriterDrain each. The first drain moves the phase to LiveDrain, so *)
+(* the write takes no more items. A close flush still writes one item.    *)
+(* Like WriterStart, WriterFeed needs an Open connection, as the abstract *)
+(* DeliveryContract.tla dequeues only while Open. This deliberately       *)
+(* differs from ConnectionTeardown.tla's WriteFeed: a write in progress   *)
+(* can feed an item after another task requests the close, and the       *)
+(* recorder must report that schedule Unsupported, as it does for a live  *)
+(* WriterStart after a close request.                                     *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, GeneratedDeliveryContractTrace
 
@@ -24,6 +36,9 @@ VARIABLES traceId, i, queue, inFlight, inFlightPhase, senderState, sent,
 
 vars == <<traceId, i, queue, inFlight, inFlightPhase, senderState, sent,
           written, dropped, chClosed, queueOpen, connState, closeReason>>
+
+\* MAX_COALESCED_FRAMES in src/websocket/sending.rs.
+MaxBatch == 16
 
 Senders == TraceSenders[traceId]
 QueueCapacity == TraceCapacity[traceId]
@@ -108,8 +123,12 @@ LifecycleClose ==
     /\ UNCHANGED <<queue, inFlight, inFlightPhase, senderState, sent, written, dropped,
                     chClosed, queueOpen>>
 
+\* The send task's finalizer records QueueClose, and the same task records a
+\* write's drains with no await between them, so no QueueClose can fall
+\* between two drains of one write.
 QueueClose ==
     /\ connState = "CloseRequested" /\ queueOpen
+    /\ inFlightPhase # "LiveDrain"
     /\ queueOpen' = FALSE
     /\ UNCHANGED <<queue, inFlight, inFlightPhase, senderState, sent, written, dropped,
                     chClosed, connState, closeReason>>
@@ -123,13 +142,22 @@ WriterStart(s) ==
     /\ UNCHANGED <<senderState, sent, written, dropped, chClosed,
                     queueOpen, connState, closeReason>>
 
+WriterFeed(s) ==
+    /\ connState = "Open" /\ inFlightPhase = "Live" /\ queue # <<>>
+    /\ Len(inFlight) < MaxBatch
+    /\ s = Head(queue)
+    /\ inFlight' = Append(inFlight, Head(queue))
+    /\ queue' = Tail(queue)
+    /\ UNCHANGED <<inFlightPhase, senderState, sent, written, dropped, chClosed,
+                    queueOpen, connState, closeReason>>
+
 WriterDrain(s) ==
     /\ connState \in {"Open", "CloseRequested"} /\ queueOpen
-    /\ inFlight # <<>> /\ inFlightPhase = "Live"
+    /\ inFlight # <<>> /\ inFlightPhase \in {"Live", "LiveDrain"}
     /\ s = Head(inFlight)
     /\ written' = [written EXCEPT ![Head(inFlight)] = @ + 1]
-    /\ inFlight' = <<>>
-    /\ inFlightPhase' = "None"
+    /\ inFlight' = Tail(inFlight)
+    /\ inFlightPhase' = IF Len(inFlight) = 1 THEN "None" ELSE "LiveDrain"
     /\ UNCHANGED <<queue, senderState, sent, dropped, chClosed,
                     queueOpen, connState, closeReason>>
 
@@ -174,6 +202,7 @@ Replay(event) ==
       [] EventAction(event) = "LifecycleClose" -> LifecycleClose
       [] EventAction(event) = "QueueClose" -> QueueClose
       [] EventAction(event) = "WriterStart" -> WriterStart(event.sender)
+      [] EventAction(event) = "WriterFeed" -> WriterFeed(event.sender)
       [] EventAction(event) = "WriterDrain" -> WriterDrain(event.sender)
       [] EventAction(event) = "CloseFlushStart" -> CloseFlushStart(event.sender)
       [] EventAction(event) = "CloseFlushDrain" -> CloseFlushDrain(event.sender)
@@ -191,9 +220,10 @@ TraceSpec == Init /\ [][TNext]_vars
 TypeOK ==
     /\ traceId \in TraceIds /\ i \in 1..(Len(CurrentTrace) + 1)
     /\ queue \in Seq(Senders) /\ Len(queue) <= QueueCapacity
-    /\ inFlight \in Seq(Senders) /\ Len(inFlight) <= 1
-    /\ inFlightPhase \in {"None", "Live", "CloseFlush"}
+    /\ inFlight \in Seq(Senders) /\ Len(inFlight) <= MaxBatch
+    /\ inFlightPhase \in {"None", "Live", "LiveDrain", "CloseFlush"}
     /\ (inFlight = <<>>) = (inFlightPhase = "None")
+    /\ (inFlightPhase = "CloseFlush") => Len(inFlight) = 1
     /\ senderState \in [Senders -> {"Idle", "Parked"}]
     /\ sent \in [Senders -> 0..1]
     /\ written \in [Senders -> 0..1]

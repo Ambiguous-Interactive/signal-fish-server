@@ -20,13 +20,23 @@ MAX_EVENTS_PER_TRACE = 4096
 START_ACTIONS = {"SendFast", "SendFull", "SendChannelClosed"}
 PARKED_ACTIONS = {"ParkedEnqueue", "GraceExpired", "ParkedChannelClosed"}
 WRITE_START_ACTIONS = {"WriterStart", "CloseFlushStart"}
+# WriterFeed adds one more queued item to the live write in progress (a
+# coalesced write, #1928). Its item drains with WriterDrain, like the first
+# item. The TLA+ guard, not this compiler, checks the batch shape.
+WRITE_FEED_ACTIONS = {"WriterFeed"}
 WRITE_FINISH_ACTIONS = {"WriterDrain", "CloseFlushDrain"}
 PLAIN_ACTIONS = {
     "LifecycleClose",
     "QueueClose",
     "CloseFinish",
 }
-CORRELATED_ACTIONS = START_ACTIONS | PARKED_ACTIONS | WRITE_START_ACTIONS | WRITE_FINISH_ACTIONS
+CORRELATED_ACTIONS = (
+    START_ACTIONS
+    | PARKED_ACTIONS
+    | WRITE_START_ACTIONS
+    | WRITE_FEED_ACTIONS
+    | WRITE_FINISH_ACTIONS
+)
 ALLOWED_ACTIONS = CORRELATED_ACTIONS | PLAIN_ACTIONS
 TRACE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 
@@ -197,6 +207,12 @@ def parse_corpus(path: Path) -> list[Trace]:
                             f"{context}: {action} requires a queued delivery_id"
                         )
                     active_attempts[delivery_id] = f"in_flight:{action}"
+                elif action in WRITE_FEED_ACTIONS:
+                    if active_attempts.get(delivery_id) not in {"SendFast", "enqueued"}:
+                        raise TraceInputError(
+                            f"{context}: {action} requires a queued delivery_id"
+                        )
+                    active_attempts[delivery_id] = "in_flight:WriterStart"
                 elif action in WRITE_FINISH_ACTIONS:
                     expected_start = {
                         "WriterDrain": "WriterStart",

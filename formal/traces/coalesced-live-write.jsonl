@@ -1,0 +1,17 @@
+{"kind":"header","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","queue_kind":"v2_legacy_reliable_fifo","queue_capacity":3}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":1,"action":"SendFast","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":2,"action":"SendFast","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":3,"action":"SendFast","delivery_id":3}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":4,"action":"WriterStart","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":5,"action":"WriterFeed","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":6,"action":"WriterFeed","delivery_id":3}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":7,"action":"SendFast","delivery_id":4}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":8,"action":"WriterDrain","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":9,"action":"WriterDrain","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":10,"action":"WriterDrain","delivery_id":3}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":11,"action":"WriterStart","delivery_id":4}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":12,"action":"WriterDrain","delivery_id":4}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":13,"action":"LifecycleClose"}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":14,"action":"QueueClose"}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","seq":15,"action":"CloseFinish"}
+{"kind":"footer","schema":"signal-fish.delivery-contract/v1","trace_id":"fixture-coalesced-live-write","event_count":15}

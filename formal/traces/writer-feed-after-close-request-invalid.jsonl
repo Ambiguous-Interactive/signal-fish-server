@@ -1,0 +1,7 @@
+{"kind":"header","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-writer-feed-after-close-request","queue_kind":"v2_legacy_reliable_fifo","queue_capacity":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-writer-feed-after-close-request","seq":1,"action":"SendFast","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-writer-feed-after-close-request","seq":2,"action":"SendFast","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-writer-feed-after-close-request","seq":3,"action":"WriterStart","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-writer-feed-after-close-request","seq":4,"action":"LifecycleClose"}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-writer-feed-after-close-request","seq":5,"action":"WriterFeed","delivery_id":2}
+{"kind":"footer","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-writer-feed-after-close-request","event_count":5}

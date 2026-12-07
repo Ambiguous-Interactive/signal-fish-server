@@ -73,6 +73,9 @@ SIGNAL_FISH_DELIVERY_TRACE_PATH=/tmp/delivery.jsonl \
   --test e2e_tests test_websocket_connection -- --exact
 bash scripts/run-delivery-trace-validation.sh /tmp/delivery.jsonl
 
+# Delivery contract: replay the checked-in fixtures only (no cargo needed).
+bash scripts/run-delivery-trace-fixtures.sh
+
 # Sequenced relay: replay the checked corpus and prove duplicate/regression,
 # silent-gap, backward-epoch, and late-lifecycle negatives.
 bash scripts/run-sequenced-relay-trace-validation.sh \
@@ -114,8 +117,17 @@ never take the healthy lifecycle close-flush path. TLC chooses every captured tr
 TLC either accepts it or fails for another reason. It also replays a checked-in negative trace proving `GraceExpired -> QueueClose -> CloseFlushStart` deadlocks at the flush
 action. Another proves a live `WriterDrain` may complete during close-request overlap, but never after the finalizer has emitted `QueueClose`.
 
+A live write can coalesce queued items (#1928). `WriterFeed` appends the queue head to the live `inFlight` sequence while the write is still feeding, up to `MaxBatch` (16,
+`MAX_COALESCED_FRAMES`) items; a test keeps the two equal. The write's one flush then drains them in FIFO order, one `WriterDrain` each. The first drain moves the phase to
+`LiveDrain`, so the write takes no more items, and `QueueClose` cannot fall between two drains of one write. A close flush still writes one item. Like `WriterStart`, `WriterFeed`
+needs an `Open` connection. This deliberately differs from `ConnectionTeardown.tla`: a write in progress can feed an item after another task requests the close, and the recorder
+must report that schedule `Unsupported`. `scripts/run-delivery-trace-fixtures.sh` replays the checked-in fixtures on pull requests and nightly. `coalesced-live-write.jsonl` must
+replay to its end. Four negatives must deadlock at the refused event: a feed after the first drain, a 17th feed, a feed after a close request, and a `QueueClose` between two
+drains. Without its guard, each of these replays, except the 17th feed, which then violates `TypeOK`.
+
 The daily `verification-nightly.yml` job is initially informational (`continue-on-error: true`). It uses a fixed proptest seed, retains the JSONL and TLC evidence, and runs only
-for schedule/manual dispatch—not PRs. Parser, schema, feature compilation, action emission, and positive generator tests remain ordinary PR gates.
+for schedule/manual dispatch—not PRs. Parser, schema, feature compilation, action emission, and positive generator tests remain ordinary PR gates, and the formal-verification
+workflow replays the checked-in delivery fixtures on PRs.
 
 ## Sequenced-relay trace refinement
 
