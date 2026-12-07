@@ -336,7 +336,7 @@ jobs:
         run: cargo publish --locked --all-features --quiet
 
       - name: Install cargo-sbom
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.13
         with:
           tool: cargo-sbom
 
