@@ -845,8 +845,10 @@ part has no CPU measurement.
   - With the `raw_value` feature, which axum enables, the `Value` decode
     reads an object whose first key is `$serde_json::private::RawValue` as
     embedded JSON. 1.0.157 refuses a second embedded layer (#1958). The
-    fast path refuses every `$serde_json::private::` key at any position;
-    #1960 tracks refusing the raw-value key on the typed path too.
+    fast path refuses every `$serde_json::private::` key at any position
+    inside the relay payload. Like the typed parse, it skips unknown
+    envelope and content fields without that check. #1960 tracks refusing
+    the raw-value key on the typed path too.
   - 1.0.157 also scans each borrowed `RawValue` once more when it creates
     it. So the fast path scans the payload three times: the skip, that
     check, and the payload check. Part 2 measures the cost per size.
@@ -855,13 +857,12 @@ part has no CPU measurement.
     `{"GameData":null}` tag; the fast path leaves both to it.
 - Tests:
   - A differential proptest of 1,024 frames varies key order, whitespace,
-    unknown keys, duplicates, class and key forms, `1e400`, lone
-    surrogates, and nesting depth. Each fast-path result must have the
-    meaning of the typed result. When `type` comes first, the tag is a
-    relay string, and the frame has no serde_json private key, the fast
-    path must accept exactly the frames that the typed parse accepts. In a
-    sample of 4,096 frames, 880 took the fast path, and 216 of them were
-    `Signal`.
+    unknown keys, duplicates, class and key forms, `1e400`, lone surrogates, and
+    nesting depth. Each fast-path result must have the meaning of the typed
+    result. When `type` comes first, the tag is a relay string, and the relay
+    payload has no serde_json private key, the fast path must accept exactly the
+    frames that the typed parse accepts. In a sample of 4,096 frames, 880 took
+    the fast path, and 216 of them were `Signal`.
   - A table test pins the depth limit for 120 to 130 levels.
   - The independent review ran about 24 million fuzzed frames against the
     typed parse and found no difference.

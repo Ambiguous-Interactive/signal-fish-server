@@ -541,12 +541,15 @@ mod tests {
     }
 
     /// Unknown keys are skipped without the payload checks, as serde does
-    /// when `type` comes first. The fast path takes these frames too.
+    /// when `type` comes first, even when they hold serde_json private keys.
+    /// The fast path takes these frames too.
     #[test]
     fn fast_path_skips_unknown_keys_like_the_typed_parse() {
         let frames = [
             r#"{"x":1e400,"type":"GameData","y":"\ud800","data":{"data":1,"z":1e400},"w":[[[]]]}"#,
             r#"{"type":"GameData","data":{"q":"\udc00","data":{"a":1},"key":1,"class":"latest"}}"#,
+            r#"{"type":"GameData","data":{"data":1},"meta":{"$serde_json::private::RawValue":"[2]"}}"#,
+            r#"{"type":"GameData","data":{"data":1,"q":{"$serde_json::private::Number":"x"}}}"#,
         ];
         for frame in frames {
             let typed = typed(frame).expect("the typed parse skips unknown keys");
@@ -814,7 +817,8 @@ mod tests {
 
     /// Content members for either relay variant, in a random order, with
     /// unknown members, optional duplicates, and a missing payload at times.
-    fn content_members() -> impl Strategy<Value = Vec<(String, String)>> {
+    /// The flag is true when the relay payload has a serde_json private key.
+    fn content_members() -> impl Strategy<Value = (Vec<(String, String)>, bool)> {
         let payload = proptest::option::weighted(0.95, json_text())
             .prop_map(|payload| payload.into_iter().collect::<Vec<_>>());
         (
@@ -864,6 +868,9 @@ mod tests {
         )
             .prop_flat_map(
                 |(payload, class, key, to, generation, unknown, duplicate)| {
+                    let payload_private = payload
+                        .iter()
+                        .any(|text| text.contains(SERDE_JSON_PRIVATE_KEY_PREFIX));
                     let mut members: Vec<(String, String)> = Vec::new();
                     for text in payload {
                         members.push(("data".to_owned(), text.clone()));
@@ -881,7 +888,7 @@ mod tests {
                             members.push(first);
                         }
                     }
-                    Just(members).prop_shuffle()
+                    (Just(members).prop_shuffle(), Just(payload_private))
                 },
             )
     }
@@ -916,7 +923,15 @@ mod tests {
             whitespace(),
         )
             .prop_map(
-                |(tag, members, type_first, content_array, duplicate, extra, space)| {
+                |(
+                    tag,
+                    (members, payload_private),
+                    type_first,
+                    content_array,
+                    duplicate,
+                    extra,
+                    space,
+                )| {
                     let content = if content_array {
                         let values: Vec<String> =
                             members.iter().map(|(_, value)| value.clone()).collect();
@@ -943,9 +958,7 @@ mod tests {
                         keys.extend(first);
                     }
                     let text = format!("{space}{}{space}", object(keys, space));
-                    let complete = type_first
-                        && tag.is_relay_string()
-                        && !text.contains(SERDE_JSON_PRIVATE_KEY_PREFIX);
+                    let complete = type_first && tag.is_relay_string() && !payload_private;
                     Frame { text, complete }
                 },
             )
