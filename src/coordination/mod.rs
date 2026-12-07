@@ -773,6 +773,20 @@ impl ConnectionCloseSignal {
         }
     }
 
+    /// Whether a delivery-trace recorder observes this connection. The trace
+    /// models one in-flight write, so the live writer does not coalesce
+    /// writes while a recorder is attached (#1928).
+    pub(crate) fn has_trace_recorder(&self) -> bool {
+        #[cfg(feature = "trace-validation")]
+        {
+            self.trace.is_some()
+        }
+        #[cfg(not(feature = "trace-validation"))]
+        {
+            false
+        }
+    }
+
     #[cfg(feature = "trace-validation")]
     pub(crate) fn start_trace_write(
         &self,

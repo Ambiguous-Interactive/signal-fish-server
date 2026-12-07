@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- With `enable_batching` off (the default), the connection writer sends the game data already queued behind a frame with that frame, in one socket flush, not one flush
+  per frame. A flush carries up to 16 frames, and the frames after the first carry up to 32 KiB. The writer never waits for more frames, and frame order does not change. A
+  `latest` value already in a flush can no longer be superseded, and a close can count up to 16 frames of a flush as abandoned. A frame with less than half of its sojourn
+  budget left is still written alone (#1928).
+
 ## [0.15.0] - 2026-12-06
 
 ### Added
