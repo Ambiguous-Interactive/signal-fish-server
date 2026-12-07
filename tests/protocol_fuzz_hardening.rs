@@ -23,7 +23,11 @@
 //! deep-nesting bombs with `Err`, never undefined behavior —
 //!   - serde_json caps recursion at 128 (`remaining_depth`, de.rs); the limit
 //!     is shallow enough that deep JSON errs cleanly even on tiny stacks
-//!     (measured: `Err` on a 64 KiB release thread).
+//!     (measured: `Err` on a 64 KiB release thread). Exception: a
+//!     `$serde_json::private::RawValue` key as the first key of an object
+//!     holds one embedded JSON document with its own 128-level limit, so a
+//!     decoded `Value` can nest about 252 levels. serde_json 1.0.157 refuses
+//!     a second embedded layer (#1958); #1960 tracks refusing the key.
 //!   - rmp_serde caps recursion at 1024 (`depth: 1024`, decode.rs:213 in
 //!     1.3.1); reaching the limit recurses ~1024 frames of rmp_serde driving
 //!     `serde_json::Value`'s visitor. MEASURED, decoding the 100k-deep
@@ -371,7 +375,7 @@ fn json_nested_raw_value_keys_err_on_the_worker_stack() {
         })
         .expect("spawn the raw-value nesting probe thread")
         .join()
-        .expect("the decode must return on a 2 MiB stack");
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 /// Hand-rolled MessagePack `{"type":"Signal","data":{"to":<bin8 uuid>,

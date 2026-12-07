@@ -3039,6 +3039,43 @@ mod tests {
         );
     }
 
+    /// The JSON conversion of a binary payload refuses a
+    /// `$serde_json::private::RawValue` key whose string nests another such
+    /// key, for both encodings (#1958). serde_json 1.0.154 decoded each layer
+    /// with a new recursion limit, so enough layers overflowed the stack.
+    #[test]
+    fn binary_conversion_refuses_nested_raw_value_keys() {
+        const KEY: &str = "$serde_json::private::RawValue";
+        let one_layer = std::collections::BTreeMap::from([(KEY, "[1]".to_owned())]);
+        let nested = std::collections::BTreeMap::from([(
+            KEY,
+            serde_json::to_string(&one_layer).expect("encode one layer"),
+        )]);
+        for (encoding, encode) in [
+            (
+                GameDataEncoding::MessagePack,
+                (|value: &std::collections::BTreeMap<&str, String>| {
+                    rmp_serde::to_vec(value).expect("encode MessagePack")
+                }) as fn(&std::collections::BTreeMap<&str, String>) -> Vec<u8>,
+            ),
+            (GameDataEncoding::Json, |value| {
+                serde_json::to_vec(value).expect("encode JSON")
+            }),
+        ] {
+            let decoded = decode_binary_to_json(encoding, &encode(&one_layer));
+            assert_eq!(
+                decoded.ok(),
+                Some(serde_json::json!([1])),
+                "{encoding:?}: one embedded layer decodes"
+            );
+            let refused = decode_binary_to_json(encoding, &encode(&nested));
+            assert!(
+                refused.is_err(),
+                "{encoding:?}: a nested raw-value key must be refused, got {refused:?}"
+            );
+        }
+    }
+
     /// The limit is exact and ours, not the decoder's: a chain at the boundary
     /// decodes to a `Value`, one deeper is refused by the guard alone.
     #[test]
