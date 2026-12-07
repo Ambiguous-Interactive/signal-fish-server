@@ -86,6 +86,9 @@ replay_negative() {
 }
 
 replay_positive coalesced-live-write "coalesced live-write"
+# Captured from the recorder by
+# websocket::connection::tests::live_selection_coalesces_and_traces_a_traced_connection.
+replay_positive recorder-coalesced-capture "recorder-captured coalesced write"
 replay_negative slow-consumer-close-flush-invalid 5 "slow-consumer close-flush"
 replay_negative post-queue-close-live-drain-invalid 5 "post-QueueClose live-drain"
 replay_negative writer-feed-after-drain-invalid 7 "feed-after-drain"

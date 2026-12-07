@@ -181,11 +181,8 @@ pub(super) async fn send_batch(
         };
         // With timer batching off, a live data write also takes the
         // coalescible data already queued behind it (#1928). A close flush
-        // and a traced connection keep one write per item.
-        if write_phase == WritePhase::Live
-            && !server.config().websocket_config.enable_batching
-            && !close_signal.has_trace_recorder()
-        {
+        // keeps one write per item.
+        if write_phase == WritePhase::Live && !server.config().websocket_config.enable_batching {
             send_coalesced(
                 sender,
                 batcher,
@@ -386,9 +383,10 @@ fn coalescible_frame(
 /// cancelled. Accounting is [`BatchAccounting`]: one flush resolves every
 /// item, and a cancelled write fences the queue and abandons every item.
 ///
-/// The delivery trace models one in-flight write, so [`send_batch`] does not
-/// use this writer on a connection with a trace recorder (until #1928 step
-/// 5), nor for close-flush writes.
+/// [`send_batch`] does not use this writer for close-flush writes. On a
+/// connection with a delivery-trace recorder, the first item records
+/// `WriterStart`, each item that joins records `WriterFeed`, and a written
+/// batch records one `WriterDrain` per item, in order.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send_coalesced(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
@@ -472,6 +470,11 @@ pub(super) async fn send_coalesced(
         )
         .await;
     }
+    #[cfg(feature = "trace-validation")]
+    let mut trace_writes: Vec<u64> = traced_message(&first)
+        .and_then(|message| close_signal.start_trace_write(message, false))
+        .into_iter()
+        .collect();
     drop(first);
     let write = async {
         outbound_sink_ready(sender, player_id).await?;
@@ -499,6 +502,12 @@ pub(super) async fn send_coalesced(
                     if !batch.push(item.class(), payload_len) {
                         batcher.queue(item);
                         break;
+                    }
+                    #[cfg(feature = "trace-validation")]
+                    if let Some(delivery_id) = traced_message(&item)
+                        .and_then(|message| close_signal.feed_trace_write(message))
+                    {
+                        trace_writes.push(delivery_id);
                     }
                     start_send_outbound_frame(sender, frame, player_id)?;
                     payload_bytes = payload_bytes.saturating_add(payload_len);
@@ -529,10 +538,25 @@ pub(super) async fn send_coalesced(
     let payload_bytes = batch.complete_written();
     charge_egress_bytes(&server.metrics(), Some(payload_bytes));
     record_outbound_probe_activity(ping_probe_state, Instant::now());
+    #[cfg(feature = "trace-validation")]
+    for delivery_id in trace_writes {
+        close_signal.finish_trace_write(delivery_id, false);
+    }
     if frames > 1 {
         tracing::trace!(%player_id, frames, payload_bytes, "Flushed coalesced write");
     }
     Ok(())
+}
+
+/// The message a delivery trace correlates a queued item by. A delivery
+/// report never entered the traced queue.
+#[cfg(feature = "trace-validation")]
+fn traced_message(queued: &QueuedOutbound) -> Option<&ServerMessage> {
+    match &queued.payload {
+        OutboundPayload::Message(message) => Some(message),
+        OutboundPayload::Data(delivery) => Some(delivery.message()),
+        OutboundPayload::DeliveryReport(_) => None,
+    }
 }
 
 /// Whether a queued item belongs to the live writer loop or the bounded final
@@ -723,14 +747,9 @@ pub(super) async fn send_queued(
     #[cfg(not(feature = "trace-validation"))]
     let _ = write_phase;
     #[cfg(feature = "trace-validation")]
-    let trace_write = match &queued.payload {
-        OutboundPayload::Message(message) => {
-            close_signal.start_trace_write(message, write_phase == WritePhase::CloseFlush)
-        }
-        OutboundPayload::Data(delivery) => close_signal
-            .start_trace_write(delivery.message(), write_phase == WritePhase::CloseFlush),
-        OutboundPayload::DeliveryReport(_) => None,
-    };
+    let trace_write = traced_message(&queued).and_then(|message| {
+        close_signal.start_trace_write(message, write_phase == WritePhase::CloseFlush)
+    });
     let class = queued.class();
     let metadata = queued.metadata;
     let write_started_at = Instant::now();

@@ -686,13 +686,29 @@ its JSONL compiler accept a coalesced live write:
   `QueueClose` between two drains. Without its guard, each of them
   replays, except the 17th feed, which then violates `TypeOK`.
 
-Next: step 5 part 2b. The trace recorder keeps a FIFO of in-flight writes,
-and `send_coalesced` records `WriterStart`, then `WriterFeed` for each
-follower, then one `WriterDrain` per item. A feed after a close request
-records `Unsupported`, as a live `WriterStart` does. The nightly must
-require a `WriterFeed` in a production socket trace, and traced
-connections then coalesce. After that come step 6 (frames-per-flush
-metric) and the CPU measurement.
+In part 2b, the trace recorder keeps a FIFO of the items the write in
+progress owns, and traced connections coalesce:
+
+- `send_coalesced` records `WriterStart` for the first item, `WriterFeed`
+  for each item that joins, and one `WriterDrain` per item after the
+  flush, in FIFO order.
+- The recorder reports `Unsupported` for a feed after a close request, a
+  feed into no feeding live write, a new write while another owns items, a
+  drain out of order, and a coalesced write that the close cancels. Each
+  label that leaves the in-flight projection wrong ends the projection.
+- `send_batch` no longer skips coalescing on a connection with a trace
+  recorder. Without the `trace-validation` feature, nothing changes.
+- A unit test captures the recorder's JSONL for a three-item coalesced
+  write through traced deliveries, then the teardown after it. It must
+  equal the checked-in `recorder-coalesced-capture.jsonl`, which the
+  fixture runner replays through TLC on pull requests. With the old guard
+  restored, the test fails on the trace.
+- The nightly production capture does not require a `WriterFeed`: its
+  socket test sends no game data. The captured fixture is the
+  deterministic evidence instead.
+
+Next: step 6 (frames-per-flush metric and docs), then the CPU
+measurement.
 
 ### #1929 raw JSON relay
 
