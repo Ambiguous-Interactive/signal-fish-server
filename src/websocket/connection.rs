@@ -5980,18 +5980,21 @@ mod tests {
 
     /// #1928 step 5: a traced connection coalesces too. The recorder traces
     /// the batch as `WriterStart`, one `WriterFeed` per joined item, and one
-    /// `WriterDrain` per item in FIFO order. The captured JSONL is the
-    /// checked-in fixture that `scripts/run-delivery-trace-fixtures.sh`
-    /// replays through TLC on every pull request.
+    /// `WriterDrain` per item in FIFO order, and the teardown after it as
+    /// `LifecycleClose`, `QueueClose` and `CloseFinish`. The captured JSONL is
+    /// the checked-in fixture that `scripts/run-delivery-trace-fixtures.sh`
+    /// replays through TLC.
     #[cfg(feature = "trace-validation")]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn live_selection_coalesces_and_traces_a_traced_connection() {
         let server = test_server().await;
+        // Connect first: the batch must form well inside the sojourn budget.
+        let mut pair = UpgradedSocketPair::connect().await;
         let (tx, mut rx) =
             crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
         let trace = Arc::new(
-            crate::trace_validation::DeliveryTraceRecorder::new("socket-coalesced-capture", 16)
+            crate::trace_validation::DeliveryTraceRecorder::new("recorder-coalesced-capture", 16)
                 .expect("valid trace recorder"),
         );
         let (close_signal, _close_listener) =
@@ -6022,7 +6025,6 @@ mod tests {
             );
         }
         let selected = rx.try_recv().expect("select seq 1");
-        let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
 
         live_select_once(
@@ -6035,6 +6037,22 @@ mod tests {
         )
         .await
         .expect("live write");
+        assert_eq!(rx.len(), 0, "seq 2 and 3 joined the write");
+
+        close_signal.request_close(CloseReason::Unregistered);
+        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        finalize_closed_connection(
+            &mut pair.server_sink,
+            &mut rx,
+            &mut batcher,
+            Some(CloseReason::Unregistered),
+            &PlayerId::from_u128(9),
+            &server,
+            &close_signal,
+            &probe_state,
+            Duration::from_secs(5),
+        )
+        .await;
 
         let mut captured = Vec::new();
         trace
@@ -6042,12 +6060,10 @@ mod tests {
             .expect("serialize captured trace");
         assert_eq!(
             String::from_utf8(captured).expect("trace JSONL is UTF-8"),
-            include_str!("../../formal/traces/socket-coalesced-capture.jsonl"),
+            include_str!("../../formal/traces/recorder-coalesced-capture.jsonl"),
             "the recorder's coalesced-write trace drifted from the replayed fixture"
         );
-        assert_eq!(rx.len(), 0, "seq 2 and 3 joined the write");
         assert_eq!(pair.read_game_data(3).await.0, vec![1, 2, 3]);
-        pair.shutdown().await;
     }
 
     /// A batch shares its first item's deadline. With less than half of the

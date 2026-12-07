@@ -1,0 +1,14 @@
+{"kind":"header","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","queue_kind":"v2_legacy_reliable_fifo","queue_capacity":16}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":1,"action":"SendFast","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":2,"action":"SendFast","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":3,"action":"SendFast","delivery_id":3}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":4,"action":"WriterStart","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":5,"action":"WriterFeed","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":6,"action":"WriterFeed","delivery_id":3}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":7,"action":"WriterDrain","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":8,"action":"WriterDrain","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":9,"action":"WriterDrain","delivery_id":3}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":10,"action":"LifecycleClose"}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":11,"action":"QueueClose"}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","seq":12,"action":"CloseFinish"}
+{"kind":"footer","schema":"signal-fish.delivery-contract/v1","trace_id":"recorder-coalesced-capture","event_count":12}

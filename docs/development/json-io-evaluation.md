@@ -693,18 +693,19 @@ progress owns, and traced connections coalesce:
   for each item that joins, and one `WriterDrain` per item after the
   flush, in FIFO order.
 - The recorder reports `Unsupported` for a feed after a close request, a
-  feed into no feeding live write, a drain out of order, and a coalesced
-  write that the close cancels.
+  feed into no feeding live write, a new write while another owns items, a
+  drain out of order, and a coalesced write that the close cancels. Each
+  label that leaves the in-flight projection wrong ends the projection.
 - `send_batch` no longer skips coalescing on a connection with a trace
   recorder. Without the `trace-validation` feature, nothing changes.
 - A unit test captures the recorder's JSONL for a three-item coalesced
-  write through traced deliveries. It must equal the checked-in
-  `socket-coalesced-capture.jsonl`, which the fixture runner replays
-  through TLC on every pull request. With the old guard restored, the
-  test fails on the trace.
-- The nightly production capture does not require a `WriterFeed`, because
-  its socket test does not queue data behind a write in a fixed way. The
-  captured fixture is the deterministic evidence instead.
+  write through traced deliveries, then the teardown after it. It must
+  equal the checked-in `recorder-coalesced-capture.jsonl`, which the
+  fixture runner replays through TLC on pull requests. With the old guard
+  restored, the test fails on the trace.
+- The nightly production capture does not require a `WriterFeed`: its
+  socket test sends no game data. The captured fixture is the
+  deterministic evidence instead.
 
 Next: step 6 (frames-per-flush metric and docs), then the CPU
 measurement.

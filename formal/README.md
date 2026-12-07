@@ -124,8 +124,10 @@ needs an `Open` connection. This deliberately differs from `ConnectionTeardown.t
 must report that schedule `Unsupported`. `scripts/run-delivery-trace-fixtures.sh` replays the checked-in fixtures on pull requests and nightly. `coalesced-live-write.jsonl` must
 replay to its end. Four negatives must deadlock at the refused event: a feed after the first drain, a 17th feed, a feed after a close request, and a `QueueClose` between two
 drains. Without its guard, each of these replays, except the 17th feed, which then violates `TypeOK`. The recorder traces a coalesced write the same way, and a traced connection
-coalesces. `socket-coalesced-capture.jsonl` is the recorder's own output for a three-item write: a unit test compares the recorder's JSONL with it byte for byte, and the fixture
-runner replays it, so every pull request checks real recorder output against the spec.
+coalesces. `recorder-coalesced-capture.jsonl` is the recorder's own output for a three-item coalesced write and the teardown after it. A unit test compares the recorder's JSONL
+with it byte for byte, and the fixture runner replays it, so the formal-verification workflow checks real recorder output against the spec on pull requests that change `src/` or
+`formal/`. An item that cannot join a write leaves the physical queue but stays in the projected queue until its own write, so a producer that fills the freed slot during the
+flush records `Unsupported` (`enqueue-completed-before-dequeue-observed`).
 
 The daily `verification-nightly.yml` job is initially informational (`continue-on-error: true`). It uses a fixed proptest seed, retains the JSONL and TLC evidence, and runs only
 for schedule/manual dispatch—not PRs. Parser, schema, feature compilation, action emission, and positive generator tests remain ordinary PR gates, and the formal-verification

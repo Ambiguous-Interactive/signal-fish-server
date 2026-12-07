@@ -96,7 +96,7 @@ fn valid_trace_generates_self_contained_positive_and_negative_bundles() {
 /// whether a fixture replays or deadlocks.
 const DELIVERY_FIXTURES: [&str; 8] = [
     "coalesced-live-write",
-    "socket-coalesced-capture",
+    "recorder-coalesced-capture",
     "slow-consumer-close-flush-invalid",
     "post-queue-close-live-drain-invalid",
     "writer-feed-after-drain-invalid",

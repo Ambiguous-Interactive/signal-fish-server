@@ -487,10 +487,21 @@ impl DeliveryTraceRecorder {
             state.projection_diverged = true;
             return None;
         }
+        if join != WriteJoin::Feed && !state.in_flight_writes.is_empty() {
+            push_event(
+                &mut state,
+                DeliveryTraceAction::Unsupported,
+                Some(delivery_id),
+                Some("write-start-with-write-in-flight"),
+            );
+            // A new write while another still owns items: the in-flight
+            // projection is wrong, so stop projecting.
+            state.projection_diverged = true;
+            return None;
+        }
         push_event(&mut state, join.action(), Some(delivery_id), None);
         match join {
             WriteJoin::Live | WriteJoin::CloseFlush => {
-                state.in_flight_writes.clear();
                 state.in_flight_writes.push_back(delivery_id);
                 state.in_flight_phase = if join == WriteJoin::Live {
                     InFlightPhase::Live
@@ -537,6 +548,9 @@ impl DeliveryTraceRecorder {
                 Some(delivery_id),
                 Some("write-finish-without-matching-start"),
             );
+            // The in-flight projection no longer matches the writes, so
+            // stop projecting instead of labelling each later drain.
+            state.projection_diverged = true;
             return;
         }
         state.in_flight_writes.pop_front();
@@ -1360,6 +1374,96 @@ mod tests {
         assert_eq!(unsupported.delivery_id, Some(first));
         assert_eq!(unsupported.detail, Some("live-write-cancelled-by-close"));
         assert!(state.in_flight_writes.is_empty());
+        assert_eq!(state.in_flight_phase, InFlightPhase::None);
+    }
+
+    /// After a divergence label, a feed is recorded raw with its surviving
+    /// correlation id, and no second label follows.
+    #[test]
+    fn recorder_records_raw_feeds_after_a_divergence() {
+        let recorder = DeliveryTraceRecorder::new("raw-feed", 4).expect("valid recorder");
+        let items = queued_pongs(&recorder, 2);
+
+        assert_eq!(recorder.feed_write(&items[0].0), None);
+        assert_eq!(recorder.feed_write(&items[1].0), Some(items[1].1));
+
+        assert_eq!(
+            unsupported_details(&recorder),
+            vec!["feed-without-feeding-live-write"]
+        );
+        assert_eq!(
+            recorded(&recorder).last(),
+            Some(&(DeliveryTraceAction::WriterFeed, Some(items[1].1)))
+        );
+    }
+
+    /// A drain must name the phase of the write that owns the item.
+    #[test]
+    fn recorder_rejects_a_drain_in_the_wrong_phase() {
+        let live = DeliveryTraceRecorder::new("live-as-flush", 4).expect("valid recorder");
+        let items = queued_pongs(&live, 1);
+        let write = live
+            .start_write(&items[0].0, false)
+            .expect("live write starts");
+        live.finish_write(write, true);
+        assert_eq!(
+            unsupported_details(&live),
+            vec!["write-finish-without-matching-start"]
+        );
+
+        let flush = DeliveryTraceRecorder::new("flush-as-live", 4).expect("valid recorder");
+        let items = queued_pongs(&flush, 1);
+        flush.record(DeliveryTraceAction::LifecycleClose, None, None);
+        flush.queue_closed();
+        let write = flush
+            .start_write(&items[0].0, true)
+            .expect("close flush starts");
+        flush.finish_write(write, false);
+        assert_eq!(
+            unsupported_details(&flush),
+            vec!["write-finish-without-matching-start"]
+        );
+    }
+
+    /// One bad drain ends the projection: the next drain is recorded raw,
+    /// without a second label.
+    #[test]
+    fn recorder_labels_an_out_of_order_drain_once() {
+        let recorder = DeliveryTraceRecorder::new("one-label", 4).expect("valid recorder");
+        let items = queued_pongs(&recorder, 3);
+        recorder
+            .start_write(&items[0].0, false)
+            .expect("first item starts");
+        let second = recorder.feed_write(&items[1].0).expect("second item feeds");
+        let third = recorder.feed_write(&items[2].0).expect("third item feeds");
+
+        recorder.finish_write(second, false);
+        recorder.finish_write(third, false);
+
+        assert_eq!(
+            unsupported_details(&recorder),
+            vec!["write-finish-without-matching-start"]
+        );
+        assert_eq!(
+            recorded(&recorder).last(),
+            Some(&(DeliveryTraceAction::WriterDrain, Some(third)))
+        );
+    }
+
+    /// A new write never starts while another still owns items.
+    #[test]
+    fn recorder_rejects_a_write_start_with_a_write_in_flight() {
+        let recorder = DeliveryTraceRecorder::new("start-in-flight", 4).expect("valid recorder");
+        let items = queued_pongs(&recorder, 2);
+        recorder
+            .start_write(&items[0].0, false)
+            .expect("first write starts");
+
+        assert_eq!(recorder.start_write(&items[1].0, false), None);
+        assert_eq!(
+            unsupported_details(&recorder),
+            vec!["write-start-with-write-in-flight"]
+        );
     }
 
     #[test]
