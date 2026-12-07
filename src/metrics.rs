@@ -938,9 +938,17 @@ impl ServerMetrics {
     }
 
     pub(crate) fn increment_delivery_class_delivered(&self, class: crate::protocol::DeliveryClass) {
+        self.add_delivery_class_delivered(class, 1);
+    }
+
+    pub(crate) fn add_delivery_class_delivered(
+        &self,
+        class: crate::protocol::DeliveryClass,
+        count: u64,
+    ) {
         self.delivery_class_counter(class)
             .delivered
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(count, Ordering::Relaxed);
     }
 
     pub(crate) fn increment_delivery_class_superseded(&self) {

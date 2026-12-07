@@ -349,6 +349,28 @@ impl QueuedOutbound {
         self.delivery_class
     }
 
+    /// Whether this item can join a coalesced write for a recipient that reads
+    /// `recipient_format`.
+    ///
+    /// Only game data that projects to exactly one frame (or to an error that
+    /// closes the connection) qualifies: `GameData`, and `GameDataBinary`
+    /// already in the recipient's format. These are not protocol-v3-only, so
+    /// the answer is the same for v2 and v3 recipients. Every other item can
+    /// need a report, a format fallback, or a drop decision, so the writer
+    /// sends it alone.
+    fn is_coalescible(&self, recipient_format: GameDataEncoding) -> bool {
+        let message = match &self.payload {
+            OutboundPayload::Message(message) => message.as_ref(),
+            OutboundPayload::Data(delivery) => delivery.message(),
+            OutboundPayload::DeliveryReport(_) => return false,
+        };
+        match message {
+            ServerMessage::GameData { .. } => true,
+            ServerMessage::GameDataBinary { encoding, .. } => *encoding == recipient_format,
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_control(message: Arc<ServerMessage>) -> Self {
         Self {
@@ -419,6 +441,19 @@ impl Lane {
 enum DataLane {
     Legacy,
     Classified,
+}
+
+/// Where the unbatched receiver takes its next item from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextSource {
+    /// The pre-negotiation FIFO prefix. It always drains first.
+    Legacy,
+    /// Priority control in the current generation.
+    Control,
+    /// Data in the current generation.
+    Data,
+    /// The transition barrier that opens the next generation.
+    Barrier,
 }
 
 fn decrement_counter(counter: &mut usize, counter_name: &'static str) {
@@ -680,6 +715,76 @@ impl QueueState {
         self.refresh_capacity_availability(lane);
     }
 
+    /// Mark the queue terminal if the legacy lane has a `Some(Latest)` front.
+    ///
+    /// The legacy lane has no `Latest` coalescing. Its rows come only from
+    /// class-less control pushes, pre-v3 data forced to `Reliable`
+    /// (`try_enqueue_legacy_data`), and class-less transition barriers, so
+    /// such a front means a producer broke the lane's wire-ordering contract
+    /// (#444). Fail closed instead of guessing FIFO semantics for it.
+    fn fail_on_legacy_latest_front(&mut self) -> bool {
+        let corrupt = self
+            .legacy
+            .front()
+            .is_some_and(|front| front.class() == Some(DeliveryClass::Latest));
+        if corrupt {
+            self.accountability_failed = true;
+        }
+        corrupt
+    }
+
+    /// Choose the lane of the next unbatched item. The legacy prefix drains
+    /// first. Then control in the current generation is strict priority over
+    /// data in that generation. The next generation's barrier releases last.
+    fn next_source(&self) -> Option<NextSource> {
+        let current = |item: &QueuedOutbound| item.generation == self.receive_generation;
+        if !self.legacy.is_empty() {
+            Some(NextSource::Legacy)
+        } else if self.control.front().is_some_and(current) {
+            Some(NextSource::Control)
+        } else if self.data.front().is_some_and(current) {
+            Some(NextSource::Data)
+        } else if self
+            .barriers
+            .front()
+            .is_some_and(|item| item.generation == self.receive_generation.saturating_add(1))
+        {
+            Some(NextSource::Barrier)
+        } else {
+            None
+        }
+    }
+
+    fn front_of(&self, source: NextSource) -> Option<&QueuedOutbound> {
+        match source {
+            NextSource::Legacy => self.legacy.front(),
+            NextSource::Control => self.control.front(),
+            NextSource::Data => self.data.front(),
+            NextSource::Barrier => self.barriers.front(),
+        }
+    }
+
+    /// Pop the front of `source`, enter the generation it opens, and refresh
+    /// the lane it released.
+    fn pop_from(&mut self, source: NextSource) -> Option<QueuedOutbound> {
+        let (item, lane) = match source {
+            NextSource::Legacy => (self.legacy.pop_front()?, Lane::Legacy),
+            NextSource::Control => (self.control.pop_front()?, Lane::Control),
+            NextSource::Data => (self.data.pop_front()?, Lane::Data),
+            NextSource::Barrier => (self.barriers.pop_front()?, Lane::Control),
+        };
+        let opens_generation = match source {
+            NextSource::Legacy => item.transition_barrier,
+            NextSource::Barrier => true,
+            NextSource::Control | NextSource::Data => false,
+        };
+        if opens_generation {
+            self.receive_generation = item.generation;
+        }
+        self.refresh_after_pop(lane, item.class());
+        Some(item)
+    }
+
     fn refresh_capacity_availability(&mut self, lane: Lane) {
         let capacity = match lane {
             Lane::Legacy | Lane::Data => self.data_capacity,
@@ -867,6 +972,19 @@ impl SharedQueue {
     fn record_delivered(&self, class: DeliveryClass) {
         if let Some(metrics) = &self.metrics {
             metrics.increment_delivery_class_delivered(class);
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+        )
+    )]
+    fn record_delivered_count(&self, class: DeliveryClass, count: u64) {
+        if let Some(metrics) = &self.metrics {
+            metrics.add_delivery_class_delivered(class, count);
         }
     }
 
@@ -2158,63 +2276,60 @@ impl OutboundReceiver {
         Ok(item)
     }
 
+    /// Pop the next item only when it can join a coalesced socket write.
+    ///
+    /// The selection is exactly the one [`Self::try_recv`] makes. The selected
+    /// item is popped only when it is game data that always becomes one frame
+    /// for this recipient (see `QueuedOutbound::is_coalescible`). Otherwise it
+    /// stays at the head and this returns `Ok(None)`, so the writer ends the
+    /// batch and sends that item alone. An empty or closed queue also returns
+    /// `Ok(None)`; the next [`Self::recv`] reports it. It ignores the
+    /// [`Self::recv_batched`] window, so use it only with [`Self::recv`].
+    ///
+    /// This takes `&self` so a writer can pop while its accounting still
+    /// borrows the receiver.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+        )
+    )]
+    pub(crate) fn try_recv_coalescible(
+        &self,
+        recipient_format: GameDataEncoding,
+    ) -> Result<Option<QueuedOutbound>, TryReceiveError> {
+        let mut state = self.shared.state();
+        if state.accountability_failed || state.fail_on_legacy_latest_front() {
+            return Err(TryReceiveError::AccountabilityFailed);
+        }
+        let source = state.next_source().filter(|source| {
+            state
+                .front_of(*source)
+                .is_some_and(|front| front.is_coalescible(recipient_format))
+        });
+        let item = source.and_then(|source| state.pop_from(source));
+        drop(state);
+        if item.is_some() {
+            self.shared.capacity_available.notify_waiters();
+        }
+        Ok(item)
+    }
+
     /// Select the next frame and refresh only its reliable lane head.
     fn try_pop(&self) -> Result<QueuedOutbound, PopState> {
         let mut state = self.shared.state();
-        if state.accountability_failed {
+        if state.accountability_failed || state.fail_on_legacy_latest_front() {
             return Err(PopState::Terminal);
         }
-        // Same legacy-lane classing invariant as `try_pop_batched` (#444): a
-        // `Some(Latest)` front cannot be produced, and if one ever appears the
-        // producer contract is already broken, so fail closed.
-        if state
-            .legacy
-            .front()
-            .is_some_and(|front| front.class() == Some(DeliveryClass::Latest))
-        {
-            state.accountability_failed = true;
-            return Err(PopState::Terminal);
-        }
-        let (item, released_lane) = if let Some(item) = state.legacy.pop_front() {
-            if item.transition_barrier {
-                state.receive_generation = item.generation;
-            }
-            (Some(item), Some(Lane::Legacy))
-        } else if state
-            .control
-            .front()
-            .is_some_and(|item| item.generation == state.receive_generation)
-        {
-            (state.control.pop_front(), Some(Lane::Control))
-        } else if state
-            .data
-            .front()
-            .is_some_and(|item| item.generation == state.receive_generation)
-        {
-            (state.data.pop_front(), Some(Lane::Data))
-        } else if state
-            .barriers
-            .front()
-            .is_some_and(|item| item.generation == state.receive_generation.saturating_add(1))
-        {
-            let item = state.barriers.pop_front();
-            if let Some(item) = &item {
-                state.receive_generation = item.generation;
-            }
-            (item, Some(Lane::Control))
-        } else {
-            (None, None)
-        };
+        let item = state
+            .next_source()
+            .and_then(|source| state.pop_from(source));
         let result = match item {
             Some(item) => Ok(item),
             None if state.receiver_open && state.producers_open() => Err(PopState::Empty),
             None => Err(PopState::Disconnected),
         };
-        if let Ok(item) = &result {
-            if let Some(lane) = released_lane {
-                state.refresh_after_pop(lane, item.class());
-            }
-        }
         drop(state);
         if result.is_ok() {
             self.shared.capacity_available.notify_waiters();
@@ -2236,26 +2351,14 @@ impl OutboundReceiver {
         let now = Instant::now();
         let mut decrement_batch = false;
         let mut crossed_barrier = false;
-        let (item, released_lane) = if let Some(front) = state.legacy.front() {
-            // The legacy lane has no `Latest` coalescing. Its rows come only
-            // from class-less control pushes (`push_message` always passes
-            // `None` there), pre-v3 data whose producer class was discarded in
-            // favor of `DeliveryClass::Reliable` (`try_enqueue_legacy_data`),
-            // and class-less transition barriers (from both the direct and
-            // permit-fenced paths), so `Some(Latest)` cannot occur here
-            // (#444). Every row releases immediately without arming
-            // or spending a batch window; coalescing waits are protocol-v3
-            // behavior, deliberately not implemented for the compatibility
-            // lane.
-            if front.class() == Some(DeliveryClass::Latest) {
-                // A row carrying `Some(Latest)` here means a producer bypassed
-                // the pre-v3 classing rule above, so the lane's wire-ordering
-                // contract is already broken beyond exact description. Fail
-                // closed like every other accountability breach rather than
-                // guessing whether to release the row as reliable FIFO.
-                state.accountability_failed = true;
-                return Err(BatchedPopState::Terminal);
-            }
+        // A `Some(Latest)` legacy row fails closed here too (#444).
+        if state.fail_on_legacy_latest_front() {
+            return Err(BatchedPopState::Terminal);
+        }
+        let (item, released_lane) = if !state.legacy.is_empty() {
+            // Every legacy row releases immediately without arming or spending
+            // a batch window; coalescing waits are protocol-v3 behavior,
+            // deliberately not implemented for the compatibility lane.
             let item = state.legacy.pop_front();
             if item.as_ref().is_some_and(|item| item.transition_barrier) {
                 crossed_barrier = true;
@@ -2430,21 +2533,32 @@ impl OutboundReceiver {
 
     pub fn record_written(&self, class: DeliveryClass) {
         let mut state = self.shared.state();
-        match class {
-            DeliveryClass::Reliable => {
-                state.counters.reliable.delivered =
-                    state.counters.reliable.delivered.saturating_add(1)
-            }
-            DeliveryClass::Latest => {
-                state.counters.latest.delivered = state.counters.latest.delivered.saturating_add(1)
-            }
-            DeliveryClass::Volatile => {
-                state.counters.volatile.delivered =
-                    state.counters.volatile.delivered.saturating_add(1)
-            }
-        }
+        increment_delivered(&mut state.counters, class, 1);
         drop(state);
         self.shared.record_delivered(class);
+    }
+
+    /// Count one coalesced write under one queue lock. `written` holds the
+    /// frames written per class, in [`WRITTEN_CLASS_ORDER`] order. The result
+    /// equals one [`Self::record_written`] call per frame.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+        )
+    )]
+    pub(crate) fn record_written_by_class(&self, written: [u64; 3]) {
+        let mut state = self.shared.state();
+        for (class, count) in WRITTEN_CLASS_ORDER.into_iter().zip(written) {
+            increment_delivered(&mut state.counters, class, count);
+        }
+        drop(state);
+        for (class, count) in WRITTEN_CLASS_ORDER.into_iter().zip(written) {
+            if count > 0 {
+                self.shared.record_delivered_count(class, count);
+            }
+        }
     }
 
     pub fn record_abandoned(&self, class: DeliveryClass, count: u64) {
@@ -3061,6 +3175,28 @@ fn max_counters(
     }
 }
 
+/// Class order of the per-class counts in
+/// [`OutboundReceiver::record_written_by_class`].
+pub(crate) const WRITTEN_CLASS_ORDER: [DeliveryClass; 3] = [
+    DeliveryClass::Reliable,
+    DeliveryClass::Latest,
+    DeliveryClass::Volatile,
+];
+
+fn increment_delivered(counters: &mut DeliveryCountersByClass, class: DeliveryClass, count: u64) {
+    match class {
+        DeliveryClass::Reliable => {
+            counters.reliable.delivered = counters.reliable.delivered.saturating_add(count)
+        }
+        DeliveryClass::Latest => {
+            counters.latest.delivered = counters.latest.delivered.saturating_add(count)
+        }
+        DeliveryClass::Volatile => {
+            counters.volatile.delivered = counters.volatile.delivered.saturating_add(count)
+        }
+    }
+}
+
 fn increment_abandoned(counters: &mut DeliveryCountersByClass, class: DeliveryClass, count: u64) {
     match class {
         DeliveryClass::Reliable => {
@@ -3250,6 +3386,293 @@ mod tests {
         assert_eq!(message_id(&rx.recv().await.unwrap().unwrap()), 9);
         assert_eq!(message_id(&rx.recv().await.unwrap().unwrap()), 1);
         assert_eq!(message_id(&rx.recv().await.unwrap().unwrap()), 2);
+    }
+
+    fn binary_data(id: u8, encoding: GameDataEncoding, seq: u64) -> OutboundData {
+        let from_player = PlayerId::from_u128(1);
+        OutboundData::new(
+            Arc::new(ServerMessage::GameDataBinary {
+                from_player,
+                encoding,
+                payload: bytes::Bytes::from(vec![id]),
+                seq: Some(seq),
+                epoch: Some(1),
+            }),
+            DataDeliveryMetadata {
+                class: DeliveryClass::Reliable,
+                key: None,
+                from_player,
+                room_id: RoomId::from_u128(2),
+                epoch: 1,
+                seq,
+            },
+        )
+    }
+
+    /// Everything that identifies a popped item, except its enqueue time.
+    fn describe(item: &QueuedOutbound) -> String {
+        let payload = match &item.payload {
+            OutboundPayload::Message(message) => format!("message {message:?}"),
+            OutboundPayload::Data(delivery) => format!("data {:?}", delivery.message()),
+            OutboundPayload::DeliveryReport(report) => format!("report {report:?}"),
+        };
+        format!(
+            "{payload} class={:?} generation={} barrier={}",
+            item.class(),
+            item.generation,
+            item.transition_barrier
+        )
+    }
+
+    /// One queue script for the coalesced-pop order table.
+    struct CoalescibleCase {
+        context: &'static str,
+        recipient_format: GameDataEncoding,
+        script: fn(&OutboundSender),
+        /// Length of each coalesced run. A run ends at an item that cannot
+        /// join a coalesced write, or at the end of the queue.
+        runs: &'static [usize],
+    }
+
+    fn coalescible_cases() -> [CoalescibleCase; 8] {
+        fn v3_reliable_run(tx: &OutboundSender) {
+            tx.set_protocol_version(3);
+            for seq in 1..=3 {
+                tx.try_enqueue_data(data(seq, DeliveryClass::Reliable, None, seq))
+                    .unwrap();
+            }
+        }
+        fn v3_control_overtakes_data(tx: &OutboundSender) {
+            tx.set_protocol_version(3);
+            tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+                .unwrap();
+            tx.try_enqueue_data(data(2, DeliveryClass::Reliable, None, 2))
+                .unwrap();
+            tx.try_enqueue_control(message(9)).unwrap();
+        }
+        fn v3_report_heads_the_queue(tx: &OutboundSender) {
+            tx.set_protocol_version(3);
+            tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+                .unwrap();
+            tx.try_enqueue_data(data(2, DeliveryClass::Latest, Some(7), 2))
+                .unwrap();
+            tx.try_enqueue_data(data(3, DeliveryClass::Latest, Some(7), 3))
+                .unwrap();
+        }
+        fn v3_generation_barrier(tx: &OutboundSender) {
+            tx.set_protocol_version(3);
+            tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+                .unwrap();
+            tx.try_enqueue_transition(Arc::new(ServerMessage::RoomLeft), 1)
+                .unwrap();
+            tx.try_enqueue_data(data(3, DeliveryClass::Reliable, None, 3))
+                .unwrap();
+        }
+        fn v3_mixed_carriers(tx: &OutboundSender) {
+            tx.set_protocol_version(3);
+            tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+                .unwrap();
+            tx.try_enqueue_data(binary_data(2, GameDataEncoding::MessagePack, 2))
+                .unwrap();
+            tx.try_enqueue_data(data(3, DeliveryClass::Reliable, None, 3))
+                .unwrap();
+        }
+        fn v2_fifo(tx: &OutboundSender) {
+            tx.try_enqueue_control(message(1)).unwrap();
+            tx.try_enqueue_data(data(2, DeliveryClass::Reliable, None, 2))
+                .unwrap();
+            tx.try_enqueue_data(data(3, DeliveryClass::Latest, Some(7), 3))
+                .unwrap();
+            tx.try_enqueue_control(message(4)).unwrap();
+            tx.try_enqueue_data(data(5, DeliveryClass::Volatile, None, 5))
+                .unwrap();
+        }
+        fn legacy_prefix_before_v3_control(tx: &OutboundSender) {
+            tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+                .unwrap();
+            tx.try_enqueue_data(data(2, DeliveryClass::Reliable, None, 2))
+                .unwrap();
+            tx.set_protocol_version(3);
+            tx.try_enqueue_control(message(9)).unwrap();
+            tx.try_enqueue_data(data(3, DeliveryClass::Reliable, None, 3))
+                .unwrap();
+        }
+        [
+            CoalescibleCase {
+                context: "v3 reliable data coalesces to the end of the queue",
+                recipient_format: GameDataEncoding::Json,
+                script: v3_reliable_run,
+                runs: &[3],
+            },
+            CoalescibleCase {
+                context: "v3 control is written alone before older data",
+                recipient_format: GameDataEncoding::Json,
+                script: v3_control_overtakes_data,
+                runs: &[0, 2],
+            },
+            CoalescibleCase {
+                context: "a queued delivery report is never coalesced",
+                recipient_format: GameDataEncoding::Json,
+                script: v3_report_heads_the_queue,
+                runs: &[0, 2],
+            },
+            CoalescibleCase {
+                context: "a run stops at the generation barrier",
+                recipient_format: GameDataEncoding::Json,
+                script: v3_generation_barrier,
+                runs: &[1, 1],
+            },
+            CoalescibleCase {
+                context: "binary data in another format ends the run",
+                recipient_format: GameDataEncoding::Json,
+                script: v3_mixed_carriers,
+                runs: &[1, 1],
+            },
+            CoalescibleCase {
+                context: "binary data in the recipient format joins the run",
+                recipient_format: GameDataEncoding::MessagePack,
+                script: v3_mixed_carriers,
+                runs: &[3],
+            },
+            CoalescibleCase {
+                context: "pre-v3 FIFO coalesces only data between controls",
+                recipient_format: GameDataEncoding::Json,
+                script: v2_fifo,
+                runs: &[0, 2, 1],
+            },
+            CoalescibleCase {
+                context: "the legacy prefix drains before v3 priority control",
+                recipient_format: GameDataEncoding::Json,
+                script: legacy_prefix_before_v3_control,
+                runs: &[2, 1],
+            },
+        ]
+    }
+
+    /// A coalesced run takes exactly the items `try_recv` would return next,
+    /// in the same order, and stops only at an item it cannot take. Draining
+    /// with coalesced runs plus one `try_recv` between them gives the same
+    /// sequence as draining with `try_recv` alone.
+    #[tokio::test]
+    async fn coalesced_runs_keep_the_unbatched_order() {
+        for case in coalescible_cases() {
+            let context = case.context;
+            let (tx, mut unbatched) = channel(8, 8);
+            (case.script)(&tx);
+            drop(tx);
+            let mut expected = Vec::new();
+            loop {
+                match unbatched.try_recv() {
+                    Ok(item) => expected.push(describe(&item)),
+                    Err(TryReceiveError::Disconnected) => break,
+                    Err(error) => panic!("{context}: unbatched drain failed: {error:?}"),
+                }
+            }
+
+            let (tx, mut coalesced) = channel(8, 8);
+            (case.script)(&tx);
+            drop(tx);
+            let mut observed = Vec::new();
+            let mut runs = Vec::new();
+            loop {
+                let mut run = 0;
+                while let Some(item) = coalesced
+                    .try_recv_coalescible(case.recipient_format)
+                    .unwrap_or_else(|error| panic!("{context}: coalesced pop failed: {error:?}"))
+                {
+                    observed.push(describe(&item));
+                    run += 1;
+                }
+                runs.push(run);
+                match coalesced.try_recv() {
+                    Ok(item) => {
+                        assert!(
+                            !item.is_coalescible(case.recipient_format),
+                            "{context}: a run stopped before an item it can take: {}",
+                            describe(&item)
+                        );
+                        observed.push(describe(&item));
+                    }
+                    Err(TryReceiveError::Disconnected) => break,
+                    Err(error) => panic!("{context}: unbatched pop failed: {error:?}"),
+                }
+            }
+            assert_eq!(observed, expected, "{context}: pop order");
+            assert_eq!(runs, case.runs, "{context}: coalesced run lengths");
+        }
+    }
+
+    /// A coalesced pop releases the same queue state as `try_recv`: the
+    /// reliable deadline head moves to the next reliable row, and the data
+    /// slot is free for a producer.
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_pop_releases_capacity_and_reliable_age() {
+        let (tx, rx) = channel(2, 2);
+        tx.set_protocol_version(3);
+        let first_at = Instant::now();
+        tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(5)).await;
+        let second_at = Instant::now();
+        tx.try_enqueue_data(data(2, DeliveryClass::Reliable, None, 2))
+            .unwrap();
+        assert!(matches!(
+            tx.try_enqueue_data(data(3, DeliveryClass::Reliable, None, 3)),
+            Err(TryEnqueueError::Full(_, _))
+        ));
+        assert_eq!(rx.oldest_reliable_enqueued_at(), Some(first_at));
+
+        let popped = rx
+            .try_recv_coalescible(GameDataEncoding::Json)
+            .unwrap()
+            .expect("reliable game data is coalescible");
+        assert_eq!(message_id(&popped), 1);
+        assert_eq!(
+            rx.oldest_reliable_enqueued_at(),
+            Some(second_at),
+            "the reliable deadline head moves to the next reliable row"
+        );
+        tx.try_enqueue_data(data(3, DeliveryClass::Reliable, None, 3))
+            .expect("the coalesced pop released one data slot");
+    }
+
+    /// One batch count equals one `record_written` call per frame, in both the
+    /// queue counters and the server metrics.
+    #[test]
+    fn batch_written_counts_equal_per_frame_counts() {
+        let per_frame_metrics = Arc::new(crate::metrics::ServerMetrics::new());
+        let batch_metrics = Arc::new(crate::metrics::ServerMetrics::new());
+        let (_per_frame_tx, per_frame) = channel_with_metrics(1, 1, Arc::clone(&per_frame_metrics));
+        let (_batch_tx, batch) = channel_with_metrics(1, 1, Arc::clone(&batch_metrics));
+
+        for _ in 0..3 {
+            per_frame.record_written(DeliveryClass::Reliable);
+        }
+        for _ in 0..2 {
+            per_frame.record_written(DeliveryClass::Volatile);
+        }
+        batch.record_written_by_class([3, 0, 2]);
+
+        let counters = batch.shared.state().counters;
+        assert_eq!(counters, per_frame.shared.state().counters);
+        assert_eq!(
+            (
+                counters.reliable.delivered,
+                counters.latest.delivered,
+                counters.volatile.delivered
+            ),
+            (3, 0, 2)
+        );
+        let by_class = batch_metrics.delivery_metrics_by_class();
+        assert_eq!(by_class, per_frame_metrics.delivery_metrics_by_class());
+        assert_eq!(
+            (
+                by_class.reliable.delivered,
+                by_class.latest.delivered,
+                by_class.volatile.delivered
+            ),
+            (3, 0, 2)
+        );
     }
 
     #[tokio::test]
@@ -3750,11 +4173,30 @@ mod tests {
     /// guessing FIFO semantics for the corrupted row.
     #[tokio::test(start_paused = true)]
     async fn latest_row_on_legacy_lane_fails_closed_as_accountability_breach() {
-        // `(label, unbatched)` drives each corruption scenario through both
-        // consumer seams; they map internal terminal states to the same public
-        // `TryReceiveError::AccountabilityFailed`.
-        let consumers: [(&str, bool); 2] = [("unbatched recv", true), ("batched recv", false)];
-        for (context, unbatched) in consumers {
+        // Each consumer seam maps the internal terminal state to the same
+        // public `TryReceiveError::AccountabilityFailed`.
+        #[derive(Clone, Copy)]
+        enum Consumer {
+            Unbatched,
+            Batched,
+            Coalescible,
+        }
+        async fn pop(
+            rx: &mut OutboundReceiver,
+            consumer: Consumer,
+        ) -> Result<Option<QueuedOutbound>, TryReceiveError> {
+            match consumer {
+                Consumer::Unbatched => rx.recv().await,
+                Consumer::Batched => rx.recv_batched(2, std::time::Duration::MAX).await,
+                Consumer::Coalescible => rx.try_recv_coalescible(GameDataEncoding::Json),
+            }
+        }
+        let consumers = [
+            ("unbatched recv", Consumer::Unbatched),
+            ("batched recv", Consumer::Batched),
+            ("coalescible pop", Consumer::Coalescible),
+        ];
+        for (context, consumer) in consumers {
             let (tx, mut rx) = channel(4, 4);
             tx.try_enqueue_data(data(1, DeliveryClass::Latest, Some(10), 1))
                 .expect("enqueue healthy pre-v3 data (forced Reliable)");
@@ -3771,30 +4213,22 @@ mod tests {
                 });
             }
 
-            let healthy = if unbatched {
-                rx.recv().await
-            } else {
-                rx.recv_batched(2, std::time::Duration::MAX).await
-            };
-            let healthy = healthy
-                .expect("{context}: queue remains healthy before the corrupt front")
-                .expect("{context}: rows ahead of the corrupt row are unaffected");
+            let healthy = pop(&mut rx, consumer)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{context}: queue remains healthy before the corrupt front: {error:?}")
+                })
+                .unwrap_or_else(|| {
+                    panic!("{context}: rows ahead of the corrupt row are unaffected")
+                });
             assert_eq!(message_id(&healthy), 1, "{context}");
 
-            let terminal = if unbatched {
-                rx.recv().await
-            } else {
-                rx.recv_batched(2, std::time::Duration::MAX).await
-            };
+            let terminal = pop(&mut rx, consumer).await;
             assert!(
                 matches!(terminal, Err(TryReceiveError::AccountabilityFailed)),
                 "{context}: the corrupt Latest front must fail the queue closed: {terminal:?}"
             );
-            let sticky = if unbatched {
-                rx.recv().await
-            } else {
-                rx.recv_batched(2, std::time::Duration::MAX).await
-            };
+            let sticky = pop(&mut rx, consumer).await;
             assert!(
                 matches!(sticky, Err(TryReceiveError::AccountabilityFailed)),
                 "{context}: terminal failure must be sticky: {sticky:?}"
