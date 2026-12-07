@@ -1,5 +1,5 @@
 {
-  "base": "71c634cfb8a1c1d4dfe904ac420f35edc8c9006f",
+  "base": "53d8bea1a02407d5b9085dbca5d7eb7848be100c",
   "reason": "Add the fast JSON ingress parser of #1929 (part 1) without a behavior change. parse_raw_relay has no production caller until the ingress wiring in part 5; its tests compare it with the typed ClientMessage parse. deserialize_present_optional becomes visible to the new protocol module.",
   "files": [
     {
@@ -15,7 +15,7 @@
     {
       "path": "src/protocol/raw_relay.rs",
       "before": null,
-      "after": "143d659e4b9fddbb68054497cd5324c44d9c76e5"
+      "after": "7eccc661cffb333ba37ba24973140c9471db095b"
     }
   ]
 }

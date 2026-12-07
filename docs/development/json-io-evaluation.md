@@ -840,10 +840,13 @@ part has no CPU measurement.
 - A visitor that builds nothing checks the payload with the rules of the
   typed `Value` decode: the f64 number range, no lone surrogates, and at
   most 125 levels of nesting inside the envelope and content objects.
-- Facts found in serde_json 1.0.154 and serde_derive 1.0.229:
+- Facts found in serde_json 1.0.157 and serde_derive 1.0.229:
+  - The `RawValue` skip has no depth limit and does not check surrogates.
   - With the `raw_value` feature, which axum enables, the `Value` decode
     reads an object whose first key is `$serde_json::private::RawValue` as
-    embedded JSON. The fast path refuses that key at any position.
+    embedded JSON. 1.0.157 refuses a second embedded layer (#1958). The
+    fast path refuses that key at any position; #1960 tracks refusing it
+    on the typed path too.
   - The typed parse refuses array content, because untagged struct
     variants have no `visit_seq`. It accepts an array envelope and a
     `{"GameData":null}` tag; the fast path leaves both to it.

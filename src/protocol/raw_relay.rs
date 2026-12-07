@@ -26,7 +26,7 @@
 //!   which also checks the unknown content fields.
 //! - An array envelope, and a tag that is not a JSON string.
 //! - Any other message type.
-//! - A payload object key equal to serde_json's raw-value token.
+//! - A payload object key equal to serde_json's raw-value token (#1960).
 
 use std::fmt;
 use std::marker::PhantomData;
