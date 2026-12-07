@@ -1,4 +1,6 @@
-use crate::coordination::outbound_queue::{DataDeliveryMetadata, OutboundReceiver};
+use crate::coordination::outbound_queue::{
+    DataDeliveryMetadata, OutboundReceiver, WRITTEN_CLASS_ORDER,
+};
 use crate::protocol::{
     msgpack_depth_within, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
     ServerMessage, SpectatorInfo, MSGPACK_MAX_NESTING_DEPTH,
@@ -1896,13 +1898,7 @@ impl<'a> SendAccounting<'a> {
     }
 
     fn record_drop_metrics(&self) {
-        let metrics = self.server.metrics();
-        metrics.increment_websocket_messages_dropped();
-        if let Some(stats) = metrics.connection_delivery_stats(&self.player_id) {
-            stats
-                .dropped_for_you
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        record_accounted_drop(self.server, &self.player_id);
     }
 
     fn unsupported_notice(&self, sender: PlayerId) -> Option<u64> {
@@ -1936,6 +1932,143 @@ impl Drop for SendAccounting<'_> {
             self.receiver.record_abandoned(class, 1);
         }
         self.record_drop_metrics();
+    }
+}
+
+/// Count one dropped payload in the server and per-connection metrics.
+fn record_accounted_drop(server: &EnhancedGameServer, player_id: &PlayerId) {
+    let metrics = server.metrics();
+    metrics.increment_websocket_messages_dropped();
+    if let Some(stats) = metrics.connection_delivery_stats(player_id) {
+        stats
+            .dropped_for_you
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Most frames one coalesced socket write carries (#1928).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+pub(super) const MAX_COALESCED_FRAMES: usize = 16;
+
+/// Accounting for the items of one coalesced socket write (#1928).
+///
+/// The writer adds each popped item before its next await, feeds the item's
+/// frame, and resolves the whole batch after one flush. Until then the write
+/// owns every item. If the write future is dropped first, the sink may hold
+/// any prefix of the batch, so no item's wire position is known. The drop then
+/// fences the queue once and counts every item as abandoned. With one item,
+/// the drop does exactly what an unresolved [`SendAccounting`] drop does.
+/// The items live inline, so a batch allocates nothing.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+pub(super) struct BatchAccounting<'a> {
+    receiver: &'a OutboundReceiver,
+    server: &'a Arc<EnhancedGameServer>,
+    player_id: PlayerId,
+    /// Class and frame length of each unresolved item, in write order.
+    items: [(Option<crate::protocol::DeliveryClass>, usize); MAX_COALESCED_FRAMES],
+    len: usize,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+impl<'a> BatchAccounting<'a> {
+    pub(super) fn new(
+        receiver: &'a OutboundReceiver,
+        server: &'a Arc<EnhancedGameServer>,
+        player_id: PlayerId,
+    ) -> Self {
+        Self {
+            receiver,
+            server,
+            player_id,
+            items: [(None, 0); MAX_COALESCED_FRAMES],
+            len: 0,
+        }
+    }
+
+    /// Make the write own one popped item. A full batch takes nothing and
+    /// returns `false`.
+    #[must_use]
+    pub(super) fn push(
+        &mut self,
+        class: Option<crate::protocol::DeliveryClass>,
+        frame_len: usize,
+    ) -> bool {
+        let Some(slot) = self.items.get_mut(self.len) else {
+            return false;
+        };
+        *slot = (class, frame_len);
+        self.len = self.len.saturating_add(1);
+        true
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Frame bytes of the unresolved items, for the egress charge after the
+    /// flush.
+    pub(super) fn frame_bytes(&self) -> usize {
+        self.pending()
+            .iter()
+            .fold(0_usize, |total, (_, frame_len)| {
+                total.saturating_add(*frame_len)
+            })
+    }
+
+    /// Resolve every item as written, after the batch's flush succeeds.
+    pub(super) fn complete_written(&mut self) {
+        let mut written = [0_u64; 3];
+        for (count, class) in written.iter_mut().zip(WRITTEN_CLASS_ORDER) {
+            let items = self
+                .pending()
+                .iter()
+                .filter(|(item_class, _)| *item_class == Some(class))
+                .count();
+            *count = u64::try_from(items).unwrap_or(u64::MAX);
+        }
+        if written.iter().any(|count| *count > 0) {
+            self.receiver.record_written_by_class(written);
+        }
+        self.len = 0;
+    }
+
+    fn pending(&self) -> &[(Option<crate::protocol::DeliveryClass>, usize)] {
+        self.items.get(..self.len).unwrap_or(&[])
+    }
+}
+
+impl Drop for BatchAccounting<'_> {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        // Same fence as an unresolved `SendAccounting`: whatever is still
+        // queued sits behind items whose wire position is unknown.
+        self.receiver.record_abandoned_in_flight_write();
+        for (class, _) in self.pending() {
+            if let Some(class) = class {
+                self.receiver.record_abandoned(*class, 1);
+            }
+            record_accounted_drop(self.server, &self.player_id);
+        }
     }
 }
 
@@ -3259,6 +3392,192 @@ mod tests {
                 "{resolution:?}: terminal accounting must be idempotent"
             );
         }
+    }
+
+    async fn accounting_test_server() -> Arc<EnhancedGameServer> {
+        EnhancedGameServer::new(
+            crate::server::ServerConfig::default(),
+            crate::config::ProtocolConfig::default(),
+            crate::config::RelayTypeConfig::default(),
+            crate::config::SessionConfig::default(),
+            crate::config::TurnConfig::default(),
+            crate::database::DatabaseConfig::InMemory,
+            crate::config::MetricsConfig::default(),
+            crate::config::CoordinationConfig::default(),
+            crate::config::TransportSecurityConfig::default(),
+            Vec::new(),
+        )
+        .await
+        .expect("construct batch-accounting test server")
+    }
+
+    /// What one accounting outcome left behind: the teardown fence, the
+    /// per-class delivery metrics, and the dropped-message count.
+    fn accounting_outcome(
+        rx: &OutboundReceiver,
+        server: &EnhancedGameServer,
+    ) -> (bool, crate::metrics::DeliveryMetricsByClass, u64) {
+        let metrics = server.metrics();
+        (
+            rx.abandoned_in_flight_write(),
+            metrics.delivery_metrics_by_class(),
+            metrics.websocket_messages_dropped.load(Ordering::Relaxed),
+        )
+    }
+
+    /// An unresolved one-item batch leaves exactly what an unresolved
+    /// `SendAccounting` leaves, for every class and for control.
+    #[tokio::test]
+    async fn one_item_batch_drop_matches_the_single_write_drop() {
+        use crate::coordination::outbound_queue::channel_with_metrics;
+        use crate::protocol::DeliveryClass;
+
+        for class in [
+            Some(DeliveryClass::Reliable),
+            Some(DeliveryClass::Latest),
+            Some(DeliveryClass::Volatile),
+            None,
+        ] {
+            let player_id = PlayerId::from_u128(1);
+            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+
+            let single_server = accounting_test_server().await;
+            let (_single_tx, single_rx) = channel_with_metrics(1, 1, single_server.metrics());
+            drop(SendAccounting::new(
+                &single_rx,
+                &single_server,
+                &probe_state,
+                player_id,
+                class,
+            ));
+
+            let batch_server = accounting_test_server().await;
+            let (_batch_tx, batch_rx) = channel_with_metrics(1, 1, batch_server.metrics());
+            let mut batch = BatchAccounting::new(&batch_rx, &batch_server, player_id);
+            assert!(batch.push(class, 64));
+            drop(batch);
+
+            let single = accounting_outcome(&single_rx, &single_server);
+            assert!(single.0, "{class:?}: the single write must fence");
+            assert_eq!(
+                accounting_outcome(&batch_rx, &batch_server),
+                single,
+                "{class:?}: a one-item batch must drop like a single write"
+            );
+        }
+    }
+
+    /// A dropped batch fences the queue once and counts every item it owned
+    /// as abandoned. An empty batch owns nothing and leaves no trace.
+    #[tokio::test]
+    async fn dropped_batch_abandons_every_item_it_owned() {
+        use crate::coordination::outbound_queue::channel_with_metrics;
+        use crate::protocol::DeliveryClass;
+
+        let player_id = PlayerId::from_u128(1);
+        let server = accounting_test_server().await;
+        let (_tx, rx) = channel_with_metrics(1, 1, server.metrics());
+        drop(BatchAccounting::new(&rx, &server, player_id));
+        let (fenced, by_class, dropped) = accounting_outcome(&rx, &server);
+        assert!(!fenced, "an empty batch must not fence");
+        assert_eq!(
+            (by_class, dropped),
+            (crate::metrics::DeliveryMetricsByClass::default(), 0)
+        );
+
+        let mut batch = BatchAccounting::new(&rx, &server, player_id);
+        for class in [
+            DeliveryClass::Reliable,
+            DeliveryClass::Volatile,
+            DeliveryClass::Reliable,
+        ] {
+            assert!(batch.push(Some(class), 64));
+        }
+        drop(batch);
+        let (fenced, by_class, dropped) = accounting_outcome(&rx, &server);
+        assert!(fenced, "a dropped batch must fence the queue behind it");
+        assert_eq!(
+            (
+                by_class.reliable.abandoned,
+                by_class.latest.abandoned,
+                by_class.volatile.abandoned
+            ),
+            (2, 0, 1)
+        );
+        assert_eq!(dropped, 3, "each abandoned item counts as one drop");
+    }
+
+    /// A written batch counts each item as delivered by class, charges its
+    /// frame bytes, and no longer fences or abandons anything on drop.
+    #[tokio::test]
+    async fn written_batch_counts_each_item_and_does_not_fence() {
+        use crate::coordination::outbound_queue::channel_with_metrics;
+        use crate::protocol::DeliveryClass;
+
+        let player_id = PlayerId::from_u128(1);
+        let server = accounting_test_server().await;
+        let (_tx, rx) = channel_with_metrics(1, 1, server.metrics());
+        let mut batch = BatchAccounting::new(&rx, &server, player_id);
+        for (class, frame_len) in [
+            (DeliveryClass::Reliable, 100),
+            (DeliveryClass::Latest, 20),
+            (DeliveryClass::Reliable, 3),
+        ] {
+            assert!(batch.push(Some(class), frame_len));
+        }
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.frame_bytes(), 123);
+        batch.complete_written();
+        assert_eq!(batch.len(), 0);
+        drop(batch);
+
+        let (fenced, by_class, dropped) = accounting_outcome(&rx, &server);
+        assert!(!fenced, "a written batch must not fence");
+        assert_eq!(
+            (
+                by_class.reliable.delivered,
+                by_class.latest.delivered,
+                by_class.volatile.delivered
+            ),
+            (2, 1, 0)
+        );
+        assert_eq!(
+            (
+                by_class.reliable.abandoned,
+                by_class.latest.abandoned,
+                by_class.volatile.abandoned,
+                dropped
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    /// A full batch takes no more items, so the writer flushes before it pops
+    /// another one.
+    #[tokio::test]
+    async fn full_batch_refuses_another_item() {
+        use crate::coordination::outbound_queue::channel_with_metrics;
+        use crate::protocol::DeliveryClass;
+
+        let server = accounting_test_server().await;
+        let (_tx, rx) = channel_with_metrics(1, 1, server.metrics());
+        let mut batch = BatchAccounting::new(&rx, &server, PlayerId::from_u128(1));
+        for _ in 0..MAX_COALESCED_FRAMES {
+            assert!(batch.push(Some(DeliveryClass::Reliable), 1));
+        }
+        assert!(!batch.push(Some(DeliveryClass::Volatile), 1));
+        assert_eq!(batch.len(), MAX_COALESCED_FRAMES);
+        assert_eq!(batch.frame_bytes(), MAX_COALESCED_FRAMES);
+        batch.complete_written();
+        let (_, by_class, _) = accounting_outcome(&rx, &server);
+        assert_eq!(
+            by_class.reliable.delivered,
+            u64::try_from(MAX_COALESCED_FRAMES).unwrap_or(u64::MAX)
+        );
+        assert_eq!(
+            by_class.volatile.delivered, 0,
+            "the refused item is not owned"
+        );
     }
 
     /// An omission whose exact range did not fit the pending report is only
