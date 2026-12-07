@@ -1762,8 +1762,64 @@ async fn feed_outbound_frame(
     Ok(payload_len)
 }
 
+/// The application payload length of a frame the coalesced writer can feed,
+/// or `None` when the frame has no payload or passes the aggregate limit.
+/// A frame over the limit takes the single-item path, which rejects it.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+pub(super) fn feedable_payload_len(
+    frame: &Message,
+    max_outbound_message_size: usize,
+) -> Option<usize> {
+    application_payload_len(frame).filter(|size| *size <= max_outbound_message_size)
+}
+
+/// Wait until the sink can take one frame. Below the transport's write
+/// buffer size this normally moves the previous frame into that buffer
+/// without a socket write. A larger frame, or a held control reply, can
+/// still start a write.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+pub(super) async fn outbound_sink_ready(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    player_id: &PlayerId,
+) -> Result<(), SendMessageError> {
+    std::future::poll_fn(|cx| sender.poll_ready_unpin(cx))
+        .await
+        .map_err(|error| socket_send_failed(player_id, &error))
+}
+
+/// Give one frame to a sink that [`outbound_sink_ready`] made ready, without
+/// a flush.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
+    )
+)]
+pub(super) fn start_send_outbound_frame(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    frame: Message,
+    player_id: &PlayerId,
+) -> Result<(), SendMessageError> {
+    sender
+        .start_send_unpin(frame)
+        .map_err(|error| socket_send_failed(player_id, &error))
+}
+
 /// Flush every frame fed to the sink.
-async fn flush_outbound_frames(
+pub(super) async fn flush_outbound_frames(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     player_id: &PlayerId,
 ) -> Result<(), SendMessageError> {
@@ -1782,7 +1838,10 @@ fn socket_send_failed(player_id: &PlayerId, error: &axum::Error) -> SendMessageE
 /// that reached the connection. Ping/pong/close carry no application payload
 /// (`payload_len` is None) and are not counted, mirroring the sender-side
 /// `relay_bytes_total` admission counter.
-fn charge_egress_bytes(metrics: &crate::metrics::ServerMetrics, payload_len: Option<usize>) {
+pub(super) fn charge_egress_bytes(
+    metrics: &crate::metrics::ServerMetrics,
+    payload_len: Option<usize>,
+) {
     if let Some(size) = payload_len {
         metrics.record_websocket_egress_bytes(size as u64);
     }

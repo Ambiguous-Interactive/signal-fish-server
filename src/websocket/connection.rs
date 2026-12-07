@@ -5059,6 +5059,773 @@ mod tests {
         }
     }
 
+    /// Server-side transport counters for the coalesced-write tests (#1928):
+    /// each socket write that moved bytes, and a switch that parks writes.
+    #[derive(Default)]
+    struct TransportWrites {
+        writes: std::sync::atomic::AtomicUsize,
+        parked: std::sync::atomic::AtomicBool,
+    }
+
+    struct CountingStream {
+        socket: tokio::net::TcpStream,
+        transport: Arc<TransportWrites>,
+    }
+
+    impl tokio::io::AsyncRead for CountingStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.socket).poll_read(cx, buffer)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for CountingStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            // A parked write never completes. The tests cancel it.
+            if self.transport.parked.load(Ordering::Acquire) {
+                return std::task::Poll::Pending;
+            }
+            let result = std::pin::Pin::new(&mut self.socket).poll_write(cx, bytes);
+            if matches!(result, std::task::Poll::Ready(Ok(written)) if written > 0) {
+                self.transport.writes.fetch_add(1, Ordering::AcqRel);
+            }
+            result
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.socket).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.socket).poll_shutdown(cx)
+        }
+    }
+
+    struct CountingListener {
+        listener: tokio::net::TcpListener,
+        transport: Arc<TransportWrites>,
+    }
+
+    impl axum::serve::Listener for CountingListener {
+        type Io = CountingStream;
+        type Addr = std::net::SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            let (socket, address) = self
+                .listener
+                .accept()
+                .await
+                .expect("accept counting socket");
+            (
+                CountingStream {
+                    socket,
+                    transport: Arc::clone(&self.transport),
+                },
+                address,
+            )
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.listener.local_addr()
+        }
+    }
+
+    /// An upgraded pair whose server transport counts its socket writes.
+    async fn counting_socket_pair() -> (UpgradedSocketPair, Arc<TransportWrites>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counting listener");
+        let addr = listener.local_addr().expect("read counting address");
+        let transport = Arc::new(TransportWrites::default());
+        let (socket_tx, socket_rx) = tokio::sync::oneshot::channel::<WebSocket>();
+        let socket_tx = Arc::new(std::sync::Mutex::new(Some(socket_tx)));
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |upgrade: axum::extract::WebSocketUpgrade| {
+                let socket_tx = Arc::clone(&socket_tx);
+                async move {
+                    upgrade.on_upgrade(move |socket| async move {
+                        let handoff = socket_tx
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take()
+                            .expect("counting handoff is used once");
+                        let _ = handoff.send(socket);
+                    })
+                }
+            }),
+        );
+        let counting = CountingListener {
+            listener,
+            transport: Arc::clone(&transport),
+        };
+        let serve_task = tokio::spawn(async move {
+            let _ = axum::serve(counting, app).await;
+        });
+        let client = connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("client upgrade")
+            .0;
+        let socket = socket_rx.await.expect("server socket handoff");
+        let (server_sink, server_stream) = socket.split();
+        (
+            UpgradedSocketPair {
+                server_sink,
+                _server_stream: server_stream,
+                client,
+                serve_task,
+            },
+            transport,
+        )
+    }
+
+    impl UpgradedSocketPair {
+        /// Read `count` application messages and the payload bytes the
+        /// client saw.
+        async fn read_messages(&mut self, count: usize) -> (Vec<ServerMessage>, usize) {
+            let mut seen = Vec::with_capacity(count);
+            let mut bytes = 0_usize;
+            while seen.len() < count {
+                let frame = tokio::time::timeout(Duration::from_secs(5), self.client.next())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("message {} never arrived; saw {seen:?}", seen.len())
+                    })
+                    .expect("client stream ended")
+                    .expect("client frame");
+                let TungsteniteMessage::Text(text) = frame else {
+                    panic!("unexpected frame {frame:?}");
+                };
+                bytes = bytes.saturating_add(text.len());
+                seen.push(
+                    serde_json::from_str::<ServerMessage>(&text)
+                        .unwrap_or_else(|error| panic!("decode {text}: {error}")),
+                );
+            }
+            (seen, bytes)
+        }
+
+        /// Read `count` `GameData` frames. Returns each frame's `n` and the
+        /// payload bytes the client saw.
+        async fn read_game_data(&mut self, count: usize) -> (Vec<u64>, usize) {
+            let (messages, bytes) = self.read_messages(count).await;
+            (messages.iter().map(ledger_n).collect(), bytes)
+        }
+    }
+
+    /// The `n` of a ledger `GameData` message.
+    fn ledger_n(message: &ServerMessage) -> u64 {
+        match message {
+            ServerMessage::GameData { data, .. } => data
+                .get("n")
+                .and_then(serde_json::Value::as_u64)
+                .expect("ledger frame carries its n"),
+            other => panic!("expected ledger data, got {other:?}"),
+        }
+    }
+
+    /// Reliable ledger data whose JSON carries `pad` filler bytes.
+    fn padded_ledger_data(
+        seq: u64,
+        pad: usize,
+    ) -> crate::coordination::outbound_queue::OutboundData {
+        let from_player = PlayerId::from_u128(9);
+        let class = crate::protocol::DeliveryClass::Reliable;
+        crate::coordination::outbound_queue::OutboundData::new(
+            Arc::new(ServerMessage::GameData {
+                from_player,
+                data: serde_json::json!({ "n": seq, "pad": "x".repeat(pad) }),
+                seq: Some(seq),
+                epoch: Some(1),
+                class: Some(class),
+                key: None,
+            }),
+            crate::coordination::outbound_queue::DataDeliveryMetadata {
+                class,
+                key: None,
+                from_player,
+                room_id: crate::protocol::RoomId::from_u128(11),
+                epoch: 1,
+                seq,
+            },
+        )
+    }
+
+    /// One live coalesced write of `first`, with fresh close and probe state.
+    async fn coalesce_once(
+        pair: &mut UpgradedSocketPair,
+        batcher: &mut MessageBatcher,
+        rx: &crate::coordination::outbound_queue::OutboundReceiver,
+        first: crate::coordination::outbound_queue::QueuedOutbound,
+        server: &Arc<EnhancedGameServer>,
+    ) -> Result<(), QueueWriteError> {
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        crate::websocket::batching::send_coalesced(
+            &mut pair.server_sink,
+            batcher,
+            rx,
+            first,
+            &PlayerId::from_u128(9),
+            server,
+            &close_signal,
+            &probe_state,
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// #1928: data queued behind the selected item reaches the socket in one
+    /// transport write, in order. Each item counts as delivered once, and the
+    /// egress charge equals the payload bytes the client saw.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_sends_queued_data_in_one_transport_write() {
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        for seq in 1..=8 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let first = rx.try_recv().expect("select seq 1");
+        let (mut pair, transport) = counting_socket_pair().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+        transport.writes.store(0, Ordering::Release);
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+
+        crate::websocket::batching::send_coalesced(
+            &mut pair.server_sink,
+            &mut batcher,
+            &rx,
+            first,
+            &PlayerId::from_u128(9),
+            &server,
+            &close_signal,
+            &probe_state,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("coalesced write");
+        let transport_writes = transport.writes.load(Ordering::Acquire);
+        assert_eq!(
+            probe_state.borrow().outbound_generation,
+            1,
+            "one flush records outbound activity once"
+        );
+        let (seen, client_bytes) = pair.read_game_data(8).await;
+
+        assert_eq!(seen, (1..=8).collect::<Vec<_>>(), "queue order on the wire");
+        assert_eq!(transport_writes, 1, "one flush, one transport write");
+        let metrics = server.metrics();
+        assert_eq!(metrics.delivery_metrics_by_class().reliable.delivered, 8);
+        assert_eq!(
+            metrics.websocket_egress_bytes_total.load(Ordering::Relaxed),
+            u64::try_from(client_bytes).unwrap_or(u64::MAX)
+        );
+        assert!(!rx.abandoned_in_flight_write());
+        assert_eq!((rx.len(), batcher.len()), (0, 0));
+        pair.shutdown().await;
+    }
+
+    /// Queued control keeps its priority: it ends the batch before any data
+    /// behind it, and stays queued for the next selection.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_stops_at_queued_control() {
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        for seq in 1..=3 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let first = rx.try_recv().expect("select seq 1");
+        tx.try_enqueue_control(Arc::new(ServerMessage::Error {
+            message: "control behind the selected data".to_string(),
+            error_code: None,
+        }))
+        .expect("queue control");
+        let mut pair = UpgradedSocketPair::connect().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+
+        coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
+            .await
+            .expect("coalesced write");
+
+        assert_eq!(pair.read_game_data(1).await.0, vec![1]);
+        assert_eq!(
+            server
+                .metrics()
+                .delivery_metrics_by_class()
+                .reliable
+                .delivered,
+            1
+        );
+        assert_eq!(batcher.len(), 0);
+        let next = rx.try_recv().expect("control is still queued");
+        assert!(next.is_control(), "control is next, ahead of seq 2");
+        assert_eq!(rx.len(), 2, "seq 2 and 3 are still queued");
+
+        // A selected control item takes the single-item path: data behind it
+        // does not join its write.
+        coalesce_once(&mut pair, &mut batcher, &rx, next, &server)
+            .await
+            .expect("control write");
+        let (messages, _) = pair.read_messages(1).await;
+        assert!(
+            matches!(&messages[0], ServerMessage::Error { .. }),
+            "{messages:?}"
+        );
+        assert_eq!(rx.len(), 2, "seq 2 and 3 are still queued after control");
+        assert_eq!(
+            server
+                .metrics()
+                .delivery_metrics_by_class()
+                .reliable
+                .delivered,
+            1
+        );
+        pair.shutdown().await;
+    }
+
+    /// A coalesced flush that passes the batch's sojourn deadline requests a
+    /// slow-consumer close, fences the queue, and abandons the batch.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn expired_coalesced_flush_closes_as_slow_consumer() {
+        let server = test_server().await;
+        let (mut pair, transport) = counting_socket_pair().await;
+        transport.parked.store(true, Ordering::Release);
+        // Socket setup ran on the real clock. From here the clock moves only
+        // when the runtime is idle, so the 50 ms deadline starts at the enqueue
+        // and fires only after the writer parked with every item in its batch.
+        tokio::time::pause();
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        tx.try_enqueue_data(ledger_data(1)).expect("queue seq 1");
+        for seq in 2..=3 {
+            tx.try_enqueue_data(class_ledger_data(
+                seq,
+                crate::protocol::DeliveryClass::Volatile,
+                None,
+            ))
+            .unwrap_or_else(|_| panic!("queue volatile seq {seq}"));
+        }
+        // Seq 1 has waited 40 ms of its 50 ms sojourn. Its queue-age
+        // deadline, not a fresh write-progress deadline, bounds the batch.
+        tokio::time::advance(Duration::from_millis(40)).await;
+        let first = rx.try_recv().expect("select seq 1");
+        let mut batcher = MessageBatcher::new(1, 1);
+        let (close_signal, close_listener) = ConnectionCloseSignal::channel();
+        let write_started_at = Instant::now();
+        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::websocket::batching::send_coalesced(
+                &mut pair.server_sink,
+                &mut batcher,
+                &rx,
+                first,
+                &PlayerId::from_u128(9),
+                &server,
+                &close_signal,
+                &probe_state,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("the sojourn deadline ends the parked flush");
+        let expired_after = write_started_at.elapsed();
+        tokio::time::resume();
+
+        assert_eq!(result, Err(QueueWriteError::SojournExpired));
+        assert!(
+            expired_after < Duration::from_millis(50),
+            "seq 1's queue age sets the deadline: expired after {expired_after:?}"
+        );
+        assert_eq!(
+            close_listener.requested_reason(),
+            Some(CloseReason::SlowConsumer)
+        );
+        assert!(rx.abandoned_in_flight_write());
+        let by_class = server.metrics().delivery_metrics_by_class();
+        assert_eq!(
+            (
+                by_class.reliable.delivered,
+                by_class.reliable.abandoned,
+                by_class.volatile.abandoned
+            ),
+            (0, 1, 2)
+        );
+        assert_eq!((rx.len(), batcher.len()), (0, 0));
+        pair.shutdown().await;
+    }
+
+    /// An item that cannot join the batch waits in the batcher, ahead of the
+    /// rest of the queue, and the frames before it are written. The cases: an
+    /// item over the outbound size limit, which then takes today's
+    /// rejected-before-write path, and an item past the byte budget.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_stages_an_item_that_cannot_join() {
+        use crate::websocket::batching::MAX_COALESCED_BYTES;
+
+        let over_limit = ServerConfig::default().max_outbound_message_size;
+        let third = MAX_COALESCED_BYTES / 3;
+        for (context, pads, written, too_large) in [
+            ("over the size limit", [0, over_limit, 0], vec![1], true),
+            (
+                "past the byte budget",
+                [third, third, third],
+                vec![1, 2],
+                false,
+            ),
+        ] {
+            let server = test_server().await;
+            let (tx, mut rx) =
+                crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+            tx.set_protocol_version(3);
+            for (seq, pad) in (1..).zip(pads.into_iter().chain([0])) {
+                tx.try_enqueue_data(padded_ledger_data(seq, pad))
+                    .unwrap_or_else(|_| panic!("{context}: queue seq {seq}"));
+            }
+            let first = rx.try_recv().expect("select seq 1");
+            let mut pair = UpgradedSocketPair::connect().await;
+            let mut batcher = MessageBatcher::new(1, 1);
+
+            coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
+                .await
+                .unwrap_or_else(|error| panic!("{context}: coalesced write {error:?}"));
+
+            assert_eq!(
+                pair.read_game_data(written.len()).await.0,
+                written,
+                "{context}"
+            );
+            let staged_seq = u64::try_from(written.len()).unwrap_or(u64::MAX) + 1;
+            assert_eq!(
+                batcher.len(),
+                1,
+                "{context}: the next item waits in the batcher"
+            );
+            assert_eq!(
+                rx.len(),
+                4 - written.len() - 1,
+                "{context}: the rest stays queued"
+            );
+            assert!(
+                !rx.abandoned_in_flight_write(),
+                "{context}: nothing was fenced"
+            );
+            assert_eq!(
+                server
+                    .metrics()
+                    .delivery_metrics_by_class()
+                    .reliable
+                    .delivered,
+                u64::try_from(written.len()).unwrap_or(u64::MAX),
+                "{context}"
+            );
+            let staged = batcher.pop_front().expect("staged item");
+            assert_eq!(
+                staged.metadata.expect("stamped").seq,
+                staged_seq,
+                "{context}"
+            );
+            let next_queued = rx.try_recv().expect("the rest stays queued");
+            assert_eq!(
+                next_queued.metadata.expect("stamped").seq,
+                staged_seq + 1,
+                "{context}: the staged item is next in queue order"
+            );
+            if too_large {
+                let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let rejected = send_queued(
+                    &mut pair.server_sink,
+                    staged,
+                    None,
+                    &rx,
+                    &PlayerId::from_u128(9),
+                    &server,
+                    &close_signal,
+                    &probe_state,
+                    Duration::from_secs(10),
+                    WritePhase::Live,
+                )
+                .await;
+                assert_eq!(rejected, Err(QueueWriteError::OutboundMessageTooLarge));
+                assert!(
+                    !rx.abandoned_in_flight_write(),
+                    "{context}: a rejected item does not fence"
+                );
+                assert_eq!(
+                    server
+                        .metrics()
+                        .delivery_metrics_by_class()
+                        .reliable
+                        .abandoned,
+                    1
+                );
+            }
+            pair.shutdown().await;
+        }
+    }
+
+    /// A pending unsupported-format report goes before the next data frame.
+    /// The coalesced writer leaves that write to the single-item path, which
+    /// writes the report first. Then coalescing resumes.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_lets_a_pending_report_go_first() {
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        let from_player = PlayerId::from_u128(9);
+        let undeliverable = |seq: u64| {
+            crate::coordination::outbound_queue::OutboundData::new(
+                Arc::new(ServerMessage::GameDataBinary {
+                    from_player,
+                    encoding: crate::protocol::GameDataEncoding::MessagePack,
+                    payload: bytes::Bytes::from_static(&[0xc1]),
+                    seq: Some(seq),
+                    epoch: Some(1),
+                }),
+                crate::coordination::outbound_queue::DataDeliveryMetadata {
+                    class: crate::protocol::DeliveryClass::Reliable,
+                    key: None,
+                    from_player,
+                    room_id: crate::protocol::RoomId::from_u128(11),
+                    epoch: 1,
+                    seq,
+                },
+            )
+        };
+        tx.try_enqueue_data(ledger_data(1)).expect("queue seq 1");
+        for seq in 2..=3 {
+            tx.try_enqueue_data(undeliverable(seq))
+                .unwrap_or_else(|_| panic!("queue undeliverable seq {seq}"));
+        }
+        for seq in 4..=5 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let mut pair = UpgradedSocketPair::connect().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+
+        let first = rx.try_recv().expect("select seq 1");
+        coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
+            .await
+            .expect("seq 1 alone: seq 2 cannot join");
+        // The first omission writes its report with the sender's notice. The
+        // notice is rate limited, so the second omission's report waits. The
+        // paused clock keeps both omissions inside one notice interval. A
+        // running blocking task stops the current-thread runtime from
+        // auto-advancing that clock, even if a socket write waits.
+        let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+        let clock_hold = tokio::task::spawn_blocking(move || {
+            let _released = hold_clock.recv();
+        });
+        tokio::time::pause();
+        for seq in 2..=3 {
+            let selected = rx.try_recv().expect("select an undeliverable item");
+            assert!(!selected.is_coalescible(rx.game_data_format()));
+            send_queued(
+                &mut pair.server_sink,
+                selected,
+                None,
+                &rx,
+                &PlayerId::from_u128(9),
+                &server,
+                &close_signal,
+                &probe_state,
+                Duration::from_secs(10),
+                WritePhase::Live,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("seq {seq} is counted: {error:?}"));
+        }
+        assert!(rx.has_pending_unsupported_report(), "seq 3's report waits");
+        tokio::time::resume();
+        release_clock.send(()).expect("release the clock hold");
+        clock_hold.await.expect("clock hold task");
+        for seq in 4..=5 {
+            let selected = rx.try_recv().expect("select ledger data");
+            coalesce_once(&mut pair, &mut batcher, &rx, selected, &server)
+                .await
+                .unwrap_or_else(|error| panic!("seq {seq}: {error:?}"));
+            assert!(!rx.has_pending_unsupported_report(), "seq {seq}");
+        }
+
+        let (messages, _) = pair.read_messages(6).await;
+        let labels: Vec<String> = messages
+            .iter()
+            .map(|message| match message {
+                ServerMessage::GameData { .. } => format!("data {}", ledger_n(message)),
+                ServerMessage::DeliveryReport(report) => {
+                    format!("report {}", report.per_class.reliable.unsupported_format)
+                }
+                ServerMessage::Error { .. } => "notice".to_string(),
+                other => panic!("unexpected message {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            ["data 1", "report 1", "notice", "report 2", "data 4", "data 5"]
+        );
+        assert_eq!(
+            server
+                .metrics()
+                .delivery_metrics_by_class()
+                .reliable
+                .delivered,
+            3
+        );
+        assert_eq!((rx.len(), batcher.len()), (0, 0));
+        pair.shutdown().await;
+    }
+
+    /// After a report write whose wire position is unknown, the single-item
+    /// path refuses to write data. The coalesced writer must refuse too.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_refuses_data_after_an_ambiguous_report_write() {
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        for seq in 1..=2 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let first = rx.try_recv().expect("select seq 1");
+        drop(rx.begin_report_write());
+        assert!(rx.report_write_is_ambiguous());
+        let mut pair = UpgradedSocketPair::connect().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+
+        let result = coalesce_once(&mut pair, &mut batcher, &rx, first, &server).await;
+
+        assert_eq!(result, Err(QueueWriteError::SocketClosed));
+        assert_eq!(
+            server
+                .metrics()
+                .delivery_metrics_by_class()
+                .reliable
+                .delivered,
+            0
+        );
+        assert_eq!((rx.len(), batcher.len()), (1, 0), "seq 2 stays queued");
+        pair.shutdown().await;
+    }
+
+    /// An item already staged in the batcher goes before anything still
+    /// queued, so the selected item takes the single-item path and no queued
+    /// item joins its write.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_lets_a_staged_item_go_first() {
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        for seq in 1..=3 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let first = rx.try_recv().expect("select seq 1");
+        let mut batcher = MessageBatcher::new(1, 1);
+        let staged = rx.try_recv().expect("stage seq 2");
+        batcher.queue(staged);
+        let mut pair = UpgradedSocketPair::connect().await;
+
+        coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
+            .await
+            .expect("seq 1 alone");
+
+        assert_eq!(pair.read_game_data(1).await.0, vec![1]);
+        assert_eq!(
+            (batcher.len(), rx.len()),
+            (1, 1),
+            "seq 2 staged, seq 3 queued"
+        );
+        pair.shutdown().await;
+    }
+
+    /// A coalesced flush that is cancelled fences the queue and counts every
+    /// item it owned as abandoned. Items it did not pop stay queued, so
+    /// written + abandoned + queued = enqueued.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn cancelled_coalesced_flush_fences_and_abandons_the_batch() {
+        use crate::websocket::sending::MAX_COALESCED_FRAMES;
+
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(32, 4, server.metrics());
+        tx.set_protocol_version(3);
+        let enqueued = MAX_COALESCED_FRAMES + 2;
+        for seq in 1..=u64::try_from(enqueued).unwrap_or(u64::MAX) {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let first = rx.try_recv().expect("select seq 1");
+        let (mut pair, transport) = counting_socket_pair().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+        transport.parked.store(true, Ordering::Release);
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(200),
+            coalesce_once(&mut pair, &mut batcher, &rx, first, &server),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the parked flush must not finish");
+
+        let metrics = server.metrics();
+        let by_class = metrics.delivery_metrics_by_class();
+        assert!(
+            rx.abandoned_in_flight_write(),
+            "a cancelled batch fences the queue"
+        );
+        assert_eq!(by_class.reliable.delivered, 0);
+        assert_eq!(
+            by_class.reliable.abandoned,
+            u64::try_from(MAX_COALESCED_FRAMES).unwrap_or(u64::MAX)
+        );
+        assert_eq!(
+            metrics.websocket_messages_dropped.load(Ordering::Relaxed),
+            u64::try_from(MAX_COALESCED_FRAMES).unwrap_or(u64::MAX)
+        );
+        assert_eq!((rx.len(), batcher.len()), (2, 0));
+        assert_eq!(
+            by_class.reliable.delivered + by_class.reliable.abandoned + 2,
+            u64::try_from(enqueued).unwrap_or(u64::MAX)
+        );
+        pair.shutdown().await;
+    }
+
     // Regression #835: caller cancellation must retain the live socket tracker.
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
