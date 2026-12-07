@@ -94,21 +94,27 @@ fn valid_trace_generates_self_contained_positive_and_negative_bundles() {
 /// The checked-in fixtures that `scripts/run-delivery-trace-fixtures.sh`
 /// replays through TLC. Each one must compile; TLC, not the compiler, decides
 /// whether a fixture replays or deadlocks.
-const DELIVERY_FIXTURES: [&str; 5] = [
+const DELIVERY_FIXTURES: [&str; 7] = [
     "coalesced-live-write",
     "slow-consumer-close-flush-invalid",
     "post-queue-close-live-drain-invalid",
     "writer-feed-after-drain-invalid",
     "writer-feed-over-max-batch-invalid",
+    "writer-feed-after-close-request-invalid",
+    "queue-close-mid-drain-invalid",
 ];
+
+const DELIVERY_SCHEMA_HEADER: &str = "\"schema\":\"signal-fish.delivery-contract/v1\"";
+
+fn traces_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("formal/traces")
+}
 
 #[test]
 fn checked_in_delivery_fixtures_compile() {
     for name in DELIVERY_FIXTURES {
         let temp = tempfile::tempdir().expect("temporary directory");
-        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("formal/traces")
-            .join(format!("{name}.jsonl"));
+        let input = traces_dir().join(format!("{name}.jsonl"));
         let output_dir = temp.path().join("bundle");
         let output = run_generator(&input, &output_dir, false, false);
         assert!(
@@ -124,11 +130,81 @@ fn checked_in_delivery_fixtures_compile() {
     .expect("read fixture runner");
     for name in DELIVERY_FIXTURES {
         assert!(
-            runner.contains(&format!("replay_positive {name} "))
-                || runner.contains(&format!("replay_negative {name} ")),
+            runner.contains(&format!("\nreplay_positive {name} "))
+                || runner.contains(&format!("\nreplay_negative {name} ")),
             "{name}: the fixture runner does not replay this fixture"
         );
     }
+
+    // Every delivery-schema fixture in formal/traces is listed, so a new
+    // fixture cannot be skipped silently.
+    let mut on_disk = Vec::new();
+    for entry in fs::read_dir(traces_dir()).expect("read formal/traces") {
+        let path = entry.expect("formal/traces entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read trace fixture");
+        if text
+            .lines()
+            .next()
+            .is_some_and(|header| header.contains(DELIVERY_SCHEMA_HEADER))
+        {
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("fixture file name")
+                .to_owned();
+            on_disk.push(stem);
+        }
+    }
+    on_disk.sort();
+    let mut listed: Vec<String> = DELIVERY_FIXTURES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    listed.sort();
+    assert_eq!(
+        on_disk, listed,
+        "formal/traces delivery fixtures drifted from DELIVERY_FIXTURES"
+    );
+}
+
+/// `MaxBatch` in the trace spec must equal the writer's frame cap, and the
+/// over-batch fixture must make exactly one feed more than the cap allows.
+#[test]
+fn trace_max_batch_matches_the_coalesced_frame_cap() {
+    let read = |relative: &str| {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(relative))
+            .unwrap_or_else(|error| panic!("read {relative}: {error}"))
+    };
+    let number_after = |text: &str, prefix: &str| -> usize {
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no line starts with {prefix:?}"));
+        line[prefix.len()..]
+            .trim()
+            .trim_end_matches(';')
+            .parse()
+            .unwrap_or_else(|error| panic!("{line:?}: {error}"))
+    };
+    let spec = read("formal/tla/DeliveryContractTrace.tla");
+    let sending = read("src/websocket/sending.rs");
+    let max_batch = number_after(&spec, "MaxBatch ==");
+    let frame_cap = number_after(&sending, "pub(super) const MAX_COALESCED_FRAMES: usize =");
+    assert_eq!(
+        max_batch, frame_cap,
+        "MaxBatch drifted from MAX_COALESCED_FRAMES"
+    );
+
+    let fixture = read("formal/traces/writer-feed-over-max-batch-invalid.jsonl");
+    let feeds = fixture.matches("\"action\":\"WriterFeed\"").count();
+    assert_eq!(
+        feeds, max_batch,
+        "the over-batch fixture must feed MaxBatch times, so its last feed is the refused one"
+    );
 }
 
 #[test]

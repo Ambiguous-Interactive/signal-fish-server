@@ -90,7 +90,5 @@ replay_negative slow-consumer-close-flush-invalid 5 "slow-consumer close-flush"
 replay_negative post-queue-close-live-drain-invalid 5 "post-QueueClose live-drain"
 replay_negative writer-feed-after-drain-invalid 7 "feed-after-drain"
 replay_negative writer-feed-over-max-batch-invalid 34 "feed-over-MaxBatch"
-
-if [ "$KEEP_OUTPUT" = true ]; then
-    echo "Fixture artifacts: $OUTPUT_DIR"
-fi
+replay_negative writer-feed-after-close-request-invalid 5 "feed-after-close-request"
+replay_negative queue-close-mid-drain-invalid 7 "QueueClose-mid-drain"

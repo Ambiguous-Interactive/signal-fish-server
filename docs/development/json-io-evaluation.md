@@ -673,16 +673,26 @@ Step 5 part 2 is in two parts. In part 2a, `DeliveryContractTrace.tla` and
 its JSONL compiler accept a coalesced live write:
 
 - `WriterFeed` appends the queue head to the live `inFlight` sequence, up
-  to `MaxBatch` (16) items. The write drains its items in FIFO order, one
+  to `MaxBatch` (16) items, and a test keeps `MaxBatch` equal to
+  `MAX_COALESCED_FRAMES`. The write drains its items in FIFO order, one
   `WriterDrain` each, and the first drain ends the feed phase.
+- `WriterFeed` needs an `Open` connection, as `WriterStart` does. A feed
+  after another task requests the close is a real schedule, so the
+  recorder must report it `Unsupported`.
 - `scripts/run-delivery-trace-fixtures.sh` replays the checked-in fixtures
   on pull requests, not only nightly. A three-item coalesced write must
-  replay. A feed after the first drain and a 17th feed must deadlock at the
-  refused event. Each negative passes when its own guard is removed.
+  replay. Four negatives must deadlock at the refused event: a feed after
+  the first drain, a 17th feed, a feed after a close request, and a
+  `QueueClose` between two drains. Without its guard, each of them
+  replays, except the 17th feed, which then violates `TypeOK`.
 
-Next: step 5 part 2b (a FIFO of in-flight writes in the trace recorder, the
-`send_coalesced` trace hooks, then coalescing on traced connections), then
-step 6 (frames-per-flush metric) and the CPU measurement.
+Next: step 5 part 2b. The trace recorder keeps a FIFO of in-flight writes,
+and `send_coalesced` records `WriterStart`, then `WriterFeed` for each
+follower, then one `WriterDrain` per item. A feed after a close request
+records `Unsupported`, as a live `WriterStart` does. The nightly must
+require a `WriterFeed` in a production socket trace, and traced
+connections then coalesce. After that come step 6 (frames-per-flush
+metric) and the CPU measurement.
 
 ### #1929 raw JSON relay
 

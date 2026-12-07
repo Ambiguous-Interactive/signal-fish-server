@@ -378,7 +378,7 @@ jobs:
           bash scripts/run-sequenced-relay-trace-validation.sh
           formal/traces/sequenced-relay-replay.jsonl
 
-      - name: Replay delivery-contract trace fixtures and seeded divergences
+      - name: Replay delivery-contract trace fixtures
         run: bash scripts/run-delivery-trace-fixtures.sh
 
       - name: Set up Python

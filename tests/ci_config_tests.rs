@@ -34112,7 +34112,7 @@ fn test_delivery_trace_fixtures_gate_pull_requests() {
         .iter()
         .find(|step| {
             step.as_mapping_get("name").and_then(Yaml::as_str)
-                == Some("Replay delivery-contract trace fixtures and seeded divergences")
+                == Some("Replay delivery-contract trace fixtures")
         })
         .expect("gating delivery-contract fixture replay step");
     assert!(fixture_step.as_mapping_get("if").is_none());
@@ -34128,7 +34128,9 @@ fn test_delivery_trace_fixtures_gate_pull_requests() {
 
     let wrapper = read_live_file(&root.join("scripts/run-delivery-trace-validation.sh"));
     assert!(
-        wrapper.contains("run-delivery-trace-fixtures.sh"),
+        wrapper.lines().any(|line| line
+            .trim_start()
+            .starts_with("bash \"$SCRIPT_DIR/run-delivery-trace-fixtures.sh\"")),
         "the nightly delivery-trace wrapper no longer replays the checked-in fixtures"
     );
 }

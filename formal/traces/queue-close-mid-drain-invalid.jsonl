@@ -1,0 +1,9 @@
+{"kind":"header","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","queue_kind":"v2_legacy_reliable_fifo","queue_capacity":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","seq":1,"action":"SendFast","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","seq":2,"action":"SendFast","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","seq":3,"action":"WriterStart","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","seq":4,"action":"WriterFeed","delivery_id":2}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","seq":5,"action":"WriterDrain","delivery_id":1}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","seq":6,"action":"LifecycleClose"}
+{"kind":"event","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","seq":7,"action":"QueueClose"}
+{"kind":"footer","schema":"signal-fish.delivery-contract/v1","trace_id":"negative-queue-close-mid-drain","event_count":7}

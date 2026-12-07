@@ -19,6 +19,12 @@
 (* MaxBatch items. The write's one flush then drains them in FIFO order,  *)
 (* one WriterDrain each. The first drain moves the phase to LiveDrain, so *)
 (* the write takes no more items. A close flush still writes one item.    *)
+(* Like WriterStart, WriterFeed needs an Open connection, as the abstract *)
+(* DeliveryContract.tla dequeues only while Open. This deliberately       *)
+(* differs from ConnectionTeardown.tla's WriteFeed: a write in progress   *)
+(* can feed an item after another task requests the close, and the       *)
+(* recorder must report that schedule Unsupported, as it does for a live  *)
+(* WriterStart after a close request.                                     *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, GeneratedDeliveryContractTrace
 
@@ -117,8 +123,12 @@ LifecycleClose ==
     /\ UNCHANGED <<queue, inFlight, inFlightPhase, senderState, sent, written, dropped,
                     chClosed, queueOpen>>
 
+\* The send task's finalizer records QueueClose, and the same task records a
+\* write's drains with no await between them, so no QueueClose can fall
+\* between two drains of one write.
 QueueClose ==
     /\ connState = "CloseRequested" /\ queueOpen
+    /\ inFlightPhase # "LiveDrain"
     /\ queueOpen' = FALSE
     /\ UNCHANGED <<queue, inFlight, inFlightPhase, senderState, sent, written, dropped,
                     chClosed, connState, closeReason>>
