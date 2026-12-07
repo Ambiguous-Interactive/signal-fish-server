@@ -419,7 +419,10 @@ pub(super) async fn send_coalesced(
     // sojourn budget is left, write the item alone, so fresh items behind it
     // keep their own deadlines, as with one write per item.
     let near_deadline = deadline.is_some_and(|deadline| {
-        deadline.saturating_duration_since(batch_started_at) < max_sojourn / 2
+        deadline
+            .saturating_duration_since(batch_started_at)
+            .saturating_mul(2)
+            < max_sojourn
     });
     let first_frame = if near_deadline
         || !batcher.is_empty()
