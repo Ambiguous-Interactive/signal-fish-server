@@ -33,7 +33,7 @@ use tokio::time::Instant;
 
 use super::batching::{
     classify_send_error, complete_selected_write, guard_reliable_sojourn, send_batch, send_queued,
-    MessageBatcher, QueueWriteError, WritePhase,
+    write_live_selection, MessageBatcher, QueueWriteError, WritePhase,
 };
 use super::sending::{
     send_immediate_server_message, write_pending_unsupported_report, ImmediateSendError,
@@ -2131,45 +2131,17 @@ async fn handle_socket_supervised(
                             } => received,
                         };
                         match received {
-                            Ok(Some(message)) if message.is_control() => {
-                                let current_player_id = *effective_player_id_for_send.read().await;
-                                if send_queued(
-                                    &mut sender,
-                                    message,
-                                    None,
-                                    &rx,
-                                    &current_player_id,
-                                    &server_clone,
-                                    &send_task_close_signal,
-                                    &ping_probe_state_for_send,
-                                    max_sojourn,
-                                    WritePhase::Live,
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break;
-                                }
-                            }
                             Ok(Some(message)) => {
-                                // The receiver holds a batch in the shared queue
-                                // until it is ready, then releases one item at a
-                                // time. Never stage multiple undelivered data
-                                // messages outside the queue: keyed-latest
-                                // coalescing and exact gap reporting must still
-                                // see every item not actively being written.
-                                batcher.queue(message);
-                                let current_player_id = *effective_player_id_for_send.read().await;
-                                if send_batch(
+                                if write_live_selection(
                                     &mut sender,
                                     &mut batcher,
                                     &mut rx,
-                                    &current_player_id,
+                                    message,
+                                    &effective_player_id_for_send,
                                     &server_clone,
                                     &send_task_close_signal,
                                     &ping_probe_state_for_send,
                                     max_sojourn,
-                                    WritePhase::Live,
                                 )
                                 .await
                                 .is_err()
@@ -6877,8 +6849,8 @@ mod tests {
             let reason = close_signal.requested_reason();
             let remaining = rx.len();
             // A healthy queue still delivers its reliable data after the
-            // finite controls stop. The same production batch drain is used
-            // for data by both modes in handle_socket.
+            // finite controls stop. Both modes write it through the live
+            // writer's own selection write, as handle_socket does.
             let mut data_written = false;
             if !expect_expiry && data_class.is_some() {
                 let selected = if batching_enabled {
@@ -6888,17 +6860,16 @@ mod tests {
                 }
                 .expect("receive resident data")
                 .expect("resident data exists");
-                batcher.queue(selected);
-                send_batch(
+                write_live_selection(
                     &mut pair.server_sink,
                     &mut batcher,
                     &mut rx,
-                    &player_id,
+                    selected,
+                    &RwLock::new(player_id),
                     &server,
                     &close_signal,
                     &probe_state,
                     max_sojourn,
-                    WritePhase::Live,
                 )
                 .await
                 .expect("healthy resident data reaches the sink");

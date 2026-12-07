@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, RwLock};
 use tokio::time::Instant;
 
 use crate::server::EnhancedGameServer;
@@ -197,6 +197,60 @@ pub(super) async fn send_batch(
         tracing::trace!(%player_id, batch_size, "Flushed message batch");
     }
     Ok(())
+}
+
+/// Write one item that the live writer loop received from the queue.
+///
+/// A control item is written at once. A data item goes through the batcher.
+/// For a data item, the player id is read after the item is staged, so a
+/// cancelled read leaves it in the batcher, where teardown can still flush or
+/// count it.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_live_selection(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    batcher: &mut MessageBatcher,
+    receiver: &mut OutboundReceiver,
+    selected: QueuedOutbound,
+    effective_player_id: &RwLock<PlayerId>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+    ping_probe_state: &watch::Sender<PingProbeState>,
+    max_sojourn: Duration,
+) -> Result<(), QueueWriteError> {
+    if selected.is_control() {
+        let player_id = *effective_player_id.read().await;
+        return send_queued(
+            sender,
+            selected,
+            None,
+            receiver,
+            &player_id,
+            server,
+            close_signal,
+            ping_probe_state,
+            max_sojourn,
+            WritePhase::Live,
+        )
+        .await;
+    }
+    // The receiver holds a batch in the shared queue until it is ready, then
+    // releases one item at a time. Never stage multiple undelivered data
+    // messages outside the queue: keyed-latest coalescing and exact gap
+    // reporting must still see every item not actively being written.
+    batcher.queue(selected);
+    let player_id = *effective_player_id.read().await;
+    send_batch(
+        sender,
+        batcher,
+        receiver,
+        &player_id,
+        server,
+        close_signal,
+        ping_probe_state,
+        max_sojourn,
+        WritePhase::Live,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

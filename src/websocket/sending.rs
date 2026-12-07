@@ -793,9 +793,87 @@ pub(super) async fn send_single_message_ref(
     accounting: &mut SendAccounting<'_>,
 ) -> Result<SendDisposition, SendMessageError> {
     let max_outbound_message_size = accounting.server.config().max_outbound_message_size;
-    let metrics = accounting.server.metrics();
-    let mut disposition = SendDisposition::Written;
-    match message {
+    match project_outbound_frame(
+        message,
+        relay_cache,
+        player_id,
+        recipient_supports_v3,
+        recipient_format,
+        fallback_preflight,
+        max_outbound_message_size,
+    )? {
+        OutboundProjection::Frame(frame) => {
+            send_materialized_frame(
+                sender,
+                frame,
+                player_id,
+                max_outbound_message_size,
+                &accounting.server.metrics(),
+            )
+            .await?;
+            Ok(SendDisposition::Written)
+        }
+        OutboundProjection::DropBeforeWrite => {
+            accounting.complete_rejected_before_write();
+            Ok(SendDisposition::AccountedDrop)
+        }
+        OutboundProjection::Undeliverable {
+            from_player,
+            encoding,
+            reason,
+        } => {
+            notify_on_undeliverable(
+                sender,
+                from_player,
+                encoding,
+                reason,
+                player_id,
+                recipient_supports_v3,
+                metadata,
+                accounting,
+            )
+            .await
+        }
+    }
+}
+
+/// What one queued server message becomes on one recipient's wire.
+///
+/// Projection does no socket I/O and resolves no accounting, so a writer can
+/// project a message before it decides how to write it. It can still log.
+#[derive(Debug)]
+pub(super) enum OutboundProjection {
+    /// The frame to write.
+    Frame(Message),
+    /// A protocol-v3-only message on a pre-v3 connection. The writer accounts
+    /// it as rejected before write: no byte reached the sink.
+    DropBeforeWrite,
+    /// Binary game data that cannot be converted for this recipient. The
+    /// writer counts the omission, then reports it or closes the connection.
+    Undeliverable {
+        from_player: PlayerId,
+        encoding: GameDataEncoding,
+        reason: String,
+    },
+}
+
+/// Materialize the frame `message` becomes for this recipient, or the reason
+/// no frame is written.
+///
+/// This applies the per-recipient protocol projections (v3 stamps, v2-only
+/// roster metadata, spectator fan-out slimming, the v3-only gate). Encoding is
+/// capped at `max_outbound_message_size`, so an over-limit frame fails here
+/// with `MessageTooLarge`. The write checks the final frame size again.
+pub(super) fn project_outbound_frame(
+    message: &ServerMessage,
+    relay_cache: Option<&RelayFrameCache>,
+    player_id: &PlayerId,
+    recipient_supports_v3: bool,
+    recipient_format: GameDataEncoding,
+    fallback_preflight: BinaryFallbackPreflight,
+    max_outbound_message_size: usize,
+) -> Result<OutboundProjection, SendMessageError> {
+    let frame = match message {
         ServerMessage::AddressedGameDataBinary {
             from_player,
             recipient,
@@ -827,14 +905,7 @@ pub(super) async fn send_single_message_ref(
                 }
                 _ => SendMessageError::Materialization,
             })?;
-            send_materialized_frame(
-                sender,
-                Message::Binary(wire.into()),
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            Message::Binary(wire.into())
         }
         ServerMessage::GameDataBinary {
             from_player,
@@ -861,14 +932,7 @@ pub(super) async fn send_single_message_ref(
                             "Failed to encode binary game data; attempting JSON fallback"
                         );
                     }
-                    send_materialized_frame(
-                        sender,
-                        materialized.frame,
-                        player_id,
-                        max_outbound_message_size,
-                        &metrics,
-                    )
-                    .await?;
+                    materialized.frame
                 }
                 Err(GameDataMaterializationError::InvalidV3Stamp) => {
                     tracing::error!(
@@ -891,17 +955,11 @@ pub(super) async fn send_single_message_ref(
                     return Err(SendMessageError::Materialization);
                 }
                 Err(GameDataMaterializationError::Undeliverable(reason)) => {
-                    disposition = notify_on_undeliverable(
-                        sender,
-                        *from_player,
-                        *encoding,
+                    return Ok(OutboundProjection::Undeliverable {
+                        from_player: *from_player,
+                        encoding: *encoding,
                         reason,
-                        player_id,
-                        recipient_supports_v3,
-                        metadata,
-                        accounting,
-                    )
-                    .await?;
+                    });
                 }
                 Err(GameDataMaterializationError::MessageTooLarge { size, max }) => {
                     return Err(SendMessageError::MessageTooLarge { size, max });
@@ -958,26 +1016,12 @@ pub(super) async fn send_single_message_ref(
                     _ => SendMessageError::Materialization,
                 }
             })?;
-            send_materialized_frame(
-                sender,
-                materialized.frame,
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            materialized.frame
         }
         ServerMessage::PlayerJoined { .. } | ServerMessage::PlayerReconnected { .. } => {
             let projected = borrowed_player_event(message, recipient_supports_v3)
                 .ok_or(SendMessageError::Materialization)?;
-            send_serialized_text(
-                sender,
-                &projected,
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            serialize_text_frame(&projected, player_id, max_outbound_message_size)?
         }
         ServerMessage::RoomJoined(payload)
             if recipient_supports_v3
@@ -991,14 +1035,11 @@ pub(super) async fn send_single_message_ref(
                 &mut payload.current_players,
                 &mut payload.current_spectators,
             );
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::RoomJoined(Box::new(payload)),
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         ServerMessage::Reconnected(payload)
             if recipient_supports_v3
@@ -1012,14 +1053,11 @@ pub(super) async fn send_single_message_ref(
         {
             let mut payload = payload.as_ref().clone();
             project_reconnect_payload_for_v3(&mut payload);
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::Reconnected(Box::new(payload)),
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         ServerMessage::SpectatorJoined(payload)
             if recipient_supports_v3
@@ -1033,14 +1071,11 @@ pub(super) async fn send_single_message_ref(
                 &mut payload.current_players,
                 &mut payload.current_spectators,
             );
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::SpectatorJoined(Box::new(payload)),
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         ServerMessage::SpectatorJoined(payload)
             if payload
@@ -1054,14 +1089,11 @@ pub(super) async fn send_single_message_ref(
                 player.epoch = None;
                 player.seq = None;
             }
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::SpectatorJoined(Box::new(payload)),
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         ServerMessage::PlayerLeft {
             player_id: departed,
@@ -1073,14 +1105,7 @@ pub(super) async fn send_single_message_ref(
                 epoch: None,
                 final_seq: None,
             };
-            send_text_message(
-                sender,
-                &stripped,
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            serialize_text_frame(&stripped, player_id, max_outbound_message_size)?
         }
         // Issue #525: on v3 connections the room-uniform spectator fan-outs
         // are delta+count events — the roster clears (the field stays present
@@ -1117,14 +1142,7 @@ pub(super) async fn send_single_message_ref(
                 spectator_count: *spectator_count,
                 reason: reason.clone(),
             };
-            send_text_message(
-                sender,
-                &slim,
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            serialize_text_frame(&slim, player_id, max_outbound_message_size)?
         }
         // Fail-open full-roster projection: a count-less constructor keeps
         // the parseable full-roster shape for v3 recipients, minus the
@@ -1144,8 +1162,7 @@ pub(super) async fn send_single_message_ref(
             for member in &mut current_spectators {
                 strip_spectator_v2_only_snapshot_metadata(member);
             }
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::NewSpectatorJoined {
                     spectator,
                     current_spectators,
@@ -1154,9 +1171,7 @@ pub(super) async fn send_single_message_ref(
                 },
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         ServerMessage::SpectatorDisconnected {
             spectator_id,
@@ -1173,14 +1188,7 @@ pub(super) async fn send_single_message_ref(
                 current_spectators: Vec::new(),
                 spectator_count: *spectator_count,
             };
-            send_text_message(
-                sender,
-                &slim,
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            serialize_text_frame(&slim, player_id, max_outbound_message_size)?
         }
         // Fail-open full-roster projection: a count-less constructor keeps
         // the parseable full-roster shape for v3 recipients, minus the
@@ -1197,8 +1205,7 @@ pub(super) async fn send_single_message_ref(
             for member in &mut current_spectators {
                 strip_spectator_v2_only_snapshot_metadata(member);
             }
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::SpectatorDisconnected {
                     spectator_id: *spectator_id,
                     reason: reason.clone(),
@@ -1207,9 +1214,7 @@ pub(super) async fn send_single_message_ref(
                 },
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         // Issues #529 and #539: the leave fan-out is not slimmed (no count),
         // but its roster carries the same v2-only spectator metadata.
@@ -1225,8 +1230,7 @@ pub(super) async fn send_single_message_ref(
             for member in &mut current_spectators {
                 strip_spectator_v2_only_snapshot_metadata(member);
             }
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::SpectatorLeft {
                     room_id: *room_id,
                     room_code: room_code.clone(),
@@ -1235,9 +1239,7 @@ pub(super) async fn send_single_message_ref(
                 },
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         // The frozen v2 bytes never carried `spectator_count`, so the count
         // is stripped for pre-v3 recipients while they keep the full roster.
@@ -1261,14 +1263,7 @@ pub(super) async fn send_single_message_ref(
             {
                 *count = None;
             }
-            send_text_message(
-                sender,
-                &message,
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            serialize_text_frame(&message, player_id, max_outbound_message_size)?
         }
         // Issues #529 and #539: a correlated operation result (v3-only
         // capability) NESTS the same snapshot payloads (`RoomJoined`,
@@ -1284,17 +1279,14 @@ pub(super) async fn send_single_message_ref(
         } if recipient_supports_v3 && room_operation_result_needs_v3_projection(result) => {
             let mut result = result.as_ref().clone();
             project_room_operation_result_for_v3(&mut result);
-            send_text_message(
-                sender,
+            serialize_text_frame(
                 &ServerMessage::RoomOperationResult {
                     operation_id: *operation_id,
                     result: Box::new(result),
                 },
                 player_id,
                 max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
+            )?
         }
         // Fail-closed protocol gate: these are ALL the server→client variants
         // documented as v3-only (`docs/protocol.md` "New v3 messages",
@@ -1308,9 +1300,9 @@ pub(super) async fn send_single_message_ref(
         // stamp projection. No legitimate delivery is lost: each variant's
         // emission gates already exclude pre-v3 recipients (`Signal` also
         // requires a v3 WebRTC-capable target; `RoomOperationResult` requires
-        // the v3-negotiated `room_operation_ids` capability). The suppressed
-        // frame is accounted like any other pre-write rejection: counted,
-        // never fenced (the sink never saw bytes), and never written.
+        // the v3-negotiated `room_operation_ids` capability). The writer
+        // accounts the suppressed frame like any other pre-write rejection:
+        // counted, never fenced (the sink never saw bytes), and never written.
         // (Writer-generated report flushes are covered separately: see
         // `write_pending_unsupported_report`.)
         ServerMessage::Signal { .. }
@@ -1323,27 +1315,17 @@ pub(super) async fn send_single_message_ref(
         | ServerMessage::RoomOperationResult { .. }
             if !recipient_supports_v3 =>
         {
-            accounting.complete_rejected_before_write();
             tracing::debug!(
                 %player_id,
                 variant = v3_only_message_name(message),
                 "Suppressed a protocol-v3-only server message on a pre-v3 connection"
             );
-            disposition = SendDisposition::AccountedDrop;
+            return Ok(OutboundProjection::DropBeforeWrite);
         }
-        other => {
-            send_text_message(
-                sender,
-                other,
-                player_id,
-                max_outbound_message_size,
-                &metrics,
-            )
-            .await?;
-        }
-    }
+        other => serialize_text_frame(other, player_id, max_outbound_message_size)?,
+    };
 
-    Ok(disposition)
+    Ok(OutboundProjection::Frame(frame))
 }
 
 #[derive(Serialize)]
@@ -1730,6 +1712,7 @@ fn application_payload_len(frame: &Message) -> Option<usize> {
     }
 }
 
+/// Write one frame: check its size, feed it, and flush it.
 async fn send_materialized_frame(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     frame: Message,
@@ -1737,6 +1720,24 @@ async fn send_materialized_frame(
     max_outbound_message_size: usize,
     metrics: &crate::metrics::ServerMetrics,
 ) -> Result<(), SendMessageError> {
+    let payload_len =
+        feed_outbound_frame(sender, frame, player_id, max_outbound_message_size).await?;
+    flush_outbound_frames(sender, player_id).await?;
+    charge_egress_bytes(metrics, payload_len);
+    Ok(())
+}
+
+/// Check one frame against the aggregate payload limit, then give it to the
+/// sink without a flush. A frame over the limit never reaches the sink.
+///
+/// Returns the application payload length. Charge it with
+/// [`charge_egress_bytes`] only after a flush succeeds.
+async fn feed_outbound_frame(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    frame: Message,
+    player_id: &PlayerId,
+    max_outbound_message_size: usize,
+) -> Result<Option<usize>, SendMessageError> {
     let payload_len = application_payload_len(&frame);
     if let Some(size) = payload_len {
         enforce_outbound_payload_size(size, max_outbound_message_size).map_err(|error| {
@@ -1752,18 +1753,37 @@ async fn send_materialized_frame(
             }
         })?;
     }
-    sender.send(frame).await.map_err(|error| {
-        tracing::warn!(%player_id, %error, "Failed to send message, connection closed");
-        SendMessageError::SocketClosed
-    })?;
-    // Charged after the sink accepted the frame: an egress byte is a byte
-    // that reached the connection. Ping/pong/close carry no application
-    // payload (`payload_len` is None) and are not counted, mirroring the
-    // sender-side `relay_bytes_total` admission counter.
+    sender
+        .feed(frame)
+        .await
+        .map_err(|error| socket_send_failed(player_id, &error))?;
+    Ok(payload_len)
+}
+
+/// Flush every frame fed to the sink.
+async fn flush_outbound_frames(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    player_id: &PlayerId,
+) -> Result<(), SendMessageError> {
+    sender
+        .flush()
+        .await
+        .map_err(|error| socket_send_failed(player_id, &error))
+}
+
+fn socket_send_failed(player_id: &PlayerId, error: &axum::Error) -> SendMessageError {
+    tracing::warn!(%player_id, %error, "Failed to send message, connection closed");
+    SendMessageError::SocketClosed
+}
+
+/// Charge egress bytes after the flush succeeded: an egress byte is a byte
+/// that reached the connection. Ping/pong/close carry no application payload
+/// (`payload_len` is None) and are not counted, mirroring the sender-side
+/// `relay_bytes_total` admission counter.
+fn charge_egress_bytes(metrics: &crate::metrics::ServerMetrics, payload_len: Option<usize>) {
     if let Some(size) = payload_len {
         metrics.record_websocket_egress_bytes(size as u64);
     }
-    Ok(())
 }
 
 /// Cancellation-safe terminal accounting for the one queue item actively
@@ -2086,46 +2106,28 @@ pub(super) async fn send_text_message(
     max_outbound_message_size: usize,
     metrics: &crate::metrics::ServerMetrics,
 ) -> Result<(), SendMessageError> {
-    send_serialized_text(
-        sender,
-        message,
-        player_id,
-        max_outbound_message_size,
-        metrics,
-    )
-    .await
+    let frame = serialize_text_frame(message, player_id, max_outbound_message_size)?;
+    send_materialized_frame(sender, frame, player_id, max_outbound_message_size, metrics).await
 }
 
-/// Serialize any wire-shaped value to a JSON text frame and send it. Shared by
-/// the `ServerMessage` path and the borrowed pre-v3 GameData shadow
-/// ([`LegacyGameDataEnvelope`]); `Err(())` means no frame was produced or the
-/// connection closed.
-async fn send_serialized_text<T: Serialize>(
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+/// Serialize any wire-shaped value to a JSON text frame. Shared by the
+/// `ServerMessage` path and the borrowed player-event projection
+/// ([`BorrowedPlayerEvent`]).
+fn serialize_text_frame<T: Serialize>(
     message: &T,
     player_id: &PlayerId,
     max_outbound_message_size: usize,
-    metrics: &crate::metrics::ServerMetrics,
-) -> Result<(), SendMessageError> {
-    let json_message =
-        match serialize_json_text_limited(message, max_outbound_message_size, 256, "JSON") {
-            Ok(json) => json,
-            Err(BoundedSerializationError::MessageTooLarge { size, max }) => {
-                return Err(SendMessageError::MessageTooLarge { size, max });
-            }
-            Err(BoundedSerializationError::Serialization(error)) => {
-                tracing::error!(%player_id, %error, "Failed to serialize message");
-                return Err(SendMessageError::Materialization);
-            }
-        };
-    send_materialized_frame(
-        sender,
-        Message::Text(json_message.into()),
-        player_id,
-        max_outbound_message_size,
-        metrics,
-    )
-    .await
+) -> Result<Message, SendMessageError> {
+    match serialize_json_text_limited(message, max_outbound_message_size, 256, "JSON") {
+        Ok(json) => Ok(Message::Text(json.into())),
+        Err(BoundedSerializationError::MessageTooLarge { size, max }) => {
+            Err(SendMessageError::MessageTooLarge { size, max })
+        }
+        Err(BoundedSerializationError::Serialization(error)) => {
+            tracing::error!(%player_id, %error, "Failed to serialize message");
+            Err(SendMessageError::Materialization)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3413,6 +3415,157 @@ mod tests {
             cache.decoded_fallback.get().is_none(),
             "over-budget compact input must be rejected before allocating and retaining a Value tree"
         );
+    }
+
+    /// `project_outbound_frame` alone decides what a queued message becomes on
+    /// one recipient's wire. Each row pins one outcome the writer acts on.
+    #[test]
+    fn outbound_projection_decides_frame_drop_or_report_per_recipient() {
+        #[derive(Debug)]
+        enum Expected {
+            Frame(Message),
+            DropBeforeWrite,
+            Undeliverable(GameDataEncoding),
+            TooLarge,
+            Materialization,
+        }
+        let recipient = Uuid::from_u128(0xfeed);
+        let data = serde_json::json!({"x": 1.5, "y": -2.0});
+        let game_data = ServerMessage::GameData {
+            from_player: player_a(),
+            data: data.clone(),
+            seq: Some(7),
+            epoch: Some(2),
+            class: Some(crate::protocol::DeliveryClass::Reliable),
+            key: None,
+        };
+        let unstamped_game_data = ServerMessage::GameData {
+            from_player: player_a(),
+            data,
+            seq: None,
+            epoch: None,
+            class: None,
+            key: None,
+        };
+        let going_away = ServerMessage::GoingAway {
+            deadline_ms: 1,
+            retry_after_secs: None,
+        };
+        let rkyv = ServerMessage::GameDataBinary {
+            from_player: player_a(),
+            encoding: GameDataEncoding::Rkyv,
+            payload: bytes::Bytes::from_static(&[0x01]),
+            seq: Some(1),
+            epoch: Some(1),
+        };
+        let addressed_elsewhere = ServerMessage::AddressedGameDataBinary {
+            from_player: player_a(),
+            recipient: player_a(),
+            room_id: Uuid::from_u128(1),
+            encoding: GameDataEncoding::MessagePack,
+            payload: bytes::Bytes::from_static(&[0x01]),
+            receipt: 1,
+            epoch: 1,
+        };
+        let long_error = ServerMessage::Error {
+            message: "x".repeat(64),
+            error_code: None,
+        };
+        let frame = |message: &ServerMessage| {
+            Expected::Frame(serialize_json_frame(message).expect("expected frame"))
+        };
+        let json = GameDataEncoding::Json;
+        let cases = [
+            (
+                "v3 game data",
+                &game_data,
+                true,
+                json,
+                1024,
+                frame(&game_data),
+            ),
+            (
+                "v2 game data",
+                &game_data,
+                false,
+                json,
+                1024,
+                frame(&unstamped_game_data),
+            ),
+            (
+                "v3-only on v3",
+                &going_away,
+                true,
+                json,
+                1024,
+                frame(&going_away),
+            ),
+            (
+                "v3-only on v2",
+                &going_away,
+                false,
+                json,
+                1024,
+                Expected::DropBeforeWrite,
+            ),
+            (
+                "rkyv to JSON",
+                &rkyv,
+                true,
+                json,
+                1024,
+                Expected::Undeliverable(GameDataEncoding::Rkyv),
+            ),
+            (
+                "addressed to another player",
+                &addressed_elsewhere,
+                true,
+                GameDataEncoding::MessagePack,
+                1024,
+                Expected::Materialization,
+            ),
+            (
+                "over the limit",
+                &long_error,
+                true,
+                json,
+                16,
+                Expected::TooLarge,
+            ),
+        ];
+        for (name, message, supports_v3, format, max, expected) in cases {
+            let preflight = preflight_binary_fallback_limited(message, format, None, max);
+            let projected = project_outbound_frame(
+                message,
+                None,
+                &recipient,
+                supports_v3,
+                format,
+                preflight,
+                max,
+            );
+            match (projected, expected) {
+                (Ok(OutboundProjection::Frame(actual)), Expected::Frame(expected)) => {
+                    assert_eq!(actual, expected, "{name}");
+                }
+                (Ok(OutboundProjection::DropBeforeWrite), Expected::DropBeforeWrite)
+                | (Err(SendMessageError::MessageTooLarge { .. }), Expected::TooLarge)
+                | (Err(SendMessageError::Materialization), Expected::Materialization) => {}
+                (
+                    Ok(OutboundProjection::Undeliverable {
+                        from_player,
+                        encoding,
+                        reason,
+                    }),
+                    Expected::Undeliverable(expected),
+                ) => {
+                    assert_eq!(from_player, player_a(), "{name}");
+                    assert_eq!(encoding, expected, "{name}");
+                    assert!(!reason.is_empty(), "{name}");
+                }
+                (actual, expected) => panic!("{name}: got {actual:?}, expected {expected:?}"),
+            }
+        }
     }
 
     #[test]
