@@ -29,7 +29,7 @@ CI-gating.
 | `tla/RoomEventSequencer.tla` | P76's mutation-gate handoff: owned-job ordering, caller-cancellation immunity, panic recovery, and weak-registry generation safety |
 | `tla/DeliveryContractTrace.tla` | Replay checker for generated reliable-queue JSONL traces; an invalid next action deadlocks at its exact index |
 | `tla/SequencedRelayTrace.tla` | P98 receiver-observation refinement for production-shaped v3 sequencing JSONL traces; exact gaps, lifecycle epochs, and reconnect baselines replay fail-closed |
-| `tla/ConnectionTeardown.tla`  | Per-connection task teardown: no zombie sockets, exact drop accounting             |
+| `tla/ConnectionTeardown.tla`  | Per-connection task teardown: no zombie sockets, exact drop accounting, including a coalesced write of up to `MaxBatch` items; CI-pinned `_DropHeadOnly_ExpectedFailure` |
 | `tla/SequencedRelay.tla`      | v3 per-(sender, room) sequence contract: gap accountability + the split-brain theorem |
 | `tla/ReconnectReplay.tla`     | v3 reconnect replay: faithful replay, honest status + the split-brain theorem      |
 | `tla/RoomLifecycleGC.tla`     | Room GC vs activity refresh + the reconnection-window guard (BUG-1)                |

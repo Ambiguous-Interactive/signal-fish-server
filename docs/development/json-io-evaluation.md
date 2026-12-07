@@ -652,8 +652,21 @@ call now sends 8 queued frames in 1 transport write. Before, it wrote only the
 selected frame, and each frame took its own write. Queued control, data,
 data now takes 2 writes, not 3.
 
-Next: step 5 (formal model and trace), then step 6 (frames-per-flush metric)
-and the CPU measurement.
+Step 5 is in two parts. In part 1, `formal/tla/ConnectionTeardown.tla`
+models a write that owns up to `MaxBatch` items:
+
+- `WriteFeed` adds one more queued item to the write in progress, and
+  `WriteFinish` writes every item of the write with one flush.
+- A cancelled write still counts every item it owns as dropped, so the
+  `DropAccounting` conservation law holds. `ConnectionTeardown_Small`
+  checks `MaxBatch = 2` (380 distinct states, up from 347).
+- `ConnectionTeardown_DropHeadOnly_ExpectedFailure` seeds a teardown that
+  counts only the first item dropped. TLC must report the `DropAccounting`
+  violation. Before `WriteFeed` existed, this configuration could not fail.
+
+Next: step 5 part 2 (`DeliveryContractTrace.tla` and a FIFO of in-flight
+writes in the trace recorder, then coalescing on traced connections), then
+step 6 (frames-per-flush metric) and the CPU measurement.
 
 ### #1929 raw JSON relay
 
