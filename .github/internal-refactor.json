@@ -10,12 +10,12 @@
     {
       "path": "src/websocket/batching.rs",
       "before": "9ff2df625f40ea6a62eeb869f25715b89f460659",
-      "after": "302b6f0fede446b8dd86863f47ccc13ac85122ad"
+      "after": "f721a7d778b1bacd0bbf7e1c6f89bbcbf228c35a"
     },
     {
       "path": "src/websocket/connection.rs",
       "before": "c634b11a7eb04309fccc230f7c075ec74a30a4f1",
-      "after": "c3e056cf47a0d3d70e273268b0995e2299f3be7a"
+      "after": "5b422b8ce837d3621afc7ecb4d1d417afec46246"
     },
     {
       "path": "src/websocket/sending.rs",

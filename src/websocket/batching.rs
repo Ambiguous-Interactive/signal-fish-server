@@ -343,15 +343,16 @@ fn coalescible_frame(
 /// with one socket flush (#1928).
 ///
 /// The caller selected `first` and drained queued control first, as
-/// [`send_batch`] does, and `batcher` holds nothing older than `first`. The
-/// writer never waits for more items: it takes only items already queued,
+/// [`send_batch`] does. The writer never waits for more items: it takes only items already queued,
 /// stops at queued control, and stops at
 /// [`MAX_COALESCED_FRAMES`](super::sending::MAX_COALESCED_FRAMES) items or
 /// [`MAX_COALESCED_BYTES`]. The sink is ready before each pop, so an item
 /// stays queued until the sink can take it.
 ///
 /// `first` takes the single-item path ([`send_queued`]) when it is not
-/// coalescible, or when a pending unsupported-format report must go first.
+/// coalescible, when a pending unsupported-format report must go first, or
+/// when `batcher` is not empty: a staged item goes before anything still
+/// queued, so no queued item may join a write ahead of it.
 /// A later item that cannot join goes to `batcher` before the flush awaits;
 /// the caller writes it next, and teardown counts it if the flush is
 /// cancelled. Accounting is [`BatchAccounting`]: one flush resolves every
@@ -379,7 +380,7 @@ pub(super) async fn send_coalesced(
     max_sojourn: Duration,
 ) -> Result<(), QueueWriteError> {
     let max_outbound_message_size = server.config().max_outbound_message_size;
-    let first_frame = if receiver.has_pending_unsupported_report() {
+    let first_frame = if !batcher.is_empty() || receiver.has_pending_unsupported_report() {
         None
     } else {
         coalescible_frame(&first, receiver, player_id, max_outbound_message_size)
@@ -412,8 +413,23 @@ pub(super) async fn send_coalesced(
         false,
     );
     let mut batch = BatchAccounting::new(receiver, server, *player_id);
-    let owned = batch.push(first.class(), first_len);
-    debug_assert!(owned, "a new batch has room");
+    if !batch.push(first.class(), first_len) {
+        // A new batch always has room. If it had none, the single-item path
+        // still writes and accounts the item.
+        return send_queued(
+            sender,
+            first,
+            batcher.oldest_reliable_enqueued_at(),
+            receiver,
+            player_id,
+            server,
+            close_signal,
+            ping_probe_state,
+            max_sojourn,
+            WritePhase::Live,
+        )
+        .await;
+    }
     drop(first);
     let recipient_format = receiver.game_data_format();
     let write = async {
@@ -431,8 +447,12 @@ pub(super) async fn send_coalesced(
                 Some((frame, payload_len))
                     if payload_bytes.saturating_add(payload_len) <= MAX_COALESCED_BYTES =>
                 {
-                    let owned = batch.push(item.class(), payload_len);
-                    debug_assert!(owned, "the batch had room before the pop");
+                    // The loop checked for room before the pop. If the batch
+                    // still refuses the item, the next write takes it.
+                    if !batch.push(item.class(), payload_len) {
+                        batcher.queue(item);
+                        break;
+                    }
                     start_send_outbound_frame(sender, frame, player_id)?;
                     payload_bytes = payload_bytes.saturating_add(payload_len);
                 }

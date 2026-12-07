@@ -5394,6 +5394,12 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     async fn expired_coalesced_flush_closes_as_slow_consumer() {
         let server = test_server().await;
+        let (mut pair, transport) = counting_socket_pair().await;
+        transport.parked.store(true, Ordering::Release);
+        // Socket setup ran on the real clock. From here the clock moves only
+        // when the runtime is idle, so the 50 ms deadline starts at the enqueue
+        // and fires only after the writer parked with every item in its batch.
+        tokio::time::pause();
         let (tx, mut rx) =
             crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
         tx.set_protocol_version(3);
@@ -5402,9 +5408,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("queue seq {seq}"));
         }
         let first = rx.try_recv().expect("select seq 1");
-        let (mut pair, transport) = counting_socket_pair().await;
         let mut batcher = MessageBatcher::new(1, 1);
-        transport.parked.store(true, Ordering::Release);
         let (close_signal, close_listener) = ConnectionCloseSignal::channel();
         let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
 
@@ -5424,6 +5428,7 @@ mod tests {
         )
         .await
         .expect("the sojourn deadline ends the parked flush");
+        tokio::time::resume();
 
         assert_eq!(result, Err(QueueWriteError::SojournExpired));
         assert_eq!(
@@ -5590,7 +5595,10 @@ mod tests {
             .await
             .expect("seq 1 alone: seq 2 cannot join");
         // The first omission writes its report with the sender's notice. The
-        // notice is rate limited, so the second omission's report waits.
+        // notice is rate limited, so the second omission's report waits. The
+        // paused clock keeps both omissions inside one notice interval; these
+        // loopback writes do not wait, so the clock does not move.
+        tokio::time::pause();
         for seq in 2..=3 {
             let selected = rx.try_recv().expect("select an undeliverable item");
             assert!(!selected.is_coalescible(rx.game_data_format()));
@@ -5610,6 +5618,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("seq {seq} is counted: {error:?}"));
         }
         assert!(rx.has_pending_unsupported_report(), "seq 3's report waits");
+        tokio::time::resume();
         for seq in 4..=5 {
             let selected = rx.try_recv().expect("select ledger data");
             coalesce_once(&mut pair, &mut batcher, &rx, selected, &server)
@@ -5643,6 +5652,39 @@ mod tests {
             3
         );
         assert_eq!((rx.len(), batcher.len()), (0, 0));
+        pair.shutdown().await;
+    }
+
+    /// An item already staged in the batcher goes before anything still
+    /// queued, so the selected item takes the single-item path and no queued
+    /// item joins its write.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_lets_a_staged_item_go_first() {
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        for seq in 1..=3 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let first = rx.try_recv().expect("select seq 1");
+        let mut batcher = MessageBatcher::new(1, 1);
+        let staged = rx.try_recv().expect("stage seq 2");
+        batcher.queue(staged);
+        let mut pair = UpgradedSocketPair::connect().await;
+
+        coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
+            .await
+            .expect("seq 1 alone");
+
+        assert_eq!(pair.read_game_data(1).await.0, vec![1]);
+        assert_eq!(
+            (batcher.len(), rx.len()),
+            (1, 1),
+            "seq 2 staged, seq 3 queued"
+        );
         pair.shutdown().await;
     }
 
