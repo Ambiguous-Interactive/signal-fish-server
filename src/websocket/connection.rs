@@ -5641,8 +5641,13 @@ mod tests {
             .expect("seq 1 alone: seq 2 cannot join");
         // The first omission writes its report with the sender's notice. The
         // notice is rate limited, so the second omission's report waits. The
-        // paused clock keeps both omissions inside one notice interval; these
-        // loopback writes do not wait, so the clock does not move.
+        // paused clock keeps both omissions inside one notice interval. A
+        // running blocking task stops the current-thread runtime from
+        // auto-advancing that clock, even if a socket write waits.
+        let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+        let clock_hold = tokio::task::spawn_blocking(move || {
+            let _released = hold_clock.recv();
+        });
         tokio::time::pause();
         for seq in 2..=3 {
             let selected = rx.try_recv().expect("select an undeliverable item");
@@ -5664,6 +5669,8 @@ mod tests {
         }
         assert!(rx.has_pending_unsupported_report(), "seq 3's report waits");
         tokio::time::resume();
+        release_clock.send(()).expect("release the clock hold");
+        clock_hold.await.expect("clock hold task");
         for seq in 4..=5 {
             let selected = rx.try_recv().expect("select ledger data");
             coalesce_once(&mut pair, &mut batcher, &rx, selected, &server)

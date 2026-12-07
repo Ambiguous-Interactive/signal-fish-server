@@ -15,7 +15,7 @@
     {
       "path": "src/websocket/connection.rs",
       "before": "c634b11a7eb04309fccc230f7c075ec74a30a4f1",
-      "after": "6acfab507141619b05b2f0799aa8ef7d6ca651d7"
+      "after": "76c838ab3f5f0c6717967c525aefff2585cba949"
     },
     {
       "path": "src/websocket/sending.rs",
