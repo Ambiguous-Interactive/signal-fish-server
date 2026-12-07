@@ -321,6 +321,59 @@ fn json_deep_nesting_in_signal_errs_without_overflow() {
     });
 }
 
+/// A `GameData` frame whose payload nests `$serde_json::private::RawValue`
+/// keys `layers` deep, each layer holding 120 nested arrays
+/// (RUSTSEC-2026-0650).
+fn json_nested_raw_value_frame(layers: usize) -> String {
+    let mut nested = "1".to_owned();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    format!(r#"{{"type":"GameData","data":{{"data":{nested}}}}}"#)
+}
+
+/// serde_json's `Value` decode reads the string of a
+/// `$serde_json::private::RawValue` key as embedded JSON, with a new
+/// recursion limit. Before serde_json 1.0.157, each nested key added up to
+/// 127 levels. One frame within the 64 KiB inbound limit then overflowed
+/// tokio's default 2 MiB worker stack, and the server process aborted.
+/// serde_json 1.0.157 refuses a nested key, so the decode returns `Err` on
+/// that stack in debug and release builds. One embedded layer still decodes.
+#[test]
+fn json_nested_raw_value_keys_err_on_the_worker_stack() {
+    const TOKIO_DEFAULT_WORKER_STACK: usize = 2 * 1024 * 1024;
+    const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024;
+    let bomb = json_nested_raw_value_frame(60);
+    assert!(
+        bomb.len() <= DEFAULT_MAX_MESSAGE_SIZE,
+        "the frame must fit the default inbound limit: {} bytes",
+        bomb.len()
+    );
+    std::thread::Builder::new()
+        .name("raw-value-nesting-probe".to_string())
+        .stack_size(TOKIO_DEFAULT_WORKER_STACK)
+        .spawn(move || {
+            assert!(
+                serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(1)).is_ok(),
+                "one embedded raw-value layer decodes"
+            );
+            assert!(
+                serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(2)).is_err(),
+                "a nested raw-value key must be refused"
+            );
+            assert!(
+                serde_json::from_str::<ClientMessage>(&bomb).is_err(),
+                "a frame of nested raw-value keys must be refused"
+            );
+        })
+        .expect("spawn the raw-value nesting probe thread")
+        .join()
+        .expect("the decode must return on a 2 MiB stack");
+}
+
 /// Hand-rolled MessagePack `{"type":"Signal","data":{"to":<bin8 uuid>,
 /// "generation":<bin8 uuid>,"signal":` + `depth` nested fixarray-of-1
 /// headers + `nil}}`. Hand-rolled
