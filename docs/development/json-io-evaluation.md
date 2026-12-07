@@ -571,7 +571,18 @@ more on Graviton. The `Notify` wakeups moved to #1941.
 
 ### #1928 coalesced flushes
 
-In progress. Step 1 is a refactor with no behavior change. It prepares the
+Decision: accepted under the parent's rule, by the owner's decision on
+2026-12-07; see the CPU measurement at the end of this section. That
+decision replaces the stricter rule registered before the runs, under
+which #1928 was not accepted, because C4 missed three targets. In C16,
+server CPU per receipt fell 22.9%, outside noise, with exact delivery in
+every run. The tick-aligned hypothesis is rejected: C4 CPU per receipt
+fell 2.9%, inside noise, at 1.20 frames per flush, and C2 stayed at 1.00
+frames per flush, as the Gate predicted. #1939 re-measures C4 with both
+builds on Graviton and reopens #1928 if B's p99 median is above A's range
+there too.
+
+Step 1 is a refactor with no behavior change. It prepares the
 writer to feed several frames before one flush:
 
 - `project_outbound_frame` (`src/websocket/sending.rs`) decides, without
@@ -719,13 +730,98 @@ explains the difference. The capacity runner records the histogram's
 `_sum` and `_count` in every interval sample, so the measurement can
 take frames per flush as the ratio of their window deltas.
 
-Next: the CPU measurement. The issue asks for frames per flush ≥ 1.5 on
-jittered C16 and ≥ 4 on tick-aligned cells. The Gate section above shows
-that a flush inside one room tick carries at most 3 frames per receiver
-in C4 and 1 in C2, so ≥ 4 cannot hold there. The measurement therefore
-sets and records each cell's target before it runs, as the Gate
-requires. The other targets apply as written: CPU per receipt and system
-time down by ≥ 5%, and p99 no worse.
+CPU measurement, 2026-12-07. Host: local aarch64 WSL2, as in #1926. A is
+`d2c3178b`, `main` before #1949, which writes one frame per flush. B is
+`a5cbb557`, `main` with coalescing and the metric. Both are `--profile
+profiling --features tls` (server SHA-256 `22e5ac17...` and `7a292e97...`).
+A was built from a worktree into its own target directory, and one runner
+binary from B's source drove both arms. The runner build had overwritten B
+with a build without `tls`; B was rebuilt with `tls` before any run, and
+every run recorded the expected SHA for its arm. The recipe configuration,
+CPU sets and per-run method are the ones in #1926: a fresh server per run;
+CPU and context switches over the runner's lifetime, divided by all
+receipts; socket writes and flushes over the resource-sample window (about
+0.25 s to 14 s, so it includes warm-up), divided by the receipts inside it.
+As in #1926, C2 and C4 ran the server on 2 CPUs, but C16 ran it on CPUs 0-7,
+because C16 needs about 4 CPUs; and the host allows no memory limit (peak
+RSS was at most 19.2 MiB). Cells as in #1925, seed 1, 2 s warm-up, 10 s
+window. One smoke run per arm in C4 came first (both valid). Then the order
+was A B B A A B B A A B, and each position ran C2, C4 and C16: 5 runs per
+arm per cell. All 30 runs were valid, and none was discarded.
+
+These targets were registered before the first run. The Gate requires
+per-cell frames-per-flush targets, because the issue's "≥ 4 on tick-aligned
+cells" cannot hold in C2 or C4 while each flush stays inside one room tick:
+one frame per receiver per tick in C2, and three in C4. The Gate does not
+rule out a flush that takes queued frames from successive ticks, so this is
+an assumption, not a bound. The C2 CPU target is weaker than the issue's ≥
+5%; that was this record's choice, because C2 has nothing to coalesce.
+
+- C16 and C4: frames per flush ≥ 1.5, and CPU and system time per receipt ≥
+  5% below A's median and below A's minimum;
+- C2: CPU per receipt not above A's range;
+- every cell: B's p99 median not above A's maximum, and every run valid;
+- accept #1928 only if every target holds.
+
+Median of 5 runs (min-max). CPU in us per receipt equals CPU seconds per 1M
+receipts. Each column is its own median, so User plus System is not CPU.
+Socket writes are per window receipt. A has no flush metric: it writes one
+frame per flush by construction, and its 1.000-1.001 writes per receipt
+match B's C2 control at 1.00 frames per flush.
+
+| Cell | Arm | CPU | User | System | Context switches | Socket writes | Frames per flush | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| C2 | A | 41.9 (33.4-42.4) | 15.3 | 26.1 (22.3-27.2) | 0.068 | 1.001 | - | 4.31 (3.99-4.70) |
+| C2 | B | 41.2 (40.1-42.0) | 14.7 | 26.8 (25.4-28.4) | 0.068 | 1.001 | 1.00 | 4.38 (4.23-4.52) |
+| C4 | A | 22.3 (21.6-23.5) | 8.4 | 13.9 (13.4-13.9) | 0.045 (0.043-0.047) | 1.001 | - | 4.58 (4.39-4.60) |
+| C4 | B | 21.7 (21.1-21.9) | 8.8 | 13.1 (12.7-13.5) | 0.050 (0.045-0.051) | 0.835 | 1.20 | 4.66 (4.36-4.70) |
+| C16 | A | 17.3 (17.0-17.5) | 6.2 | 11.0 (10.8-11.3) | 0.106 (0.102-0.113) | 1.000 | - | 3.22 (2.82-3.32) |
+| C16 | B | 13.3 (13.2-13.4) | 4.8 | 8.4 (8.3-8.6) | 0.080 (0.077-0.082) | 0.562 | 1.78 | 2.89 (2.72-3.36) |
+
+- C16 passes every target. CPU fell 22.9%, system time 23.0% and user time
+  21.8%, each below A's minimum. There were 0.56 socket writes per receipt
+  at 1.78 frames per flush. Context switches fell 24%, and p99 fell 10%,
+  inside A's range. System time is 64% of the CPU saved (2.5 of 4.0 us).
+- C4 passes system time and validity. System time fell 6.0%, below A's
+  minimum, by a margin of 3 ticks of 10 ms (142 against 145). C4 misses
+  three targets:
+  - CPU fell 2.9%, inside A's range;
+  - frames per flush is 1.20, below 1.5 (0.835 socket writes per receipt);
+  - B's p99 median is 4.66 ms, 0.06 ms above A's maximum and 1.6% above
+    A's median: outside the noise band.
+- C4 context switches also rose 11%, above A's range. That was not a target.
+- C2 passes. It has 1.00 frames per flush and 1.001 writes per receipt: each
+  receiver gets one frame per room tick, so nothing coalesces, as the Gate
+  predicted. CPU and p99 are inside A's range.
+- Hypothesis, which is about tick-aligned cells: "≥ 4 frames per flush" is
+  rejected (C4 1.20, C2 1.00). "CPU per receipt ≥ 5% lower" is rejected (C4
+  2.9%, C2 1.7%); jittered C16 fell 22.9%. "p99 does not get worse" is
+  rejected in C4. "Most of the drop is system time" holds in C16.
+- The issue's Green fails in the same places: frames per flush on
+  tick-aligned cells, CPU in C2 and C4, and C4 p99.
+
+- As registered, #1928 is not accepted, because C4 missed three targets.
+- The parent's accept rule would hold in C16. It is a code-only change with
+  a median gain of 22.9% (at least 3%), outside the noise band, with exact
+  delivery in every run. The relay allocation gates and the wire goldens
+  passed in CI on #1949-#1953.
+- Decision, 2026-12-07: the owner chose the parent's rule. #1928 closes as
+  accepted, and coalescing stays. This replaces the rule registered before
+  the runs, and the three C4 misses above stand as measured.
+- Method exception, approved by the owner on 2026-12-07: C16's server ran on
+  CPUs 0-7 with no memory limit, as in #1923 and #1926, not on the parent's
+  2 CPUs and 4 GiB. C16 needs about 3.2 CPUs even with coalescing (13.3 us
+  per receipt at 240,000 receipts per second) and about 4.1 without it, so a
+  2-CPU run would saturate. The container allows no cgroup memory limit, and
+  peak RSS was 19.2 MiB, so a 4 GiB limit could not bind.
+- Reopen condition: #1939 runs the same A/B in C4 on c6g.large (`d2c3178b`
+  against `a5cbb557`, 5 runs per arm, ABBA). If B's p99 median is above A's
+  range there too, reopen #1928 for the tick-aligned path.
+- Not measured here: saturation (maximum deliveries/s at p99 ≤ 50 ms), the
+  AWS hosts (#1939), and nginx reads and TLS records
+  (signal-fish-cloud#1320).
+- The runs, the build log, the scripts and the analysis are kept locally
+  under `progress/20261207-1928-cpu-measurement/`, which is gitignored.
 
 ### #1929 raw JSON relay
 
