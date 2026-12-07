@@ -287,8 +287,9 @@ pub(super) fn classify_send_error(
 }
 
 /// Most application payload bytes one coalesced write carries (#1928).
-/// This is far below the transport's 128 KiB write buffer, so feeding a frame
-/// does not start a socket write before the batch's one flush.
+/// This is far below the transport's 128 KiB write buffer, so feeding a
+/// small frame normally does not start a socket write before the batch's one
+/// flush. The first item is not limited by this budget.
 #[cfg_attr(
     not(test),
     allow(
@@ -303,10 +304,10 @@ pub(super) const MAX_COALESCED_BYTES: usize = 32 * 1024;
 fn coalescible_frame(
     queued: &QueuedOutbound,
     receiver: &OutboundReceiver,
+    recipient_format: crate::protocol::GameDataEncoding,
     player_id: &PlayerId,
     max_outbound_message_size: usize,
 ) -> Option<(Message, usize)> {
-    let recipient_format = receiver.game_data_format();
     if !queued.is_coalescible(recipient_format) {
         return None;
     }
@@ -349,10 +350,17 @@ fn coalescible_frame(
 /// [`MAX_COALESCED_BYTES`]. The sink is ready before each pop, so an item
 /// stays queued until the sink can take it.
 ///
+/// A later item that cannot join leaves the queue for the length of one
+/// flush: it waits in `batcher`, where `Latest` supersession and lossy
+/// shedding cannot reach it. Teardown still counts it, and the batch deadline
+/// covers it.
+///
 /// `first` takes the single-item path ([`send_queued`]) when it is not
-/// coalescible, when a pending unsupported-format report must go first, or
-/// when `batcher` is not empty: a staged item goes before anything still
-/// queued, so no queued item may join a write ahead of it.
+/// coalescible, when a pending unsupported-format report must go first,
+/// when an earlier report write left the wire position unknown (the single
+/// path refuses to write), or when `batcher` is not empty: a staged item goes
+/// before anything still queued, so no queued item may join a write ahead of
+/// it.
 /// A later item that cannot join goes to `batcher` before the flush awaits;
 /// the caller writes it next, and teardown counts it if the flush is
 /// cancelled. Accounting is [`BatchAccounting`]: one flush resolves every
@@ -380,10 +388,20 @@ pub(super) async fn send_coalesced(
     max_sojourn: Duration,
 ) -> Result<(), QueueWriteError> {
     let max_outbound_message_size = server.config().max_outbound_message_size;
-    let first_frame = if !batcher.is_empty() || receiver.has_pending_unsupported_report() {
+    let recipient_format = receiver.game_data_format();
+    let first_frame = if !batcher.is_empty()
+        || receiver.has_pending_unsupported_report()
+        || receiver.report_write_is_ambiguous()
+    {
         None
     } else {
-        coalescible_frame(&first, receiver, player_id, max_outbound_message_size)
+        coalescible_frame(
+            &first,
+            receiver,
+            recipient_format,
+            player_id,
+            max_outbound_message_size,
+        )
     };
     let Some((first_frame, first_len)) = first_frame else {
         return send_queued(
@@ -431,7 +449,6 @@ pub(super) async fn send_coalesced(
         .await;
     }
     drop(first);
-    let recipient_format = receiver.game_data_format();
     let write = async {
         outbound_sink_ready(sender, player_id).await?;
         start_send_outbound_frame(sender, first_frame, player_id)?;
@@ -443,7 +460,13 @@ pub(super) async fn send_coalesced(
             let Ok(Some(item)) = receiver.try_recv_coalescible(recipient_format) else {
                 break;
             };
-            match coalescible_frame(&item, receiver, player_id, max_outbound_message_size) {
+            match coalescible_frame(
+                &item,
+                receiver,
+                recipient_format,
+                player_id,
+                max_outbound_message_size,
+            ) {
                 Some((frame, payload_len))
                     if payload_bytes.saturating_add(payload_len) <= MAX_COALESCED_BYTES =>
                 {

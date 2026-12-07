@@ -2652,15 +2652,6 @@ impl OutboundReceiver {
         state.pending_unsupported.append(&gap, metadata.class)
     }
 
-    /// The coalesced unsupported-format report to write before any other frame,
-    /// with the advisory that explains it, or at close.
-    ///
-    /// The ranges remain pending until
-    /// [`Self::commit_pending_unsupported_report`] confirms the write, so a
-    /// cancelled write preserves evidence instead of losing it. A report with
-    /// an ambiguous socket position must not be re-emitted. `wire_counters` advances only
-    /// on commit, so emitting any other report first would advertise an
-    /// `unsupported_format` counter delta whose exact ranges had not been sent.
     /// Whether unsupported-format ranges are waiting for their report. That
     /// report goes before any other frame, so the coalesced writer leaves
     /// such a write to the single-item path.
@@ -2675,6 +2666,15 @@ impl OutboundReceiver {
         !self.shared.state().pending_unsupported.is_empty()
     }
 
+    /// The coalesced unsupported-format report to write before any other frame,
+    /// with the advisory that explains it, or at close.
+    ///
+    /// The ranges remain pending until
+    /// [`Self::commit_pending_unsupported_report`] confirms the write, so a
+    /// cancelled write preserves evidence instead of losing it. A report with
+    /// an ambiguous socket position must not be re-emitted. `wire_counters` advances only
+    /// on commit, so emitting any other report first would advertise an
+    /// `unsupported_format` counter delta whose exact ranges had not been sent.
     pub fn pending_unsupported_report(&self) -> Option<DeliveryReportPayload> {
         let state = self.shared.state();
         state.pending_unsupported.peek(state.wire_counters)

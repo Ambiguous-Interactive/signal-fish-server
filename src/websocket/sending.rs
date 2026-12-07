@@ -1780,8 +1780,9 @@ pub(super) fn feedable_payload_len(
 }
 
 /// Wait until the sink can take one frame. Below the transport's write
-/// buffer size this moves the previous frame into that buffer and does not
-/// write to the socket.
+/// buffer size this normally moves the previous frame into that buffer
+/// without a socket write. A larger frame, or a held control reply, can
+/// still start a write.
 #[cfg_attr(
     not(test),
     allow(

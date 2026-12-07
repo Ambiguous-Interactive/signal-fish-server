@@ -5,22 +5,22 @@
     {
       "path": "src/coordination/outbound_queue.rs",
       "before": "97dd0a1dc65813a8b6cd30ab6f7cb37a6038362f",
-      "after": "87f6bfb93ea68b4141f04e7735a90e7ba5656047"
+      "after": "f0db92477962cc15a26f860e6d5704780713de25"
     },
     {
       "path": "src/websocket/batching.rs",
       "before": "9ff2df625f40ea6a62eeb869f25715b89f460659",
-      "after": "f721a7d778b1bacd0bbf7e1c6f89bbcbf228c35a"
+      "after": "80569c0ae7a43e39eeb604ca24635566a84fadb6"
     },
     {
       "path": "src/websocket/connection.rs",
       "before": "c634b11a7eb04309fccc230f7c075ec74a30a4f1",
-      "after": "5b422b8ce837d3621afc7ecb4d1d417afec46246"
+      "after": "6acfab507141619b05b2f0799aa8ef7d6ca651d7"
     },
     {
       "path": "src/websocket/sending.rs",
       "before": "c2c6bdd5e6f78f2f649a238b25334fc1221fd55c",
-      "after": "d64230540b0c1e9c5c3405c8b15159f1cd6b5a6d"
+      "after": "4f4851273723aeb23cfbcbbb6536d4032c715231"
     }
   ]
 }

@@ -621,13 +621,19 @@ code does not call yet:
   item and the coalescible items already queued behind it, then flushes
   once. It never waits for more items. It stops at queued control, at 16
   items, or at 32 KiB of payload. That is far below the 128 KiB transport
-  write buffer, so a feed does not write to the socket. The sink is ready
-  before each pop, so an item stays queued until the sink can take it.
+  write buffer, so a feed normally does not write to the socket. The first
+  item is not limited by the budget, and a held control reply can still
+  start a write. The sink is ready before each pop, so an item stays queued
+  until the sink can take it.
 - The selected item takes today's single-item path when it is not
-  coalescible, or when a pending unsupported-format report must go first.
-  A later item that cannot join (too large, past the byte budget, or not
+  coalescible, when a pending unsupported-format report must go first, when
+  an earlier report write left the wire position unknown, or when the
+  batcher holds a staged item.
+- A later item that cannot join (too large, past the byte budget, or not
   projected as a frame) goes to the batcher before the flush awaits. The
   caller writes it next. If the flush is cancelled, teardown counts it.
+  During that one flush, `Latest` supersession and lossy shedding cannot
+  reach it, and the next write projects it again.
 - The flush deadline is the first item's queued-write deadline. Every later
   item was still queued when the writer computed it, so it already covers
   the oldest reliable item of the batch.
@@ -635,7 +641,8 @@ code does not call yet:
   write. The single-item path flushes once per frame.
 
 The delivery trace models one in-flight write, so the second part must not
-coalesce on a connection with a trace recorder until step 5.
+coalesce on a connection with a trace recorder until step 5. The writer is
+for live writes only: close-flush writes keep the single-item path.
 
 Next: step 3, part 2. `send_batch` calls the writer when batching is off.
 

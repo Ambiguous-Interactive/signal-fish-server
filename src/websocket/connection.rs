@@ -5306,11 +5306,28 @@ mod tests {
         let (mut pair, transport) = counting_socket_pair().await;
         let mut batcher = MessageBatcher::new(1, 1);
         transport.writes.store(0, Ordering::Release);
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
 
-        coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
-            .await
-            .expect("coalesced write");
+        crate::websocket::batching::send_coalesced(
+            &mut pair.server_sink,
+            &mut batcher,
+            &rx,
+            first,
+            &PlayerId::from_u128(9),
+            &server,
+            &close_signal,
+            &probe_state,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("coalesced write");
         let transport_writes = transport.writes.load(Ordering::Acquire);
+        assert_eq!(
+            probe_state.borrow().outbound_generation,
+            1,
+            "one flush records outbound activity once"
+        );
         let (seen, client_bytes) = pair.read_game_data(8).await;
 
         assert_eq!(seen, (1..=8).collect::<Vec<_>>(), "queue order on the wire");
@@ -5403,13 +5420,22 @@ mod tests {
         let (tx, mut rx) =
             crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
         tx.set_protocol_version(3);
-        for seq in 1..=3 {
-            tx.try_enqueue_data(ledger_data(seq))
-                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        tx.try_enqueue_data(ledger_data(1)).expect("queue seq 1");
+        for seq in 2..=3 {
+            tx.try_enqueue_data(class_ledger_data(
+                seq,
+                crate::protocol::DeliveryClass::Volatile,
+                None,
+            ))
+            .unwrap_or_else(|_| panic!("queue volatile seq {seq}"));
         }
+        // Seq 1 has waited 40 ms of its 50 ms sojourn. Its queue-age
+        // deadline, not a fresh write-progress deadline, bounds the batch.
+        tokio::time::advance(Duration::from_millis(40)).await;
         let first = rx.try_recv().expect("select seq 1");
         let mut batcher = MessageBatcher::new(1, 1);
         let (close_signal, close_listener) = ConnectionCloseSignal::channel();
+        let write_started_at = Instant::now();
         let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
 
         let result = tokio::time::timeout(
@@ -5428,9 +5454,14 @@ mod tests {
         )
         .await
         .expect("the sojourn deadline ends the parked flush");
+        let expired_after = write_started_at.elapsed();
         tokio::time::resume();
 
         assert_eq!(result, Err(QueueWriteError::SojournExpired));
+        assert!(
+            expired_after < Duration::from_millis(50),
+            "seq 1's queue age sets the deadline: expired after {expired_after:?}"
+        );
         assert_eq!(
             close_listener.requested_reason(),
             Some(CloseReason::SlowConsumer)
@@ -5438,8 +5469,12 @@ mod tests {
         assert!(rx.abandoned_in_flight_write());
         let by_class = server.metrics().delivery_metrics_by_class();
         assert_eq!(
-            (by_class.reliable.delivered, by_class.reliable.abandoned),
-            (0, 3)
+            (
+                by_class.reliable.delivered,
+                by_class.reliable.abandoned,
+                by_class.volatile.abandoned
+            ),
+            (0, 1, 2)
         );
         assert_eq!((rx.len(), batcher.len()), (0, 0));
         pair.shutdown().await;
@@ -5510,9 +5545,19 @@ mod tests {
                 u64::try_from(written.len()).unwrap_or(u64::MAX),
                 "{context}"
             );
+            let staged = batcher.pop_front().expect("staged item");
+            assert_eq!(
+                staged.metadata.expect("stamped").seq,
+                staged_seq,
+                "{context}"
+            );
+            let next_queued = rx.try_recv().expect("the rest stays queued");
+            assert_eq!(
+                next_queued.metadata.expect("stamped").seq,
+                staged_seq + 1,
+                "{context}: the staged item is next in queue order"
+            );
             if too_large {
-                let staged = batcher.pop_front().expect("staged item");
-                assert_eq!(staged.metadata.expect("stamped").seq, staged_seq);
                 let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
                 let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
                 let rejected = send_queued(
@@ -5652,6 +5697,40 @@ mod tests {
             3
         );
         assert_eq!((rx.len(), batcher.len()), (0, 0));
+        pair.shutdown().await;
+    }
+
+    /// After a report write whose wire position is unknown, the single-item
+    /// path refuses to write data. The coalesced writer must refuse too.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_refuses_data_after_an_ambiguous_report_write() {
+        let server = test_server().await;
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        for seq in 1..=2 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let first = rx.try_recv().expect("select seq 1");
+        drop(rx.begin_report_write());
+        assert!(rx.report_write_is_ambiguous());
+        let mut pair = UpgradedSocketPair::connect().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+
+        let result = coalesce_once(&mut pair, &mut batcher, &rx, first, &server).await;
+
+        assert_eq!(result, Err(QueueWriteError::SocketClosed));
+        assert_eq!(
+            server
+                .metrics()
+                .delivery_metrics_by_class()
+                .reliable
+                .delivered,
+            0
+        );
+        assert_eq!((rx.len(), batcher.len()), (1, 0), "seq 2 stays queued");
         pair.shutdown().await;
     }
 
