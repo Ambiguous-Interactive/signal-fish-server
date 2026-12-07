@@ -90,6 +90,7 @@ pub mod allocation_benchmark {
         materialize_game_data_frame, preflight_binary_fallback, GameDataMaterializationError,
     };
     use crate::coordination::allocation_benchmark::DeliveryMessage;
+    use crate::protocol::raw_relay::{parse_raw_relay, RawRelayMessage};
     use crate::protocol::{ClientMessage, GameDataEncoding};
     use crate::server::allocation_benchmark::game_data_json_len;
     use axum::extract::ws::Message;
@@ -110,6 +111,24 @@ pub mod allocation_benchmark {
             _ => 0,
         };
         Ok((message.type_name(), payload_len))
+    }
+
+    /// Decode one inbound text frame with the fast relay parse first (#1929).
+    ///
+    /// A `GameData` or `Signal` frame that the fast path takes returns its tag
+    /// and the byte length of the payload as sent; nothing is decoded into a
+    /// `serde_json::Value`. Every other frame goes to [`parse_client_text`].
+    /// The message is dropped before return, as in [`parse_client_text`].
+    pub fn parse_client_text_raw(text: &str) -> Result<(&'static str, usize), String> {
+        match parse_raw_relay(text) {
+            Some(message @ RawRelayMessage::GameData { .. }) => {
+                Ok(("GameData", message.payload().get().len()))
+            }
+            Some(message @ RawRelayMessage::Signal { .. }) => {
+                Ok(("Signal", message.payload().get().len()))
+            }
+            None => parse_client_text(text),
+        }
     }
 
     pub struct MaterializedFrame {

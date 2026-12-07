@@ -1,21 +1,31 @@
 {
-  "base": "53d8bea1a02407d5b9085dbca5d7eb7848be100c",
-  "reason": "Add the fast JSON ingress parser of #1929 (part 1) without a behavior change. parse_raw_relay has no production caller until the ingress wiring in part 5; its tests compare it with the typed ClientMessage parse. deserialize_present_optional becomes visible to the new protocol module.",
+  "base": "29bc4c1f39b761900b32a49460f03784ee2aad8c",
+  "reason": "Bench and fuzz the fast JSON relay parse of #1929 (part 2). parse_raw_relay becomes a hidden public module so that the decode_protocol fuzz target can compare it with the typed parse, and parse_client_text_raw joins the allocation-tracking bench exports. The server does not call the fast parse yet (part 5), so no behavior changes.",
   "files": [
     {
-      "path": "src/protocol/messages.rs",
-      "before": "30bb3bce73638471f37f2bc0b9fd359a56820234",
-      "after": "e4410ad8c25ebb9f18bd149e327c6f08a8088e87"
+      "path": "benches/client_message_parse.rs",
+      "before": "eb8cdbd3856e57dbe4f29356c8f80bc41424baaa",
+      "after": "8008fb9ef2edebf7466ee5229514e99920dd82c7"
+    },
+    {
+      "path": "fuzz/fuzz_targets/decode_protocol.rs",
+      "before": "5853c3a0261b9f4087998d573de42963782ea07f",
+      "after": "5b3f064f32be8f5b29ef25092b61ef4218892616"
     },
     {
       "path": "src/protocol/mod.rs",
-      "before": "4e81793912cc9899e80c75094cd7fb639eb361b7",
-      "after": "d89fc5e1467dca660360f36ddfe57ca2809d3073"
+      "before": "d89fc5e1467dca660360f36ddfe57ca2809d3073",
+      "after": "5532993715894900b3f298687c6d74ea786b9a16"
     },
     {
       "path": "src/protocol/raw_relay.rs",
-      "before": null,
-      "after": "6218109b95bf38536bc661e13bff993f2082fa30"
+      "before": "6218109b95bf38536bc661e13bff993f2082fa30",
+      "after": "19f75757df5b173a751a9c52e6cc8b02b8d78383"
+    },
+    {
+      "path": "src/websocket/mod.rs",
+      "before": "0c74fce5cac21ace95e02e36aabe1e560f2c4096",
+      "after": "dd65df811ba4b49b0438d7b1b57f34556d71ca42"
     }
   ]
 }

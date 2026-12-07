@@ -47,33 +47,38 @@ use super::types::{PlayerId, SessionGeneration};
 /// 127. The envelope object and the content object use two of them.
 const PAYLOAD_MAX_DEPTH: u8 = 125;
 
-/// The object key that serde_json's `Value` decode reads as an embedded raw
-/// value instead of a member (serde_json `raw_value` feature).
-const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
-
-/// The prefix of every serde_json private key. With other serde_json
-/// features (`arbitrary_precision`), the `Value` decode reads more of these
-/// keys specially, so the fast path refuses all of them.
+/// The prefix of every serde_json private key. With the `raw_value` feature,
+/// the `Value` decode reads `$serde_json::private::RawValue` as embedded
+/// JSON. Other features (`arbitrary_precision`) read more of these keys
+/// specially, so the fast path refuses all of them.
 const SERDE_JSON_PRIVATE_KEY_PREFIX: &str = "$serde_json::private::";
 
 /// A `GameData` or `Signal` client frame with its payload kept as raw JSON.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RawRelayMessage<'a> {
+pub enum RawRelayMessage<'a> {
+    /// `ClientMessage::GameData`, with `data` as sent.
     GameData {
+        /// The relayed payload.
         data: &'a RawValue,
+        /// The delivery class, if the frame names one.
         class: Option<DeliveryClass>,
+        /// The coalescing key, if the frame names one.
         key: Option<u32>,
     },
+    /// `ClientMessage::Signal`, with `signal` as sent.
     Signal {
+        /// The receiving player.
         to: PlayerId,
+        /// The receiving player's session generation.
         generation: SessionGeneration,
+        /// The relayed signaling payload.
         signal: &'a RawValue,
     },
 }
 
 impl<'a> RawRelayMessage<'a> {
     /// The relayed payload, as the client sent it.
-    pub(crate) fn payload(&self) -> &'a RawValue {
+    pub fn payload(&self) -> &'a RawValue {
         match self {
             Self::GameData { data, .. } => data,
             Self::Signal { signal, .. } => signal,
@@ -84,7 +89,7 @@ impl<'a> RawRelayMessage<'a> {
 /// Parse one client text frame on the fast path.
 ///
 /// `None` means that the caller must parse the frame with `ClientMessage`.
-pub(crate) fn parse_raw_relay(text: &str) -> Option<RawRelayMessage<'_>> {
+pub fn parse_raw_relay(text: &str) -> Option<RawRelayMessage<'_>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let message = Deserializer::deserialize_map(&mut deserializer, Envelope).ok()?;
     deserializer.end().ok()?;
@@ -426,6 +431,10 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    /// The object key that serde_json's `Value` decode reads as an embedded
+    /// raw value instead of a member (serde_json `raw_value` feature).
+    const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
     use crate::protocol::ClientMessage;
 
     const TO: &str = "00000000-0000-4000-8000-000000000001";
