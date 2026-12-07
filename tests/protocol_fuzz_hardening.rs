@@ -23,7 +23,11 @@
 //! deep-nesting bombs with `Err`, never undefined behavior —
 //!   - serde_json caps recursion at 128 (`remaining_depth`, de.rs); the limit
 //!     is shallow enough that deep JSON errs cleanly even on tiny stacks
-//!     (measured: `Err` on a 64 KiB release thread).
+//!     (measured: `Err` on a 64 KiB release thread). Exception: a
+//!     `$serde_json::private::RawValue` key as the first key of an object
+//!     holds one embedded JSON document with its own 128-level limit, so a
+//!     decoded `Value` can nest about 252 levels. serde_json 1.0.157 refuses
+//!     a second embedded layer (#1958); #1960 tracks refusing the key.
 //!   - rmp_serde caps recursion at 1024 (`depth: 1024`, decode.rs:213 in
 //!     1.3.1); reaching the limit recurses ~1024 frames of rmp_serde driving
 //!     `serde_json::Value`'s visitor. MEASURED, decoding the 100k-deep
@@ -319,6 +323,59 @@ fn json_deep_nesting_in_signal_errs_without_overflow() {
         let nested_object = serde_json::from_slice::<ClientMessage>(object_payload.as_bytes());
         assert!(nested_object.is_err(), "10k-deep JSON objects must err too");
     });
+}
+
+/// A `GameData` frame whose payload nests `$serde_json::private::RawValue`
+/// keys `layers` deep, each layer holding 120 nested arrays
+/// (RUSTSEC-2026-0650).
+fn json_nested_raw_value_frame(layers: usize) -> String {
+    let mut nested = "1".to_owned();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    format!(r#"{{"type":"GameData","data":{{"data":{nested}}}}}"#)
+}
+
+/// serde_json's `Value` decode reads the string of a
+/// `$serde_json::private::RawValue` key as embedded JSON, with a new
+/// recursion limit. Before serde_json 1.0.157, each nested key added up to
+/// 127 levels. One frame within the 64 KiB inbound limit then overflowed
+/// tokio's default 2 MiB worker stack, and the server process aborted.
+/// serde_json 1.0.157 refuses a nested key, so the decode returns `Err` on
+/// that stack in debug and release builds. One embedded layer still decodes.
+#[test]
+fn json_nested_raw_value_keys_err_on_the_worker_stack() {
+    const TOKIO_DEFAULT_WORKER_STACK: usize = 2 * 1024 * 1024;
+    const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024;
+    let bomb = json_nested_raw_value_frame(60);
+    assert!(
+        bomb.len() <= DEFAULT_MAX_MESSAGE_SIZE,
+        "the frame must fit the default inbound limit: {} bytes",
+        bomb.len()
+    );
+    std::thread::Builder::new()
+        .name("raw-value-nesting-probe".to_string())
+        .stack_size(TOKIO_DEFAULT_WORKER_STACK)
+        .spawn(move || {
+            assert!(
+                serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(1)).is_ok(),
+                "one embedded raw-value layer decodes"
+            );
+            assert!(
+                serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(2)).is_err(),
+                "a nested raw-value key must be refused"
+            );
+            assert!(
+                serde_json::from_str::<ClientMessage>(&bomb).is_err(),
+                "a frame of nested raw-value keys must be refused"
+            );
+        })
+        .expect("spawn the raw-value nesting probe thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 /// Hand-rolled MessagePack `{"type":"Signal","data":{"to":<bin8 uuid>,

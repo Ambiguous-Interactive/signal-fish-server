@@ -25,6 +25,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   drain out of order record `Unsupported` and end the projection, and a coalesced write that a close cancels records `Unsupported`. A recorder-captured coalesced write and its
   teardown are a checked-in fixture that TLC replays on pull requests (#1928).
 
+### Security
+
+- Upgrade serde_json to 1.0.157 (RUSTSEC-2026-0650). A crafted text or binary message can no longer stop the server with a stack overflow (#1958).
+
 ## [0.15.0] - 2026-12-06
 
 ### Added
