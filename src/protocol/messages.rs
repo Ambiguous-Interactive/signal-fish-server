@@ -1191,7 +1191,9 @@ impl ServerMessage {
 
 /// Deserialize an optional wire field while distinguishing omission from an
 /// explicit `null`. The v3 schema makes class/key optional but non-nullable.
-fn deserialize_present_optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(super) fn deserialize_present_optional<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

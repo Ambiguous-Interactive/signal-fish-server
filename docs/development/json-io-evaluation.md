@@ -825,7 +825,40 @@ match B's C2 control at 1.00 frames per flush.
 
 ### #1929 raw JSON relay
 
-Pending.
+Gate met: serde_json is 10.4% of C4 (#1926). The work uses six PRs. The
+split is in the #1929 plan comment.
+
+Part 1 adds the fast ingress parser `parse_raw_relay`
+(`src/protocol/raw_relay.rs`). It has no production caller yet, so this
+part has no CPU measurement.
+
+- It takes only a `GameData` or `Signal` frame with `type` before `data`.
+  It keeps the payload as a borrowed `RawValue`. Every other frame, and
+  every frame that it cannot parse, goes to the typed parse
+  (`serde_json::from_str::<ClientMessage>`). So the typed parse alone
+  decides each rejection and its error text.
+- A visitor that builds nothing checks the payload with the rules of the
+  typed `Value` decode: the f64 number range, no lone surrogates, and at
+  most 125 levels of nesting inside the envelope and content objects.
+- Facts found in serde_json 1.0.154 and serde_derive 1.0.229:
+  - With the `raw_value` feature, which axum enables, the `Value` decode
+    reads an object whose first key is `$serde_json::private::RawValue` as
+    embedded JSON. The fast path refuses that key at any position.
+  - The typed parse refuses array content, because untagged struct
+    variants have no `visit_seq`. It accepts an array envelope and a
+    `{"GameData":null}` tag; the fast path leaves both to it.
+- Tests:
+  - A differential proptest of 1,024 frames varies key order, whitespace,
+    unknown keys, duplicates, class and key forms, `1e400`, lone
+    surrogates, and nesting depth. Each fast-path result must have the
+    meaning of the typed result. When `type` comes first, the tag is a
+    relay string, and the frame has no raw-value token, the fast path must
+    accept exactly the frames that the typed parse accepts. In a sample of
+    4,096 frames, 989 took the fast path, and 232 of them were `Signal`.
+  - A table test pins the depth limit for 120 to 130 levels.
+  - Six of seven hand mutations make the tests fail. The seventh removes
+    the explicit duplicate check after `data`. serde_json's `end_map` still
+    refuses the unread member, so the result does not change.
 
 ### #1930 SIMD JSON bake-off
 
