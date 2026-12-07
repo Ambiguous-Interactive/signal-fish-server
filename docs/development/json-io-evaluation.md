@@ -579,7 +579,8 @@ server CPU per receipt fell 22.9%, outside noise, with exact delivery in
 every run. The tick-aligned hypothesis is rejected: C4 CPU per receipt
 fell 2.9%, inside noise, at 1.20 frames per flush, and C2 stayed at 1.00
 frames per flush, as the Gate predicted. #1939 re-measures C4 with both
-builds on Graviton and reopens #1928 if p99 is worse there too.
+builds on Graviton and reopens #1928 if B's p99 median is above A's range
+there too.
 
 Step 1 is a refactor with no behavior change. It prepares the
 writer to feed several frames before one flush:
@@ -750,8 +751,11 @@ arm per cell. All 30 runs were valid, and none was discarded.
 
 These targets were registered before the first run. The Gate requires
 per-cell frames-per-flush targets, because the issue's "≥ 4 on tick-aligned
-cells" cannot hold in C2 or C4. The C2 CPU target is weaker than the issue's
-≥ 5%; that was this record's choice, because C2 has nothing to coalesce.
+cells" cannot hold in C2 or C4 while each flush stays inside one room tick:
+one frame per receiver per tick in C2, and three in C4. The Gate does not
+rule out a flush that takes queued frames from successive ticks, so this is
+an assumption, not a bound. The C2 CPU target is weaker than the issue's ≥
+5%; that was this record's choice, because C2 has nothing to coalesce.
 
 - C16 and C4: frames per flush ≥ 1.5, and CPU and system time per receipt ≥
   5% below A's median and below A's minimum;
@@ -804,6 +808,12 @@ match B's C2 control at 1.00 frames per flush.
 - Decision, 2026-12-07: the owner chose the parent's rule. #1928 closes as
   accepted, and coalescing stays. This replaces the rule registered before
   the runs, and the three C4 misses above stand as measured.
+- Method exception, approved by the owner on 2026-12-07: C16's server ran on
+  CPUs 0-7 with no memory limit, as in #1923 and #1926, not on the parent's
+  2 CPUs and 4 GiB. C16 needs about 3.2 CPUs even with coalescing (13.3 us
+  per receipt at 240,000 receipts per second) and about 4.1 without it, so a
+  2-CPU run would saturate. The container allows no cgroup memory limit, and
+  peak RSS was 19.2 MiB, so a 4 GiB limit could not bind.
 - Reopen condition: #1939 runs the same A/B in C4 on c6g.large (`d2c3178b`
   against `a5cbb557`, 5 runs per arm, ABBA). If B's p99 median is above A's
   range there too, reopen #1928 for the tick-aligned path.
