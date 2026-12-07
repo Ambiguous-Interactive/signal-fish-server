@@ -352,12 +352,16 @@ impl QueuedOutbound {
     /// Whether this item can join a coalesced write for a recipient that reads
     /// `recipient_format`.
     ///
-    /// Only game data that projects to exactly one frame (or to an error that
-    /// closes the connection) qualifies: `GameData`, and `GameDataBinary`
-    /// already in the recipient's format. These are not protocol-v3-only, so
-    /// the answer is the same for v2 and v3 recipients. Every other item can
-    /// need a report, a format fallback, or a drop decision, so the writer
-    /// sends it alone.
+    /// Only `GameData` and `GameDataBinary` already in the recipient's format
+    /// qualify. Each normally projects to one frame. These are not
+    /// protocol-v3-only, so the answer is the same for v2 and v3 recipients.
+    /// A writer must still handle every projection outcome: if the direct
+    /// binary encode fails, the JSON fallback can end as undeliverable.
+    ///
+    /// Everything else is written alone. A delivery report is stamped against
+    /// the wire frontier at write time, binary data in another format needs a
+    /// fallback that often ends in a report, and control is rare and can be
+    /// protocol-v3-only.
     fn is_coalescible(&self, recipient_format: GameDataEncoding) -> bool {
         let message = match &self.payload {
             OutboundPayload::Message(message) => message.as_ref(),
@@ -2279,13 +2283,15 @@ impl OutboundReceiver {
     /// Pop the next item only when it can join a coalesced socket write.
     ///
     /// The selection is exactly the one [`Self::try_recv`] makes. The selected
-    /// item is popped only when it is game data that always becomes one frame
-    /// for this recipient (see `QueuedOutbound::is_coalescible`). Otherwise it
-    /// stays at the head and this returns `Ok(None)`, so the writer ends the
-    /// batch and sends that item alone. An empty or closed queue also returns
-    /// `Ok(None)`; the next [`Self::recv`] reports it. It ignores the
+    /// item is popped only when it is game data in a form this recipient reads
+    /// (see `QueuedOutbound::is_coalescible`). Otherwise it stays at the head
+    /// and this returns `Ok(None)`, so the writer ends the batch and sends that
+    /// item alone. An empty or closed queue also returns `Ok(None)`; the next
+    /// [`Self::recv`] waits for an item or reports the close. It ignores the
     /// [`Self::recv_batched`] window, so use it only with [`Self::recv`].
     ///
+    /// The writer must project each popped item with the same
+    /// `recipient_format`, because the reader task can change the format.
     /// This takes `&self` so a writer can pop while its accounting still
     /// borrows the receiver.
     #[cfg_attr(
@@ -3409,6 +3415,18 @@ mod tests {
         )
     }
 
+    /// Reliable game data on the shared relay carrier, which the queue keeps
+    /// as an `OutboundPayload::Data` item.
+    fn relay_data(id: u64, seq: u64) -> OutboundData {
+        let plain = data(id, DeliveryClass::Reliable, None, seq);
+        let delivery = DeliveryMessage::shared_relay(Arc::new(plain.delivery.message().clone()));
+        assert!(
+            delivery.relay_frame_cache().is_some(),
+            "game data must get a relay frame cache"
+        );
+        OutboundData::from_delivery(delivery, plain.metadata)
+    }
+
     /// Everything that identifies a popped item, except its enqueue time.
     fn describe(item: &QueuedOutbound) -> String {
         let payload = match &item.payload {
@@ -3434,13 +3452,20 @@ mod tests {
         runs: &'static [usize],
     }
 
-    fn coalescible_cases() -> [CoalescibleCase; 8] {
+    fn coalescible_cases() -> [CoalescibleCase; 9] {
         fn v3_reliable_run(tx: &OutboundSender) {
             tx.set_protocol_version(3);
             for seq in 1..=3 {
                 tx.try_enqueue_data(data(seq, DeliveryClass::Reliable, None, seq))
                     .unwrap();
             }
+        }
+        fn v3_relay_carriers(tx: &OutboundSender) {
+            tx.set_protocol_version(3);
+            tx.try_enqueue_data(relay_data(1, 1)).unwrap();
+            tx.try_enqueue_data(data(2, DeliveryClass::Reliable, None, 2))
+                .unwrap();
+            tx.try_enqueue_data(relay_data(3, 3)).unwrap();
         }
         fn v3_control_overtakes_data(tx: &OutboundSender) {
             tx.set_protocol_version(3);
@@ -3502,6 +3527,12 @@ mod tests {
                 context: "v3 reliable data coalesces to the end of the queue",
                 recipient_format: GameDataEncoding::Json,
                 script: v3_reliable_run,
+                runs: &[3],
+            },
+            CoalescibleCase {
+                context: "shared relay carriers coalesce like plain data",
+                recipient_format: GameDataEncoding::Json,
+                script: v3_relay_carriers,
                 runs: &[3],
             },
             CoalescibleCase {
@@ -3603,8 +3634,8 @@ mod tests {
     }
 
     /// A coalesced pop releases the same queue state as `try_recv`: the
-    /// reliable deadline head moves to the next reliable row, and the data
-    /// slot is free for a producer.
+    /// reliable deadline head moves to the next reliable row, and a producer
+    /// parked on the full data lane wakes and takes the free slot.
     #[tokio::test(start_paused = true)]
     async fn coalesced_pop_releases_capacity_and_reliable_age() {
         let (tx, rx) = channel(2, 2);
@@ -3621,6 +3652,14 @@ mod tests {
             Err(TryEnqueueError::Full(_, _))
         ));
         assert_eq!(rx.oldest_reliable_enqueued_at(), Some(first_at));
+        // A scoped producer for the room in `data` parks on the full lane.
+        rx.shared.state().active_room = Some(RoomId::from_u128(2));
+        let mut parked =
+            Box::pin(tx.enqueue_data_scoped(data(3, DeliveryClass::Reliable, None, 3), 0));
+        assert!(
+            futures_util::poll!(parked.as_mut()).is_pending(),
+            "the full data lane parks the producer"
+        );
 
         let popped = rx
             .try_recv_coalescible(GameDataEncoding::Json)
@@ -3632,8 +3671,37 @@ mod tests {
             Some(second_at),
             "the reliable deadline head moves to the next reliable row"
         );
-        tx.try_enqueue_data(data(3, DeliveryClass::Reliable, None, 3))
-            .expect("the coalesced pop released one data slot");
+        let outcome = tokio::time::timeout(Duration::from_secs(1), parked)
+            .await
+            .expect("the coalesced pop wakes the parked producer")
+            .expect("the woken producer enqueues");
+        assert!(outcome.enqueued);
+    }
+
+    /// A producer-side accountability breach stops the coalesced pop, as it
+    /// stops `try_recv`, and leaves the queued data in place.
+    #[tokio::test]
+    async fn coalesced_pop_refuses_after_an_accountability_breach() {
+        let (tx, mut rx) = channel(4, 4);
+        tx.set_protocol_version(3);
+        tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+            .unwrap();
+        let state = tx.shared.state();
+        assert!(matches!(
+            tx.fail_accountability(state, data(2, DeliveryClass::Latest, Some(7), 2)),
+            Err(TryEnqueueError::AccountabilityUnavailable(_))
+        ));
+
+        let coalesced = rx.try_recv_coalescible(GameDataEncoding::Json);
+        assert!(
+            matches!(coalesced, Err(TryReceiveError::AccountabilityFailed)),
+            "the breach must stop the coalesced pop: {coalesced:?}"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(TryReceiveError::AccountabilityFailed)
+        ));
+        assert_eq!(rx.len(), 1, "a refused pop leaves the data queued");
     }
 
     /// One batch count equals one `record_written` call per frame, in both the
