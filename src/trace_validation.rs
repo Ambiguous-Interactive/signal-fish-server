@@ -45,6 +45,8 @@ pub enum DeliveryTraceAction {
     LifecycleClose,
     QueueClose,
     WriterStart,
+    /// A coalesced write took one more queued item before its flush (#1928).
+    WriterFeed,
     WriterDrain,
     CloseFlushStart,
     CloseFlushDrain,
@@ -96,13 +98,50 @@ struct RecorderState {
     attempt_messages: HashMap<u64, usize>,
     enqueued_attempts: HashMap<u64, bool>,
     recorded_queue: VecDeque<u64>,
-    in_flight_write: Option<(u64, bool)>,
+    /// Items the socket write in progress owns, oldest first. A coalesced
+    /// write owns more than one (#1928); a close flush owns one.
+    in_flight_writes: VecDeque<u64>,
+    in_flight_phase: InFlightPhase,
     close_requested: bool,
     slow_consumer_close: bool,
     queue_closed: bool,
     projection_closed: bool,
     projection_stopped: bool,
     projection_diverged: bool,
+}
+
+/// The phase of the socket write in progress, as in
+/// `formal/tla/DeliveryContractTrace.tla`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum InFlightPhase {
+    #[default]
+    None,
+    /// A live write that can still take items.
+    Live,
+    /// A live write whose flush finished and whose items are draining.
+    LiveDrain,
+    CloseFlush,
+}
+
+/// How a dequeued item joins a socket write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteJoin {
+    /// The first item of a live write.
+    Live,
+    /// One more item of the live write in progress.
+    Feed,
+    /// The one item of a close-flush write.
+    CloseFlush,
+}
+
+impl WriteJoin {
+    fn action(self) -> DeliveryTraceAction {
+        match self {
+            Self::Live => DeliveryTraceAction::WriterStart,
+            Self::Feed => DeliveryTraceAction::WriterFeed,
+            Self::CloseFlush => DeliveryTraceAction::CloseFlushStart,
+        }
+    }
 }
 
 static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -321,6 +360,23 @@ impl DeliveryTraceRecorder {
         message: &crate::protocol::ServerMessage,
         close_flush: bool,
     ) -> Option<u64> {
+        self.join_write(
+            message,
+            if close_flush {
+                WriteJoin::CloseFlush
+            } else {
+                WriteJoin::Live
+            },
+        )
+    }
+
+    /// Record the dequeue of one more projected delivery into the live write
+    /// in progress (a coalesced write, #1928) and return its correlation id.
+    pub(crate) fn feed_write(&self, message: &crate::protocol::ServerMessage) -> Option<u64> {
+        self.join_write(message, WriteJoin::Feed)
+    }
+
+    fn join_write(&self, message: &crate::protocol::ServerMessage, join: WriteJoin) -> Option<u64> {
         let key = std::ptr::from_ref(message) as usize;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.projection_stopped {
@@ -344,16 +400,7 @@ impl DeliveryTraceRecorder {
                 }
                 state.attempt_messages.remove(&delivery_id);
             }
-            push_event(
-                &mut state,
-                if close_flush {
-                    DeliveryTraceAction::CloseFlushStart
-                } else {
-                    DeliveryTraceAction::WriterStart
-                },
-                delivery_id,
-                None,
-            );
+            push_event(&mut state, join.action(), delivery_id, None);
             return delivery_id;
         }
         let Some(delivery_id) = state
@@ -407,33 +454,52 @@ impl DeliveryTraceRecorder {
             return None;
         }
         state.recorded_queue.pop_front();
-        if (!close_flush && state.close_requested)
-            || (close_flush
-                && (!state.close_requested || !state.queue_closed || state.slow_consumer_close))
-        {
+        let phase_violation = match join {
+            WriteJoin::Live => state
+                .close_requested
+                .then_some("live-write-after-close-request"),
+            WriteJoin::Feed => state
+                .close_requested
+                .then_some("live-feed-after-close-request"),
+            WriteJoin::CloseFlush => {
+                (!state.close_requested || !state.queue_closed || state.slow_consumer_close)
+                    .then_some("invalid-close-flush-phase")
+            }
+        };
+        if let Some(detail) = phase_violation {
             push_event(
                 &mut state,
                 DeliveryTraceAction::Unsupported,
                 Some(delivery_id),
-                Some(if close_flush {
-                    "invalid-close-flush-phase"
-                } else {
-                    "live-write-after-close-request"
-                }),
+                Some(detail),
             );
             return None;
         }
-        push_event(
-            &mut state,
-            if close_flush {
-                DeliveryTraceAction::CloseFlushStart
-            } else {
-                DeliveryTraceAction::WriterStart
-            },
-            Some(delivery_id),
-            None,
-        );
-        state.in_flight_write = Some((delivery_id, close_flush));
+        if join == WriteJoin::Feed && state.in_flight_phase != InFlightPhase::Live {
+            push_event(
+                &mut state,
+                DeliveryTraceAction::Unsupported,
+                Some(delivery_id),
+                Some("feed-without-feeding-live-write"),
+            );
+            // The send path fed an item into no feeding write: the in-flight
+            // projection is wrong, so stop projecting.
+            state.projection_diverged = true;
+            return None;
+        }
+        push_event(&mut state, join.action(), Some(delivery_id), None);
+        match join {
+            WriteJoin::Live | WriteJoin::CloseFlush => {
+                state.in_flight_writes.clear();
+                state.in_flight_writes.push_back(delivery_id);
+                state.in_flight_phase = if join == WriteJoin::Live {
+                    InFlightPhase::Live
+                } else {
+                    InFlightPhase::CloseFlush
+                };
+            }
+            WriteJoin::Feed => state.in_flight_writes.push_back(delivery_id),
+        }
         Some(delivery_id)
     }
 
@@ -455,7 +521,16 @@ impl DeliveryTraceRecorder {
             );
             return;
         }
-        if state.in_flight_write != Some((delivery_id, close_flush)) {
+        let phase_matches = if close_flush {
+            state.in_flight_phase == InFlightPhase::CloseFlush
+        } else {
+            matches!(
+                state.in_flight_phase,
+                InFlightPhase::Live | InFlightPhase::LiveDrain
+            )
+        };
+        // The items of one write drain in the order they joined it.
+        if !phase_matches || state.in_flight_writes.front() != Some(&delivery_id) {
             push_event(
                 &mut state,
                 DeliveryTraceAction::Unsupported,
@@ -464,7 +539,12 @@ impl DeliveryTraceRecorder {
             );
             return;
         }
-        state.in_flight_write = None;
+        state.in_flight_writes.pop_front();
+        state.in_flight_phase = if state.in_flight_writes.is_empty() {
+            InFlightPhase::None
+        } else {
+            InFlightPhase::LiveDrain
+        };
         push_event(
             &mut state,
             if close_flush {
@@ -497,12 +577,15 @@ impl DeliveryTraceRecorder {
         }
         push_event(&mut state, DeliveryTraceAction::QueueClose, None, None);
         state.queue_closed = true;
-        let cancelled_live_write = match state.in_flight_write {
-            Some((delivery_id, false)) => Some(delivery_id),
-            Some((_, true)) | None => None,
+        let cancelled_live_write = match state.in_flight_phase {
+            InFlightPhase::Live | InFlightPhase::LiveDrain => {
+                state.in_flight_writes.front().copied()
+            }
+            InFlightPhase::CloseFlush | InFlightPhase::None => None,
         };
         if let Some(delivery_id) = cancelled_live_write {
-            state.in_flight_write = None;
+            state.in_flight_writes.clear();
+            state.in_flight_phase = InFlightPhase::None;
             // The send task's close-select cancelled the live socket-write
             // future after WriterStart. The base model has no transition for
             // a partially written frame, so reject this production schedule
@@ -1105,6 +1188,178 @@ mod tests {
                 .all(|event| event.action != DeliveryTraceAction::Unsupported),
             "a completed live write must remain replayable across lifecycle close"
         );
+    }
+
+    /// Queue `count` traced Pong deliveries and return each message with its
+    /// delivery id.
+    fn queued_pongs(
+        recorder: &DeliveryTraceRecorder,
+        count: usize,
+    ) -> Vec<(std::sync::Arc<crate::protocol::ServerMessage>, u64)> {
+        (0..count)
+            .map(|_| {
+                let message = std::sync::Arc::new(crate::protocol::ServerMessage::Pong);
+                let delivery = recorder.begin_delivery(&message);
+                recorder.record(DeliveryTraceAction::SendFast, Some(delivery), None);
+                (message, delivery)
+            })
+            .collect()
+    }
+
+    fn recorded(recorder: &DeliveryTraceRecorder) -> Vec<(DeliveryTraceAction, Option<u64>)> {
+        recorder
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .events
+            .iter()
+            .map(|event| (event.action, event.delivery_id))
+            .collect()
+    }
+
+    fn unsupported_details(recorder: &DeliveryTraceRecorder) -> Vec<&'static str> {
+        recorder
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .events
+            .iter()
+            .filter(|event| event.action == DeliveryTraceAction::Unsupported)
+            .filter_map(|event| event.detail)
+            .collect()
+    }
+
+    /// #1928: a coalesced write starts with its first item, feeds the items
+    /// behind it, and drains every item in FIFO order after its one flush.
+    #[test]
+    fn recorder_traces_a_coalesced_write_in_fifo_order() {
+        let recorder = DeliveryTraceRecorder::new("coalesced-write", 4).expect("valid recorder");
+        let items = queued_pongs(&recorder, 3);
+
+        let first = recorder
+            .start_write(&items[0].0, false)
+            .expect("first item starts");
+        let second = recorder.feed_write(&items[1].0).expect("second item feeds");
+        let third = recorder.feed_write(&items[2].0).expect("third item feeds");
+        assert_eq!((first, second, third), (items[0].1, items[1].1, items[2].1));
+        for delivery in [first, second, third] {
+            recorder.finish_write(delivery, false);
+        }
+
+        assert!(unsupported_details(&recorder).is_empty());
+        let writes: Vec<_> = recorded(&recorder).into_iter().skip(3).collect();
+        assert_eq!(
+            writes,
+            vec![
+                (DeliveryTraceAction::WriterStart, Some(first)),
+                (DeliveryTraceAction::WriterFeed, Some(second)),
+                (DeliveryTraceAction::WriterFeed, Some(third)),
+                (DeliveryTraceAction::WriterDrain, Some(first)),
+                (DeliveryTraceAction::WriterDrain, Some(second)),
+                (DeliveryTraceAction::WriterDrain, Some(third)),
+            ]
+        );
+    }
+
+    /// The close select! runs only between polls, so a write in progress can
+    /// feed an item after another task requests the close. The trace models
+    /// no such feed, so the recorder fails closed, as it does for a live
+    /// start after a close request.
+    #[test]
+    fn recorder_rejects_a_feed_after_a_close_request() {
+        let recorder = DeliveryTraceRecorder::new("feed-after-close", 4).expect("valid recorder");
+        let items = queued_pongs(&recorder, 2);
+
+        recorder
+            .start_write(&items[0].0, false)
+            .expect("first item starts");
+        recorder.record(DeliveryTraceAction::LifecycleClose, None, None);
+
+        assert_eq!(recorder.feed_write(&items[1].0), None);
+        assert_eq!(
+            unsupported_details(&recorder),
+            vec!["live-feed-after-close-request"]
+        );
+    }
+
+    /// A feed needs a live write that has not started to drain.
+    #[test]
+    fn recorder_rejects_a_feed_without_a_feeding_live_write() {
+        for drain_first in [false, true] {
+            let recorder =
+                DeliveryTraceRecorder::new("feed-without-write", 4).expect("valid recorder");
+            let items = queued_pongs(&recorder, 3);
+            if drain_first {
+                let first = recorder
+                    .start_write(&items[0].0, false)
+                    .expect("first item starts");
+                recorder.feed_write(&items[1].0).expect("second item feeds");
+                recorder.finish_write(first, false);
+            }
+
+            let fed = if drain_first {
+                &items[2].0
+            } else {
+                &items[0].0
+            };
+            assert_eq!(
+                recorder.feed_write(fed),
+                None,
+                "drain_first = {drain_first}"
+            );
+            assert_eq!(
+                unsupported_details(&recorder),
+                vec!["feed-without-feeding-live-write"],
+                "drain_first = {drain_first}"
+            );
+        }
+    }
+
+    /// The items of one write drain in the order they joined it.
+    #[test]
+    fn recorder_rejects_an_out_of_order_drain() {
+        let recorder = DeliveryTraceRecorder::new("out-of-order", 4).expect("valid recorder");
+        let items = queued_pongs(&recorder, 2);
+        recorder
+            .start_write(&items[0].0, false)
+            .expect("first item starts");
+        let second = recorder.feed_write(&items[1].0).expect("second item feeds");
+
+        recorder.finish_write(second, false);
+
+        assert_eq!(
+            unsupported_details(&recorder),
+            vec!["write-finish-without-matching-start"]
+        );
+    }
+
+    /// A close that cancels a coalesced write fails closed at QueueClose,
+    /// naming the write's first item, as for a one-item write.
+    #[test]
+    fn recorder_rejects_a_coalesced_write_cancelled_by_close() {
+        let recorder =
+            DeliveryTraceRecorder::new("cancelled-coalesced", 4).expect("valid recorder");
+        let items = queued_pongs(&recorder, 2);
+        let first = recorder
+            .start_write(&items[0].0, false)
+            .expect("first item starts");
+        recorder.feed_write(&items[1].0).expect("second item feeds");
+
+        recorder.record(DeliveryTraceAction::LifecycleClose, None, None);
+        recorder.queue_closed();
+
+        let state = recorder
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let unsupported = state
+            .events
+            .iter()
+            .find(|event| event.action == DeliveryTraceAction::Unsupported)
+            .expect("cancelled coalesced write must fail closed");
+        assert_eq!(unsupported.delivery_id, Some(first));
+        assert_eq!(unsupported.detail, Some("live-write-cancelled-by-close"));
+        assert!(state.in_flight_writes.is_empty());
     }
 
     #[test]

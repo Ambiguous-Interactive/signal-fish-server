@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   per frame. A flush carries up to 16 frames, and the frames after the first carry up to 32 KiB. The writer never waits for more frames, and frame order does not change. A
   `latest` value already in a flush can no longer be superseded, and a close can count up to 16 frames of a flush as abandoned. A frame with less than half of its sojourn
   budget left is still written alone (#1928).
+- The delivery-contract trace recorder (feature `trace-validation`) now traces a coalesced write: `WriterStart` for its first item, `WriterFeed` for each item that joins it, and
+  one `WriterDrain` per item in FIFO order. A connection with a trace recorder now coalesces as well. A feed after a close request, and a coalesced write that a close cancels,
+  record `Unsupported`. A recorder-captured coalesced write is a checked-in fixture that TLC replays on every pull request (#1928).
 
 ## [0.15.0] - 2026-12-06
 

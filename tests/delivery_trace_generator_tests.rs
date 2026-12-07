@@ -94,8 +94,9 @@ fn valid_trace_generates_self_contained_positive_and_negative_bundles() {
 /// The checked-in fixtures that `scripts/run-delivery-trace-fixtures.sh`
 /// replays through TLC. Each one must compile; TLC, not the compiler, decides
 /// whether a fixture replays or deadlocks.
-const DELIVERY_FIXTURES: [&str; 7] = [
+const DELIVERY_FIXTURES: [&str; 8] = [
     "coalesced-live-write",
+    "socket-coalesced-capture",
     "slow-consumer-close-flush-invalid",
     "post-queue-close-live-drain-invalid",
     "writer-feed-after-drain-invalid",
