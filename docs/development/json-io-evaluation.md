@@ -585,7 +585,25 @@ writer to feed several frames before one flush:
   the live writer loop received.
 
 The write path still flushes once per frame, so step 1 has no CPU
-measurement. Next: step 2, the coalescible queue pop.
+measurement.
+
+Step 2 adds the queue half, with no behavior change:
+
+- `OutboundReceiver::try_recv_coalescible`
+  (`src/coordination/outbound_queue.rs`) pops the next item only when
+  `try_recv` would select it and it is `GameData`, or `GameDataBinary`
+  already in the recipient's format. Such an item normally becomes one
+  frame. If the direct binary encode fails, the JSON fallback can make it
+  undeliverable, so the writer must handle every projection outcome. A
+  control item, a delivery report, a barrier, or binary data that needs a
+  format fallback stays queued, and the batch ends there.
+- The pop has no protocol-version argument. These two carriers are not
+  v3-only, so the same items qualify for v2 and v3 recipients.
+- `record_written_by_class` counts the frames of one batch under one queue
+  lock.
+
+No production code calls the new pop yet, so step 2 has no CPU measurement.
+Next: step 3, the coalesced writer.
 
 ### #1929 raw JSON relay
 
