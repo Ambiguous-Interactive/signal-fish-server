@@ -57,6 +57,8 @@ on:
       - "formal/**"
       - "rust-toolchain.toml"
       - "scripts/run-tla-model-check.sh"
+      - "scripts/generate-delivery-contract-trace.py"
+      - "scripts/run-delivery-trace-fixtures.sh"
       - "scripts/generate-sequenced-relay-trace.py"
       - "scripts/run-sequenced-relay-trace-validation.sh"
       - "scripts/run-z3-proofs.sh"
@@ -375,6 +377,9 @@ jobs:
         run: >-
           bash scripts/run-sequenced-relay-trace-validation.sh
           formal/traces/sequenced-relay-replay.jsonl
+
+      - name: Replay delivery-contract trace fixtures and seeded divergences
+        run: bash scripts/run-delivery-trace-fixtures.sh
 
       - name: Set up Python
         uses: actions/setup-python@v7.1.0

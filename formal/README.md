@@ -114,8 +114,14 @@ never take the healthy lifecycle close-flush path. TLC chooses every captured tr
 TLC either accepts it or fails for another reason. It also replays a checked-in negative trace proving `GraceExpired -> QueueClose -> CloseFlushStart` deadlocks at the flush
 action. Another proves a live `WriterDrain` may complete during close-request overlap, but never after the finalizer has emitted `QueueClose`.
 
+A live write can coalesce queued items (#1928). `WriterFeed` appends the queue head to the live `inFlight` sequence while the write is still feeding, up to `MaxBatch` (16,
+`MAX_COALESCED_FRAMES`) items. The write's one flush then drains them in FIFO order, one `WriterDrain` each. The first drain moves the phase to `LiveDrain`, so the write takes no
+more items. A close flush still writes one item. `scripts/run-delivery-trace-fixtures.sh` replays the checked-in fixtures: `coalesced-live-write.jsonl` must replay to its end,
+and `writer-feed-after-drain-invalid.jsonl` and `writer-feed-over-max-batch-invalid.jsonl` must deadlock at the refused feed. Each negative passes when its own guard is removed.
+
 The daily `verification-nightly.yml` job is initially informational (`continue-on-error: true`). It uses a fixed proptest seed, retains the JSONL and TLC evidence, and runs only
-for schedule/manual dispatch—not PRs. Parser, schema, feature compilation, action emission, and positive generator tests remain ordinary PR gates.
+for schedule/manual dispatch—not PRs. Parser, schema, feature compilation, action emission, and positive generator tests remain ordinary PR gates, and the formal-verification
+workflow replays the checked-in delivery fixtures on PRs.
 
 ## Sequenced-relay trace refinement
 

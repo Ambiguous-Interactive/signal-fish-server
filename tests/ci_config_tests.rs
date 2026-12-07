@@ -33843,6 +33843,8 @@ fn test_formal_verification_triggers_cover_modeled_sources() {
             "formal/**",
             "rust-toolchain.toml",
             "scripts/run-tla-model-check.sh",
+            "scripts/generate-delivery-contract-trace.py",
+            "scripts/run-delivery-trace-fixtures.sh",
             "scripts/generate-sequenced-relay-trace.py",
             "scripts/run-sequenced-relay-trace-validation.sh",
             "scripts/run-z3-proofs.sh",
@@ -34089,6 +34091,45 @@ fn source_linked_lean_shards_require_complete_evidence() {
     assert_eq!(
         indices.iter().map(Yaml::as_integer).collect::<Vec<_>>(),
         vec![Some(0), Some(1), Some(2), Some(3)]
+    );
+}
+
+/// The checked-in delivery-contract fixtures replay through TLC on pull
+/// requests, and the nightly production replay runs them too (#1928).
+#[test]
+fn test_delivery_trace_fixtures_gate_pull_requests() {
+    let root = repo_root();
+    let formal = read_live_file(&root.join(".github/workflows/formal-verification.yml"));
+    let formal_documents =
+        Yaml::load_from_str(&formal).expect("formal verification workflow must parse");
+    let formal_steps = formal_documents[0]
+        .as_mapping_get("jobs")
+        .and_then(|jobs| jobs.as_mapping_get("tlc"))
+        .and_then(|job| job.as_mapping_get("steps"))
+        .and_then(Yaml::as_sequence)
+        .expect("formal TLC steps");
+    let fixture_step = formal_steps
+        .iter()
+        .find(|step| {
+            step.as_mapping_get("name").and_then(Yaml::as_str)
+                == Some("Replay delivery-contract trace fixtures and seeded divergences")
+        })
+        .expect("gating delivery-contract fixture replay step");
+    assert!(fixture_step.as_mapping_get("if").is_none());
+    assert!(fixture_step.as_mapping_get("continue-on-error").is_none());
+    let fixture_run = fixture_step
+        .as_mapping_get("run")
+        .and_then(Yaml::as_str)
+        .expect("gating delivery-contract fixture replay command");
+    assert!(
+        fixture_run.contains("scripts/run-delivery-trace-fixtures.sh"),
+        "gating delivery-contract fixture replay lost its script"
+    );
+
+    let wrapper = read_live_file(&root.join("scripts/run-delivery-trace-validation.sh"));
+    assert!(
+        wrapper.contains("run-delivery-trace-fixtures.sh"),
+        "the nightly delivery-trace wrapper no longer replays the checked-in fixtures"
     );
 }
 

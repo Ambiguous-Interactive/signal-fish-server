@@ -72,37 +72,9 @@ fi
 
 echo "OK   seeded trace divergence deadlocked at i = 1 as expected"
 
-python3 "$SCRIPT_DIR/generate-delivery-contract-trace.py" \
-    --input "$SCRIPT_DIR/../formal/traces/slow-consumer-close-flush-invalid.jsonl" \
-    --output-dir "$OUTPUT_DIR/slow-close-flush-negative"
-set +e
-bash "$SCRIPT_DIR/run-tla-model-check.sh" --tla-dir "$OUTPUT_DIR/slow-close-flush-negative" \
-    >"$OUTPUT_DIR/slow-close-flush-negative.log" 2>&1
-close_flush_status=$?
-set -e
-if [ "$close_flush_status" -eq 0 ] || \
-   ! deadlock_reached_at_index "$OUTPUT_DIR/slow-close-flush-negative.log" 5; then
-    echo "ERROR: slow-consumer close-flush trace did not deadlock at i = 5" >&2
-    cat "$OUTPUT_DIR/slow-close-flush-negative.log" >&2
-    exit 1
-fi
-echo "OK   slow-consumer close-flush trace deadlocked at i = 5 as expected"
-
-python3 "$SCRIPT_DIR/generate-delivery-contract-trace.py" \
-    --input "$SCRIPT_DIR/../formal/traces/post-queue-close-live-drain-invalid.jsonl" \
-    --output-dir "$OUTPUT_DIR/post-queue-close-drain-negative"
-set +e
-bash "$SCRIPT_DIR/run-tla-model-check.sh" --tla-dir "$OUTPUT_DIR/post-queue-close-drain-negative" \
-    >"$OUTPUT_DIR/post-queue-close-drain-negative.log" 2>&1
-post_close_drain_status=$?
-set -e
-if [ "$post_close_drain_status" -eq 0 ] || \
-   ! deadlock_reached_at_index "$OUTPUT_DIR/post-queue-close-drain-negative.log" 5; then
-    echo "ERROR: post-QueueClose live-drain trace did not deadlock at i = 5" >&2
-    cat "$OUTPUT_DIR/post-queue-close-drain-negative.log" >&2
-    exit 1
-fi
-echo "OK   post-QueueClose live-drain trace deadlocked at i = 5 as expected"
+# The checked-in fixtures: a coalesced live write must replay, and each
+# seeded divergence must deadlock at its exact index.
+bash "$SCRIPT_DIR/run-delivery-trace-fixtures.sh" "$OUTPUT_DIR/fixtures"
 
 if [ "$KEEP_OUTPUT" = true ]; then
     echo "Trace-validation artifacts: $OUTPUT_DIR"

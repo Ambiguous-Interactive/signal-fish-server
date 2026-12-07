@@ -91,6 +91,65 @@ fn valid_trace_generates_self_contained_positive_and_negative_bundles() {
     }
 }
 
+/// The checked-in fixtures that `scripts/run-delivery-trace-fixtures.sh`
+/// replays through TLC. Each one must compile; TLC, not the compiler, decides
+/// whether a fixture replays or deadlocks.
+const DELIVERY_FIXTURES: [&str; 5] = [
+    "coalesced-live-write",
+    "slow-consumer-close-flush-invalid",
+    "post-queue-close-live-drain-invalid",
+    "writer-feed-after-drain-invalid",
+    "writer-feed-over-max-batch-invalid",
+];
+
+#[test]
+fn checked_in_delivery_fixtures_compile() {
+    for name in DELIVERY_FIXTURES {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("formal/traces")
+            .join(format!("{name}.jsonl"));
+        let output_dir = temp.path().join("bundle");
+        let output = run_generator(&input, &output_dir, false, false);
+        assert!(
+            output.status.success(),
+            "{name}: generator failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let runner = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/run-delivery-trace-fixtures.sh"
+    ))
+    .expect("read fixture runner");
+    for name in DELIVERY_FIXTURES {
+        assert!(
+            runner.contains(&format!("replay_positive {name} "))
+                || runner.contains(&format!("replay_negative {name} ")),
+            "{name}: the fixture runner does not replay this fixture"
+        );
+    }
+}
+
+#[test]
+fn coalesced_write_compiles_feeds_as_live_writes() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let input =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("formal/traces/coalesced-live-write.jsonl");
+    let output_dir = temp.path().join("bundle");
+    let output = run_generator(&input, &output_dir, false, false);
+    assert!(
+        output.status.success(),
+        "generator failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let generated = fs::read_to_string(output_dir.join("GeneratedDeliveryContractTrace.tla"))
+        .expect("read generated TLA input");
+    assert!(generated.contains("[action |-> \"WriterFeed\", sender |-> \"d2\"]"));
+    assert!(generated.contains("[action |-> \"WriterFeed\", sender |-> \"d3\"]"));
+    assert!(generated.contains("[action |-> \"WriterDrain\", sender |-> \"d3\"]"));
+}
+
 #[test]
 fn production_socket_requirement_is_explicit_and_non_vacuous() {
     for (description, trace, expected_success) in [
@@ -127,6 +186,20 @@ fn malformed_or_out_of_domain_traces_fail_closed() {
         (
             "mismatched write phase",
             VALID_TRACE.replace("WriterDrain", "CloseFlushDrain"),
+            "started by CloseFlushStart",
+        ),
+        (
+            "feed of an unqueued delivery",
+            VALID_TRACE
+                .replace("SendFast", "SendFull")
+                .replace("WriterStart", "WriterFeed"),
+            "WriterFeed requires a queued delivery_id",
+        ),
+        (
+            "fed item drained as a close flush",
+            VALID_TRACE
+                .replace("WriterStart", "WriterFeed")
+                .replace("WriterDrain", "CloseFlushDrain"),
             "started by CloseFlushStart",
         ),
         (
