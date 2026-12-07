@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 /// scrape-time live-state gauges (rooms, occupants, pending publications,
 /// pending reconnections, replay rings), the maintenance-sweep pair (same
 /// names the strict delivery suites assert on, parsed leniently here), and
-/// the accepted-socket read and write counters.
+/// the accepted-socket read and write counters, and the frames-per-flush
+/// histogram's sum and count (#1928; their ratio is frames per flush).
 pub const TRACKED_COUNTERS: &[&str] = &[
     "signal_fish_websocket_delivery_attempts_total",
     "signal_fish_websocket_deliveries_enqueued_total",
@@ -43,6 +44,8 @@ pub const TRACKED_COUNTERS: &[&str] = &[
     "signal_fish_socket_write_bytes_total",
     "signal_fish_socket_reads_total",
     "signal_fish_socket_read_bytes_total",
+    "signal_fish_websocket_flush_frames_sum",
+    "signal_fish_websocket_flush_frames_count",
 ];
 
 /// SHA-256 of a file, hex-encoded (server binary and config overlay hashes).

@@ -707,18 +707,25 @@ progress owns, and traced connections coalesce:
   socket test sends no game data. The captured fixture is the
   deterministic evidence instead.
 
-In step 6, `signal_fish_websocket_flush_frames` counts each live write of
-queued items by the frames it flushed, with buckets at 1, 2, 4, 8 and 16.
-A coalesced write records its batch size, and a single-item live write
-records 1. Close flushes, Pings, close frames and report-only flushes are
-not counted. With timer batching on, every write records 1 frame, because
-timer batching holds `Latest` frames but flushes each one alone.
-`docs/architecture/scaling.md` explains the difference. The metric's mean
-is the frames-per-flush figure for the measurement.
+In step 6, `signal_fish_websocket_flush_frames` counts each live write
+of queued items by the frames it flushed, with buckets at 1, 2, 4, 8 and
+16. A coalesced write records its batch size, and a single-item live
+write records 1, a queued `DeliveryReport` included. Close flushes,
+Pings, close frames, pending unsupported-format reports and
+undeliverable-data notices are not counted. With timer batching on,
+every write records 1 frame, because timer batching holds `Latest`
+frames but flushes each one alone. `docs/architecture/scaling.md`
+explains the difference. The capacity runner records the histogram's
+`_sum` and `_count` in every interval sample, so the measurement can
+take frames per flush as the ratio of their window deltas.
 
-Next: the CPU measurement (frames per flush ≥ 1.5 on jittered C16 and ≥ 4
-on tick-aligned cells; CPU per receipt and system time down by ≥ 5%; p99
-no worse).
+Next: the CPU measurement. The issue asks for frames per flush ≥ 1.5 on
+jittered C16 and ≥ 4 on tick-aligned cells. The Gate section above shows
+that a flush inside one room tick carries at most 3 frames per receiver
+in C4 and 1 in C2, so ≥ 4 cannot hold there. The measurement therefore
+sets and records each cell's target before it runs, as the Gate
+requires. The other targets apply as written: CPU per receipt and system
+time down by ≥ 5%, and p99 no worse.
 
 ### #1929 raw JSON relay
 

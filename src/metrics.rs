@@ -63,39 +63,44 @@ impl DeliveryClassAtomicCounters {
     }
 }
 
-/// Comprehensive metrics collection for in-memory signaling server
-/// Upper bounds of the frames-per-flush histogram buckets (#1928). A live
-/// write carries at most 16 frames.
-pub const FLUSH_FRAME_BUCKETS: [u64; 5] = [1, 2, 4, 8, 16];
+/// Number of bounded frames-per-flush buckets (#1928).
+pub const FLUSH_FRAME_BUCKET_COUNT: usize = 5;
+
+/// Upper bounds of the bounded frames-per-flush buckets (#1928). The last
+/// bound is the coalesced-write cap, `MAX_COALESCED_FRAMES`.
+pub const FLUSH_FRAME_BUCKETS: [u64; FLUSH_FRAME_BUCKET_COUNT] = [1, 2, 4, 8, 16];
 
 /// Live writes of queued items by the frames each one flushed (#1928). A
-/// coalesced write records the frames it carried and a single-item write
-/// records 1. Close flushes, pings, close frames and report-only flushes do
-/// not count.
+/// coalesced write records the frames it carried and a single-item write,
+/// a queued `DeliveryReport` included, records 1. Close flushes, Pings,
+/// close frames, pending unsupported-format reports and undeliverable-data
+/// notices do not count.
 #[derive(Debug, Default)]
 pub struct FlushFramesHistogram {
-    /// Writes per bucket, not cumulative: 1, 2, 3-4, 5-8 and 9-16 frames.
-    buckets: [AtomicU64; 5],
-    count: AtomicU64,
+    /// Writes per bounded bucket, not cumulative: 1, 2, 3-4, 5-8 and 9-16
+    /// frames.
+    buckets: [AtomicU64; FLUSH_FRAME_BUCKET_COUNT],
+    /// Writes above the largest bound. The writer never makes one.
+    overflow: AtomicU64,
     frames: AtomicU64,
 }
 
 impl FlushFramesHistogram {
     fn record(&self, frames: usize) {
         let frames = u64::try_from(frames).unwrap_or(u64::MAX);
-        if let Some((_, bucket)) = FLUSH_FRAME_BUCKETS
+        let bucket = FLUSH_FRAME_BUCKETS
             .iter()
             .zip(&self.buckets)
-            .find(|(bound, _)| frames <= **bound)
-        {
-            bucket.fetch_add(1, Ordering::Relaxed);
-        }
-        self.count.fetch_add(1, Ordering::Relaxed);
+            .find_map(|(bound, bucket)| (frames <= *bound).then_some(bucket))
+            .unwrap_or(&self.overflow);
+        bucket.fetch_add(1, Ordering::Relaxed);
         self.frames.fetch_add(frames, Ordering::Relaxed);
     }
 
+    /// The count is the sum of the same bucket loads, so a snapshot taken
+    /// during a record never shows a bucket above `+Inf`.
     fn snapshot(&self) -> FlushFramesMetrics {
-        let mut cumulative_buckets = [0; 5];
+        let mut cumulative_buckets = [0; FLUSH_FRAME_BUCKET_COUNT];
         let mut running = 0_u64;
         for (cumulative, bucket) in cumulative_buckets.iter_mut().zip(&self.buckets) {
             running = running.saturating_add(bucket.load(Ordering::Relaxed));
@@ -103,7 +108,7 @@ impl FlushFramesHistogram {
         }
         FlushFramesMetrics {
             cumulative_buckets,
-            count: self.count.load(Ordering::Relaxed),
+            count: running.saturating_add(self.overflow.load(Ordering::Relaxed)),
             frames: self.frames.load(Ordering::Relaxed),
         }
     }
@@ -112,14 +117,16 @@ impl FlushFramesHistogram {
 /// Snapshot of [`FlushFramesHistogram`].
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct FlushFramesMetrics {
-    /// Live writes with at most `FLUSH_FRAME_BUCKETS[i]` frames.
-    pub cumulative_buckets: [u64; 5],
-    /// Every live write, including any above the largest bucket.
+    /// Live writes with at most `FLUSH_FRAME_BUCKETS[i]` frames, that is
+    /// 1, 2, 4, 8 and 16.
+    pub cumulative_buckets: [u64; FLUSH_FRAME_BUCKET_COUNT],
+    /// Every live write, including any above the largest bound.
     pub count: u64,
     /// Frames those writes flushed.
     pub frames: u64,
 }
 
+/// Comprehensive metrics collection for in-memory signaling server
 #[derive(Debug)]
 pub struct ServerMetrics {
     /// Per-connection delivery statistics keyed by player id (see
@@ -2550,10 +2557,6 @@ mod tests {
         assert_eq!(upgrades.attempts, upgrades.accepted);
     }
 
-    /// Retry-success rates must read `null` (never a fabricated `1.0`) while
-    /// zero attempts exist, so alert thresholds like `< 0.9` cannot see a
-    /// healthy 100% for a server that has never retried. The first recorded
-    /// attempt makes the rate defined and honest.
     /// #1928: each live write of queued items lands in one bucket by the
     /// frames it flushed. Buckets are cumulative, a count above the largest
     /// bound reaches only the total, and `frames` sums every write.
@@ -2571,6 +2574,10 @@ mod tests {
         assert_eq!(flushes.frames, 38);
     }
 
+    /// Retry-success rates must read `null` (never a fabricated `1.0`) while
+    /// zero attempts exist, so alert thresholds like `< 0.9` cannot see a
+    /// healthy 100% for a server that has never retried. The first recorded
+    /// attempt makes the rate defined and honest.
     #[tokio::test]
     async fn retry_success_rates_are_null_until_an_attempt_exists() {
         let metrics = ServerMetrics::new();

@@ -745,8 +745,6 @@ pub(super) async fn send_queued(
     max_sojourn: Duration,
     write_phase: WritePhase,
 ) -> Result<(), QueueWriteError> {
-    #[cfg(not(feature = "trace-validation"))]
-    let _ = write_phase;
     #[cfg(feature = "trace-validation")]
     let trace_write = traced_message(&queued).and_then(|message| {
         close_signal.start_trace_write(message, write_phase == WritePhase::CloseFlush)

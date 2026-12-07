@@ -297,7 +297,7 @@ pub(crate) fn render_prometheus_metrics(
         let name = "signal_fish_websocket_flush_frames";
         let _ = writeln!(
             buf,
-            "# HELP {name} Frames each live write of queued items flushed to the socket; a coalesced write carries up to 16 frames, a single-item write 1, and close flushes do not count"
+            "# HELP {name} Frames each live write of queued items flushed to the socket; a coalesced write carries up to 16 frames and a single-item write 1; close flushes, Pings, close frames and unsupported-format reports do not count"
         );
         let _ = writeln!(buf, "# TYPE {name} histogram");
         for (bound, cumulative) in crate::metrics::FLUSH_FRAME_BUCKETS
@@ -871,11 +871,6 @@ mod tests {
             .expect("rendered metric must be an exact u64")
     }
 
-    /// The HELP lines are the operator-facing contract for alerting on these
-    /// counters. Pin them exactly: the backpressure counter must not claim the
-    /// parked message was still delivered (a parked wait can also resolve as a
-    /// channel-closed, fail-closed, or cancelled loss), and the drop counter
-    /// must enumerate every cause, including cancelled backpressured waits.
     /// #1928: frames per live flush is a standard Prometheus histogram with
     /// cumulative `le` buckets, `+Inf`, `_sum` and `_count`.
     #[tokio::test]
@@ -905,6 +900,21 @@ mod tests {
         }
     }
 
+    /// #1928: the largest bucket is the coalesced-write cap, so every write
+    /// the writer makes lands in a bounded bucket.
+    #[test]
+    fn flush_frame_buckets_end_at_the_coalesced_frame_cap() {
+        assert_eq!(
+            crate::metrics::FLUSH_FRAME_BUCKETS.last().copied(),
+            u64::try_from(crate::websocket::sending::MAX_COALESCED_FRAMES).ok()
+        );
+    }
+
+    /// The HELP lines are the operator-facing contract for alerting on these
+    /// counters. Pin them exactly: the backpressure counter must not claim the
+    /// parked message was still delivered (a parked wait can also resolve as a
+    /// channel-closed, fail-closed, or cancelled loss), and the drop counter
+    /// must enumerate every cause, including cancelled backpressured waits.
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn delivery_loss_help_lines_match_their_accounted_semantics() {

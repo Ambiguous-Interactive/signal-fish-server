@@ -471,8 +471,10 @@ zero-byte writes do not count. All HTTP traffic counts, including metrics scrape
 and `axum::serve` are not counted.
 
 Live writes of queued items are exported as the `signal_fish_websocket_flush_frames` histogram (`_bucket{le=...}`, `_sum`, `_count`), with buckets at 1, 2, 4, 8 and 16 frames.
-Each write counts once, with the frames it flushed. `_sum / _count` is the mean number of frames per flush. A value near 1 under load means the writer is not coalescing, for
-example because `websocket.enable_batching` is on. The JSON snapshot has the same data at `metricsSnapshot.connections.websocket_flush_frames`.
+Each write counts once, with the frames it flushed; control and queued `DeliveryReport` writes count as 1. `_sum / _count` is the mean number of frames per flush. A mean near 1
+means that each write found one frame ready. That is normal for sparse traffic, and it is also what happens with `websocket.enable_batching` on, because timer batching flushes
+each frame alone. Close flushes, Pings, close frames, pending unsupported-format reports and undeliverable-data notices are not counted. The JSON snapshot has the same data at
+`metricsSnapshot.connections.websocket_flush_frames`.
 
 ### Rate-Limit Rejection Forensics
 
