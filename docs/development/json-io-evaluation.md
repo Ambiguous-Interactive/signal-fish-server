@@ -591,12 +591,14 @@ Step 2 adds the queue half, with no behavior change:
 
 - `OutboundReceiver::try_recv_coalescible`
   (`src/coordination/outbound_queue.rs`) pops the next item only when
-  `try_recv` would select it and it always becomes one frame: `GameData`, or
-  `GameDataBinary` already in the recipient's format. A control item, a
-  delivery report, a barrier, or binary data that needs a format fallback
-  stays queued, and the batch ends there.
+  `try_recv` would select it and it is `GameData`, or `GameDataBinary`
+  already in the recipient's format. Such an item normally becomes one
+  frame. If the direct binary encode fails, the JSON fallback can make it
+  undeliverable, so the writer must handle every projection outcome. A
+  control item, a delivery report, a barrier, or binary data that needs a
+  format fallback stays queued, and the batch ends there.
 - The pop has no protocol-version argument. These two carriers are not
-  v3-only, so each becomes one frame for v2 and v3 recipients.
+  v3-only, so the same items qualify for v2 and v3 recipients.
 - `record_written_by_class` counts the frames of one batch under one queue
   lock.
 
