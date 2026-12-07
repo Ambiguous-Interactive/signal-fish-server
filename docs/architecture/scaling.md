@@ -161,6 +161,9 @@ Batching is opt-in: `websocket.enable_batching` defaults to `false`, so latency-
 timer. Combined with `TCP_NODELAY` on every accepted socket (below), a sparse relay hop is bounded by network and local processing rather than a batch timer or Nagle stall —
 integration testing measured round-trip latency fall from ~46 ms to ~12-20 ms once default batching was removed.
 
+With batching off, the writer still coalesces without a timer (#1928). When it writes a game-data frame, it sends the game data already queued behind that frame in the same
+socket flush, up to 16 frames or 32 KiB. It never waits for more frames, so it adds no latency, and control frames keep their priority.
+
 When batching is enabled for bulk/throughput deployments, only `DeliveryClass::Latest` waits — up to `websocket.batch_interval_ms` (16 ms by default) — for a fuller batch so
 same-key values can coalesce; control, `Reliable`, and `Volatile` are still released immediately. A full `batch_size` flushes earlier. Enabling batching therefore adds at most one
 `batch_interval_ms` per hop, and only to `Latest` traffic. Raise the interval only after measuring the syscall/throughput tradeoff, keep it at or below the 60000 ms startup

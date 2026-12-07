@@ -1765,13 +1765,6 @@ async fn feed_outbound_frame(
 /// The application payload length of a frame the coalesced writer can feed,
 /// or `None` when the frame has no payload or passes the aggregate limit.
 /// A frame over the limit takes the single-item path, which rejects it.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
 pub(super) fn feedable_payload_len(
     frame: &Message,
     max_outbound_message_size: usize,
@@ -1783,13 +1776,6 @@ pub(super) fn feedable_payload_len(
 /// buffer size this normally moves the previous frame into that buffer
 /// without a socket write. A larger frame, or a held control reply, can
 /// still start a write.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
 pub(super) async fn outbound_sink_ready(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     player_id: &PlayerId,
@@ -1801,13 +1787,6 @@ pub(super) async fn outbound_sink_ready(
 
 /// Give one frame to a sink that [`outbound_sink_ready`] made ready, without
 /// a flush.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
 pub(super) fn start_send_outbound_frame(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     frame: Message,
@@ -2006,13 +1985,6 @@ fn record_accounted_drop(server: &EnhancedGameServer, player_id: &PlayerId) {
 }
 
 /// Most frames one coalesced socket write carries (#1928).
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
 pub(super) const MAX_COALESCED_FRAMES: usize = 16;
 
 /// Accounting for the items of one coalesced socket write (#1928).
@@ -2026,13 +1998,6 @@ pub(super) const MAX_COALESCED_FRAMES: usize = 16;
 /// unresolved [`SendAccounting`] drop does. An item rejected before write
 /// (for example, too large) never enters the batch. The items live inline,
 /// so a batch allocates nothing.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
 pub(super) struct BatchAccounting<'a> {
     receiver: &'a OutboundReceiver,
     server: &'a Arc<EnhancedGameServer>,
@@ -2043,13 +2008,6 @@ pub(super) struct BatchAccounting<'a> {
     len: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
 impl<'a> BatchAccounting<'a> {
     pub(super) fn new(
         receiver: &'a OutboundReceiver,

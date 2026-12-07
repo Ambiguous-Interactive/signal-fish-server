@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- With `enable_batching` off (the default), the connection writer sends the game data already queued behind a frame with that frame, in one socket flush of up to 16
+  frames or 32 KiB, not one flush per frame. It never waits for more frames, and the frames and their order do not change (#1928).
+
 ## [0.15.0] - 2026-12-06
 
 ### Added

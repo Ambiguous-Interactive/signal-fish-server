@@ -979,13 +979,6 @@ impl SharedQueue {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-        )
-    )]
     fn record_delivered_count(&self, class: DeliveryClass, count: u64) {
         if let Some(metrics) = &self.metrics {
             metrics.add_delivery_class_delivered(class, count);
@@ -2294,13 +2287,6 @@ impl OutboundReceiver {
     /// `recipient_format`, because the reader task can change the format.
     /// This takes `&self` so a writer can pop while its accounting still
     /// borrows the receiver.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-        )
-    )]
     pub(crate) fn try_recv_coalescible(
         &self,
         recipient_format: GameDataEncoding,
@@ -2547,13 +2533,6 @@ impl OutboundReceiver {
     /// Count one coalesced write under one queue lock. `written` holds the
     /// frames written per class, in [`WRITTEN_CLASS_ORDER`] order. The result
     /// equals one [`Self::record_written`] call per frame.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-        )
-    )]
     pub(crate) fn record_written_by_class(&self, written: [u64; 3]) {
         let mut state = self.shared.state();
         for (class, count) in WRITTEN_CLASS_ORDER.into_iter().zip(written) {
@@ -2655,13 +2634,6 @@ impl OutboundReceiver {
     /// Whether unsupported-format ranges are waiting for their report. That
     /// report goes before any other frame, so the coalesced writer leaves
     /// such a write to the single-item path.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-        )
-    )]
     pub(crate) fn has_pending_unsupported_report(&self) -> bool {
         !self.shared.state().pending_unsupported.is_empty()
     }

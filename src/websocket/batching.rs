@@ -178,19 +178,40 @@ pub(super) async fn send_batch(
         let Some(message) = batcher.pop_front() else {
             break;
         };
-        send_queued(
-            sender,
-            message,
-            batcher.oldest_reliable_enqueued_at(),
-            receiver,
-            player_id,
-            server,
-            close_signal,
-            ping_probe_state,
-            max_sojourn,
-            write_phase,
-        )
-        .await?;
+        // With timer batching off, a live data write also takes the
+        // coalescible data already queued behind it (#1928). A close flush
+        // and a traced connection keep one write per item.
+        if write_phase == WritePhase::Live
+            && !server.config().websocket_config.enable_batching
+            && !close_signal.has_trace_recorder()
+        {
+            send_coalesced(
+                sender,
+                batcher,
+                receiver,
+                message,
+                player_id,
+                server,
+                close_signal,
+                ping_probe_state,
+                max_sojourn,
+            )
+            .await?;
+        } else {
+            send_queued(
+                sender,
+                message,
+                batcher.oldest_reliable_enqueued_at(),
+                receiver,
+                player_id,
+                server,
+                close_signal,
+                ping_probe_state,
+                max_sojourn,
+                write_phase,
+            )
+            .await?;
+        }
         batch_size = batch_size.saturating_add(1);
     }
     // Only a real batch (2+ messages) is a "batch"; with batching off the writer
@@ -290,13 +311,6 @@ pub(super) fn classify_send_error(
 /// This is far below the transport's 128 KiB write buffer, so feeding a
 /// small frame normally does not start a socket write before the batch's one
 /// flush. The first item is not limited by this budget.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
 pub(super) const MAX_COALESCED_BYTES: usize = 32 * 1024;
 
 /// The frame and payload length that a queued item adds to a coalesced write,
@@ -366,15 +380,9 @@ fn coalescible_frame(
 /// cancelled. Accounting is [`BatchAccounting`]: one flush resolves every
 /// item, and a cancelled write fences the queue and abandons every item.
 ///
-/// The delivery trace models one in-flight write, so a connection with a
-/// trace recorder must not use this writer until #1928 step 5.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the coalesced socket writer (#1928 step 3) is the production caller"
-    )
-)]
+/// The delivery trace models one in-flight write, so [`send_batch`] does not
+/// use this writer on a connection with a trace recorder (until #1928 step
+/// 5), nor for close-flush writes.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send_coalesced(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,

@@ -644,7 +644,16 @@ The delivery trace models one in-flight write, so the second part must not
 coalesce on a connection with a trace recorder until step 5. The writer is
 for live writes only: close-flush writes keep the single-item path.
 
-Next: step 3, part 2. `send_batch` calls the writer when batching is off.
+In part 2, `send_batch` calls `send_coalesced` for a live data write when
+`enable_batching` is off (the default). A close flush and a connection with a
+trace recorder keep one write per item. This is the first behavior change of
+#1928. On the loopback test transport, one `write_live_selection` call now
+sends 8 queued frames in 1 transport write. Before, it wrote only the
+selected frame, and each frame took its own write. Queued control, data,
+data now takes 2 writes, not 3.
+
+Next: step 5 (formal model and trace), then step 6 (frames-per-flush metric)
+and the CPU measurement.
 
 ### #1929 raw JSON relay
 
