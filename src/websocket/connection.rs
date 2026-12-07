@@ -974,8 +974,9 @@ async fn finalize_closed_connection(
             .await;
             // `send_batch` pops messages one at a time, so a cancelled
             // in-flight write leaves everything unsent inside the batcher;
-            // the count below misses at most the single message that was
-            // actively (partially) on the wire when the close fired.
+            // the count below misses at most the items of the write that was
+            // actively (partially) on the wire when the close fired: one item,
+            // or up to 16 items of a coalesced write (#1928).
             let abandoned = rx.len().saturating_add(batcher.len());
             record_abandoned_by_class(rx, batcher);
             server
@@ -5429,9 +5430,10 @@ mod tests {
             ))
             .unwrap_or_else(|_| panic!("queue volatile seq {seq}"));
         }
-        // Seq 1 has waited 40 ms of its 50 ms sojourn. Its queue-age
-        // deadline, not a fresh write-progress deadline, bounds the batch.
-        tokio::time::advance(Duration::from_millis(40)).await;
+        // Seq 1 has waited 20 ms of its 50 ms sojourn: enough budget left to
+        // form a batch. Its queue-age deadline, not a fresh write-progress
+        // deadline, bounds the batch.
+        tokio::time::advance(Duration::from_millis(20)).await;
         let first = rx.try_recv().expect("select seq 1");
         let mut batcher = MessageBatcher::new(1, 1);
         let (close_signal, close_listener) = ConnectionCloseSignal::channel();
@@ -6015,6 +6017,65 @@ mod tests {
         pair.shutdown().await;
     }
 
+    /// A batch shares its first item's deadline. With less than half of the
+    /// sojourn budget left, the item goes alone, so the fresh items behind it
+    /// keep their own deadlines. With more left, the batch forms.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn coalesced_write_sends_a_nearly_expired_item_alone() {
+        for (age, written, queued) in [
+            (Duration::from_secs(6), vec![1], 2),
+            (Duration::from_secs(4), vec![1, 2, 3], 0),
+        ] {
+            let server = test_server().await;
+            let mut pair = UpgradedSocketPair::connect().await;
+            // A running blocking task stops the paused clock from
+            // auto-advancing while a socket write waits.
+            let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+            let clock_hold = tokio::task::spawn_blocking(move || {
+                let _released = hold_clock.recv();
+            });
+            tokio::time::pause();
+            let (tx, mut rx) =
+                crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+            tx.set_protocol_version(3);
+            for seq in 1..=3 {
+                tx.try_enqueue_data(ledger_data(seq))
+                    .unwrap_or_else(|_| panic!("queue seq {seq}"));
+            }
+            tokio::time::advance(age).await;
+            let first = rx.try_recv().expect("select seq 1");
+            let mut batcher = MessageBatcher::new(1, 1);
+            let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+
+            crate::websocket::batching::send_coalesced(
+                &mut pair.server_sink,
+                &mut batcher,
+                &rx,
+                first,
+                &PlayerId::from_u128(9),
+                &server,
+                &close_signal,
+                &probe_state,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("age {age:?}: {error:?}"));
+            tokio::time::resume();
+            release_clock.send(()).expect("release the clock hold");
+            clock_hold.await.expect("clock hold task");
+
+            assert_eq!(
+                pair.read_game_data(written.len()).await.0,
+                written,
+                "age {age:?}"
+            );
+            assert_eq!(rx.len(), queued, "age {age:?}");
+            pair.shutdown().await;
+        }
+    }
+
     /// A coalesced flush that is cancelled fences the queue and counts every
     /// item it owned as abandoned. Items it did not pop stay queued, so
     /// written + abandoned + queued = enqueued.
@@ -6063,6 +6124,36 @@ mod tests {
         assert_eq!(
             by_class.reliable.delivered + by_class.reliable.abandoned + 2,
             u64::try_from(enqueued).unwrap_or(u64::MAX)
+        );
+
+        // Teardown after the fence writes nothing that was still queued. The
+        // close write can still flush frames the batch fed, so the client sees
+        // a gap-free prefix of the batch, never seq 17 or 18.
+        transport.parked.store(false, Ordering::Release);
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        finalize_closed_connection(
+            &mut pair.server_sink,
+            &mut rx,
+            &mut batcher,
+            Some(CloseReason::Unregistered),
+            &PlayerId::from_u128(9),
+            &server,
+            &close_signal,
+            &probe_state,
+            Duration::from_secs(5),
+        )
+        .await;
+        let written = pair.drain_written_game_data().await;
+        let prefix_len = u64::try_from(written.len()).unwrap_or(u64::MAX);
+        assert_eq!(
+            written,
+            (1..=prefix_len).collect::<Vec<_>>(),
+            "a gap-free prefix"
+        );
+        assert!(
+            written.len() <= MAX_COALESCED_FRAMES,
+            "nothing queued behind the fence: {written:?}"
         );
         pair.shutdown().await;
     }

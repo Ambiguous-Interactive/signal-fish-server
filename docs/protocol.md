@@ -758,9 +758,10 @@ attempted_volatile = delivered + dropped + abandoned + unsupported_format
 Before quiescence, queued and in-flight messages are still pending and belong on neither side's terminal totals. Delivery counters are cumulative snapshots for one physical
 connection. They cannot identify a missing sender, epoch, or sequence, and a snapshot observed before close need not include messages abandoned during that close.
 
-A close can cancel the socket write that owns one queued payload, and the cancellation may land either side of the point where the sink accepts the frame, so that payload's wire
-position is unknown. The server therefore writes nothing that was still queued behind it: the recipient's stream ends as a gap-free prefix, and the remainder is counted
-`abandoned`. Truncation at close is always legal; a hole never is.
+A close can cancel the socket write that owns queued payloads: one payload, or up to 16 payloads of one coalesced flush. The cancellation may land either side of the point where
+the sink accepts each frame, so their wire positions are unknown. The server counts those payloads `abandoned`, even though some of them may still reach the recipient, and writes
+nothing that was still queued behind them: the recipient's stream ends as a gap-free prefix, and the remainder is counted `abandoned`. Truncation at close is always legal; a hole
+never is.
 
 V3 control messages use a separate bounded priority lane (`websocket.control_queue_capacity`, default 128). Within the recipient's active room generation, the writer drains that
 lane strictly before queued data so a gap-bearing `DeliveryReport`, peer lifecycle event, or error cannot starve behind a data backlog. The report for a lossy operation is queued

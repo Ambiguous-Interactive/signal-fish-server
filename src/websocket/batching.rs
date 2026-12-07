@@ -123,9 +123,10 @@ impl MessageBatcher {
 /// Messages are popped one at a time rather than taken out wholesale, so that
 /// cancellation (the send task's close-signal select racing an in-flight
 /// socket write) leaves every unsent message inside the batcher where the
-/// finalize path can still flush or count it. Only the single message
-/// actively being written can be lost with the connection — it is already
-/// (partially) on the wire.
+/// finalize path can still flush or count it. Only the items of the write in
+/// progress can be lost with the connection: one item, or up to
+/// [`MAX_COALESCED_FRAMES`](super::sending::MAX_COALESCED_FRAMES) items of a
+/// coalesced write (#1928). They may already be (partially) on the wire.
 pub(super) async fn send_batch(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     batcher: &mut MessageBatcher,
@@ -214,8 +215,9 @@ pub(super) async fn send_batch(
         }
         batch_size = batch_size.saturating_add(1);
     }
-    // Only a real batch (2+ messages) is a "batch"; with batching off the writer
-    // drains one message per call, which is a normal send, not a flush.
+    // Only a real batch (2+ batcher messages) is a "batch". With batching off
+    // the batcher holds one message per call; `send_coalesced` traces its own
+    // multi-frame flushes.
     if batch_size > 1 {
         tracing::trace!(%player_id, batch_size, "Flushed message batch");
     }
@@ -259,7 +261,9 @@ pub(super) async fn write_live_selection(
     // The receiver holds a batch in the shared queue until it is ready, then
     // releases one item at a time. Never stage multiple undelivered data
     // messages outside the queue: keyed-latest coalescing and exact gap
-    // reporting must still see every item not actively being written.
+    // reporting must still see every item not actively being written. The
+    // one exception is an item that cannot join a coalesced write: it waits
+    // here for the length of that write's flush (see `send_coalesced`).
     batcher.queue(selected);
     let player_id = *effective_player_id.read().await;
     send_batch(
@@ -370,7 +374,9 @@ fn coalescible_frame(
 /// covers it.
 ///
 /// `first` takes the single-item path ([`send_queued`]) when it is not
-/// coalescible, when a pending unsupported-format report must go first,
+/// coalescible, when less than half of its sojourn budget is left (the batch
+/// would share that deadline), when a pending unsupported-format report must
+/// go first,
 /// when an earlier report write left the wire position unknown (the single
 /// path refuses to write), or when `batcher` is not empty: a staged item goes
 /// before anything still queued, so no queued item may join a write ahead of
@@ -397,7 +403,26 @@ pub(super) async fn send_coalesced(
 ) -> Result<(), QueueWriteError> {
     let max_outbound_message_size = server.config().max_outbound_message_size;
     let recipient_format = receiver.game_data_format();
-    let first_frame = if !batcher.is_empty()
+    let batch_started_at = Instant::now();
+    // Every queued item that can join this batch is still queued here, and an
+    // item queued later has a later deadline, so this deadline covers the
+    // whole batch. A later lossy item has the same write-progress deadline.
+    let deadline = queued_write_deadline(
+        &first,
+        batcher.oldest_reliable_enqueued_at(),
+        receiver,
+        max_sojourn,
+        batch_started_at,
+        false,
+    );
+    // The whole batch shares that deadline. When less than half of the
+    // sojourn budget is left, write the item alone, so fresh items behind it
+    // keep their own deadlines, as with one write per item.
+    let near_deadline = deadline.is_some_and(|deadline| {
+        deadline.saturating_duration_since(batch_started_at) < max_sojourn / 2
+    });
+    let first_frame = if near_deadline
+        || !batcher.is_empty()
         || receiver.has_pending_unsupported_report()
         || receiver.report_write_is_ambiguous()
     {
@@ -426,18 +451,6 @@ pub(super) async fn send_coalesced(
         )
         .await;
     };
-    let batch_started_at = Instant::now();
-    // Every later item of this batch is still queued here, so this deadline
-    // already covers the oldest reliable item the batch can own. A later lossy
-    // item has the same write-progress deadline.
-    let deadline = queued_write_deadline(
-        &first,
-        batcher.oldest_reliable_enqueued_at(),
-        receiver,
-        max_sojourn,
-        batch_started_at,
-        false,
-    );
     let mut batch = BatchAccounting::new(receiver, server, *player_id);
     if !batch.push(first.class(), first_len) {
         // A new batch always has room. If it had none, the single-item path
