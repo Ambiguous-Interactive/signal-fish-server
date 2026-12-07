@@ -28,9 +28,14 @@
 (*                      outcome; its full-queue dynamics live in           *)
 (*                      DeliveryContract.tla)                              *)
 (*   WriteStart         the send task popping a message and starting the   *)
-(*                      socket write (send_single_message / send_batch)    *)
-(*   WriteFinish        the peer draining the write — UNFAIR: never        *)
-(*                      scheduled models the wedged write                  *)
+(*                      socket write (send_single_message / send_batch,    *)
+(*                      or the first item of send_coalesced)               *)
+(*   WriteFeed          send_coalesced popping one more queued item into   *)
+(*                      the same write before its one flush (#1928), up to *)
+(*                      MaxBatch = MAX_COALESCED_FRAMES items              *)
+(*   WriteFinish        the peer draining the write — every item of the    *)
+(*                      batch at once — UNFAIR: never scheduled models the *)
+(*                      wedged write                                       *)
 (*   RequestClose*      ConnectionCloseSignal::request_close (slow         *)
 (*                      consumer / lifecycle eviction; first reason wins)  *)
 (*   RecvPeerClose      the peer closing (or erroring) the socket: the     *)
@@ -46,10 +51,9 @@
 (*   SendTaskExit       the select! close arm firing: the write loop is    *)
 (*                      cancelled WHEREVER it was (including mid-write),   *)
 (*                      finalize counts rx.len() + batcher.len() [+ the    *)
-(*                      cancelled in-flight write — the model counts it    *)
-(*                      dropped too, strengthening the code's "misses at   *)
-(*                      most the one frame actively on the wire" to exact  *)
-(*                      conservation] as dropped, then the task exits      *)
+(*                      items of the cancelled in-flight write, which      *)
+(*                      SendAccounting's or BatchAccounting's drop counts  *)
+(*                      abandoned] as dropped, then the task exits         *)
 (*   RecvTaskExit       the receive task's close-listener select arm       *)
 (*   ReleaseResource    handle_socket's final join + unregister: the       *)
 (*                      socket fd drops when both halves are done          *)
@@ -58,7 +62,18 @@
 (* a closed channel (requires every delivery handle dropped, which in the  *)
 (* server always travels through unregistration — i.e. a close request);   *)
 (* post-exit deliveries resolving ChannelClosed (DeliveryContract's        *)
-(* SendChannelClosed).                                                     *)
+(* SendChannelClosed). Three abstractions of the coalesced write (#1928):  *)
+(*   - qlen also counts the one item a coalesced write can stage in the    *)
+(*     batcher. The code frees that item's queue slot, so the model's      *)
+(*     capacity guard is one item tighter than the code's. Conservation is *)
+(*     unchanged.                                                          *)
+(*   - The model does not separate a write's feed and flush phases, so     *)
+(*     WriteFeed may also add an item while the flush waits. This only     *)
+(*     adds behaviors.                                                     *)
+(*   - "dropped" means counted abandoned. A cancelled write's frames have  *)
+(*     an unknown wire position, and the farewell or close frame may still *)
+(*     flush them to the peer. The queue fence that stops teardown from    *)
+(*     writing anything queued behind them is outside this model.          *)
 (*                                                                         *)
 (* NON-VACUITY (verified during development, keep reproducible): setting   *)
 (* the `NoPreemptionBug` constant to TRUE makes the send task observe the  *)
@@ -69,28 +84,43 @@
 (* RequestCloseSlow -> the receive task exits, but the send task can       *)
 (* never observe the close — the behavior stutters forever with            *)
 (* sendTask = "Running". The checked configuration pins                    *)
-(* `NoPreemptionBug = FALSE`; flip it locally to watch the property catch  *)
-(* the zombie.                                                             *)
+(* `NoPreemptionBug = FALSE`; flipping it makes the property catch         *)
+(* the zombie. ConnectionTeardown_NoPreemption_ExpectedFailure.cfg pins    *)
+(* that violation in CI.                                                   *)
+(*                                                                         *)
+(* A coalesced write (#1928) owns up to MaxBatch items. Setting            *)
+(* `DropHeadOnlyBug = TRUE` makes a cancelled write count only its first   *)
+(* item dropped; ConnectionTeardown_DropHeadOnly_ExpectedFailure.cfg pins  *)
+(* the resulting `DropAccounting` violation, which also proves the checked *)
+(* configuration reaches a write that owns more than one item.             *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     MessageBudget, \* deliveries enqueued onto the connection (keep tiny: 3)
     QueueCapacity, \* bounded outbound queue slots (keep tiny: 2)
-    NoPreemptionBug \* TRUE: the socket write is NOT select!'d against the
-                    \* close, so a wedged write blocks exit forever (must
-                    \* violate NoZombie; FALSE in checked configs)
+    MaxBatch,      \* most items one coalesced socket write owns
+                   \* (MAX_COALESCED_FRAMES; keep tiny: 2)
+    NoPreemptionBug, \* TRUE: the socket write is NOT select!'d against the
+                     \* close, so a wedged write blocks exit forever (must
+                     \* violate NoZombie; FALSE in checked configs)
+    DropHeadOnlyBug  \* TRUE: a cancelled coalesced write counts only its
+                     \* first item dropped (must violate DropAccounting;
+                     \* FALSE in checked configs)
 
 ASSUME /\ MessageBudget \in Nat \ {0}
        /\ QueueCapacity \in Nat \ {0}
+       /\ MaxBatch \in Nat \ {0}
        /\ NoPreemptionBug \in BOOLEAN
+       /\ DropHeadOnlyBug \in BOOLEAN
 
 VARIABLES
     sendTask,    \* "Running" | "Exited"
     recvTask,    \* "Running" | "Exited"
     closeReason, \* "None" | "SlowConsumer" | "Lifecycle" (first wins)
     qlen,        \* messages sitting in the bounded outbound queue
-    inFlight,    \* 0 | 1: a socket write in progress (possibly wedged)
+    inFlight,    \* 0..MaxBatch: items owned by the socket write in
+                 \* progress (possibly wedged); 0 means no write
     sent,        \* messages ever enqueued (deliveries + farewell)
     written,     \* messages fully written to the socket
     dropped,     \* messages abandoned with the closing connection
@@ -101,6 +131,8 @@ VARIABLES
 
 vars == <<sendTask, recvTask, closeReason, qlen, inFlight, sent, written,
           dropped, farewell, released>>
+
+Min(a, b) == IF a < b THEN a ELSE b
 
 (* First close reason wins — later requests must not overwrite it. *)
 RequestClose(reason) ==
@@ -142,14 +174,30 @@ WriteStart ==
     /\ UNCHANGED <<sendTask, recvTask, closeReason, sent, written, dropped,
                    farewell, released>>
 
-(* The peer drains the write. Deliberately UNFAIR: a peer that stopped      *)
-(* reading means TLC never schedules this — the wedged-write state the      *)
-(* close preemption must overcome.                                          *)
+(* send_coalesced pops one more queued item into the write in progress,     *)
+(* and feeds its frame before the write's one flush (#1928). The writer     *)
+(* never waits for an item, so a feed happens only while one is queued.     *)
+(* Unlike WriteStart it has no close guard: the close select! is checked    *)
+(* only between polls, so a write already in progress can still feed        *)
+(* items after another thread requests the close.                           *)
+WriteFeed ==
+    /\ sendTask = "Running"
+    /\ inFlight \in 1..(MaxBatch - 1)
+    /\ qlen > 0
+    /\ qlen' = qlen - 1
+    /\ inFlight' = inFlight + 1
+    /\ UNCHANGED <<sendTask, recvTask, closeReason, sent, written, dropped,
+                   farewell, released>>
+
+(* The peer drains the write: one flush writes every item the write owns.   *)
+(* Deliberately UNFAIR: a peer that stopped reading means TLC never         *)
+(* schedules this — the wedged-write state the close preemption must        *)
+(* overcome.                                                                *)
 WriteFinish ==
     /\ sendTask = "Running"
-    /\ inFlight = 1
+    /\ inFlight > 0
     /\ inFlight' = 0
-    /\ written' = written + 1
+    /\ written' = written + inFlight
     /\ UNCHANGED <<sendTask, recvTask, closeReason, qlen, sent, dropped,
                    farewell, released>>
 
@@ -223,7 +271,8 @@ SendTaskExit ==
     /\ closeReason # "None"
     /\ (NoPreemptionBug => inFlight = 0)
     /\ sendTask' = "Exited"
-    /\ dropped' = dropped + qlen + inFlight
+    /\ dropped' = dropped + qlen
+                  + IF DropHeadOnlyBug THEN Min(inFlight, 1) ELSE inFlight
     /\ qlen' = 0
     /\ inFlight' = 0
     /\ UNCHANGED <<recvTask, closeReason, sent, written, farewell, released>>
@@ -258,6 +307,7 @@ Done ==
 Next ==
     \/ Enqueue
     \/ WriteStart
+    \/ WriteFeed
     \/ WriteFinish
     \/ RequestCloseSlow
     \/ RequestCloseLifecycle
@@ -290,7 +340,7 @@ TypeOK ==
     /\ recvTask \in {"Running", "Exited"}
     /\ closeReason \in {"None", "SlowConsumer", "Lifecycle"}
     /\ qlen \in 0..QueueCapacity
-    /\ inFlight \in 0..1
+    /\ inFlight \in 0..MaxBatch
     /\ sent \in 0..(MessageBudget + 1)
     /\ written \in 0..(MessageBudget + 1)
     /\ dropped \in 0..(MessageBudget + 1)
