@@ -591,6 +591,8 @@ async fn small_reliable_relay_scenario_passes_and_artifacts_replay_to_the_same_s
             "signal_fish_socket_write_bytes_total",
             "signal_fish_socket_reads_total",
             "signal_fish_socket_read_bytes_total",
+            "signal_fish_websocket_flush_frames_sum",
+            "signal_fish_websocket_flush_frames_count",
         ] {
             assert!(
                 sample
@@ -628,23 +630,30 @@ async fn small_reliable_relay_scenario_passes_and_artifacts_replay_to_the_same_s
         .expect("summary server resources");
     assert_eq!(resources.first_t_us, intervals[0].t_us);
     assert_eq!(resources.last_t_us, last.t_us);
-    // The spawned server is fresh, so its lifetime count covers every
+    // The spawned server is fresh, so its lifetime counts cover every
     // receipt. The summary window starts at the first sample, one interval
-    // after the epoch, so it can miss early warm-up receipts.
-    let lifetime_writes = last.counters["signal_fish_socket_writes_total"]
-        .as_u64()
-        .expect("lifetime socket writes");
+    // after the epoch, so it can miss early warm-up receipts. One write can
+    // carry several frames (#1928), so receipts are bounded by the frames
+    // the live flushes carried, and each flush takes at least one write.
+    let lifetime = |name: &str| last.counters[name].as_u64().expect(name);
+    let lifetime_writes = lifetime("signal_fish_socket_writes_total");
+    let flushes = lifetime("signal_fish_websocket_flush_frames_count");
+    let flushed_frames = lifetime("signal_fish_websocket_flush_frames_sum");
     assert!(
-        lifetime_writes >= outcome.summary.totals.receipts,
-        "each relayed frame takes at least one socket write: {lifetime_writes} writes, \
+        flushed_frames >= outcome.summary.totals.receipts,
+        "each relayed frame rides one live flush: {flushed_frames} flushed frames, \
          {} receipts",
         outcome.summary.totals.receipts
+    );
+    assert!(
+        lifetime_writes >= flushes,
+        "each live flush takes at least one socket write: {lifetime_writes} writes, \
+         {flushes} flushes"
     );
     let socket_writes = resources.socket_writes.expect("socket write delta");
     assert!(socket_writes > 0 && socket_writes <= lifetime_writes);
     // Socket bytes carry framing and HTTP on top of payload bytes. Compare
     // lifetime totals with lifetime totals.
-    let lifetime = |name: &str| last.counters[name].as_u64().expect(name);
     assert!(lifetime("signal_fish_socket_write_bytes_total") >= egress_bytes);
     assert!(lifetime("signal_fish_socket_read_bytes_total") >= relay_bytes);
     assert!(resources.socket_reads.expect("socket read delta") > 0);

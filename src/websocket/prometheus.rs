@@ -292,6 +292,24 @@ pub(crate) fn render_prometheus_metrics(
             .connections
             .websocket_ping_probes_cancelled_activity,
     );
+    {
+        let flushes = &snapshot.connections.websocket_flush_frames;
+        let name = "signal_fish_websocket_flush_frames";
+        let _ = writeln!(
+            buf,
+            "# HELP {name} Frames each live write of queued items flushed to the socket; a coalesced write carries up to 16 frames and a single-item write 1; close flushes, Pings, close frames and unsupported-format reports do not count"
+        );
+        let _ = writeln!(buf, "# TYPE {name} histogram");
+        for (bound, cumulative) in crate::metrics::FLUSH_FRAME_BUCKETS
+            .iter()
+            .zip(flushes.cumulative_buckets)
+        {
+            let _ = writeln!(buf, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+        }
+        let _ = writeln!(buf, "{name}_bucket{{le=\"+Inf\"}} {}", flushes.count);
+        let _ = writeln!(buf, "{name}_sum {}", flushes.frames);
+        let _ = writeln!(buf, "{name}_count {}", flushes.count);
+    }
     emit_latency_metrics(
         &mut buf,
         "signal_fish_websocket_ping_rtt",
@@ -851,6 +869,45 @@ mod tests {
             .expect("rendered metric must exist")
             .parse()
             .expect("rendered metric must be an exact u64")
+    }
+
+    /// #1928: frames per live flush is a standard Prometheus histogram with
+    /// cumulative `le` buckets, `+Inf`, `_sum` and `_count`.
+    #[tokio::test]
+    async fn flush_frames_render_as_a_histogram() {
+        let metrics = ServerMetrics::new();
+        for frames in [1, 3, 8] {
+            metrics.record_websocket_flush_frames(frames);
+        }
+
+        let rendered = render(&metrics.snapshot().await);
+
+        for line in [
+            "# TYPE signal_fish_websocket_flush_frames histogram",
+            "signal_fish_websocket_flush_frames_bucket{le=\"1\"} 1",
+            "signal_fish_websocket_flush_frames_bucket{le=\"2\"} 1",
+            "signal_fish_websocket_flush_frames_bucket{le=\"4\"} 2",
+            "signal_fish_websocket_flush_frames_bucket{le=\"8\"} 3",
+            "signal_fish_websocket_flush_frames_bucket{le=\"16\"} 3",
+            "signal_fish_websocket_flush_frames_bucket{le=\"+Inf\"} 3",
+            "signal_fish_websocket_flush_frames_sum 12",
+            "signal_fish_websocket_flush_frames_count 3",
+        ] {
+            assert!(
+                rendered.lines().any(|rendered_line| rendered_line == line),
+                "missing {line:?}"
+            );
+        }
+    }
+
+    /// #1928: the largest bucket is the coalesced-write cap, so every write
+    /// the writer makes lands in a bounded bucket.
+    #[test]
+    fn flush_frame_buckets_end_at_the_coalesced_frame_cap() {
+        assert_eq!(
+            crate::metrics::FLUSH_FRAME_BUCKETS.last().copied(),
+            u64::try_from(crate::websocket::sending::MAX_COALESCED_FRAMES).ok()
+        );
     }
 
     /// The HELP lines are the operator-facing contract for alerting on these

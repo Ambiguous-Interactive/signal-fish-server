@@ -537,6 +537,7 @@ pub(super) async fn send_coalesced(
     let frames = batch.len();
     let payload_bytes = batch.complete_written();
     charge_egress_bytes(&server.metrics(), Some(payload_bytes));
+    server.metrics().record_websocket_flush_frames(frames);
     record_outbound_probe_activity(ping_probe_state, Instant::now());
     #[cfg(feature = "trace-validation")]
     for delivery_id in trace_writes {
@@ -744,8 +745,6 @@ pub(super) async fn send_queued(
     max_sojourn: Duration,
     write_phase: WritePhase,
 ) -> Result<(), QueueWriteError> {
-    #[cfg(not(feature = "trace-validation"))]
-    let _ = write_phase;
     #[cfg(feature = "trace-validation")]
     let trace_write = traced_message(&queued).and_then(|message| {
         close_signal.start_trace_write(message, write_phase == WritePhase::CloseFlush)
@@ -896,6 +895,10 @@ pub(super) async fn send_queued(
         }
         Err(error) => return Err(error),
     };
+    if disposition == SendDisposition::Written && write_phase == WritePhase::Live {
+        // A single-item live write flushes one frame (#1928).
+        server.metrics().record_websocket_flush_frames(1);
+    }
     finish_send_accounting(
         disposition,
         &mut accounting,

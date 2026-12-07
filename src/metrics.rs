@@ -63,6 +63,69 @@ impl DeliveryClassAtomicCounters {
     }
 }
 
+/// Number of bounded frames-per-flush buckets (#1928).
+pub const FLUSH_FRAME_BUCKET_COUNT: usize = 5;
+
+/// Upper bounds of the bounded frames-per-flush buckets (#1928). The last
+/// bound is the coalesced-write cap, `MAX_COALESCED_FRAMES`.
+pub const FLUSH_FRAME_BUCKETS: [u64; FLUSH_FRAME_BUCKET_COUNT] = [1, 2, 4, 8, 16];
+
+/// Live writes of queued items by the frames each one flushed (#1928). A
+/// coalesced write records the frames it carried and a single-item write,
+/// a queued `DeliveryReport` included, records 1. Close flushes, Pings,
+/// close frames, pending unsupported-format reports and undeliverable-data
+/// notices do not count.
+#[derive(Debug, Default)]
+pub struct FlushFramesHistogram {
+    /// Writes per bounded bucket, not cumulative: 1, 2, 3-4, 5-8 and 9-16
+    /// frames.
+    buckets: [AtomicU64; FLUSH_FRAME_BUCKET_COUNT],
+    /// Writes above the largest bound. The writer never makes one.
+    overflow: AtomicU64,
+    frames: AtomicU64,
+}
+
+impl FlushFramesHistogram {
+    fn record(&self, frames: usize) {
+        let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+        let bucket = FLUSH_FRAME_BUCKETS
+            .iter()
+            .zip(&self.buckets)
+            .find_map(|(bound, bucket)| (frames <= *bound).then_some(bucket))
+            .unwrap_or(&self.overflow);
+        bucket.fetch_add(1, Ordering::Relaxed);
+        self.frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// The count is the sum of the same bucket loads, so a snapshot taken
+    /// during a record never shows a bucket above `+Inf`.
+    fn snapshot(&self) -> FlushFramesMetrics {
+        let mut cumulative_buckets = [0; FLUSH_FRAME_BUCKET_COUNT];
+        let mut running = 0_u64;
+        for (cumulative, bucket) in cumulative_buckets.iter_mut().zip(&self.buckets) {
+            running = running.saturating_add(bucket.load(Ordering::Relaxed));
+            *cumulative = running;
+        }
+        FlushFramesMetrics {
+            cumulative_buckets,
+            count: running.saturating_add(self.overflow.load(Ordering::Relaxed)),
+            frames: self.frames.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Snapshot of [`FlushFramesHistogram`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct FlushFramesMetrics {
+    /// Live writes with at most `FLUSH_FRAME_BUCKETS[i]` frames, that is
+    /// 1, 2, 4, 8 and 16.
+    pub cumulative_buckets: [u64; FLUSH_FRAME_BUCKET_COUNT],
+    /// Every live write, including any above the largest bound.
+    pub count: u64,
+    /// Frames those writes flushed.
+    pub frames: u64,
+}
+
 /// Comprehensive metrics collection for in-memory signaling server
 #[derive(Debug)]
 pub struct ServerMetrics {
@@ -141,6 +204,8 @@ pub struct ServerMetrics {
     /// Outstanding liveness probes cancelled when a non-Pong inbound frame
     /// proved the connection active after the Ping write began.
     pub websocket_ping_probes_cancelled_activity: AtomicU64,
+    /// Live writes of queued items by the frames each one flushed (#1928).
+    pub websocket_flush_frames: FlushFramesHistogram,
     /// Delivery attempts routed through the reliable server delivery and
     /// reservation paths: one per message per recipient, counted before the
     /// outcome is known. Together with
@@ -438,6 +503,9 @@ pub struct ConnectionMetrics {
     pub websocket_ping_timeouts: u64,
     pub websocket_ping_probes_skipped_activity: u64,
     pub websocket_ping_probes_cancelled_activity: u64,
+    /// Live writes of queued items by the frames each one flushed (#1928).
+    #[serde(default)]
+    pub websocket_flush_frames: FlushFramesMetrics,
     pub websocket_ping_rtt: OperationLatencyMetrics,
     pub websocket_delivery_attempts: u64,
     pub websocket_deliveries_enqueued: u64,
@@ -699,6 +767,7 @@ impl ServerMetrics {
             websocket_ping_timeouts: AtomicU64::new(0),
             websocket_ping_probes_skipped_activity: AtomicU64::new(0),
             websocket_ping_probes_cancelled_activity: AtomicU64::new(0),
+            websocket_flush_frames: FlushFramesHistogram::default(),
             websocket_delivery_attempts: AtomicU64::new(0),
             websocket_deliveries_enqueued: AtomicU64::new(0),
             websocket_deliveries_channel_closed: AtomicU64::new(0),
@@ -883,6 +952,12 @@ impl ServerMetrics {
     pub fn increment_websocket_ping_probes_cancelled_activity(&self) {
         self.websocket_ping_probes_cancelled_activity
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one live write of queued items that flushed `frames` frames
+    /// (#1928).
+    pub fn record_websocket_flush_frames(&self, frames: usize) {
+        self.websocket_flush_frames.record(frames);
     }
 
     pub async fn record_websocket_ping_rtt(&self, duration: Duration) {
@@ -1648,6 +1723,7 @@ impl ServerMetrics {
                 websocket_ping_probes_cancelled_activity: self
                     .websocket_ping_probes_cancelled_activity
                     .load(Ordering::Relaxed),
+                websocket_flush_frames: self.websocket_flush_frames.snapshot(),
                 websocket_ping_rtt,
                 websocket_delivery_attempts: self
                     .websocket_delivery_attempts
@@ -2479,6 +2555,23 @@ mod tests {
         assert_eq!(upgrades.accepted, 1);
         assert_eq!(upgrades.failed_after_accept, 1);
         assert_eq!(upgrades.attempts, upgrades.accepted);
+    }
+
+    /// #1928: each live write of queued items lands in one bucket by the
+    /// frames it flushed. Buckets are cumulative, a count above the largest
+    /// bound reaches only the total, and `frames` sums every write.
+    #[tokio::test]
+    async fn flush_frames_histogram_counts_live_writes_by_frames() {
+        let metrics = ServerMetrics::new();
+        for frames in [1, 1, 3, 16, 17] {
+            metrics.record_websocket_flush_frames(frames);
+        }
+
+        let flushes = metrics.snapshot().await.connections.websocket_flush_frames;
+
+        assert_eq!(flushes.cumulative_buckets, [2, 2, 3, 3, 4]);
+        assert_eq!(flushes.count, 5);
+        assert_eq!(flushes.frames, 38);
     }
 
     /// Retry-success rates must read `null` (never a fabricated `1.0`) while

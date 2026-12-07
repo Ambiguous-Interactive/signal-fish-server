@@ -470,6 +470,12 @@ They count read and write calls that move at least one byte on the TCP sockets t
 zero-byte writes do not count. All HTTP traffic counts, including metrics scrapes. A partial write counts once. Embedders that serve through `bind_serve_listener`
 and `axum::serve` are not counted.
 
+Live writes of queued items are exported as the `signal_fish_websocket_flush_frames` histogram (`_bucket{le=...}`, `_sum`, `_count`), with buckets at 1, 2, 4, 8 and 16 frames.
+Each write counts once, with the frames it flushed; control and queued `DeliveryReport` writes count as 1. `_sum / _count` is the mean number of frames per flush. A mean near 1
+means that each write found one frame ready. That is normal for sparse traffic, and it is also what happens with `websocket.enable_batching` on, because timer batching flushes
+each frame alone. Close flushes, Pings, close frames, pending unsupported-format reports and undeliverable-data notices are not counted. The JSON snapshot has the same data at
+`metricsSnapshot.connections.websocket_flush_frames`.
+
 ### Rate-Limit Rejection Forensics
 
 The global rejection counters say that the server rejects. The server log says who. Each limiter writes two info lines per affected player or room per window:
