@@ -3697,10 +3697,11 @@ mod tests {
             matches!(coalesced, Err(TryReceiveError::AccountabilityFailed)),
             "the breach must stop the coalesced pop: {coalesced:?}"
         );
-        assert!(matches!(
-            rx.try_recv(),
-            Err(TryReceiveError::AccountabilityFailed)
-        ));
+        let unbatched = rx.try_recv();
+        assert!(
+            matches!(unbatched, Err(TryReceiveError::AccountabilityFailed)),
+            "the breach must stop the unbatched pop: {unbatched:?}"
+        );
         assert_eq!(rx.len(), 1, "a refused pop leaves the data queued");
     }
 

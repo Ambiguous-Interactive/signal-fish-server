@@ -5,7 +5,7 @@
     {
       "path": "src/coordination/outbound_queue.rs",
       "before": "d5b12e7f9847162edbb3843038011556fa316aa3",
-      "after": "dbbd82c88112256ac185f38e3cf326d812153512"
+      "after": "97dd0a1dc65813a8b6cd30ab6f7cb37a6038362f"
     },
     {
       "path": "src/metrics.rs",
