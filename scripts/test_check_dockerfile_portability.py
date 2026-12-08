@@ -11,6 +11,16 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKER = REPO_ROOT / "scripts" / "check-dockerfile-portability.sh"
 BASH = shutil.which("bash") or "bash"
+GIT_REQUIRED = unittest.skipIf(
+    shutil.which("git") is None, "git is required for this control"
+)
+
+
+def git_free_environment():
+    """Return the current environment without inherited Git variables."""
+    return {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
 
 
 class DockerfilePortabilityTests(unittest.TestCase):
@@ -24,14 +34,27 @@ class DockerfilePortabilityTests(unittest.TestCase):
         path.write_text(textwrap.dedent(content).lstrip(), encoding="utf-8")
         return path
 
-    def run_checker(self, *arguments, cwd=None):
+    def run_checker(self, *arguments, cwd=None, env=None):
         return subprocess.run(
             [BASH, str(CHECKER), *arguments],
             cwd=cwd or self.directory,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
+        )
+
+    def git(self, *arguments, cwd=None, stdin=None):
+        return subprocess.run(
+            ["git", *arguments],
+            cwd=cwd or self.directory,
+            env=git_free_environment(),
+            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
         )
 
     def assert_fails(self, content, expected):
@@ -1333,6 +1356,57 @@ class DockerfilePortabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("./Dockerfile.one:2:", result.stdout)
         self.assertIn("./app.Dockerfile:2:", result.stdout)
+
+    @GIT_REQUIRED
+    def test_discovery_in_git_skips_ignored_trees(self):
+        self.git("init", "--quiet")
+        (self.directory / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+        (self.directory / "ignored").mkdir()
+        self.write_dockerfile(
+            "FROM debian:bookworm\nRUN echo {a,b}\n", "ignored/Dockerfile"
+        )
+        (self.directory / "nested").mkdir()
+        self.write_dockerfile(
+            "FROM debian:bookworm\nRUN echo {c,d}\n", "nested/app.Dockerfile"
+        )
+        self.write_dockerfile("FROM debian:bookworm\nRUN echo hello\n")
+        result = self.run_checker(env=git_free_environment())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Found 2 Dockerfile(s)", result.stdout)
+        self.assertIn("./nested/app.Dockerfile:2:", result.stdout)
+        self.assertNotIn("ignored/Dockerfile", result.stdout)
+
+    @GIT_REQUIRED
+    def test_discovery_lists_a_conflicted_dockerfile_once(self):
+        self.git("init", "--quiet")
+        self.write_dockerfile("FROM debian:bookworm\nRUN echo {a,b}\n")
+        blob = self.git("hash-object", "-w", "Dockerfile").stdout.strip()
+        stages = "".join(f"100644 {blob} {stage}\tDockerfile\n" for stage in (1, 2, 3))
+        self.git("update-index", "--index-info", stdin=stages)
+        result = self.run_checker(env=git_free_environment())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Found 1 Dockerfile(s)", result.stdout)
+        self.assertEqual(result.stdout.count("./Dockerfile:2:"), 1, result.stdout)
+
+    @GIT_REQUIRED
+    def test_discovery_ignores_an_inherited_git_dir(self):
+        other = self.directory / "other"
+        work = self.directory / "work"
+        other.mkdir()
+        work.mkdir()
+        self.git("init", "--quiet", cwd=other)
+        exclude = other / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("Dockerfile\n", encoding="utf-8")
+        self.git("init", "--quiet", cwd=work)
+        self.write_dockerfile(
+            "FROM debian:bookworm\nRUN echo {a,b}\n", "work/Dockerfile"
+        )
+        environment = git_free_environment()
+        environment["GIT_DIR"] = str(other / ".git")
+        result = self.run_checker(cwd=work, env=environment)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("./Dockerfile:2:", result.stdout)
 
     @unittest.skipIf(os.name == "nt", "symlink creation needs extra privileges")
     def test_discovery_skips_a_dangling_symlink(self):

@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,27 @@ EXIT_USAGE = 2
 
 DEFAULT_SHELL: Tuple[str, ...] = ("/bin/sh", "-c")
 EXCLUDED_ROOT_DIRECTORIES = frozenset({"target", "third_party", ".git"})
+# Variables that point Git at a repository other than the one at the working
+# directory. Git 2.56 prints this set for `git rev-parse --local-env-vars`.
+GIT_REPOSITORY_VARIABLES = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
 POSIX_SHELLS = frozenset({"ash", "bash", "dash", "sh"})
 COMMAND_SEPARATORS = frozenset(
     {
@@ -1826,9 +1848,64 @@ def check_dockerfile(path: Path, name: str, reporter: Reporter) -> None:
         reporter.success(f"{name}: {run_count} RUN command(s) pass portability checks")
 
 
+def is_dockerfile_name(filename: str) -> bool:
+    """Return whether a file name follows a Dockerfile naming convention."""
+    return (
+        filename == "Dockerfile"
+        or filename.startswith("Dockerfile.")
+        or filename.endswith(".Dockerfile")
+    )
+
+
+def git_candidate_paths(root: Path) -> Optional[List[str]]:
+    """List tracked and unignored untracked files below root, or None.
+
+    Git skips ignored trees such as ``progress/`` and nested Cargo ``target/``
+    directories. A filesystem walk would read all of them, which took minutes on
+    a slow mount. None means root is not in a Git work tree, or Git is missing.
+    """
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in GIT_REPOSITORY_VARIABLES
+    }
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            env=environment,
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    # An unmerged path has one index entry per conflict stage.
+    paths = (os.fsdecode(chunk) for chunk in result.stdout.split(b"\0") if chunk)
+    return list(dict.fromkeys(paths))
+
+
 def discover_dockerfiles(root: Path) -> List[Path]:
-    """Find Dockerfiles in the repository, excluding generated trees."""
+    """Find Dockerfiles in the repository, excluding generated trees.
+
+    Inside a Git work tree, the candidates are the files Git would commit, so
+    a local run checks what CI checks. Outside Git, the root is walked.
+    """
     dockerfiles: List[Path] = []
+    candidates = git_candidate_paths(root)
+    if candidates is not None:
+        for candidate in candidates:
+            parts = candidate.split("/")
+            if parts[0] in EXCLUDED_ROOT_DIRECTORIES:
+                continue
+            if not is_dockerfile_name(parts[-1]):
+                continue
+            path = root.joinpath(*parts)
+            if path.is_file():
+                dockerfiles.append(path)
+        return sorted(dockerfiles, key=lambda path: path.as_posix())
+
     for directory, subdirectories, filenames in os.walk(root):
         current = Path(directory)
         if current == root:
@@ -1839,11 +1916,7 @@ def discover_dockerfiles(root: Path) -> List[Path]:
             ]
         subdirectories.sort()
         for filename in filenames:
-            if (
-                filename == "Dockerfile"
-                or filename.startswith("Dockerfile.")
-                or filename.endswith(".Dockerfile")
-            ):
+            if is_dockerfile_name(filename):
                 path = current / filename
                 if path.is_file():
                     dockerfiles.append(path)
