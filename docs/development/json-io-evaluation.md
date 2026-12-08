@@ -1240,7 +1240,65 @@ Graviton.
 
 ### #1931 tuned builds
 
-Pending.
+Part 1, 2026-12-08: local aarch64 measurement. All arms build `b3632b43`
+with the Dockerfile's flags (`cargo build --locked --release --features
+tls --bin signal-fish-server`), each in its own target directory. The host
+is a Qualcomm Oryon-1, not the Neoverse-N1 of production.
+
+- A: the baseline.
+- B: `RUSTFLAGS="-C target-cpu=neoverse-n1"`. Atomics are inline LSE
+  instructions (18,398 in the binary; A has 27, all inside the outline
+  helpers).
+- C: PGO, built by hand with the steps that `cargo pgo` wraps:
+  `-Cprofile-generate`, one training run each of C2, C4 and C16 at seed 2,
+  `llvm-profdata merge` (rustup `llvm-tools-preview`, toolchain 1.94.0),
+  then `-Cprofile-use`.
+- D: B plus C.
+
+The order was A B C D D C B A A B C D D C B A A B C D, and each position
+ran C4, then C16, at seed 1: 5 runs per arm per cell. The cells, the CPU
+pinning and the CPU measure are the ones in #1929 part 6. One runner
+binary drove all arms.
+
+These targets were registered on #1931 before the first build. Under
+the #1921 rule for a build variant, an arm is a local candidate when, in C4
+or C16, its median CPU per receipt is at least 5% below A's median and
+below A's minimum, and every run is valid. The final decision for each
+arm needs c6g.large (step 1), and an accepted variant also needs the
+amd64 check (step 2).
+
+Median of 5 runs (min-max). CPU in us per receipt.
+
+| Cell | Arm | CPU | User | System | Context switches | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| C4 | A | 15.1 (14.9-15.5) | 5.4 | 9.8 | 0.037 | 3.48 (3.32-3.66) |
+| C4 | B | 15.0 (14.2-15.7) | 5.4 | 9.5 | 0.035 | 3.43 (3.28-3.51) |
+| C4 | C | 13.4 (13.1-13.7) | 4.3 | 9.1 | 0.034 | 3.21 (3.19-3.29) |
+| C4 | D | 13.5 (13.0-15.1) | 4.3 | 9.4 | 0.035 | 3.34 (3.14-3.93) |
+| C16 | A | 12.8 (12.4-12.9) | 4.4 | 8.3 | 0.076 | 3.18 (3.15-3.57) |
+| C16 | B | 12.7 (12.5-12.9) | 4.2 | 8.5 | 0.076 | 3.15 (2.84-3.56) |
+| C16 | C | 11.8 (11.6-12.0) | 3.6 | 8.2 | 0.054 | 3.11 (2.65-3.40) |
+| C16 | D | 11.7 (11.0-11.8) | 3.5 | 8.2 | 0.056 | 3.21 (3.10-3.40) |
+
+- B is below the threshold on this host: CPU fell 0.6% in C4 and 0.5% in
+  C16, inside A's range. Oryon may run the outline-atomic helpers more
+  cheaply than Neoverse-N1, so c6g.large decides B.
+- C is a local candidate. CPU fell 11.0% in C4 and 7.8% in C16, and both
+  medians are below A's minimum. User time fell 19.0% and 16.9%.
+- D is a local candidate. CPU fell 10.4% in C4 and 8.8% in C16, and both
+  medians are below A's minimum. It is not better than C beyond the noise.
+- With PGO (C and D), context switches per receipt in C16 fell by 26-29%.
+- All 40 runs were valid.
+- Limits: the training cells are the measured cells (other seed), so the
+  gain is likely an upper bound for other traffic. The profiles also hold
+  the build scripts that ran during the instrumented build. A PGO
+  profile is specific to its source and target, so a release must
+  regenerate it.
+- C needs no CPU feature beyond the generic target, so it could also
+  serve the generic image. That choice, and the release work of step 4,
+  wait for the c6g.large and c6i.large results.
+- The runs, the build logs, the scripts and the analysis are kept locally
+  under `progress/20261208-1931-local/`, which is gitignored.
 
 ### signal-fish-cloud#1320 nginx CPU on the origin
 
