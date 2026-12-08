@@ -399,15 +399,23 @@ struct PayloadCheck<'k, 'de> {
 }
 
 impl<'de> PayloadCheck<'_, 'de> {
+    /// The levels left inside this container. A container counts as a level
+    /// also when it is empty, as in the typed parse.
+    fn inner_depth<E>(&self) -> Result<u8, E>
+    where
+        E: de::Error,
+    {
+        self.depth_left
+            .checked_sub(1)
+            .ok_or_else(|| E::custom("payload nests too deeply"))
+    }
+
     /// One container level down, with the same key stack.
     fn child<E>(&mut self) -> Result<PayloadCheck<'_, 'de>, E>
     where
         E: de::Error,
     {
-        let depth_left = self
-            .depth_left
-            .checked_sub(1)
-            .ok_or_else(|| E::custom("payload nests too deeply"))?;
+        let depth_left = self.inner_depth()?;
         Ok(PayloadCheck {
             depth_left,
             keys: &mut *self.keys,
@@ -469,6 +477,8 @@ impl<'de> Visitor<'de> for PayloadCheck<'_, 'de> {
     where
         A: MapAccess<'de>,
     {
+        // Check the level before the first key: an empty object counts too.
+        self.inner_depth::<A::Error>()?;
         // The first keys stay in `inline` and are compared one by one, so a
         // typical payload object allocates nothing. A wider object moves its
         // keys to the shared stack and sorts them at the end.
@@ -1010,32 +1020,40 @@ mod tests {
     }
 
     fn nested(kind: char, depth: usize) -> String {
+        nested_around(kind, depth, "0")
+    }
+
+    /// `depth` levels of arrays or objects around `leaf`.
+    fn nested_around(kind: char, depth: usize, leaf: &str) -> String {
         let (open, close) = match kind {
             '[' => ("[", "]"),
             _ => (r#"{"a":"#, "}"),
         };
-        format!("{}0{}", open.repeat(depth), close.repeat(depth))
+        format!("{}{leaf}{}", open.repeat(depth), close.repeat(depth))
     }
 
     /// The payload depth limit is the typed parse's limit: 125 levels inside
-    /// the envelope and content objects.
+    /// the envelope and content objects. An empty array or object counts as
+    /// a level, also at the innermost position.
     #[test]
     fn payload_depth_limit_matches_the_typed_parse() {
         for depth in 120..=130 {
             for kind in ['[', '{'] {
-                let payload = nested(kind, depth);
-                for frame in [game_data(&payload), signal(&payload)] {
-                    let typed_accepts = typed(&frame).is_ok();
-                    assert_eq!(
-                        typed_accepts,
-                        depth <= usize::from(PAYLOAD_MAX_DEPTH),
-                        "typed depth limit at {depth} {kind}"
-                    );
-                    assert_eq!(
-                        parse_raw_relay(&frame).is_some(),
-                        typed_accepts,
-                        "fast path at depth {depth} {kind}"
-                    );
+                for (leaf, leaf_levels) in [("0", 0), ("[]", 1), ("{}", 1)] {
+                    let payload = nested_around(kind, depth, leaf);
+                    for frame in [game_data(&payload), signal(&payload)] {
+                        let typed_accepts = typed(&frame).is_ok();
+                        assert_eq!(
+                            typed_accepts,
+                            depth + leaf_levels <= usize::from(PAYLOAD_MAX_DEPTH),
+                            "typed depth limit at {depth} {kind} around {leaf}"
+                        );
+                        assert_eq!(
+                            parse_raw_relay(&frame).is_some(),
+                            typed_accepts,
+                            "fast path at depth {depth} {kind} around {leaf}"
+                        );
+                    }
                 }
             }
         }
@@ -1076,6 +1094,8 @@ mod tests {
                 Just(format!(r#"{{"{SERDE_JSON_RAW_VALUE_TOKEN}":"[1]","a":2}}"#)),
                 (118usize..=128).prop_map(|depth| nested('[', depth)),
                 (118usize..=128).prop_map(|depth| nested('{', depth)),
+                (118usize..=128).prop_map(|depth| nested_around('[', depth, "{}")),
+                (118usize..=128).prop_map(|depth| nested_around('{', depth, "[]")),
             ],
         ]
     }

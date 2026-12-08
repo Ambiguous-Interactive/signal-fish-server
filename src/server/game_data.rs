@@ -391,13 +391,14 @@ impl EnhancedGameServer {
 
         // Optional text-lane ceiling (issue #634): a configured
         // `security.max_game_data_bytes.json` bounds the sender-controlled
-        // payload bytes (the same canonical-JSON measure the relay budgets
-        // charge) before anything is charged or fanned out. Absent knob keeps
+        // payload bytes (the same `charged_len` measure the relay budgets
+        // charge: the length as sent on the fast path, the canonical JSON
+        // length on the typed path) before anything is charged or fanned out. Absent knob keeps
         // the frame cap as the only limit, byte-identical to the pre-#634
         // behavior. Rejected frames charge no budget and relay nothing; like
         // delivery-class rejections, the router has already recorded client
         // liveness before dispatch (a pre-existing lane shape).
-        // The canonical-JSON measure is memoized: computed only when a
+        // The measure is memoized: computed only when a
         // consumer needs it (the cap or the relay-byte charge), at most once
         // per frame.
         let mut payload_bytes_cache: Option<usize> = None;

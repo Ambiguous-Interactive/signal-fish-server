@@ -1087,6 +1087,10 @@ parse as before.
   objects of 0 to 20 keys with a repeat at every pair of positions, nested
   wide objects, and escaped keys; the property test has a second reading
   of repeated keys. Five hand mutations of the key check fail the tests.
+  An independent review found that the first form of the key check let
+  an empty object one level past the depth limit through the fast path.
+  The object check now counts its level before the first key, and the
+  depth tests put empty containers at the limit.
   The `tests/v3_wire_properties.rs` pins now go through the production
   parse.
 - Allocation gate: `client_message_parse_allocations` now parses on the

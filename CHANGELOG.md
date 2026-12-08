@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   drain out of order record `Unsupported` and end the projection, and a coalesced write that a close cancels records `Unsupported`. A recorder-captured coalesced write and its
   teardown are a checked-in fixture that TLC replays on pull requests (#1928).
 - **Breaking:** Add the hidden `ServerMessage::GameDataRaw` variant to the Rust server API. It carries text game data with the payload as JSON text and goes on the wire as
-  `GameData`, with the payload bytes as received. The server does not create it yet (#1929).
+  `GameData`, with the payload bytes as received (#1929).
 - On a connection without token binding, the server now relays the `data` of a JSON `GameData` message byte for byte as the client sent it, when `type` comes before
   `data`. Key order, whitespace, and number spelling no longer change, and the server no longer builds a JSON tree for the payload. The JSON payload cap and the relay byte
   budgets charge the length of the payload as relayed, so whitespace in a payload now counts. Token-bound connections, messages with `data` before `type`, and payloads

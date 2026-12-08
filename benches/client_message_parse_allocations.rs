@@ -18,6 +18,7 @@
 mod client_message_corpus;
 
 use client_message_corpus::{verified_cases, Case};
+use signal_fish_server::protocol::raw_relay::parse_raw_game_data;
 use signal_fish_server::websocket::allocation_benchmark::parse_client_text_raw;
 use stats_alloc::{Region, Stats, StatsAlloc, INSTRUMENTED_SYSTEM};
 use std::alloc::System;
@@ -72,7 +73,26 @@ fn sample(case: &Case) -> Stats {
     region.change()
 }
 
+/// Check that the measured parser decodes the case: the corpus tag, and the
+/// payload length that the server charges. A frame that the fast relay
+/// parse takes charges its payload as sent; every other frame charges the
+/// canonical length that the corpus records.
+fn verify_measured_parse(case: &Case) {
+    let Ok((type_name, payload_len)) = parse_client_text_raw(case.frame) else {
+        panic!("production parse refused corpus case {}", case.name);
+    };
+    let expected_len = parse_raw_game_data(case.frame)
+        .map_or(case.payload_len, |message| message.payload().get().len());
+    assert_eq!(
+        (type_name, payload_len),
+        (case.type_name, expected_len),
+        "production parse changed corpus case {}",
+        case.name
+    );
+}
+
 fn repeated_sample(case: &Case) -> Stats {
+    verify_measured_parse(case);
     // Warm any lazy process state outside the measured samples.
     black_box(parse_client_text_raw(case.frame).ok());
     let first = sample(case);
