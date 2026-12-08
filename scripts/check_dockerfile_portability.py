@@ -39,6 +39,27 @@ EXIT_USAGE = 2
 
 DEFAULT_SHELL: Tuple[str, ...] = ("/bin/sh", "-c")
 EXCLUDED_ROOT_DIRECTORIES = frozenset({"target", "third_party", ".git"})
+# Variables that point Git at a repository other than the one at the working
+# directory. Git 2.56 prints this set for `git rev-parse --local-env-vars`.
+GIT_REPOSITORY_VARIABLES = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
 POSIX_SHELLS = frozenset({"ash", "bash", "dash", "sh"})
 COMMAND_SEPARATORS = frozenset(
     {
@@ -1843,10 +1864,16 @@ def git_candidate_paths(root: Path) -> Optional[List[str]]:
     directories. A filesystem walk would read all of them, which took minutes on
     a slow mount. None means root is not in a Git work tree, or Git is missing.
     """
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in GIT_REPOSITORY_VARIABLES
+    }
     try:
         result = subprocess.run(
             ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             cwd=root,
+            env=environment,
             check=False,
             capture_output=True,
         )
@@ -1854,7 +1881,9 @@ def git_candidate_paths(root: Path) -> Optional[List[str]]:
         return None
     if result.returncode != 0:
         return None
-    return [os.fsdecode(chunk) for chunk in result.stdout.split(b"\0") if chunk]
+    # An unmerged path has one index entry per conflict stage.
+    paths = (os.fsdecode(chunk) for chunk in result.stdout.split(b"\0") if chunk)
+    return list(dict.fromkeys(paths))
 
 
 def discover_dockerfiles(root: Path) -> List[Path]:
