@@ -1435,10 +1435,14 @@ valid; C16 position 7 (B) was invalid).
 
 Step 3, 2026-12-08: (a) a tuned nginx against (b) server-side TLS,
 locally. Arm T is A plus `proxy_buffer_size 64k` on the two WebSocket
-routes. After an upgrade, nginx moves data through that one buffer, whose
-default is one page (4 KiB). `tcp_nodelay` is already on by default and
-applies to upgraded connections, `ssl_buffer_size` does not apply to this
-path, and session reuse changes only handshakes. nginx refused the
+routes. After an upgrade, nginx moves data in each direction through a
+buffer of that size, whose default is one page (4 KiB). `tcp_nodelay` is
+already on by default and applies to upgraded connections. The tunnel
+writes with `SSL_write` directly, so `ssl_buffer_size` does not apply.
+Session reuse changes only handshakes. Source, nginx 1.28.0:
+`ngx_http_upstream_process_upgraded` in `src/http/ngx_http_upstream.c`,
+and `ngx_ssl_write` and `ngx_ssl_send_chain` in
+`src/event/ngx_event_openssl.c`. nginx refused the
 setting alone, so T also sets `proxy_buffers 4 64k` and
 `proxy_busy_buffers_size 128k`, only to pass its config check
 (registration amendment). The relay had `nodelay`. The order was A T B B
