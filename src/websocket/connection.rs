@@ -577,8 +577,19 @@ fn begin_ping_probe(
     result
 }
 
+/// Whether a probe-state update must wake the ping task (#1941).
+///
+/// The ping task reads the state on each tick, and waits for a change only
+/// while a probe is active. Without an active probe, `resolve_ping_probe`
+/// gives `None` whatever else changed, so the update is silent: `borrow`
+/// still sees it, but `watch` skips its wakeup, which costs eight lock and
+/// unlock pairs with no waiter.
+const fn probe_waiter_needs_wake(state: &PingProbeState) -> bool {
+    state.active.is_some()
+}
+
 fn record_inbound_probe_activity(state: &watch::Sender<PingProbeState>, received_at: Instant) {
-    state.send_modify(|current| {
+    state.send_if_modified(|current| {
         current.inbound_generation = current.inbound_generation.wrapping_add(1);
         current.inbound_processing = true;
         if let Some(active) = current.active.as_mut() {
@@ -586,6 +597,7 @@ fn record_inbound_probe_activity(state: &watch::Sender<PingProbeState>, received
                 active.evidence = Some(PingProbeEvidence::InboundActivity { received_at });
             }
         }
+        probe_waiter_needs_wake(current)
     });
 }
 
@@ -593,13 +605,14 @@ pub(super) fn record_outbound_probe_activity(
     state: &watch::Sender<PingProbeState>,
     completed_at: Instant,
 ) {
-    state.send_modify(|current| {
+    state.send_if_modified(|current| {
         current.outbound_generation = current.outbound_generation.wrapping_add(1);
         if let Some(active) = current.active.as_mut() {
             if active.evidence.is_none() && completed_at >= active.started_at {
                 active.evidence = Some(PingProbeEvidence::OutboundActivity { completed_at });
             }
         }
+        probe_waiter_needs_wake(current)
     });
 }
 
@@ -621,7 +634,7 @@ impl Drop for InboundProbeActivityGuard {
         self.state.send_if_modified(|current| {
             if current.inbound_processing {
                 current.inbound_processing = false;
-                true
+                probe_waiter_needs_wake(current)
             } else {
                 false
             }
@@ -4252,6 +4265,37 @@ mod tests {
             resolve_ping_probe(&state, 4, deadline_at, true),
             Some(PingProbeResolution::TimedOut)
         );
+    }
+
+    /// #1941: only the ping task waits on probe-state changes, and only while
+    /// a probe is active. Activity without an active probe updates the state
+    /// silently; activity during a probe still wakes the waiter.
+    #[test]
+    fn probe_activity_wakes_the_ping_task_only_during_a_probe() {
+        let (state, mut updates) = watch::channel(PingProbeState::default());
+        let at = Instant::now();
+
+        let activity = InboundProbeActivityGuard::begin(&state, at);
+        assert!(!updates.has_changed().unwrap(), "inbound begin, no probe");
+        drop(activity);
+        assert!(!updates.has_changed().unwrap(), "inbound end, no probe");
+        record_outbound_probe_activity(&state, at);
+        assert!(!updates.has_changed().unwrap(), "outbound, no probe");
+        let seen = *updates.borrow_and_update();
+        assert_eq!(seen.inbound_generation, 1, "the silent update is kept");
+        assert_eq!(seen.outbound_generation, 1, "the silent update is kept");
+        assert!(!seen.inbound_processing, "the silent update is kept");
+
+        assert_eq!(begin_ping_probe(&state, 1, 7, at), Ok(()));
+        updates.borrow_and_update();
+        record_outbound_probe_activity(&state, at + Duration::from_millis(1));
+        assert!(updates.has_changed().unwrap(), "outbound during a probe");
+        updates.borrow_and_update();
+        let activity = InboundProbeActivityGuard::begin(&state, at + Duration::from_millis(2));
+        assert!(updates.has_changed().unwrap(), "inbound during a probe");
+        updates.borrow_and_update();
+        drop(activity);
+        assert!(updates.has_changed().unwrap(), "inbound end during a probe");
     }
 
     #[test]

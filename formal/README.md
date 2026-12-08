@@ -545,7 +545,7 @@ transition that makes its scope stale.
 | `PermitCommitControl` / `PermitCommitTransition` | `DeliveryPermit::send` and `OutboundPermit::send_control_inner` releasing first, then validating ordinary or next-generation scope |
 | `PermitCommitFailed` / `PermitCommitStaleControl` / `PermitCommitStaleTransition` | terminal and cross-kind / stale-scope send arms after reservation consumption |
 | `PermitDrop` | `OutboundPermit::drop` releasing the lane reservation and producer capability |
-| `ReceiverPoll` / `ReceiverResume` | `OutboundReceiver::recv` empty / item / terminal decisions around `item_available` notification |
+| `ReceiverPoll` / `ReceiverResume` | `OutboundReceiver::recv` empty / item / terminal decisions around `item_available` notification; a first try without a waiter returns an item or terminal result, or changes nothing, and an empty queue parks only after the registered retry |
 
 `PermitAccountingExact` proves the reservation and producer-capability counts agree with the exact held-permit set on every path. `PermitLifecycleConservation` proves each logical
 control is held, queued, canceled, failed, or delivered rather than lost or duplicated. `NoPrematureEof` prevents the last sender from overtaking a still-committable permit,

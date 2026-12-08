@@ -854,6 +854,17 @@ struct SharedQueue {
     item_available: Notify,
     reliable_added: Notify,
     capacity_available: Notify,
+    /// Test-only count of `reliable_added` notifications (#1941).
+    #[cfg(test)]
+    reliable_added_notifications: std::sync::atomic::AtomicU64,
+    /// Test-only count of receive waiters registered on `item_available`
+    /// (#1941).
+    #[cfg(test)]
+    item_waiter_registrations: std::sync::atomic::AtomicU64,
+    /// Test-only sender that a receive drops after its first try finds the
+    /// queue empty and before it registers a waiter (#1941).
+    #[cfg(test)]
+    drop_before_item_waiter: Mutex<Option<OutboundSender>>,
     protocol_version: AtomicU16,
     game_data_format: AtomicU8,
     /// Set once a queued payload was abandoned while a socket write owned it.
@@ -922,6 +933,32 @@ impl UnsupportedNoticeLimiter {
 }
 
 impl SharedQueue {
+    /// Wake the reliable sojourn watcher after the first resident reliable
+    /// row was queued (#1941). A reliable row is stamped under the queue lock
+    /// with `Instant::now()`, so a row behind a resident reliable row cannot
+    /// move the oldest reliable age, and the watcher needs no wakeup for it.
+    /// When older rows leave, the watcher's timer fires at the old deadline
+    /// and it reads the new oldest age then. A later reliable push no longer
+    /// repairs a missed wakeup, so every path that adds a reliable row to a
+    /// queue with none must call this.
+    /// Drop the parked test sender, if any (#1941).
+    #[cfg(test)]
+    fn before_item_waiter(&self) {
+        drop(
+            self.drop_before_item_waiter
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take(),
+        );
+    }
+
+    fn notify_reliable_added(&self) {
+        #[cfg(test)]
+        self.reliable_added_notifications
+            .fetch_add(1, Ordering::Relaxed);
+        self.reliable_added.notify_waiters();
+    }
+
     fn state(&self) -> MutexGuard<'_, QueueState> {
         self.state
             .lock()
@@ -1107,6 +1144,17 @@ impl OutboundSender {
         self.shared.depth_and_oldest()
     }
 
+    /// Park this sender until the next receive finds the queue empty on its
+    /// first try; the receive drops it before it registers a waiter (#1941).
+    #[cfg(test)]
+    fn drop_before_item_waiter_for_test(self) {
+        let shared = Arc::clone(&self.shared);
+        *shared
+            .drop_before_item_waiter
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(self);
+    }
+
     /// Observe the next scrape before it waits for queue state.
     #[cfg(test)]
     pub(crate) fn sample_started_for_test(&self, started: std::sync::mpsc::Sender<()>) {
@@ -1182,6 +1230,12 @@ fn channel_inner(
         item_available: Notify::new(),
         reliable_added: Notify::new(),
         capacity_available: Notify::new(),
+        #[cfg(test)]
+        reliable_added_notifications: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(test)]
+        item_waiter_registrations: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(test)]
+        drop_before_item_waiter: Mutex::new(None),
         protocol_version: AtomicU16::new(crate::config::SERVER_MIN_PROTOCOL_VERSION),
         game_data_format: AtomicU8::new(encoding_tag(GameDataEncoding::Json)),
         abandoned_in_flight_write: AtomicBool::new(false),
@@ -1447,10 +1501,13 @@ impl OutboundSender {
         {
             return Err(TryEnqueueError::Full(data, self.full_witness(Lane::Legacy)));
         }
+        let first_reliable = oldest_reliable_enqueued_at(&state).is_none();
         push_data(&mut state, DataLane::Legacy, data, DeliveryClass::Reliable);
         self.shared.record_attempted(DeliveryClass::Reliable);
         drop(state);
-        self.shared.reliable_added.notify_waiters();
+        if first_reliable {
+            self.shared.notify_reliable_added();
+        }
         self.shared.item_available.notify_one();
         Ok(EnqueueOutcome::ENQUEUED)
     }
@@ -1476,6 +1533,7 @@ impl OutboundSender {
         {
             return Err(TryEnqueueError::Full(data, self.full_witness(Lane::Data)));
         }
+        let first_reliable = oldest_reliable_enqueued_at(&state).is_none();
         push_data(
             &mut state,
             DataLane::Classified,
@@ -1484,7 +1542,9 @@ impl OutboundSender {
         );
         self.shared.record_attempted(DeliveryClass::Reliable);
         drop(state);
-        self.shared.reliable_added.notify_waiters();
+        if first_reliable {
+            self.shared.notify_reliable_added();
+        }
         self.shared.item_available.notify_one();
         Ok(EnqueueOutcome::ENQUEUED)
     }
@@ -2183,15 +2243,36 @@ impl OutboundReceiver {
     /// priority over data.
     pub async fn recv(&mut self) -> Result<Option<QueuedOutbound>, TryReceiveError> {
         loop {
+            // A ready item needs no waiter (#1941). Only an empty queue
+            // registers one, and then tries once more, so that an item queued
+            // between the two tries still wakes this receive.
+            if let Some(outcome) = self.pop_outcome() {
+                return outcome;
+            }
+            #[cfg(test)]
+            self.shared.before_item_waiter();
             let notified = self.shared.item_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.try_pop() {
-                Ok(item) => return Ok(Some(item)),
-                Err(PopState::Disconnected) => return Ok(None),
-                Err(PopState::Terminal) => return Err(TryReceiveError::AccountabilityFailed),
-                Err(PopState::Empty) => notified.as_mut().await,
+            #[cfg(test)]
+            self.shared
+                .item_waiter_registrations
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(outcome) = self.pop_outcome() {
+                return outcome;
             }
+            notified.as_mut().await;
+        }
+    }
+
+    /// The result of one [`Self::try_pop`] for [`Self::recv`], or `None`
+    /// when the queue is empty.
+    fn pop_outcome(&self) -> Option<Result<Option<QueuedOutbound>, TryReceiveError>> {
+        match self.try_pop() {
+            Ok(item) => Some(Ok(Some(item))),
+            Err(PopState::Disconnected) => Some(Ok(None)),
+            Err(PopState::Terminal) => Some(Err(TryReceiveError::AccountabilityFailed)),
+            Err(PopState::Empty) => None,
         }
     }
 
@@ -2205,10 +2286,27 @@ impl OutboundReceiver {
     ) -> Result<Option<QueuedOutbound>, TryReceiveError> {
         let batch_size = batch_size.max(1);
         loop {
+            // As in `recv`: a ready item needs no waiter (#1941). A failed
+            // pop changes no queue state, so the registered retry below sees
+            // the same queue plus anything queued since.
+            match self.try_pop_batched(batch_size, batch_interval) {
+                Ok(item) => return Ok(Some(item)),
+                Err(BatchedPopState::Disconnected) => return Ok(None),
+                Err(BatchedPopState::Terminal) => {
+                    return Err(TryReceiveError::AccountabilityFailed)
+                }
+                Err(BatchedPopState::Empty | BatchedPopState::WaitUntil(_)) => {}
+            }
+            #[cfg(test)]
+            self.shared.before_item_waiter();
             let shared = Arc::clone(&self.shared);
             let notified = shared.item_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            #[cfg(test)]
+            shared
+                .item_waiter_registrations
+                .fetch_add(1, Ordering::Relaxed);
             match self.try_pop_batched(batch_size, batch_interval) {
                 Ok(item) => return Ok(Some(item)),
                 Err(BatchedPopState::Disconnected) => return Ok(None),
@@ -6282,6 +6380,100 @@ mod tests {
             .await
             .expect("the fresh successor must eventually expire");
         assert_eq!(message_id(&rx.try_recv().unwrap()), 2);
+    }
+
+    /// #1941: a reliable row behind a resident reliable row cannot move the
+    /// oldest reliable age, so it must not wake the sojourn watcher. Only the
+    /// change from no resident reliable row to one does, on both lanes.
+    #[test]
+    fn only_the_first_resident_reliable_row_wakes_the_sojourn_watcher() {
+        for version in [2, 3] {
+            let (tx, mut rx) = channel(16, 4);
+            tx.set_protocol_version(version);
+            let notifications = |rx: &OutboundReceiver| {
+                rx.shared
+                    .reliable_added_notifications
+                    .load(Ordering::Relaxed)
+            };
+            tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+                .unwrap();
+            assert_eq!(notifications(&rx), 1, "v{version}: none to some");
+            for id in 2..=9 {
+                tx.try_enqueue_data(data(id, DeliveryClass::Reliable, None, id))
+                    .unwrap();
+            }
+            assert_eq!(
+                notifications(&rx),
+                1,
+                "v{version}: rows behind a resident row keep the oldest age"
+            );
+            for id in 1..=9 {
+                assert_eq!(message_id(&rx.try_recv().unwrap()), id);
+            }
+            let drained = rx.try_recv();
+            assert!(matches!(drained, Err(TryReceiveError::Empty)));
+            assert_eq!(rx.oldest_reliable_enqueued_at(), None);
+            tx.try_enqueue_data(data(10, DeliveryClass::Reliable, None, 10))
+                .unwrap();
+            assert_eq!(notifications(&rx), 2, "v{version}: none to some again");
+        }
+    }
+
+    /// #1941: a receive with an item ready registers no waiter. A receive on
+    /// an empty queue still registers one, and the next enqueue wakes it.
+    #[tokio::test]
+    async fn receive_registers_a_waiter_only_on_an_empty_queue() {
+        let (tx, mut rx) = channel(16, 4);
+        tx.set_protocol_version(3);
+        let registrations =
+            |rx: &OutboundReceiver| rx.shared.item_waiter_registrations.load(Ordering::Relaxed);
+        for id in 1..=4 {
+            tx.try_enqueue_data(data(id, DeliveryClass::Reliable, None, id))
+                .unwrap();
+        }
+        for id in 1..=2 {
+            let item = rx.recv().await.unwrap().unwrap();
+            assert_eq!(message_id(&item), id);
+        }
+        for id in 3..=4 {
+            let item = rx.recv_batched(1, Duration::ZERO).await.unwrap().unwrap();
+            assert_eq!(message_id(&item), id);
+        }
+        assert_eq!(registrations(&rx), 0, "ready items need no waiter");
+        let mut waiting = Box::pin(rx.recv());
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        tx.try_enqueue_data(data(5, DeliveryClass::Reliable, None, 5))
+            .unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the enqueue wakes the waiting receive")
+            .unwrap()
+            .unwrap();
+        assert_eq!(message_id(&item), 5);
+        assert!(registrations(&rx) >= 1, "an empty queue registers a waiter");
+    }
+
+    /// #1941: a receive tries the queue before it registers a waiter, so it
+    /// must try again after it registers. The last sender drops in that gap
+    /// and wakes no waiter (`notify_waiters` stores no permit), so only the
+    /// second try sees the closed queue.
+    #[tokio::test]
+    async fn receive_sees_a_close_between_its_first_try_and_its_waiter() {
+        for batched in [false, true] {
+            let (tx, mut rx) = channel(16, 4);
+            tx.set_protocol_version(3);
+            tx.drop_before_item_waiter_for_test();
+            let received = if batched {
+                tokio::time::timeout(Duration::from_secs(5), rx.recv_batched(4, Duration::ZERO))
+                    .await
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
+            };
+            assert!(
+                matches!(received, Ok(Ok(None))),
+                "batched={batched}: the receive must end, not wait for a wakeup"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
