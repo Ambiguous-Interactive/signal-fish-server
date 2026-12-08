@@ -652,6 +652,9 @@ For a v3 recipient, the server adds `seq` and `epoch` and echoes `class`/`key` w
 An omitted `class` means reliable. Within the v3 delivery lane, the class never changes: reliable data is never coalesced or reclassified, and `latest` values coalesce only with
 the same `(sender, room, key)`. Pre-v3 recipients use their legacy reliable lane and do not receive either field.
 
+The Rust server API also has a hidden `GameDataRaw` message. It holds the payload as the JSON text that the sender sent, and it goes on the wire as this same `GameData`
+message.
+
 ### GameDataBinary
 
 Binary game data payload from another player. This server message variant is an internal broadcast carrier only. Every negotiated-v3 binary recipient receives a WebSocket binary

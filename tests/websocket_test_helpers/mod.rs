@@ -345,6 +345,7 @@ fn server_message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::PlayerJoined { .. } => "PlayerJoined",
         ServerMessage::PlayerLeft { .. } => "PlayerLeft",
         ServerMessage::GameData { .. } => "GameData",
+        ServerMessage::GameDataRaw { .. } => "GameDataRaw",
         ServerMessage::GameDataBinary { .. } => "GameDataBinary",
         ServerMessage::AddressedGameDataBinary { .. } => "AddressedGameDataBinary",
         ServerMessage::AuthorityChanged { .. } => "AuthorityChanged",

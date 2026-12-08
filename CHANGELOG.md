@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   one `WriterDrain` per item in FIFO order. A connection with a trace recorder now coalesces as well. A feed after a close request, a new write while another owns items, and a
   drain out of order record `Unsupported` and end the projection, and a coalesced write that a close cancels records `Unsupported`. A recorder-captured coalesced write and its
   teardown are a checked-in fixture that TLC replays on pull requests (#1928).
+- **Breaking:** Add the hidden `ServerMessage::GameDataRaw` variant to the Rust server API. It carries text game data with the payload as JSON text and goes on the wire as
+  `GameData`, with the payload bytes as received. The server does not create it yet (#1929).
 
 ### Security
 

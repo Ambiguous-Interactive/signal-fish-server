@@ -374,6 +374,41 @@ fn materialize_game_data_frame_uncached(
                 binary_encode_error: None,
             })
         }
+        ServerMessage::GameDataRaw {
+            from_player,
+            data,
+            seq,
+            epoch,
+            class,
+            key,
+        } => {
+            // The same stamp contract and v2 projection as `GameData` above.
+            // The payload is written as received, and its length sizes the
+            // frame buffer exactly.
+            if recipient_supports_v3 {
+                gated_relay_stamps(*seq, *epoch)?;
+            }
+            let payload_len = data.get().len();
+            let frame = if !recipient_supports_v3
+                && (seq.is_some() || epoch.is_some() || class.is_some() || key.is_some())
+            {
+                serialize_json_relay_frame_sized(
+                    &LegacyGameDataEnvelope::new(*from_player, &**data),
+                    payload_len,
+                    max_outbound_message_size,
+                )
+            } else {
+                serialize_json_relay_frame_sized(message, payload_len, max_outbound_message_size)
+            }?;
+            Ok(MaterializedFrame {
+                frame,
+                work: SerializationWork {
+                    json_encodes: 1,
+                    ..SerializationWork::default()
+                },
+                binary_encode_error: None,
+            })
+        }
         ServerMessage::GameDataBinary {
             from_player,
             encoding,
@@ -967,6 +1002,12 @@ pub(super) fn project_outbound_frame(
             }
         }
         ServerMessage::GameData {
+            from_player,
+            seq,
+            epoch,
+            ..
+        }
+        | ServerMessage::GameDataRaw {
             from_player,
             seq,
             epoch,
@@ -2374,7 +2415,16 @@ fn serialize_json_relay_frame_limited<T: Serialize>(
     let Some(estimated_value_len) = estimated_json_value_len(data) else {
         return bounded_json_frame(message, max, 256, "JSON relay");
     };
-    let capacity = estimated_value_len
+    serialize_json_relay_frame_sized(message, estimated_value_len, max)
+}
+
+/// Serialize a JSON relay frame whose payload is about `payload_len` bytes.
+fn serialize_json_relay_frame_sized<T: Serialize>(
+    message: &T,
+    payload_len: usize,
+    max: usize,
+) -> Result<Message, GameDataMaterializationError> {
+    let capacity = payload_len
         .checked_add(JSON_RELAY_HEADROOM)
         .filter(|capacity| *capacity <= isize::MAX as usize)
         .ok_or_else(|| {
@@ -2540,19 +2590,21 @@ fn serialize_json_frame_with_capacity<T: Serialize>(
 /// equivalence, mirroring how [`LegacyBinaryGameDataFrame`] freezes the v2
 /// MessagePack frame.
 #[derive(Serialize)]
-struct LegacyGameDataEnvelope<'a> {
+struct LegacyGameDataEnvelope<'a, D: ?Sized> {
     r#type: &'static str,
-    data: LegacyGameDataBody<'a>,
+    data: LegacyGameDataBody<'a, D>,
 }
 
+/// `D` is `serde_json::Value` for `GameData` and `RawValue` for
+/// `GameDataRaw`.
 #[derive(Serialize)]
-struct LegacyGameDataBody<'a> {
+struct LegacyGameDataBody<'a, D: ?Sized> {
     from_player: PlayerId,
-    data: &'a serde_json::Value,
+    data: &'a D,
 }
 
-impl<'a> LegacyGameDataEnvelope<'a> {
-    fn new(from_player: PlayerId, data: &'a serde_json::Value) -> Self {
+impl<'a, D: ?Sized> LegacyGameDataEnvelope<'a, D> {
+    fn new(from_player: PlayerId, data: &'a D) -> Self {
         Self {
             r#type: "GameData",
             data: LegacyGameDataBody { from_player, data },
@@ -5355,5 +5407,185 @@ mod tests {
             ),
             "v3 GameData text frame drift (BREAKING v3 wire change?)"
         );
+    }
+
+    fn raw_game_data(
+        payload: &str,
+        seq: Option<u64>,
+        epoch: Option<u32>,
+        class: Option<crate::protocol::DeliveryClass>,
+        key: Option<u32>,
+    ) -> ServerMessage {
+        ServerMessage::GameDataRaw {
+            from_player: player_a(),
+            data: serde_json::value::RawValue::from_string(payload.to_owned())
+                .expect("raw payload fixture"),
+            seq,
+            epoch,
+            class,
+            key,
+        }
+    }
+
+    fn text_of(frame: &MaterializedFrame) -> &str {
+        match &frame.frame {
+            Message::Text(text) => text.as_str(),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    /// For a payload that is already in serde_json's own form (sorted keys,
+    /// compact), `GameDataRaw` produces the same frames and codec work as
+    /// `GameData` in every text cohort, with and without the relay cache.
+    /// Like `GameData`, it is a text frame for every recipient format.
+    #[test]
+    fn raw_game_data_frames_match_game_data_frames_for_a_canonical_payload() {
+        let value = serde_json::json!({"move": "up", "n": 3, "v": [1.5, -2, null]});
+        let canonical = serde_json::to_string(&value).expect("canonical payload");
+        let stamps = [
+            (None, None, None, None),
+            (Some(42), Some(3), None, None),
+            (
+                Some(42),
+                Some(3),
+                Some(crate::protocol::DeliveryClass::Latest),
+                Some(9),
+            ),
+        ];
+        for (seq, epoch, class, key) in stamps {
+            let typed = ServerMessage::GameData {
+                from_player: player_a(),
+                data: value.clone(),
+                seq,
+                epoch,
+                class,
+                key,
+            };
+            let raw = raw_game_data(&canonical, seq, epoch, class, key);
+            assert_eq!(
+                serde_json::to_string(&raw).expect("raw serialize"),
+                serde_json::to_string(&typed).expect("typed serialize")
+            );
+            let formats = [
+                GameDataEncoding::Json,
+                GameDataEncoding::MessagePack,
+                GameDataEncoding::Rkyv,
+            ];
+            for (order, format) in [[false, true], [true, false]]
+                .into_iter()
+                .flat_map(|order| formats.map(|format| (order, format)))
+            {
+                let typed_cache = RelayFrameCache::for_message(&typed).expect("typed cache");
+                let raw_cache = RelayFrameCache::for_message(&raw).expect("raw cache");
+                for supports_v3 in order {
+                    for (typed_cache, raw_cache) in
+                        [(None, None), (Some(&typed_cache), Some(&raw_cache))]
+                    {
+                        let typed_frame = materialize_game_data_frame(
+                            &typed,
+                            supports_v3,
+                            format,
+                            BinaryFallbackPreflight::NotNeeded,
+                            typed_cache,
+                        );
+                        let raw_frame = materialize_game_data_frame(
+                            &raw,
+                            supports_v3,
+                            format,
+                            BinaryFallbackPreflight::NotNeeded,
+                            raw_cache,
+                        );
+                        match (typed_frame, raw_frame) {
+                            (Ok(typed_frame), Ok(raw_frame)) => {
+                                assert!(matches!(raw_frame.frame, Message::Text(_)));
+                                assert_eq!(raw_frame.frame, typed_frame.frame);
+                                assert_eq!(raw_frame.work, typed_frame.work);
+                            }
+                            (Err(typed_error), Err(raw_error)) => {
+                                assert_eq!(format!("{raw_error:?}"), format!("{typed_error:?}"));
+                            }
+                            (typed_frame, raw_frame) => panic!(
+                                "cohorts disagree: typed {:?}, raw {:?}",
+                                typed_frame.map(|frame| frame.frame),
+                                raw_frame.map(|frame| frame.frame)
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `GameDataRaw` writes its payload as received: key order, whitespace,
+    /// and number spelling survive in both cohorts, also when the v2 frame
+    /// derives from the cached v3 frame.
+    #[test]
+    fn raw_game_data_frames_keep_the_payload_text() {
+        let payload = r#"{"z":1, "a":[1.50,2E0,-0.0],"m":{"y":true,"b":null}}"#;
+        let message = raw_game_data(payload, Some(42), Some(3), None, None);
+        let v3 = format!(
+            r#"{{"type":"GameData","data":{{"from_player":"{PLAYER_A_STR}","data":{payload},"seq":42,"epoch":3}}}}"#
+        );
+        let v2 = format!(
+            r#"{{"type":"GameData","data":{{"from_player":"{PLAYER_A_STR}","data":{payload}}}}}"#
+        );
+        let cache = RelayFrameCache::for_message(&message).expect("raw cache");
+        for (supports_v3, cache, expected) in [
+            (true, None, &v3),
+            (false, None, &v2),
+            (true, Some(&cache), &v3),
+            (false, Some(&cache), &v2),
+        ] {
+            let frame = materialize_game_data_frame(
+                &message,
+                supports_v3,
+                GameDataEncoding::Json,
+                BinaryFallbackPreflight::NotNeeded,
+                cache,
+            )
+            .expect("raw text frame");
+            assert_eq!(text_of(&frame), expected.as_str());
+        }
+        // The socket projection takes the same path, so a pre-v3 recipient
+        // never sees the stamps.
+        for (supports_v3, expected) in [(true, &v3), (false, &v2)] {
+            match project_outbound_frame(
+                &message,
+                None,
+                &PlayerId::from_u128(99),
+                supports_v3,
+                GameDataEncoding::Json,
+                BinaryFallbackPreflight::NotNeeded,
+                1 << 20,
+            ) {
+                Ok(OutboundProjection::Frame(Message::Text(text))) => {
+                    assert_eq!(text.as_str(), expected.as_str());
+                }
+                other => panic!("expected a text frame, got {other:?}"),
+            }
+        }
+    }
+
+    /// The wire form of `GameDataRaw` reads back as `GameData`; nothing
+    /// deserializes into the raw carrier.
+    #[test]
+    fn raw_game_data_reads_back_as_game_data() {
+        let message = raw_game_data(r#"{"b":2,"a":1}"#, Some(7), Some(1), None, None);
+        let wire = serde_json::to_string(&message).expect("raw serialize");
+        match serde_json::from_str::<ServerMessage>(&wire).expect("wire parse") {
+            ServerMessage::GameData {
+                from_player,
+                data,
+                seq,
+                epoch,
+                class,
+                key,
+            } => {
+                assert_eq!(from_player, player_a());
+                assert_eq!(data, serde_json::json!({"a": 1, "b": 2}));
+                assert_eq!((seq, epoch, class, key), (Some(7), Some(1), None, None));
+            }
+            other => panic!("expected GameData, got {other:?}"),
+        }
     }
 }

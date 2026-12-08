@@ -983,6 +983,16 @@ mod tests {
             seq: Some(3),
             epoch: Some(2),
         };
+        let raw = ServerMessage::GameDataRaw {
+            from_player,
+            data: serde_json::value::RawValue::from_string(r#"{"x":1}"#.to_owned())
+                .expect("raw payload"),
+            seq: Some(3),
+            epoch: Some(2),
+            class: Some(DeliveryClass::Latest),
+            key: Some(9),
+        };
+        assert_eq!(raw.text_game_data(), text.text_game_data());
         assert_eq!(binary.text_game_data(), None);
         assert_eq!(ServerMessage::RoomLeft.text_game_data(), None);
     }

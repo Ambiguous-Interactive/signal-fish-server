@@ -871,6 +871,31 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<u32>,
     },
+    /// Text game data whose payload is the JSON text that the sender sent
+    /// (#1929).
+    ///
+    /// It serializes exactly like [`ServerMessage::GameData`], with the same
+    /// wire tag and field order, and with `data` written byte for byte as
+    /// received. It is never deserialized: a client always reads `GameData`.
+    /// Not a supported API yet; the JSON ingress (#1929 part 5) builds it.
+    #[doc(hidden)]
+    #[serde(rename = "GameData", skip_deserializing)]
+    GameDataRaw {
+        from_player: PlayerId,
+        data: Box<serde_json::value::RawValue>,
+        /// The relay sequence number, as on [`ServerMessage::GameData`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        /// The incarnation epoch, as on [`ServerMessage::GameData`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u32>,
+        /// The echoed delivery class, as on [`ServerMessage::GameData`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<DeliveryClass>,
+        /// The echoed coalescing key, as on [`ServerMessage::GameData`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<u32>,
+    },
     /// Binary game data payload from another player.
     ///
     /// This is an in-memory broadcast carrier. Every v3 binary recipient
@@ -1132,12 +1157,11 @@ pub enum ServerMessage {
     DeliveryReport(Box<DeliveryReportPayload>),
 }
 
-/// The relay fields of a text `GameData` message: everything except the
-/// payload.
+/// The relay fields of a text game-data message, `GameData` or
+/// `GameDataRaw`: everything except the payload.
 ///
 /// Code that only reads these fields uses [`ServerMessage::text_game_data`]
-/// instead of matching `ServerMessage::GameData`. A second text carrier with
-/// a raw JSON payload (#1929) then needs only that accessor to change.
+/// instead of matching the two text carriers (#1929).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextGameDataFields {
     pub(crate) from_player: PlayerId,
@@ -1152,6 +1176,14 @@ impl ServerMessage {
     pub(crate) fn text_game_data(&self) -> Option<TextGameDataFields> {
         match self {
             Self::GameData {
+                from_player,
+                seq,
+                epoch,
+                class,
+                key,
+                ..
+            }
+            | Self::GameDataRaw {
                 from_player,
                 seq,
                 epoch,
