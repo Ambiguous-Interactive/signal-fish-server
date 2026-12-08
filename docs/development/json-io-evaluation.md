@@ -1012,6 +1012,48 @@ CPU measurement.
   byte for byte, also through the socket projection. Three hand mutations
   of the raw arms fail the tests.
 
+Part 4, 2026-12-08: raw egress. A `GameDataRaw` frame is now built without
+serde: a fixed head with the sender id, the payload as received, and the
+cohort suffix from `write_relay_frame_suffix`, with `String::push_str`
+into a buffer of the exact length. It needs no `from_utf8` scan. A cohort
+that derives its frame from its sibling's frame now also uses `push_str`,
+for every carrier, so it also needs no `from_utf8` scan.
+
+- Tests: the stamp gate, sibling derivation, cache reuse, codec work and
+  value-shape tests now run for `GameData` and its `GameDataRaw` twin. A
+  proptest checks that each raw frame, direct or derived, equals serde's
+  form of the message, also for pretty payloads. Further tests pin the
+  size limit at the exact frame length and the exact buffer capacity.
+  Four hand mutations fail the tests.
+- Fan-out bench: the new `v3_json_raw_text` scenario is `v3_json_text`
+  with the payload as `GameDataRaw` text in serde_json's own form. Its
+  wire digests are the same as those of `v3_json_text` in rooms of 2, 8
+  and 16.
+- Allocations per relay: 3 operations and 1,243 B in a room of 2, against
+  4 and 1,371 B for `GameData`; 5 operations and 1,739 B in rooms of 8
+  and 16, against 5 and 1,843 B. The new ceilings use the same 256 B
+  margin as `v3_json_text`.
+- Time per 1,024 relays, ABBA, two runs per arm, one CPU, load average
+  about 1.5. `GameData` is arm A and `GameDataRaw` is arm B.
+
+  | Room | A (ms) | B (ms) | B against A |
+  | --- | --- | --- | --- |
+  | 2 | 1.844-1.874 | 1.028-1.077 | 43% less |
+  | 8 | 6.234-6.605 | 5.516-5.679 | 13% less |
+  | 16 | 12.126-12.774 | 11.289-12.511 | 4% less, in the noise |
+
+  That is about 0.8 us less per relay in rooms of 2 and 8. The frame is
+  built once per cohort, so the gain per delivery falls as the room
+  grows.
+- Method: `taskset -c 3 cargo bench --locked --bench
+  relay_serialization_runtime --features allocation-tracking --
+  --warm-up-time 1 --measurement-time 4 --noplot <filter>`, with the
+  filters `relay_serialization/v3_json_text/` (A) and
+  `relay_serialization/v3_json_raw_text/` (B), in the order A, B, B, A.
+  Allocations come from `cargo bench --locked --bench
+  relay_serialization_allocations --features allocation-tracking`. Raw
+  Criterion output stays in the ignored `progress/` path (see Limits).
+
 ### #1930 SIMD JSON bake-off
 
 Rejected: below threshold (#1926). serde_json decode is at most 4.5% of

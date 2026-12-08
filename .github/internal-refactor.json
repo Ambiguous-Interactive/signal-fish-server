@@ -1,31 +1,21 @@
 {
-  "base": "174bb3d50d064adce6d237a3a9422045c490ec1d",
-  "reason": "Add ServerMessage::text_game_data, one crate-internal accessor for the relay fields of text GameData (#1929 part 3a), and use it at the queue, classification, and projection sites that only read those fields or check the message kind. A raw-payload text carrier (part 3b) then needs only that accessor to change. Every converted site keeps its result for every message, so no behavior changes.",
+  "base": "96dd2fd651e78bf8854440859dba804d83df903f",
+  "reason": "Build the text frame of the hidden ServerMessage::GameDataRaw carrier without serde (#1929 part 4): a fixed head, the payload as received, and the cohort suffix. A relay cohort that derives its frame from its sibling's frame now joins two str parts instead of scanning the bytes with from_utf8. Nothing creates GameDataRaw yet, and every frame keeps its exact bytes, so users see no change. The relay serialization benches add a raw twin scenario with the same wire digests, and its allocation ceilings.",
   "files": [
     {
-      "path": "src/coordination/mod.rs",
-      "before": "6281a86dae0f3317bdbce246210e98bec73528b9",
-      "after": "5f603ab1cc765b77e5580777ae478aa6d78427ab"
+      "path": "benches/relay_serialization_allocations.rs",
+      "before": "fe514792b32ba651e729a6cdcda7e986e813d12e",
+      "after": "db3468a4453f8c04f87a84a5f673e43fc04e3b6f"
     },
     {
-      "path": "src/coordination/outbound_queue.rs",
-      "before": "54cb741a50d509a5f324a3459dda00a5e4eba535",
-      "after": "98fb66b1b49bf72caae0663d86d507f3371f9108"
-    },
-    {
-      "path": "src/protocol/messages.rs",
-      "before": "e4410ad8c25ebb9f18bd149e327c6f08a8088e87",
-      "after": "5ae4ced4a201a119ec1ad137d4ed64d1a64e7f4f"
-    },
-    {
-      "path": "src/server.rs",
-      "before": "bd0139d2098d056bb1d123c6a3c22360a94637d0",
-      "after": "a17e1b8f038fc56d20995e7dc689afaf9d2b56f5"
+      "path": "benches/support/relay_serialization.rs",
+      "before": "235c26c5afe0a8361dc3b42ea31dad236ab85b37",
+      "after": "6de35ac7d9eba79ad85f9df2abeb9301dd9ed00c"
     },
     {
       "path": "src/websocket/sending.rs",
-      "before": "b81512159b899cdae893f08a17667151da5994e1",
-      "after": "9fa10770cfdab5f9aa68eac0a7eff7cf220328a5"
+      "before": "a915303ff83e95ab1bad32f058ab76cfc840e15b",
+      "after": "3937e5e268db3794f0429ec7a8f160a8ea096091"
     }
   ]
 }

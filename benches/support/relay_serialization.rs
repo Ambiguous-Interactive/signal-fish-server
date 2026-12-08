@@ -37,16 +37,20 @@ pub enum Scenario {
     V2JsonBinary,
     V2RkyvBinary,
     V3JsonText,
+    /// `V3JsonText` with the payload as `GameDataRaw` text (#1929). The
+    /// payload is in serde_json's own form, so the frames are the same.
+    V3JsonRawText,
     V3MessagePackBinary,
     MixedMessagePackSource,
     MixedRkyvSource,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::V2JsonBinary,
         Self::V2RkyvBinary,
         Self::V3JsonText,
+        Self::V3JsonRawText,
         Self::V3MessagePackBinary,
         Self::MixedMessagePackSource,
         Self::MixedRkyvSource,
@@ -57,6 +61,7 @@ impl Scenario {
             Self::V2JsonBinary => "v2_json_binary",
             Self::V2RkyvBinary => "v2_rkyv_binary",
             Self::V3JsonText => "v3_json_text",
+            Self::V3JsonRawText => "v3_json_raw_text",
             Self::V3MessagePackBinary => "v3_message_pack_binary",
             Self::MixedMessagePackSource => "mixed_message_pack_source",
             Self::MixedRkyvSource => "mixed_rkyv_source",
@@ -75,13 +80,13 @@ pub fn assert_expected_output_digest(scenario: Scenario, room_size: usize, ledge
         (Scenario::V2JsonBinary | Scenario::V2RkyvBinary, 16) => {
             "21d58310cb589e36b24318278b7cd268788c593f825347bccd7dfff84cf53cdc"
         }
-        (Scenario::V3JsonText, 2) => {
+        (Scenario::V3JsonText | Scenario::V3JsonRawText, 2) => {
             "62d00507ecc1a67fc1ed211ced5a98baab6e5f4201b17530c96e59a1ac2404ea"
         }
-        (Scenario::V3JsonText, 8) => {
+        (Scenario::V3JsonText | Scenario::V3JsonRawText, 8) => {
             "7b9cfb3ca7b90be7977093b3ef4d88db29987b07e776415e18cb6fce8a9b1f28"
         }
-        (Scenario::V3JsonText, 16) => {
+        (Scenario::V3JsonText | Scenario::V3JsonRawText, 16) => {
             "0b5c7c01bdc82181ba8396b82ce7b33f19c079ef4946aa7b75198c9977df52d9"
         }
         (Scenario::V3MessagePackBinary, 2) => {
@@ -436,7 +441,7 @@ impl Fixture {
                 assert_eq!(ledger.message_pack_encodes, 0);
                 assert_eq!(ledger.message_pack_decodes, 0);
             }
-            Scenario::V3JsonText => {
+            Scenario::V3JsonText | Scenario::V3JsonRawText => {
                 assert_eq!(ledger.text_frames, expected);
                 assert_eq!(ledger.binary_frames, 0);
                 assert_eq!(ledger.json_encodes, relays as u64);
@@ -514,7 +519,7 @@ fn recipient_profile(scenario: Scenario, recipient_index: usize) -> RecipientPro
             protocol_version: 2,
             format: GameDataEncoding::Rkyv,
         },
-        Scenario::V3JsonText => RecipientProfile {
+        Scenario::V3JsonText | Scenario::V3JsonRawText => RecipientProfile {
             protocol_version: 3,
             format: GameDataEncoding::Json,
         },
@@ -639,6 +644,15 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
         Scenario::V3JsonText => Arc::new(ServerMessage::GameData {
             from_player: SENDER_ID,
             data,
+            seq: Some(seq),
+            epoch: Some(1),
+            class: Some(DeliveryClass::Reliable),
+            key: None,
+        }),
+        Scenario::V3JsonRawText => Arc::new(ServerMessage::GameDataRaw {
+            from_player: SENDER_ID,
+            data: serde_json::value::to_raw_value(&data)
+                .expect("representative payload must encode as raw JSON text"),
             seq: Some(seq),
             epoch: Some(1),
             class: Some(DeliveryClass::Reliable),

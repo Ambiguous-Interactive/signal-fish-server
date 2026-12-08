@@ -379,27 +379,21 @@ fn materialize_game_data_frame_uncached(
             data,
             seq,
             epoch,
-            class,
-            key,
+            ..
         } => {
-            // The same stamp contract and v2 projection as `GameData` above.
-            // The payload is written as received, and its length sizes the
-            // frame buffer exactly.
+            // The same stamp contract as `GameData` above. The frame is built
+            // without serde: the cohort suffix already leaves out the v3
+            // fields for a pre-v3 recipient, as `LegacyGameDataEnvelope` does.
             if recipient_supports_v3 {
                 gated_relay_stamps(*seq, *epoch)?;
             }
-            let payload_len = data.get().len();
-            let frame = if !recipient_supports_v3
-                && (seq.is_some() || epoch.is_some() || class.is_some() || key.is_some())
-            {
-                serialize_json_relay_frame_sized(
-                    &LegacyGameDataEnvelope::new(*from_player, &**data),
-                    payload_len,
-                    max_outbound_message_size,
-                )
-            } else {
-                serialize_json_relay_frame_sized(message, payload_len, max_outbound_message_size)
-            }?;
+            let frame = raw_game_data_frame(
+                *from_player,
+                data.get(),
+                message,
+                recipient_supports_v3,
+                max_outbound_message_size,
+            )?;
             Ok(MaterializedFrame {
                 frame,
                 work: SerializationWork {
@@ -626,26 +620,101 @@ fn write_relay_frame_suffix<W: std::io::Write>(
     writer.write_all(b"}}")
 }
 
-/// Measure the v3 stamp suffix without touching the heap. The suffix is
-/// bounded by ~83 bytes (20-digit seq, 10-digit epoch, longest class and key
-/// names), far below the 128-byte scratch buffer; any breach fails closed.
+/// Measure the v3 stamp suffix without touching the heap.
 fn measure_relay_frame_suffix(
     message: &ServerMessage,
 ) -> Result<usize, GameDataMaterializationError> {
-    let mut buffer = [0u8; 128];
-    let mut cursor = &mut buffer[..];
-    write_relay_frame_suffix(&mut cursor, message, true).map_err(|error| {
+    let mut buffer = [0u8; RELAY_SUFFIX_SCRATCH_LEN];
+    relay_frame_suffix_text(&mut buffer, message, true).map(str::len)
+}
+
+/// The scratch buffer for one relay frame suffix. The suffix is at most ~83
+/// bytes (20-digit seq, 10-digit epoch, longest class and key names); any
+/// breach fails closed.
+const RELAY_SUFFIX_SCRATCH_LEN: usize = 128;
+
+/// Write this cohort's relay frame suffix into `buffer`, with no heap use,
+/// and return it.
+fn relay_frame_suffix_text<'a>(
+    buffer: &'a mut [u8; RELAY_SUFFIX_SCRATCH_LEN],
+    message: &ServerMessage,
+    recipient_supports_v3: bool,
+) -> Result<&'a str, GameDataMaterializationError> {
+    let mut cursor = buffer.as_mut_slice();
+    write_relay_frame_suffix(&mut cursor, message, recipient_supports_v3).map_err(|error| {
         GameDataMaterializationError::Serialization(format!(
-            "v3 relay stamp suffix exceeded its scratch buffer: {error}"
+            "relay stamp suffix exceeded its scratch buffer: {error}"
         ))
     })?;
     // The cursor only shrinks, so this cannot underflow; the checked form
     // keeps the arithmetic panic-policy-clean.
-    128usize.checked_sub(cursor.len()).ok_or_else(|| {
+    let len = RELAY_SUFFIX_SCRATCH_LEN
+        .checked_sub(cursor.len())
+        .ok_or_else(|| {
+            GameDataMaterializationError::Serialization(
+                "relay stamp suffix measurement underflowed".to_string(),
+            )
+        })?;
+    let written = buffer.get(..len).ok_or_else(|| {
         GameDataMaterializationError::Serialization(
-            "relay stamp suffix measurement underflowed".to_string(),
+            "relay stamp suffix length exceeds its scratch buffer".to_string(),
         )
+    })?;
+    std::str::from_utf8(written).map_err(|error| {
+        GameDataMaterializationError::Serialization(format!(
+            "relay stamp suffix is not UTF-8: {error}"
+        ))
     })
+}
+
+/// The `GameData` wire form up to the sender id.
+const RAW_GAME_DATA_HEAD: &str = r#"{"type":"GameData","data":{"from_player":""#;
+/// The `GameData` wire form between the sender id and the payload.
+const RAW_GAME_DATA_PAYLOAD_KEY: &str = r#"","data":"#;
+
+/// Build the text frame of a `GameDataRaw` message without serde: a fixed
+/// head with the sender id, the payload as received, and the cohort suffix.
+/// The frame is the `GameData` wire form, its buffer has the exact length,
+/// and it needs no UTF-8 scan because each part is already a `str`.
+fn raw_game_data_frame(
+    from_player: PlayerId,
+    payload: &str,
+    message: &ServerMessage,
+    recipient_supports_v3: bool,
+    max: usize,
+) -> Result<Message, GameDataMaterializationError> {
+    let mut sender_buffer = uuid::Uuid::encode_buffer();
+    let sender: &str = from_player.hyphenated().encode_lower(&mut sender_buffer);
+    let mut suffix_buffer = [0u8; RELAY_SUFFIX_SCRATCH_LEN];
+    let suffix = relay_frame_suffix_text(&mut suffix_buffer, message, recipient_supports_v3)?;
+    let parts = [
+        RAW_GAME_DATA_HEAD,
+        sender,
+        RAW_GAME_DATA_PAYLOAD_KEY,
+        payload,
+        suffix,
+    ];
+    let len = parts
+        .iter()
+        .try_fold(0usize, |len, part| len.checked_add(part.len()))
+        .ok_or_else(|| {
+            GameDataMaterializationError::Serialization(
+                "raw relay frame capacity overflow".to_string(),
+            )
+        })?;
+    if len > max {
+        return Err(GameDataMaterializationError::MessageTooLarge { size: len, max });
+    }
+    let mut frame = String::new();
+    frame.try_reserve_exact(len).map_err(|error| {
+        GameDataMaterializationError::Serialization(format!(
+            "failed to reserve raw relay frame capacity: {error}"
+        ))
+    })?;
+    for part in parts {
+        frame.push_str(part);
+    }
+    Ok(Message::Text(frame.into()))
 }
 
 /// `(seq, epoch, class, key)` for the v3 stamp suffix of one relay message.
@@ -691,7 +760,7 @@ fn derive_relay_frame_from_sibling(
     max_outbound_message_size: usize,
 ) -> Result<MaterializedFrame, GameDataMaterializationError> {
     let source = match sibling_frame {
-        Message::Text(text) => text.as_bytes(),
+        Message::Text(text) => text.as_str(),
         _ => {
             return Err(GameDataMaterializationError::Serialization(
                 "relay sibling frame is not text".to_string(),
@@ -719,28 +788,23 @@ fn derive_relay_frame_from_sibling(
             max: max_outbound_message_size,
         });
     }
-    let mut frame = Vec::new();
-    frame.try_reserve_exact(total_len).map_err(|error| {
+    let mut text = String::new();
+    text.try_reserve_exact(total_len).map_err(|error| {
         GameDataMaterializationError::Serialization(format!(
             "failed to reserve relay frame capacity: {error}"
         ))
     })?;
+    // `str::get` also refuses a cut that is not on a character boundary.
     let body = source.get(..body_len).ok_or_else(|| {
         GameDataMaterializationError::Serialization(
             "relay sibling body length exceeds its frame".to_string(),
         )
     })?;
-    frame.extend_from_slice(body);
-    write_relay_frame_suffix(&mut frame, message, recipient_supports_v3)
-        .map_err(|error| GameDataMaterializationError::Serialization(error.to_string()))?;
-    // Fail-closed re-validation, mirroring `serialize_json_text_limited`: the
-    // copied body and the ASCII suffix are UTF-8 by construction, but the
-    // contract is enforced, not assumed.
-    let text = String::from_utf8(frame).map_err(|error| {
-        GameDataMaterializationError::Serialization(format!(
-            "JSON serializer emitted invalid UTF-8: {error}"
-        ))
-    })?;
+    let mut suffix_buffer = [0u8; RELAY_SUFFIX_SCRATCH_LEN];
+    let suffix = relay_frame_suffix_text(&mut suffix_buffer, message, recipient_supports_v3)?;
+    // Both parts are `str`, so the frame is UTF-8 with no scan of its bytes.
+    text.push_str(body);
+    text.push_str(suffix);
     Ok(MaterializedFrame {
         frame: Message::Text(text.into()),
         // The shared body was copied, not re-encoded: this cohort performs no
@@ -2415,16 +2479,7 @@ fn serialize_json_relay_frame_limited<T: Serialize>(
     let Some(estimated_value_len) = estimated_json_value_len(data) else {
         return bounded_json_frame(message, max, 256, "JSON relay");
     };
-    serialize_json_relay_frame_sized(message, estimated_value_len, max)
-}
-
-/// Serialize a JSON relay frame whose payload is about `payload_len` bytes.
-fn serialize_json_relay_frame_sized<T: Serialize>(
-    message: &T,
-    payload_len: usize,
-    max: usize,
-) -> Result<Message, GameDataMaterializationError> {
-    let capacity = payload_len
+    let capacity = estimated_value_len
         .checked_add(JSON_RELAY_HEADROOM)
         .filter(|capacity| *capacity <= isize::MAX as usize)
         .ok_or_else(|| {
@@ -2590,21 +2645,19 @@ fn serialize_json_frame_with_capacity<T: Serialize>(
 /// equivalence, mirroring how [`LegacyBinaryGameDataFrame`] freezes the v2
 /// MessagePack frame.
 #[derive(Serialize)]
-struct LegacyGameDataEnvelope<'a, D: ?Sized> {
+struct LegacyGameDataEnvelope<'a> {
     r#type: &'static str,
-    data: LegacyGameDataBody<'a, D>,
+    data: LegacyGameDataBody<'a>,
 }
 
-/// `D` is `serde_json::Value` for `GameData` and `RawValue` for
-/// `GameDataRaw`.
 #[derive(Serialize)]
-struct LegacyGameDataBody<'a, D: ?Sized> {
+struct LegacyGameDataBody<'a> {
     from_player: PlayerId,
-    data: &'a D,
+    data: &'a serde_json::Value,
 }
 
-impl<'a, D: ?Sized> LegacyGameDataEnvelope<'a, D> {
-    fn new(from_player: PlayerId, data: &'a D) -> Self {
+impl<'a> LegacyGameDataEnvelope<'a> {
+    fn new(from_player: PlayerId, data: &'a serde_json::Value) -> Self {
         Self {
             r#type: "GameData",
             data: LegacyGameDataBody { from_player, data },
@@ -4063,53 +4116,55 @@ mod tests {
             key: None,
         };
 
-        let v2_text = materialize_game_data_frame(
-            &text,
-            false,
-            GameDataEncoding::Json,
-            BinaryFallbackPreflight::NotNeeded,
-            None,
-        )
-        .expect("v2 text projection");
-        assert_eq!(
-            v2_text.frame,
-            serialize_json_frame(&ServerMessage::GameData {
-                from_player: player_a(),
-                data: data.clone(),
-                seq: None,
-                epoch: None,
-                class: None,
-                key: None,
-            })
-            .expect("expected v2 text")
-        );
-        assert_eq!(
-            v2_text.work,
-            SerializationWork {
-                json_encodes: 1,
-                ..SerializationWork::default()
-            }
-        );
+        for text in text_carriers(&text) {
+            let v2_text = materialize_game_data_frame(
+                &text,
+                false,
+                GameDataEncoding::Json,
+                BinaryFallbackPreflight::NotNeeded,
+                None,
+            )
+            .expect("v2 text projection");
+            assert_eq!(
+                v2_text.frame,
+                serialize_json_frame(&ServerMessage::GameData {
+                    from_player: player_a(),
+                    data: data.clone(),
+                    seq: None,
+                    epoch: None,
+                    class: None,
+                    key: None,
+                })
+                .expect("expected v2 text")
+            );
+            assert_eq!(
+                v2_text.work,
+                SerializationWork {
+                    json_encodes: 1,
+                    ..SerializationWork::default()
+                }
+            );
 
-        let v3_text = materialize_game_data_frame(
-            &text,
-            true,
-            GameDataEncoding::Json,
-            BinaryFallbackPreflight::NotNeeded,
-            None,
-        )
-        .expect("v3 text projection");
-        assert_eq!(
-            v3_text.frame,
-            serialize_json_frame(&text).expect("expected v3 text")
-        );
-        assert_eq!(
-            v3_text.work,
-            SerializationWork {
-                json_encodes: 1,
-                ..SerializationWork::default()
-            }
-        );
+            let v3_text = materialize_game_data_frame(
+                &text,
+                true,
+                GameDataEncoding::Json,
+                BinaryFallbackPreflight::NotNeeded,
+                None,
+            )
+            .expect("v3 text projection");
+            assert_eq!(
+                v3_text.frame,
+                serialize_json_frame(&text).expect("expected v3 text")
+            );
+            assert_eq!(
+                v3_text.work,
+                SerializationWork {
+                    json_encodes: 1,
+                    ..SerializationWork::default()
+                }
+            );
+        }
 
         let payload: Bytes = rmp_serde::to_vec_named(&data)
             .expect("MessagePack fixture")
@@ -4225,29 +4280,31 @@ mod tests {
                 class: None,
                 key: None,
             };
-            assert!(
-                matches!(
-                    materialize_game_data_frame(
-                        &message,
-                        true,
-                        GameDataEncoding::Json,
-                        BinaryFallbackPreflight::NotNeeded,
-                        None,
+            for message in text_carriers(&message) {
+                assert!(
+                    matches!(
+                        materialize_game_data_frame(
+                            &message,
+                            true,
+                            GameDataEncoding::Json,
+                            BinaryFallbackPreflight::NotNeeded,
+                            None,
+                        ),
+                        Err(GameDataMaterializationError::InvalidV3Stamp)
                     ),
-                    Err(GameDataMaterializationError::InvalidV3Stamp)
-                ),
-                "invalid stamp {seq:?}/{epoch:?} must fail closed for a v3 text recipient"
-            );
-            // A pre-v3 recipient of the same frame is unaffected: the metadata
-            // is stripped and delivery proceeds.
-            materialize_game_data_frame(
-                &message,
-                false,
-                GameDataEncoding::Json,
-                BinaryFallbackPreflight::NotNeeded,
-                None,
-            )
-            .expect("v2 text projection strips the incomplete stamp");
+                    "invalid stamp {seq:?}/{epoch:?} must fail closed for a v3 text recipient"
+                );
+                // A pre-v3 recipient of the same frame is unaffected: the metadata
+                // is stripped and delivery proceeds.
+                materialize_game_data_frame(
+                    &message,
+                    false,
+                    GameDataEncoding::Json,
+                    BinaryFallbackPreflight::NotNeeded,
+                    None,
+                )
+                .expect("v2 text projection strips the incomplete stamp");
+            }
         }
     }
 
@@ -4297,33 +4354,35 @@ mod tests {
             class: Some(crate::protocol::DeliveryClass::Reliable),
             key: None,
         };
-        let text_cache = RelayFrameCache::for_message(&text).expect("text relay cache");
-        assert!(text_cache.supports(RelayFrameCohort::TextV2));
-        assert!(text_cache.supports(RelayFrameCohort::TextV3));
-        assert!(!text_cache.supports(RelayFrameCohort::BinaryDirectV3));
-        for (index, supports_v3) in [false, true].into_iter().enumerate() {
-            let first = materialize_game_data_frame(
-                &text,
-                supports_v3,
-                GameDataEncoding::Json,
-                BinaryFallbackPreflight::NotNeeded,
-                Some(&text_cache),
-            )
-            .expect("first text cohort projection");
-            let reused = materialize_game_data_frame(
-                &text,
-                supports_v3,
-                GameDataEncoding::Json,
-                BinaryFallbackPreflight::NotNeeded,
-                Some(&text_cache),
-            )
-            .expect("reused text cohort projection");
-            assert_eq!(reused.frame, first.frame);
-            // The first-initializing cohort performs the relay's one full
-            // `data` serialization; its sibling cohort derives the shared
-            // body instead of re-encoding the tree.
-            assert_eq!(first.work.json_encodes, u64::from(index == 0));
-            assert_eq!(reused.work, SerializationWork::default());
+        for text in text_carriers(&text) {
+            let text_cache = RelayFrameCache::for_message(&text).expect("text relay cache");
+            assert!(text_cache.supports(RelayFrameCohort::TextV2));
+            assert!(text_cache.supports(RelayFrameCohort::TextV3));
+            assert!(!text_cache.supports(RelayFrameCohort::BinaryDirectV3));
+            for (index, supports_v3) in [false, true].into_iter().enumerate() {
+                let first = materialize_game_data_frame(
+                    &text,
+                    supports_v3,
+                    GameDataEncoding::Json,
+                    BinaryFallbackPreflight::NotNeeded,
+                    Some(&text_cache),
+                )
+                .expect("first text cohort projection");
+                let reused = materialize_game_data_frame(
+                    &text,
+                    supports_v3,
+                    GameDataEncoding::Json,
+                    BinaryFallbackPreflight::NotNeeded,
+                    Some(&text_cache),
+                )
+                .expect("reused text cohort projection");
+                assert_eq!(reused.frame, first.frame);
+                // The first-initializing cohort performs the relay's one full
+                // `data` serialization; its sibling cohort derives the shared
+                // body instead of re-encoding the tree.
+                assert_eq!(first.work.json_encodes, u64::from(index == 0));
+                assert_eq!(reused.work, SerializationWork::default());
+            }
         }
 
         let payload = rmp_serde::to_vec_named(&data).expect("MessagePack fixture");
@@ -4454,33 +4513,35 @@ mod tests {
                     let expected_v3_text =
                         serialize_json_frame(&message).expect("expected v3 text");
 
-                    for v3_first in [false, true] {
-                        let cache =
-                            RelayFrameCache::for_message(&message).expect("text relay cache");
-                        let order = if v3_first {
-                            [true, false]
-                        } else {
-                            [false, true]
-                        };
-                        for supports_v3 in order {
-                            let projected = materialize_game_data_frame(
-                                &message,
-                                supports_v3,
-                                GameDataEncoding::Json,
-                                BinaryFallbackPreflight::NotNeeded,
-                                Some(&cache),
-                            )
-                            .expect("text cohort projection");
-                            let expected = if supports_v3 {
-                                &expected_v3_text
+                    for message in text_carriers(&message) {
+                        for v3_first in [false, true] {
+                            let cache =
+                                RelayFrameCache::for_message(&message).expect("text relay cache");
+                            let order = if v3_first {
+                                [true, false]
                             } else {
-                                &expected_v2_text
+                                [false, true]
                             };
-                            assert_eq!(
-                                projected.frame, *expected,
-                                "text cohort (v3_first={v3_first}, supports_v3={supports_v3}) \
+                            for supports_v3 in order {
+                                let projected = materialize_game_data_frame(
+                                    &message,
+                                    supports_v3,
+                                    GameDataEncoding::Json,
+                                    BinaryFallbackPreflight::NotNeeded,
+                                    Some(&cache),
+                                )
+                                .expect("text cohort projection");
+                                let expected = if supports_v3 {
+                                    &expected_v3_text
+                                } else {
+                                    &expected_v2_text
+                                };
+                                assert_eq!(
+                                    projected.frame, *expected,
+                                    "text cohort (v3_first={v3_first}, supports_v3={supports_v3}) \
                                  wire bytes diverge from the direct serialization"
-                            );
+                                );
+                            }
                         }
                     }
 
@@ -4562,28 +4623,30 @@ mod tests {
                 class: None,
                 key: None,
             };
-            let text_cache = RelayFrameCache::for_message(&text).expect("text relay cache");
-            materialize_game_data_frame(
-                &text,
-                false,
-                GameDataEncoding::Json,
-                BinaryFallbackPreflight::NotNeeded,
-                Some(&text_cache),
-            )
-            .expect("v2 text cohort is stamp-free");
-            assert!(
-                matches!(
-                    materialize_game_data_frame(
-                        &text,
-                        true,
-                        GameDataEncoding::Json,
-                        BinaryFallbackPreflight::NotNeeded,
-                        Some(&text_cache),
+            for text in text_carriers(&text) {
+                let text_cache = RelayFrameCache::for_message(&text).expect("text relay cache");
+                materialize_game_data_frame(
+                    &text,
+                    false,
+                    GameDataEncoding::Json,
+                    BinaryFallbackPreflight::NotNeeded,
+                    Some(&text_cache),
+                )
+                .expect("v2 text cohort is stamp-free");
+                assert!(
+                    matches!(
+                        materialize_game_data_frame(
+                            &text,
+                            true,
+                            GameDataEncoding::Json,
+                            BinaryFallbackPreflight::NotNeeded,
+                            Some(&text_cache),
+                        ),
+                        Err(GameDataMaterializationError::InvalidV3Stamp)
                     ),
-                    Err(GameDataMaterializationError::InvalidV3Stamp)
-                ),
-                "invalid text stamp {seq:?}/{epoch:?} must fail closed on the cached path"
-            );
+                    "invalid text stamp {seq:?}/{epoch:?} must fail closed on the cached path"
+                );
+            }
 
             let binary = ServerMessage::GameDataBinary {
                 from_player: player_a(),
@@ -5180,6 +5243,19 @@ mod tests {
                 serialize_json_frame(&message).expect("reference JSON relay encode"),
                 "{description} changed JSON relay wire bytes"
             );
+            let raw = materialize_game_data_frame(
+                &raw_twin(&message),
+                true,
+                GameDataEncoding::Json,
+                BinaryFallbackPreflight::NotNeeded,
+                None,
+            )
+            .expect("raw relay frame");
+            assert_eq!(
+                raw.frame,
+                serialize_json_frame(&message).expect("reference JSON relay encode"),
+                "{description} changed raw relay wire bytes"
+            );
         }
     }
 
@@ -5407,6 +5483,219 @@ mod tests {
             ),
             "v3 GameData text frame drift (BREAKING v3 wire change?)"
         );
+    }
+
+    /// The `GameDataRaw` twin of a text `GameData` message. Its payload is
+    /// in serde_json's own form, so both carriers must give the same frames.
+    fn raw_twin(message: &ServerMessage) -> ServerMessage {
+        match message {
+            ServerMessage::GameData {
+                from_player,
+                data,
+                seq,
+                epoch,
+                class,
+                key,
+            } => ServerMessage::GameDataRaw {
+                from_player: *from_player,
+                data: serde_json::value::to_raw_value(data).expect("raw twin payload"),
+                seq: *seq,
+                epoch: *epoch,
+                class: *class,
+                key: *key,
+            },
+            other => panic!("a raw twin needs text GameData, got {other:?}"),
+        }
+    }
+
+    /// A text `GameData` message and its `GameDataRaw` twin.
+    fn text_carriers(message: &ServerMessage) -> [ServerMessage; 2] {
+        [message.clone(), raw_twin(message)]
+    }
+
+    /// Materialize `message` for one cohort with a fresh relay cache. With
+    /// `derive`, the sibling cohort goes first, so this cohort derives its
+    /// frame from the sibling's frame when that frame fits.
+    fn raw_frame_with_fresh_cache(
+        message: &ServerMessage,
+        supports_v3: bool,
+        derive: bool,
+        max: usize,
+    ) -> Result<MaterializedFrame, GameDataMaterializationError> {
+        let cache = RelayFrameCache::for_message(message).expect("raw cache");
+        let relay_cache = if derive {
+            // A sibling that does not fit leaves its slot unusable for
+            // derivation; the caller checks which case it gets.
+            drop(materialize_game_data_frame_limited(
+                message,
+                !supports_v3,
+                GameDataEncoding::Json,
+                BinaryFallbackPreflight::NotNeeded,
+                Some(&cache),
+                max,
+            ));
+            Some(&cache)
+        } else {
+            None
+        };
+        materialize_game_data_frame_limited(
+            message,
+            supports_v3,
+            GameDataEncoding::Json,
+            BinaryFallbackPreflight::NotNeeded,
+            relay_cache,
+            max,
+        )
+    }
+
+    /// The frame size limit is the exact frame length, on the direct and the
+    /// derived path, in both cohorts.
+    #[test]
+    fn raw_game_data_frame_limit_is_the_exact_frame_length() {
+        let message = raw_game_data(
+            r#"{"b": [1, 2.50], "a": "x"}"#,
+            Some(42),
+            Some(3),
+            Some(crate::protocol::DeliveryClass::Latest),
+            Some(9),
+        );
+        for supports_v3 in [false, true] {
+            let frame = raw_frame_with_fresh_cache(&message, supports_v3, false, usize::MAX)
+                .expect("raw text frame");
+            let len = text_of(&frame).len();
+            let below = len.checked_sub(1).expect("non-empty frame");
+            for derive in [false, true] {
+                let at_limit = raw_frame_with_fresh_cache(&message, supports_v3, derive, len)
+                    .expect("a frame at the limit is sent");
+                assert_eq!(at_limit.frame, frame.frame);
+                match raw_frame_with_fresh_cache(&message, supports_v3, derive, below) {
+                    Err(GameDataMaterializationError::MessageTooLarge { size, max }) => {
+                        assert_eq!((size, max), (len, below));
+                    }
+                    other => panic!("expected MessageTooLarge, got {:?}", other.map(|f| f.frame)),
+                }
+            }
+        }
+    }
+
+    /// A raw frame keeps no spare capacity, on the direct and the derived
+    /// path.
+    #[test]
+    fn raw_game_data_frames_have_exact_capacity() {
+        let payload = format!(r#"{{"text":"{}"}}"#, "x".repeat(4_096));
+        let message = raw_game_data(&payload, Some(u64::MAX), Some(u32::MAX), None, None);
+        for supports_v3 in [false, true] {
+            for derive in [false, true] {
+                // The fresh cache is gone when this returns, so the frame
+                // owns its buffer alone.
+                let frame = raw_frame_with_fresh_cache(&message, supports_v3, derive, usize::MAX)
+                    .expect("raw text frame");
+                let Message::Text(text) = frame.frame else {
+                    panic!("raw relay must produce a text frame");
+                };
+                let len = text.len();
+                let capacity = Bytes::from(text)
+                    .try_into_mut()
+                    .expect("sole-owner text frame must expose its allocation")
+                    .capacity();
+                assert_eq!(capacity, len, "v3={supports_v3}, derive={derive}");
+            }
+        }
+    }
+
+    mod raw_frame_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn json_value() -> impl Strategy<Value = serde_json::Value> {
+            let leaf = prop_oneof![
+                Just(serde_json::Value::Null),
+                any::<bool>().prop_map(serde_json::Value::Bool),
+                any::<i64>().prop_map(serde_json::Value::from),
+                (-1.0e300f64..1.0e300).prop_map(serde_json::Value::from),
+                ".{0,12}".prop_map(serde_json::Value::String),
+            ];
+            leaf.prop_recursive(3, 24, 4, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..4).prop_map(serde_json::Value::Array),
+                    prop::collection::vec(("[a-z\"\\\\]{0,4}", inner), 0..4).prop_map(|entries| {
+                        serde_json::Value::Object(entries.into_iter().collect())
+                    }),
+                ]
+            })
+        }
+
+        fn class() -> impl Strategy<Value = Option<crate::protocol::DeliveryClass>> {
+            prop_oneof![
+                Just(None),
+                Just(Some(crate::protocol::DeliveryClass::Reliable)),
+                Just(Some(crate::protocol::DeliveryClass::Latest)),
+                Just(Some(crate::protocol::DeliveryClass::Volatile)),
+            ]
+        }
+
+        proptest! {
+            /// Each raw frame, built directly or derived from its sibling
+            /// cohort, equals serde's form of the same message: the full
+            /// form for a v3 recipient, and the form with no v3 fields for
+            /// a pre-v3 recipient. Pretty payloads keep their whitespace.
+            #[test]
+            fn raw_frames_equal_the_serde_form(
+                sender in any::<u128>(),
+                value in json_value(),
+                pretty in any::<bool>(),
+                seq in prop::option::of(0u64..=u64::MAX),
+                epoch in prop::option::of(0u32..=u32::MAX),
+                class in class(),
+                key in prop::option::of(any::<u32>()),
+                v3_first in any::<bool>(),
+            ) {
+                let payload = if pretty {
+                    serde_json::to_string_pretty(&value)
+                } else {
+                    serde_json::to_string(&value)
+                }
+                .expect("payload text");
+                let raw = |seq, epoch, class, key| ServerMessage::GameDataRaw {
+                    from_player: Uuid::from_u128(sender),
+                    data: serde_json::value::RawValue::from_string(payload.clone())
+                        .expect("raw payload"),
+                    seq,
+                    epoch,
+                    class,
+                    key,
+                };
+                let message = raw(seq, epoch, class, key);
+                let v2 = serde_json::to_string(&raw(None, None, None, None)).expect("v2 form");
+                let v3 = serde_json::to_string(&message).expect("v3 form");
+                let stamped = matches!((seq, epoch), (Some(seq), Some(epoch)) if seq != 0 && epoch != 0);
+                let cache = RelayFrameCache::for_message(&message).expect("raw cache");
+                let order = if v3_first { [true, false] } else { [false, true] };
+                for supports_v3 in order {
+                    for relay_cache in [None, Some(&cache)] {
+                        let frame = materialize_game_data_frame(
+                            &message,
+                            supports_v3,
+                            GameDataEncoding::Json,
+                            BinaryFallbackPreflight::NotNeeded,
+                            relay_cache,
+                        );
+                        match (supports_v3, stamped, frame) {
+                            (false, _, Ok(frame)) => prop_assert_eq!(text_of(&frame), v2.as_str()),
+                            (true, true, Ok(frame)) => prop_assert_eq!(text_of(&frame), v3.as_str()),
+                            (true, false, Err(GameDataMaterializationError::InvalidV3Stamp)) => {}
+                            (supports_v3, stamped, other) => prop_assert!(
+                                false,
+                                "v3={} stamped={} gave {:?}",
+                                supports_v3,
+                                stamped,
+                                other.map(|frame| frame.frame)
+                            ),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn raw_game_data(

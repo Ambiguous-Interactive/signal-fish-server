@@ -88,6 +88,10 @@ fn assert_allocation_ceiling(scenario: Scenario, room_size: usize, sample: &Samp
             (Scenario::V2JsonBinary | Scenario::V2RkyvBinary, 16) => (2, 0, 985),
             (Scenario::V3JsonText, 2) => (4, 0, 1_627),
             (Scenario::V3JsonText, 8 | 16) => (5, 0, 2_099),
+            // Measured 1,242.84 and 1,738.84 B per relay (#1929), plus the
+            // same 256 B margin as `V3JsonText`.
+            (Scenario::V3JsonRawText, 2) => (3, 0, 1_499),
+            (Scenario::V3JsonRawText, 8 | 16) => (5, 0, 1_995),
             (Scenario::V3MessagePackBinary, 2) => (4, 0, 1_581),
             (Scenario::V3MessagePackBinary, 8 | 16) => (5, 0, 2_053),
             (Scenario::MixedMessagePackSource, 2) => (14, 0, 3_572),
