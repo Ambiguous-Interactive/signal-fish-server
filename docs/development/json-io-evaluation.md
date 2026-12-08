@@ -967,18 +967,32 @@ as an escaped key or tag or an unknown first key, goes to the envelope
 parse as before, so the fast path takes the same frames.
 
 - Tests: a table test, and a proptest check that every early decline is a
-  frame that the envelope parse also declines. Seven hand mutations of the
+  frame that the envelope parse also declines. Eight hand mutations of the
   check fail the tests.
-- Allocations: every declined frame now allocates exactly what the typed
-  parse allocates (four operations and 146-152 B less than in part 2).
-  Fast-path frames do not change.
+- Allocations: each of the 15 declined corpus frames now allocates exactly
+  what the typed parse allocates (four operations and 146-152 B less than
+  in part 2). Fast-path frames do not change. A frame that the check
+  cannot judge from plain bytes, such as an escaped key or tag or an
+  unknown first key, still reaches the envelope parse. If that parse
+  declines it, the frame still pays for the serde_json error.
 - Time: two ABBA passes over the 15 declined frames, as in part 2, on a
   busy host (load average 1-6, another agent session). A declined frame
   now costs 0-25 ns more than the typed parse, down from 75-120 ns. In
-  the first pass (an earlier form of the same check), 13 of the 15 frames
-  were within the noise. In the second pass (the merged form), 9 frames
-  were 11-25 ns (4-9%) slower, outside typed bands of 0.2-1.7%. A full
-  ABBA showed no change for the fast-path frames beyond the noise.
+  the first pass (an earlier form of the same check, with index
+  arithmetic), 13 of the 15 frames were within the noise. In the second
+  pass (the merged form, `add2eed6`), 9 frames were 11-25 ns (4-9%)
+  slower, outside typed bands of 0.2-1.7%. A full ABBA (first form)
+  showed no change for the fast-path frames beyond the noise.
+- Method: `taskset -c 3 cargo bench --locked --bench client_message_parse
+  --features allocation-tracking -- --warm-up-time 1 --measurement-time 4
+  --noplot <filter>`, with the filter
+  `client_message_parse(_raw)?/(v3_sample_(0[1-4]|09|10|11)|game_data_[a-z]+_[0-9]+_data_first)`
+  for the declined frames. Arm A is `client_message_parse`, arm B is
+  `client_message_parse_raw`, in the order A, B, B, A. Allocations come
+  from the allocation bench with `parse_client_text_raw` in place of
+  `parse_client_text` (one local run, not checked in). Raw Criterion
+  output, the allocation CSV, and the first form of the check stay in
+  the ignored `progress/` path (see Limits).
 - Still open for part 5: escaped strings (the SDP offer) and 4 KiB strings.
 
 ### #1930 SIMD JSON bake-off
