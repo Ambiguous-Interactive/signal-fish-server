@@ -188,10 +188,12 @@ pub(crate) struct RelayFrameCache {
 
 impl RelayFrameCache {
     pub(crate) fn for_message(message: &ServerMessage) -> Option<Self> {
-        let kind = match message {
-            ServerMessage::GameData { .. } => RelayFrameKind::Text,
-            ServerMessage::GameDataBinary { .. } => RelayFrameKind::Binary,
-            _ => return None,
+        let kind = if message.text_game_data().is_some() {
+            RelayFrameKind::Text
+        } else if matches!(message, ServerMessage::GameDataBinary { .. }) {
+            RelayFrameKind::Binary
+        } else {
+            return None;
         };
         Some(Self {
             kind,
@@ -282,9 +284,10 @@ fn materialize_game_data_frame_limited(
     relay_cache: Option<&RelayFrameCache>,
     max_outbound_message_size: usize,
 ) -> Result<MaterializedFrame, GameDataMaterializationError> {
+    let text = message.text_game_data().is_some();
     let cohort = match message {
-        ServerMessage::GameData { .. } if recipient_supports_v3 => RelayFrameCohort::TextV3,
-        ServerMessage::GameData { .. } => RelayFrameCohort::TextV2,
+        _ if text && recipient_supports_v3 => RelayFrameCohort::TextV3,
+        _ if text => RelayFrameCohort::TextV2,
         ServerMessage::GameDataBinary { encoding, .. }
             if *encoding == recipient_format && recipient_supports_v3 =>
         {
@@ -499,17 +502,16 @@ fn materialize_game_data_frame_shared_body(
     // cohort of the relay initialized first (the sibling cohort may be a
     // stamp-free frozen-v2 frame).
     if recipient_supports_v3 {
-        match message {
-            ServerMessage::GameData { seq, epoch, .. }
-            | ServerMessage::GameDataBinary { seq, epoch, .. } => {
-                gated_relay_stamps(*seq, *epoch)?;
-            }
-            _ => {
-                return Err(GameDataMaterializationError::Serialization(
-                    "game-data materializer received a non-game-data message".to_string(),
-                ));
-            }
-        }
+        let stamps = match message {
+            ServerMessage::GameDataBinary { seq, epoch, .. } => Some((*seq, *epoch)),
+            _ => message.text_game_data().map(|text| (text.seq, text.epoch)),
+        };
+        let Some((seq, epoch)) = stamps else {
+            return Err(GameDataMaterializationError::Serialization(
+                "game-data materializer received a non-game-data message".to_string(),
+            ));
+        };
+        gated_relay_stamps(seq, epoch)?;
     }
 
     // Derive from the sibling cohort's frame when one exists: its bytes up to
@@ -622,19 +624,15 @@ fn relay_stamp_fields(
     Option<crate::protocol::DeliveryClass>,
     Option<u32>,
 ) {
+    if let Some(text) = message.text_game_data() {
+        return (
+            text.seq.unwrap_or_default(),
+            text.epoch.unwrap_or_default(),
+            text.class,
+            text.key,
+        );
+    }
     match message {
-        ServerMessage::GameData {
-            seq,
-            epoch,
-            class,
-            key,
-            ..
-        } => (
-            seq.unwrap_or_default(),
-            epoch.unwrap_or_default(),
-            *class,
-            *key,
-        ),
         ServerMessage::GameDataBinary { seq, epoch, .. } => (
             seq.unwrap_or_default(),
             epoch.unwrap_or_default(),
