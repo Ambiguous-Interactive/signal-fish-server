@@ -1134,6 +1134,103 @@ parse as before.
   stack, gave the same picture. Raw Criterion output stays in the
   ignored `progress/` path (see Limits).
 
+Part 6, 2026-12-08: end-to-end measurement. Arm A is `53d8bea1`, `main`
+before #1961 (typed JSON relay). Arm B is `13e00f6b`, `main` after #1969
+(raw ingress and raw egress). Only #1929 PRs and #1963 (scripts only) lie
+between them. Both are `--profile profiling --features tls` (server
+SHA-256 `cd1ddceb...` and `aef025f2...`). A was built from a worktree into
+its own target directory, and one runner binary from B's source drove
+both arms; B was rebuilt with `tls` after the runner build. The method is
+the one in #1928: a fresh server per run, CPU over the runner's lifetime
+divided by all receipts, C2 and C4 on 2 server CPUs, C16 on CPUs 0-7
+(the method exception of #1928). Seed 1, 2 s warm-up, 10 s window. One smoke run
+per arm in C4 came first (both valid). Then the order was A B B A A B B A
+A B, and each position ran C2, C4 and C16: 5 runs per arm per cell.
+
+Commands. The builds:
+
+```bash
+git worktree add --detach ../m1929-a 53d8bea1
+(cd ../m1929-a && CARGO_TARGET_DIR=../target-m1929-a \
+  cargo build --locked --profile profiling --features tls --bin signal-fish-server)
+git switch --detach 13e00f6b
+cargo test --locked --profile profiling --test capacity_runner --no-run
+cargo build --locked --profile profiling --features tls --bin signal-fish-server
+```
+
+The server uses `profile-config.json` and the launch of the "CPU Profiling"
+recipe in `docs/development.md`, without perf, under `taskset -c 0-1` for C2
+and C4 and `taskset -c 0-7` for C16. The runner is the `capacity_runner`
+executable that `--no-run` prints, under `taskset -c 4-11` (C16: `8-11`),
+with the cell environment of the #1925 block above plus
+`CAPACITY_RUNNER_WARMUP_SECS=2 CAPACITY_RUNNER_DURATION_SECS=10
+CAPACITY_RUNNER_ENDPOINT=ws://127.0.0.1:3536`. Each run calls it with
+`--include-ignored --nocapture --exact
+a_standalone_env_configured_run_writes_artifacts_and_replays`. CPU is the
+change in `utime + stime` (fields 14 and 15 of `/proc/$PID/stat`) over the
+runner's lifetime, divided by `totals.receipts` in the runner's
+`summary.json`.
+
+These targets were registered before the first build. #1929's Green asks
+that "the end-to-end gain meets the #1921 rules on C2 and C4", and the
+rule of #1921 for a code-only change is a median gain of at least 3%,
+outside the noise band.
+
+- C2 and C4: B's median CPU per receipt at least 3% below A's median and
+  below A's minimum;
+- C2 and C4: every run valid (exact delivery);
+- C16 and the secondary measures: reported, no target.
+
+Median of 5 runs (min-max). CPU in us per receipt equals CPU seconds per 1M
+receipts. Each column is its own median. Socket writes are per window
+receipt.
+
+| Cell | Arm | CPU | User | System | Context switches | Socket writes | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C2 | A | 33.4 (32.0-34.8) | 12.6 | 20.5 (20.1-22.2) | 0.076 | 1.001 | 4.12 (3.97-4.22) |
+| C2 | B | 35.0 (32.9-35.4) | 11.8 | 23.0 (21.8-23.4) | 0.080 | 1.001 | 4.21 (4.12-4.42) |
+| C4 | A | 18.4 (18.0-19.0) | 7.7 | 11.1 (10.4-11.4) | 0.050 (0.047-0.058) | 0.832 | 4.16 (4.14-4.34) |
+| C4 | B | 17.5 (17.2-17.9) | 6.3 | 11.4 (11.2-12.2) | 0.030 (0.030-0.031) | 0.835 | 4.12 (4.01-4.36) |
+| C16 | A | 13.2 (13.2-13.5) | 4.6 | 8.6 (8.4-8.7) | 0.077 | 0.561 | 3.22 (2.88-3.57) |
+| C16 | B | 13.1 (12.8-13.4) | 4.7 | 8.5 (8.3-8.7) | 0.070 | 0.559 | 3.27 (2.91-3.64) |
+
+- C4 passes. CPU fell 4.5%, and B's median is below A's minimum. User
+  time fell 18.1%, below A's minimum; system time is inside A's range.
+  Context switches fell 39%. All 10 runs were valid.
+- C2 misses. CPU rose 4.6%, and B's median is 0.14 us above A's maximum.
+  User time fell 6.6%, below A's minimum, but system time rose 12.2%,
+  above A's maximum. Socket reads and writes per receipt are the same in
+  both arms (1.001). All 10 runs were valid.
+- C16 (reported only): CPU fell 0.8%. B's median is 0.04 us below A's
+  minimum, so it is outside the noise band by this ledger's definition.
+- As registered, #1929's Green fails on C2. The decision goes to the
+  owner.
+- Decision, 2026-12-08: the owner accepted #1929 on C4, the cell where
+  serde_json was 10.4% of CPU. The C2 miss stands as measured; over both
+  C2 matrices, C2 shows no change beyond the noise. The raw relay stays.
+- Reopen condition: #1939 runs the same A/B in C2 and C4 on c6g.large
+  (`13e00f6b` against `53d8bea1`, 5 runs per arm, ABBA). If B's median
+  CPU per receipt in C2 is above A's range there, reopen #1929.
+
+Extra evidence, collected after the registered result and not part of the
+rule:
+
+- A C2-only replication in the same order (5 runs per arm, all valid):
+  CPU fell 5.5%, and B's median (33.15) is below A's minimum (33.98).
+  User time fell 13.8%, and system time is inside the noise (-1.2%).
+- Both C2 matrices together (10 runs per arm): CPU 34.12 (32.04-35.23)
+  for A and 33.98 (32.04-35.37) for B, a 0.4% fall inside A's range. User
+  time fell 10.4%, and system time rose 3.9%, inside A's range. On this
+  host, C2 system time moves by about 8% between matrices: A's median was
+  20.5 us in the first and 22.2 us in the second.
+- One `strace -c` run per arm in C2 slowed the server several times, so
+  those runs are not valid measurements (16,227 and 26,771 receipts of
+  72,100). They do not explain the system-time rise of the first matrix.
+- Not measured here: saturation, the AWS hosts (#1939), and nginx
+  (signal-fish-cloud#1320).
+- The runs, the build logs, the scripts and the analysis are kept locally
+  under `progress/20261208-1929-part6/`, which is gitignored.
+
 ### #1930 SIMD JSON bake-off
 
 Rejected: below threshold (#1926). serde_json decode is at most 4.5% of
