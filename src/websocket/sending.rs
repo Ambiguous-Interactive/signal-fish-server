@@ -5437,6 +5437,7 @@ mod tests {
     /// For a payload that is already in serde_json's own form (sorted keys,
     /// compact), `GameDataRaw` produces the same frames and codec work as
     /// `GameData` in every text cohort, with and without the relay cache.
+    /// Like `GameData`, it is a text frame for every recipient format.
     #[test]
     fn raw_game_data_frames_match_game_data_frames_for_a_canonical_payload() {
         let value = serde_json::json!({"move": "up", "n": 3, "v": [1.5, -2, null]});
@@ -5465,7 +5466,15 @@ mod tests {
                 serde_json::to_string(&raw).expect("raw serialize"),
                 serde_json::to_string(&typed).expect("typed serialize")
             );
-            for order in [[false, true], [true, false]] {
+            let formats = [
+                GameDataEncoding::Json,
+                GameDataEncoding::MessagePack,
+                GameDataEncoding::Rkyv,
+            ];
+            for (order, format) in [[false, true], [true, false]]
+                .into_iter()
+                .flat_map(|order| formats.map(|format| (order, format)))
+            {
                 let typed_cache = RelayFrameCache::for_message(&typed).expect("typed cache");
                 let raw_cache = RelayFrameCache::for_message(&raw).expect("raw cache");
                 for supports_v3 in order {
@@ -5475,19 +5484,20 @@ mod tests {
                         let typed_frame = materialize_game_data_frame(
                             &typed,
                             supports_v3,
-                            GameDataEncoding::Json,
+                            format,
                             BinaryFallbackPreflight::NotNeeded,
                             typed_cache,
                         );
                         let raw_frame = materialize_game_data_frame(
                             &raw,
                             supports_v3,
-                            GameDataEncoding::Json,
+                            format,
                             BinaryFallbackPreflight::NotNeeded,
                             raw_cache,
                         );
                         match (typed_frame, raw_frame) {
                             (Ok(typed_frame), Ok(raw_frame)) => {
+                                assert!(matches!(raw_frame.frame, Message::Text(_)));
                                 assert_eq!(raw_frame.frame, typed_frame.frame);
                                 assert_eq!(raw_frame.work, typed_frame.work);
                             }
