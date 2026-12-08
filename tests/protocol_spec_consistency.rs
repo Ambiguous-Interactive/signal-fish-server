@@ -97,6 +97,32 @@ fn enum_variants(src: &str, enum_name: &str) -> Vec<String> {
     variants
 }
 
+/// `ServerMessage` variants that go on the wire under another variant's
+/// `type` token: `GameDataRaw` is a second in-memory carrier of `GameData`
+/// (#1929).
+const SERVER_WIRE_ALIASES: &[(&str, &str)] = &[("GameDataRaw", "GameData")];
+
+/// The wire `type` token of each `ServerMessage` variant, with every alias in
+/// [`SERVER_WIRE_ALIASES`] replaced by its wire variant.
+fn server_wire_variants(src: &str) -> Vec<String> {
+    let variants = enum_variants(src, "ServerMessage");
+    for (alias, _) in SERVER_WIRE_ALIASES {
+        assert!(
+            variants.iter().any(|variant| variant == alias),
+            "stale wire alias {alias}: ServerMessage has no such variant"
+        );
+    }
+    variants
+        .into_iter()
+        .map(|variant| {
+            SERVER_WIRE_ALIASES
+                .iter()
+                .find(|(alias, _)| *alias == variant)
+                .map_or(variant, |(_, wire)| (*wire).to_string())
+        })
+        .collect()
+}
+
 /// Convert a PascalCase identifier to serde's `SCREAMING_SNAKE_CASE` wire token.
 /// Copied from `tests/docs_site_consistency.rs`.
 fn to_screaming_snake(ident: &str) -> String {
@@ -2083,9 +2109,7 @@ fn outbound_schema_operation_reaches_exact_rust_message_set() {
         "only GameDataBinary has two outbound messages"
     );
     let source = read_file(&repo_root().join("src/protocol/messages.rs"));
-    let mut expected: BTreeSet<_> = enum_variants(&source, "ServerMessage")
-        .into_iter()
-        .collect();
+    let mut expected: BTreeSet<_> = server_wire_variants(&source).into_iter().collect();
     assert!(
         !expected.is_empty(),
         "Rust server message inventory must not be empty"
@@ -2192,9 +2216,7 @@ fn outbound_schema_accepts_canonical_server_samples() {
         }
     }
     let source = read_file(&repo_root().join("src/protocol/messages.rs"));
-    let mut expected: BTreeSet<_> = enum_variants(&source, "ServerMessage")
-        .into_iter()
-        .collect();
+    let mut expected: BTreeSet<_> = server_wire_variants(&source).into_iter().collect();
     // These two variants use separate physical frame controls instead of JSON samples.
     assert!(expected.remove("GameDataBinary"));
     assert!(expected.remove("AddressedGameDataBinary"));
@@ -3144,7 +3166,7 @@ fn spec_documents_every_client_and_server_message_variant() {
     let declared = spec_declared_tokens();
 
     let mut variants = enum_variants(&source, "ClientMessage");
-    variants.extend(enum_variants(&source, "ServerMessage"));
+    variants.extend(server_wire_variants(&source));
     let unique: BTreeSet<String> = variants.into_iter().collect();
     assert!(
         unique.len() >= 35,
