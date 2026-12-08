@@ -1334,6 +1334,30 @@ class DockerfilePortabilityTests(unittest.TestCase):
         self.assertIn("./Dockerfile.one:2:", result.stdout)
         self.assertIn("./app.Dockerfile:2:", result.stdout)
 
+    @unittest.skipIf(shutil.which("git") is None, "git is required for this control")
+    def test_discovery_in_git_skips_ignored_trees(self):
+        subprocess.run(
+            ["git", "init", "--quiet", str(self.directory)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        (self.directory / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+        (self.directory / "ignored").mkdir()
+        self.write_dockerfile(
+            "FROM debian:bookworm\nRUN echo {a,b}\n", "ignored/Dockerfile"
+        )
+        (self.directory / "nested").mkdir()
+        self.write_dockerfile(
+            "FROM debian:bookworm\nRUN echo {c,d}\n", "nested/app.Dockerfile"
+        )
+        self.write_dockerfile("FROM debian:bookworm\nRUN echo hello\n")
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Found 2 Dockerfile(s)", result.stdout)
+        self.assertIn("./nested/app.Dockerfile:2:", result.stdout)
+        self.assertNotIn("ignored/Dockerfile", result.stdout)
+
     @unittest.skipIf(os.name == "nt", "symlink creation needs extra privileges")
     def test_discovery_skips_a_dangling_symlink(self):
         self.write_dockerfile(

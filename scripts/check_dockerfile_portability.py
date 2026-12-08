@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1826,9 +1827,56 @@ def check_dockerfile(path: Path, name: str, reporter: Reporter) -> None:
         reporter.success(f"{name}: {run_count} RUN command(s) pass portability checks")
 
 
+def is_dockerfile_name(filename: str) -> bool:
+    """Return whether a file name follows a Dockerfile naming convention."""
+    return (
+        filename == "Dockerfile"
+        or filename.startswith("Dockerfile.")
+        or filename.endswith(".Dockerfile")
+    )
+
+
+def git_candidate_paths(root: Path) -> Optional[List[str]]:
+    """List tracked and unignored untracked files below root, or None.
+
+    Git skips ignored trees such as ``progress/`` and nested Cargo ``target/``
+    directories. A filesystem walk would read all of them, which took minutes on
+    a slow mount. None means root is not in a Git work tree, or Git is missing.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return [os.fsdecode(chunk) for chunk in result.stdout.split(b"\0") if chunk]
+
+
 def discover_dockerfiles(root: Path) -> List[Path]:
-    """Find Dockerfiles in the repository, excluding generated trees."""
+    """Find Dockerfiles in the repository, excluding generated trees.
+
+    Inside a Git work tree, the candidates are the files Git would commit, so
+    a local run checks what CI checks. Outside Git, the root is walked.
+    """
     dockerfiles: List[Path] = []
+    candidates = git_candidate_paths(root)
+    if candidates is not None:
+        for candidate in candidates:
+            parts = candidate.split("/")
+            if parts[0] in EXCLUDED_ROOT_DIRECTORIES:
+                continue
+            if not is_dockerfile_name(parts[-1]):
+                continue
+            path = root.joinpath(*parts)
+            if path.is_file():
+                dockerfiles.append(path)
+        return sorted(dockerfiles, key=lambda path: path.as_posix())
+
     for directory, subdirectories, filenames in os.walk(root):
         current = Path(directory)
         if current == root:
@@ -1839,11 +1887,7 @@ def discover_dockerfiles(root: Path) -> List[Path]:
             ]
         subdirectories.sort()
         for filename in filenames:
-            if (
-                filename == "Dockerfile"
-                or filename.startswith("Dockerfile.")
-                or filename.endswith(".Dockerfile")
-            ):
+            if is_dockerfile_name(filename):
                 path = current / filename
                 if path.is_file():
                     dockerfiles.append(path)
