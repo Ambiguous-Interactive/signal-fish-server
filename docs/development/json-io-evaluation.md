@@ -1255,6 +1255,28 @@ is a Qualcomm Oryon-1, not the Neoverse-N1 of production.
   then `-Cprofile-use`.
 - D: B plus C.
 
+Commands. `PROFDATA` is `llvm-profdata` from rustup's
+`llvm-tools-preview` for toolchain 1.94.0. Each arm builds with its own
+`CARGO_TARGET_DIR`:
+
+```bash
+build() { RUSTFLAGS="$2" CARGO_TARGET_DIR="../target-1931-$1" \
+  cargo build --locked --release --features tls --bin signal-fish-server; }
+N1="-C target-cpu=neoverse-n1"
+build a ""
+build b "$N1"
+build cgen "-Cprofile-generate=$PGO/c-raw"
+build dgen "$N1 -Cprofile-generate=$PGO/d-raw"
+# Train each instrumented server: one run each of C2, C4 and C16 at
+# CAPACITY_RUNNER_SEED=2, stopped with SIGTERM so it writes its profile.
+"$PROFDATA" merge -o "$PGO/c.profdata" "$PGO/c-raw"
+"$PROFDATA" merge -o "$PGO/d.profdata" "$PGO/d-raw"
+build c "-Cprofile-use=$PGO/c.profdata"
+build d "$N1 -Cprofile-use=$PGO/d.profdata"
+```
+
+The server launch and the runner call are the ones in #1929 part 6.
+
 The order was A B C D D C B A A B C D D C B A A B C D, and each position
 ran C4, then C16, at seed 1: 5 runs per arm per cell. The cells, the CPU
 pinning and the CPU measure are the ones in #1929 part 6. One runner
@@ -1329,6 +1351,50 @@ Step 1, 2026-12-08: local measurement. Server `b3632b43` (release,
 - In C4, nginx and the server share CPUs 0-1, as on the 2-vCPU origin.
   C16 uses CPUs 0-7 (the #1928 exception). The order was A B B A A B B A
   A B, and each position ran C4, then C16.
+
+Commands. The server is the #1931 arm A binary, launched as in #1929
+part 6 (`profile-config.json`, `taskset`). Topology B adds
+`SIGNAL_FISH__SECURITY__TRANSPORT__TLS__ENABLED=true` and the
+`..._CERTIFICATE_PATH` and `..._PRIVATE_KEY_PATH` of the certificate below.
+The nginx server block is the one in signal-fish-cloud `41441e5`
+(`scripts/regional-origin-bootstrap.sh`, the `default.conf` heredoc),
+with these changes:
+
+```nginx
+# The first two lines replace "listen 80 default_server;" and
+# "listen 443 ssl default_server;".
+listen 8443 ssl default_server;
+ssl_certificate /etc/nginx/tls/origin.crt;
+ssl_certificate_key /etc/nginx/tls/origin.key;
+# The "if ($origin_request_authorized != 1)" line and its map are removed.
+location = /metrics/prom { proxy_pass http://127.0.0.1:3536; }
+```
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 30 -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+  -keyout tls/origin.key -out tls/origin.crt
+# Topology A, per run. CPUS is 0-1 (C4) or 0-7 (C16); N is 2 or 8.
+IMAGE=public.ecr.aws/nginx/nginx:1.28.0@sha256:73a15a021433343835d9908f25bf01b8d42a2113a41e9c9e28b6a89b82b54f96
+docker create --name sf1320-nginx --network container:"$(hostname)" \
+  --cpuset-cpus "$CPUS" "$IMAGE"
+sed "s/^worker_processes  auto;/worker_processes  $N;/" stock-nginx.conf > nginx.conf
+docker cp nginx.conf sf1320-nginx:/etc/nginx/nginx.conf
+docker cp default.conf sf1320-nginx:/etc/nginx/conf.d/default.conf
+docker cp tls/. sf1320-nginx:/etc/nginx/tls
+docker start sf1320-nginx
+docker exec sf1320-nginx cat /sys/fs/cgroup/cpu.stat  # before and after
+# The relay, on the runner CPUs (C16: 8-11). UPSTREAM is 8443 (A) or
+# 3536 (B).
+# The extra matrix adds ",nodelay" to both addresses.
+taskset -c 4-11 socat TCP-LISTEN:9100,fork,reuseaddr,bind=127.0.0.1 \
+  OPENSSL:127.0.0.1:$UPSTREAM,verify=0 &
+```
+
+`stock-nginx.conf` is the image's `/etc/nginx/nginx.conf`. The runner call
+is the one in #1929 part 6 with
+`CAPACITY_RUNNER_ENDPOINT=ws://127.0.0.1:9100`.
 
 These outputs were registered on signal-fish-cloud#1320 before the first
 run: the baseline table, and the step 3 trigger (nginx at least 25% of
