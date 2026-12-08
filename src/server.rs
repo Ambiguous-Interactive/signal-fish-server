@@ -3125,9 +3125,10 @@ fn relay_projection_cohort(
     supports_v3: bool,
     recipient_format: GameDataEncoding,
 ) -> Option<RelayProjectionCohort> {
+    let text = message.text_game_data().is_some();
     Some(match message {
-        ServerMessage::GameData { .. } if supports_v3 => RelayProjectionCohort::TextV3,
-        ServerMessage::GameData { .. } => RelayProjectionCohort::TextV2,
+        _ if text && supports_v3 => RelayProjectionCohort::TextV3,
+        _ if text => RelayProjectionCohort::TextV2,
         // Frozen-v2 JSON, rkyv, and protobuf binary frames already own shared
         // `Bytes` and project by cloning that handle. There is no
         // serialization/decode work to reuse, so a relay-wide frame cache

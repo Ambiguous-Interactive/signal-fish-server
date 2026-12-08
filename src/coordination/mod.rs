@@ -1044,13 +1044,16 @@ impl DeliverySender {
         &self,
         message: &ServerMessage,
     ) -> Option<crate::protocol::DeliveryClass> {
-        let requested = match message {
-            ServerMessage::GameData { class, .. } => class.unwrap_or_default(),
-            ServerMessage::GameDataBinary { .. }
-            | ServerMessage::AddressedGameDataBinary { .. } => {
-                crate::protocol::DeliveryClass::Reliable
+        let requested = if let Some(text) = message.text_game_data() {
+            text.class.unwrap_or_default()
+        } else {
+            match message {
+                ServerMessage::GameDataBinary { .. }
+                | ServerMessage::AddressedGameDataBinary { .. } => {
+                    crate::protocol::DeliveryClass::Reliable
+                }
+                _ => return None,
             }
-            _ => return None,
         };
         match &self.0 {
             DeliverySenderKind::Legacy(_) => Some(crate::protocol::DeliveryClass::Reliable),
@@ -1451,28 +1454,24 @@ fn classify_outbound_data(
     delivery: DeliveryMessage,
     room_id: Option<RoomId>,
 ) -> Result<OutboundData, DeliveryMessage> {
-    let fields = match delivery.message() {
-        ServerMessage::GameData {
-            from_player,
-            seq,
-            epoch,
-            class,
-            key,
-            ..
-        } => (*from_player, *seq, *epoch, *class, *key),
-        ServerMessage::GameDataBinary {
-            from_player,
-            seq,
-            epoch,
-            ..
-        } => (*from_player, *seq, *epoch, None, None),
-        ServerMessage::AddressedGameDataBinary {
-            room_id: addressed_room,
-            ..
-        } if room_id == Some(*addressed_room) => {
-            return Ok(OutboundData::from_delivery(delivery, None));
+    let fields = if let Some(text) = delivery.message().text_game_data() {
+        (text.from_player, text.seq, text.epoch, text.class, text.key)
+    } else {
+        match delivery.message() {
+            ServerMessage::GameDataBinary {
+                from_player,
+                seq,
+                epoch,
+                ..
+            } => (*from_player, *seq, *epoch, None, None),
+            ServerMessage::AddressedGameDataBinary {
+                room_id: addressed_room,
+                ..
+            } if room_id == Some(*addressed_room) => {
+                return Ok(OutboundData::from_delivery(delivery, None));
+            }
+            _ => return Err(delivery),
         }
-        _ => return Err(delivery),
     };
     let (from_player, seq, epoch, class, key) = fields;
     match (room_id, seq, epoch) {
@@ -2115,13 +2114,11 @@ fn trace_queue_outcome_supported(outcome: QueueEnqueueOutcome) -> bool {
 /// field shows `None` in exactly those cases. Binary frames are always
 /// reliable-class (the binary lane has no class field).
 fn reliable_class_sender(message: &crate::protocol::ServerMessage) -> Option<PlayerId> {
+    if let Some(text) = message.text_game_data() {
+        let reliable = text.class.unwrap_or_default() == crate::protocol::DeliveryClass::Reliable;
+        return reliable.then_some(text.from_player);
+    }
     match message {
-        ServerMessage::GameData {
-            from_player, class, ..
-        } => {
-            let reliable = class.unwrap_or_default() == crate::protocol::DeliveryClass::Reliable;
-            reliable.then_some(*from_player)
-        }
         ServerMessage::GameDataBinary { from_player, .. }
         | ServerMessage::AddressedGameDataBinary { from_player, .. } => Some(*from_player),
         _ => None,

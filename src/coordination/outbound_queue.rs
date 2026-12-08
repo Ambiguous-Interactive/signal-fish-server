@@ -260,21 +260,16 @@ impl OutboundData {
     }
 
     fn metadata_matches_message(&self) -> bool {
+        let message = self.delivery.message();
         let Some(metadata) = self.metadata else {
-            return match self.delivery.message() {
-                ServerMessage::GameData {
-                    seq,
-                    epoch,
-                    class,
-                    key,
-                    ..
-                } => {
-                    class.unwrap_or_default() == DeliveryClass::Reliable
-                        && key.is_none()
-                        && valid_class_key(*class, *key)
-                        && seq.is_none()
-                        && epoch.is_none()
-                }
+            if let Some(text) = message.text_game_data() {
+                return text.class.unwrap_or_default() == DeliveryClass::Reliable
+                    && text.key.is_none()
+                    && valid_class_key(text.class, text.key)
+                    && text.seq.is_none()
+                    && text.epoch.is_none();
+            }
+            return match message {
                 ServerMessage::GameDataBinary { seq, epoch, .. } => {
                     seq.is_none() && epoch.is_none()
                 }
@@ -287,22 +282,15 @@ impl OutboundData {
         if !valid_class_key(Some(metadata.class), metadata.key) {
             return false;
         }
-        match self.delivery.message() {
-            ServerMessage::GameData {
-                from_player,
-                seq,
-                epoch,
-                class,
-                key,
-                ..
-            } => {
-                *from_player == metadata.from_player
-                    && *seq == Some(metadata.seq)
-                    && *epoch == Some(metadata.epoch)
-                    && class.unwrap_or_default() == metadata.class
-                    && *key == metadata.key
-                    && valid_class_key(*class, *key)
-            }
+        if let Some(text) = message.text_game_data() {
+            return text.from_player == metadata.from_player
+                && text.seq == Some(metadata.seq)
+                && text.epoch == Some(metadata.epoch)
+                && text.class.unwrap_or_default() == metadata.class
+                && text.key == metadata.key
+                && valid_class_key(text.class, text.key);
+        }
+        match message {
             ServerMessage::GameDataBinary {
                 from_player,
                 seq,
@@ -368,8 +356,10 @@ impl QueuedOutbound {
             OutboundPayload::Data(delivery) => delivery.message(),
             OutboundPayload::DeliveryReport(_) => return false,
         };
+        if message.text_game_data().is_some() {
+            return true;
+        }
         match message {
-            ServerMessage::GameData { .. } => true,
             ServerMessage::GameDataBinary { encoding, .. } => *encoding == recipient_format,
             _ => false,
         }
@@ -2931,12 +2921,11 @@ pub(super) fn correlated_transition_cases(
 }
 
 pub(super) fn is_data_message(message: &ServerMessage) -> bool {
-    matches!(
-        message,
-        ServerMessage::GameData { .. }
-            | ServerMessage::GameDataBinary { .. }
-            | ServerMessage::AddressedGameDataBinary { .. }
-    )
+    message.text_game_data().is_some()
+        || matches!(
+            message,
+            ServerMessage::GameDataBinary { .. } | ServerMessage::AddressedGameDataBinary { .. }
+        )
 }
 
 fn push_message(

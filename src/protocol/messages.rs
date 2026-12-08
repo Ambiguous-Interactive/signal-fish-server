@@ -1132,7 +1132,43 @@ pub enum ServerMessage {
     DeliveryReport(Box<DeliveryReportPayload>),
 }
 
+/// The relay fields of a text `GameData` message: everything except the
+/// payload.
+///
+/// Code that only reads these fields uses [`ServerMessage::text_game_data`]
+/// instead of matching `ServerMessage::GameData`. A second text carrier with
+/// a raw JSON payload (#1929) then needs only that accessor to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextGameDataFields {
+    pub(crate) from_player: PlayerId,
+    pub(crate) seq: Option<u64>,
+    pub(crate) epoch: Option<u32>,
+    pub(crate) class: Option<DeliveryClass>,
+    pub(crate) key: Option<u32>,
+}
+
 impl ServerMessage {
+    /// The relay fields when this is text game data, else `None`.
+    pub(crate) fn text_game_data(&self) -> Option<TextGameDataFields> {
+        match self {
+            Self::GameData {
+                from_player,
+                seq,
+                epoch,
+                class,
+                key,
+                ..
+            } => Some(TextGameDataFields {
+                from_player: *from_player,
+                seq: *seq,
+                epoch: *epoch,
+                class: *class,
+                key: *key,
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn room_operation_failed(
         operation_id: RoomOperationId,
         reason: impl Into<String>,

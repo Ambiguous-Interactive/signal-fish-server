@@ -934,4 +934,56 @@ mod tests {
             );
         }
     }
+
+    /// `text_game_data` reads every relay field of text game data and
+    /// nothing from the other data carriers.
+    #[test]
+    fn text_game_data_reads_only_text_game_data() {
+        let from_player = Uuid::from_u128(7);
+        let text = ServerMessage::GameData {
+            from_player,
+            data: serde_json::json!({"x": 1}),
+            seq: Some(3),
+            epoch: Some(2),
+            class: Some(DeliveryClass::Latest),
+            key: Some(9),
+        };
+        assert_eq!(
+            text.text_game_data(),
+            Some(messages::TextGameDataFields {
+                from_player,
+                seq: Some(3),
+                epoch: Some(2),
+                class: Some(DeliveryClass::Latest),
+                key: Some(9),
+            })
+        );
+        let unstamped = ServerMessage::GameData {
+            from_player,
+            data: serde_json::Value::Null,
+            seq: None,
+            epoch: None,
+            class: None,
+            key: None,
+        };
+        assert_eq!(
+            unstamped.text_game_data(),
+            Some(messages::TextGameDataFields {
+                from_player,
+                seq: None,
+                epoch: None,
+                class: None,
+                key: None,
+            })
+        );
+        let binary = ServerMessage::GameDataBinary {
+            from_player,
+            encoding: GameDataEncoding::Json,
+            payload: bytes::Bytes::from_static(b"{}"),
+            seq: Some(3),
+            epoch: Some(2),
+        };
+        assert_eq!(binary.text_game_data(), None);
+        assert_eq!(ServerMessage::RoomLeft.text_game_data(), None);
+    }
 }
