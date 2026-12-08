@@ -8,6 +8,11 @@
       "after": "8008fb9ef2edebf7466ee5229514e99920dd82c7"
     },
     {
+      "path": "fuzz/README.md",
+      "before": "72d900c4add5a7a2859f6f30c51181a4ad512588",
+      "after": "66e6085113844b6bb8e60c08cb8baeefe736a8b5"
+    },
+    {
       "path": "fuzz/fuzz_targets/decode_protocol.rs",
       "before": "5853c3a0261b9f4087998d573de42963782ea07f",
       "after": "5b3f064f32be8f5b29ef25092b61ef4218892616"
