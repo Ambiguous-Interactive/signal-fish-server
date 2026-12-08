@@ -1248,7 +1248,86 @@ Pending.
 
 ### #1941 Notify wakeups
 
-Pending.
+Part 1 (PR #1971, `00482a11`) cuts three kinds of wakeup that find no
+work. It does not change delivery, close, or backpressure behavior.
+
+- The reliable-sojourn watcher wakes only when the first resident
+  reliable frame is queued. A later frame is stamped no earlier, so it
+  cannot move the oldest reliable age. Nine reliable enqueues into an
+  empty queue went from 9 notifications to 1.
+- The receive tries the queue before it registers a waiter, and tries
+  again after it registers one. With items ready, 4 receives went from 4
+  waiter registrations to 0.
+- Inbound and outbound activity update the ping-probe state silently
+  while no probe is active. A `watch` send calls `notify_waiters` on 8
+  `Notify` slots, and each call takes a mutex even with no waiter
+  (tokio 1.54.1).
+- Not changed: `ConnectionCloseListener::closed()` still makes a new
+  `watch` waiter on each receive-loop round.
+
+Part 2, 2026-12-08: end-to-end measurement. Arm A is `6874989a`, `main`
+before #1971. Arm B is `00482a11`, the #1971 merge. Nothing else lies
+between them. The builds, the server launch, the runner, the CPU measure
+and the order are the ones in #1929 part 6 (A from a worktree into its own
+target directory; one runner binary from B for both arms). Server SHA-256
+`1e8aad1e...` (A) and `487bb2a4...` (B).
+
+These targets were registered on #1941 before the first build. #1941's
+Green asks that "ABBA runs on C16 and C4 meet the #1921 rules":
+
+- C16 and C4: B's median CPU per receipt at least 3% below A's median and
+  below A's minimum;
+- C16 and C4: every run valid (exact delivery);
+- C2 and the secondary measures: reported, no target.
+
+Median of 5 runs (min-max), as in #1929 part 6.
+
+| Cell | Arm | CPU | User | System | Context switches | Socket writes | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C2 | A | 39.5 (30.7-40.2) | 13.2 | 26.2 (19.4-28.0) | 0.071 | 1.001 | 4.28 (4.18-4.56) |
+| C2 | B | 39.3 (39.3-39.8) | 12.2 | 27.0 (26.5-28.3) | 0.074 | 1.001 | 4.34 (4.18-4.39) |
+| C4 | A | 19.8 (17.3-21.4) | 7.0 | 12.7 (10.7-14.3) | 0.029 | 0.834 | 4.28 (3.95-4.86) |
+| C4 | B | 18.9 (18.7-20.0) | 6.4 | 12.7 (12.4-13.0) | 0.029 | 0.832 | 4.30 (4.03-4.32) |
+| C16 | A | 13.3 (13.2-13.5) | 4.7 | 8.5 (8.3-8.8) | 0.070 | 0.562 | 3.06 (2.92-3.27) |
+| C16 | B | 12.7 (12.6-12.7) | 4.1 | 8.6 (8.0-8.6) | 0.071 | 0.556 | 2.88 (2.65-3.43) |
+
+- C16 passes. CPU fell 4.6%, and B's median is below A's minimum. User
+  time fell 12.7%, below A's minimum; system time is inside A's range.
+  All 10 runs were valid.
+- C4 misses. CPU fell 4.2%, but B's median is inside A's range (A's
+  minimum is 17.3 us). User time fell 9.2%, below A's minimum; system
+  time is unchanged. All 10 runs were valid.
+- C2 (reported only): CPU fell 0.7%, inside the noise.
+- Context switches and socket writes per receipt move by at most 3.2% in
+  any cell.
+- Position 1 (arm A) ran while the host was quieter: C2 CPU was 30.7 us
+  there and 38.8-40.2 us in every later run. A's C4 minimum comes from
+  that run. It stays in the result, because the rule takes A's range as
+  it is.
+- As registered, #1941's Green fails on C4. The decision goes to the
+  owner.
+- Decision, 2026-12-08: the owner accepted #1941 on C16, the cell where
+  `Notify` was the largest share (5.5%). The C4 miss stands as measured:
+  C4 shows no CPU change beyond the noise. #1971 stays.
+- Reopen condition: #1939 runs the same A/B in C4 and C16 on c6g.large
+  (`00482a11` against `6874989a`, 5 runs per arm, ABBA). If B's median
+  CPU per receipt in C4 is above A's range there, reopen #1941.
+
+Extra evidence, collected after the registered result and not part of the
+rule:
+
+- A C4 and C16 replication in the same order (5 runs per arm per cell,
+  all valid): C16 CPU fell 4.2%, and B's median (12.58) is below A's
+  minimum (12.93). C4 CPU fell 1.4%, inside the noise.
+- Both matrices together (10 runs per arm): C16 CPU fell 3.8%, below A's
+  minimum, and user time fell 12.9%. C4 CPU rose 1.2%, inside A's range
+  (17.3-21.8 us); user time fell 8.4%, and system time is inside the
+  noise. In C4, system time is about two thirds of server CPU, and it
+  moves more between runs than the user-time gain.
+- Not measured here: saturation, the AWS hosts (#1939), and nginx
+  (signal-fish-cloud#1320).
+- The runs, the build logs, the scripts and the analysis are kept locally
+  under `progress/20261208-1941-part2/`, which is gitignored.
 
 ### #1939 AWS confirmation of #1926
 

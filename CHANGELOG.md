@@ -20,9 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   budget left is still written alone. In a local aarch64 measurement with 2 rooms of 16 players and jittered sends, server CPU per received message fell
   by 23%. With 2 or 4 players per room on a shared tick, CPU per received message was within noise, and p99 latency with 4 players was 0.06 ms above the
   baseline range (#1928).
-- Fewer task wakeups per delivered frame. The outbound queue wakes the reliable-sojourn watcher only when the first resident reliable frame is queued, not for each
-  reliable frame. The connection writer tries the queue before it registers a wakeup, and registers one only when the queue is empty. Inbound and outbound activity
-  updates the ping-probe state without a wakeup when no probe is active. Delivery, close, and backpressure behavior do not change (#1941).
+- The outbound queue, the connection writer, and the ping probe now wake a task only when it has work, and delivery, close, and backpressure behavior do not
+  change. In a local aarch64 measurement with 2 rooms of 16 players, server CPU per received message fell by 4.6%; with 4 players per room it was within noise (#1941).
 - The delivery-contract trace recorder (feature `trace-validation`) now traces a coalesced write: `WriterStart` for its first item, `WriterFeed` for each item that joins it, and
   one `WriterDrain` per item in FIFO order. A connection with a trace recorder now coalesces as well. A feed after a close request, a new write while another owns items, and a
   drain out of order record `Unsupported` and end the projection, and a coalesced write that a close cancels records `Unsupported`. A recorder-captured coalesced write and its
