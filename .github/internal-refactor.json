@@ -1,6 +1,6 @@
 {
   "base": "96dd2fd651e78bf8854440859dba804d83df903f",
-  "reason": "Build the text frame of the hidden ServerMessage::GameDataRaw carrier without serde (#1929 part 4): a fixed head, the payload as received, and the cohort suffix. A relay cohort that derives its frame from its sibling's frame now joins two str parts instead of scanning the bytes with from_utf8. Nothing creates GameDataRaw yet, and every frame keeps its exact bytes, so users see no change. The relay serialization benches add a raw twin scenario with the same wire digests, and its allocation ceilings.",
+  "reason": "Build the text frame of the hidden ServerMessage::GameDataRaw carrier without serde (#1929 part 4): a fixed head, the payload as received, and the cohort suffix. A relay cohort that derives its frame from its sibling's frame now joins two str parts instead of scanning the bytes with from_utf8. Nothing creates GameDataRaw yet, and every frame keeps its exact bytes, so users see no change. A raw frame reports no JSON encode in the codec work counter, which only tests and benches read. The relay serialization benches add a raw twin scenario with the same wire digests, and its allocation ceilings.",
   "files": [
     {
       "path": "benches/relay_serialization_allocations.rs",
@@ -10,12 +10,12 @@
     {
       "path": "benches/support/relay_serialization.rs",
       "before": "235c26c5afe0a8361dc3b42ea31dad236ab85b37",
-      "after": "6de35ac7d9eba79ad85f9df2abeb9301dd9ed00c"
+      "after": "18caad693671e746ca1f74fa0750bbdc25a4fb3f"
     },
     {
       "path": "src/websocket/sending.rs",
       "before": "a915303ff83e95ab1bad32f058ab76cfc840e15b",
-      "after": "3937e5e268db3794f0429ec7a8f160a8ea096091"
+      "after": "5ef46545ed9ce10f178972822752e5466c03a3a0"
     }
   ]
 }

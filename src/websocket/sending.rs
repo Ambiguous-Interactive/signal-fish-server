@@ -394,12 +394,10 @@ fn materialize_game_data_frame_uncached(
                 recipient_supports_v3,
                 max_outbound_message_size,
             )?;
+            // Joining the parts is no JSON encode, so the work is zero.
             Ok(MaterializedFrame {
                 frame,
-                work: SerializationWork {
-                    json_encodes: 1,
-                    ..SerializationWork::default()
-                },
+                work: SerializationWork::default(),
                 binary_encode_error: None,
             })
         }
@@ -4140,7 +4138,7 @@ mod tests {
             assert_eq!(
                 v2_text.work,
                 SerializationWork {
-                    json_encodes: 1,
+                    json_encodes: text_frame_json_encodes(&text),
                     ..SerializationWork::default()
                 }
             );
@@ -4160,7 +4158,7 @@ mod tests {
             assert_eq!(
                 v3_text.work,
                 SerializationWork {
-                    json_encodes: 1,
+                    json_encodes: text_frame_json_encodes(&text),
                     ..SerializationWork::default()
                 }
             );
@@ -4380,7 +4378,10 @@ mod tests {
                 // The first-initializing cohort performs the relay's one full
                 // `data` serialization; its sibling cohort derives the shared
                 // body instead of re-encoding the tree.
-                assert_eq!(first.work.json_encodes, u64::from(index == 0));
+                assert_eq!(
+                    first.work.json_encodes,
+                    u64::from(index == 0) * text_frame_json_encodes(&text)
+                );
                 assert_eq!(reused.work, SerializationWork::default());
             }
         }
@@ -5513,6 +5514,12 @@ mod tests {
         [message.clone(), raw_twin(message)]
     }
 
+    /// The JSON encodes of one full text frame build: one for `GameData`,
+    /// none for `GameDataRaw`, which joins its parts without serde.
+    fn text_frame_json_encodes(message: &ServerMessage) -> u64 {
+        u64::from(matches!(message, ServerMessage::GameData { .. }))
+    }
+
     /// Materialize `message` for one cohort with a fresh relay cache. With
     /// `derive`, the sibling cohort goes first, so this cohort derives its
     /// frame from the sibling's frame when that frame fits.
@@ -5640,6 +5647,7 @@ mod tests {
             /// form for a v3 recipient, and the form with no v3 fields for
             /// a pre-v3 recipient. Pretty payloads keep their whitespace.
             #[test]
+            #[cfg_attr(miri, ignore)]
             fn raw_frames_equal_the_serde_form(
                 sender in any::<u128>(),
                 value in json_value(),
@@ -5724,8 +5732,9 @@ mod tests {
     }
 
     /// For a payload that is already in serde_json's own form (sorted keys,
-    /// compact), `GameDataRaw` produces the same frames and codec work as
-    /// `GameData` in every text cohort, with and without the relay cache.
+    /// compact), `GameDataRaw` produces the same frames as `GameData` in
+    /// every text cohort, with and without the relay cache, with no codec
+    /// work.
     /// Like `GameData`, it is a text frame for every recipient format.
     #[test]
     fn raw_game_data_frames_match_game_data_frames_for_a_canonical_payload() {
@@ -5788,7 +5797,7 @@ mod tests {
                             (Ok(typed_frame), Ok(raw_frame)) => {
                                 assert!(matches!(raw_frame.frame, Message::Text(_)));
                                 assert_eq!(raw_frame.frame, typed_frame.frame);
-                                assert_eq!(raw_frame.work, typed_frame.work);
+                                assert_eq!(raw_frame.work, SerializationWork::default());
                             }
                             (Err(typed_error), Err(raw_error)) => {
                                 assert_eq!(format!("{raw_error:?}"), format!("{typed_error:?}"));

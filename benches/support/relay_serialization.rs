@@ -444,7 +444,13 @@ impl Fixture {
             Scenario::V3JsonText | Scenario::V3JsonRawText => {
                 assert_eq!(ledger.text_frames, expected);
                 assert_eq!(ledger.binary_frames, 0);
-                assert_eq!(ledger.json_encodes, relays as u64);
+                // A raw frame joins its parts without serde: no JSON encode.
+                let json_encodes = if self.scenario == Scenario::V3JsonText {
+                    relays as u64
+                } else {
+                    0
+                };
+                assert_eq!(ledger.json_encodes, json_encodes);
                 assert_eq!(ledger.message_pack_encodes, 0);
                 assert_eq!(ledger.message_pack_decodes, 0);
             }

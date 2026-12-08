@@ -1028,7 +1028,7 @@ for every carrier, so it also needs no `from_utf8` scan.
 - Fan-out bench: the new `v3_json_raw_text` scenario is `v3_json_text`
   with the payload as `GameDataRaw` text in serde_json's own form. Its
   wire digests are the same as those of `v3_json_text` in rooms of 2, 8
-  and 16.
+  and 16, and its ledger records no JSON encode.
 - Allocations per relay: 3 operations and 1,243 B in a room of 2, against
   4 and 1,371 B for `GameData`; 5 operations and 1,739 B in rooms of 8
   and 16, against 5 and 1,843 B. The new ceilings use the same 256 B
