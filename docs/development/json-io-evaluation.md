@@ -995,6 +995,23 @@ parse as before, so the fast path takes the same frames.
   the ignored `progress/` path (see Limits).
 - Still open for part 5: escaped strings (the SDP offer) and 4 KiB strings.
 
+Parts 3a and 3b, 2026-12-08: carrier. Part 3a reads the relay fields of
+text game data through one accessor, `ServerMessage::text_game_data`.
+Part 3b adds the hidden `ServerMessage::GameDataRaw`. It holds the payload
+as a `Box<RawValue>` and goes on the wire as `GameData`, with the payload
+bytes as received. The frame writer sizes the frame buffer from the
+payload length. No production code makes it yet, so these parts have no
+CPU measurement.
+
+- Type: the plan named `Bytes`. `Box<RawValue>` writes the payload as
+  received through serde with no extra code, and in serde_json 1.0.157
+  `RawValue::to_owned` copies the text without a second check.
+- Tests: for a payload in serde_json's own form, each text cohort, with
+  and without the relay cache, gives the same frame and codec work as
+  `GameData`. A payload with unsorted keys, spaces, and `1.50` comes out
+  byte for byte, also through the socket projection. Three hand mutations
+  of the raw arms fail the tests.
+
 ### #1930 SIMD JSON bake-off
 
 Rejected: below threshold (#1926). serde_json decode is at most 4.5% of
