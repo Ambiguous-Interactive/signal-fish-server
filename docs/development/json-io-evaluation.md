@@ -1180,6 +1180,12 @@ receipt.
 - C16 (reported only): CPU fell 0.8%, inside the noise.
 - As registered, #1929's Green fails on C2. The decision goes to the
   owner.
+- Decision, 2026-12-08: the owner accepted #1929 on C4, the cell where
+  serde_json was 10.4% of CPU. The C2 miss stands as measured; over both
+  C2 matrices, C2 shows no change beyond the noise. The raw relay stays.
+- Reopen condition: #1939 runs the same A/B in C2 and C4 on c6g.large
+  (`13e00f6b` against `53d8bea1`, 5 runs per arm, ABBA). If B's median
+  CPU per receipt in C2 is above A's range there, reopen #1929.
 
 Extra evidence, collected after the registered result and not part of the
 rule:
