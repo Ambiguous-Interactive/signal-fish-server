@@ -1376,6 +1376,9 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
   -keyout tls/origin.key -out tls/origin.crt
 # Topology A, per run. CPUS is 0-1 (C4) or 0-7 (C16); N is 2 or 8.
+# The server ran inside a Docker container (the dev container, under
+# Docker Desktop), so "$(hostname)" names that container. On a bare Linux
+# host, use --network host instead.
 IMAGE=public.ecr.aws/nginx/nginx:1.28.0@sha256:73a15a021433343835d9908f25bf01b8d42a2113a41e9c9e28b6a89b82b54f96
 docker create --name sf1320-nginx --network container:"$(hostname)" \
   --cpuset-cpus "$CPUS" "$IMAGE"
