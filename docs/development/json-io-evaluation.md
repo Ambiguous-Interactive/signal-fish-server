@@ -1302,7 +1302,73 @@ Median of 5 runs (min-max). CPU in us per receipt.
 
 ### signal-fish-cloud#1320 nginx CPU on the origin
 
-Pending.
+Step 1, 2026-12-08: local measurement. Server `b3632b43` (release,
+`--features tls`) on the #1926 profile config, cells C4 and C16, seed 1.
+
+- Topology A, the production shape: runner, TLS relay, nginx with TLS,
+  then the server on plain port 3536.
+- Topology B: runner, TLS relay, then the server with built-in TLS
+  (rustls).
+- The TLS relay is `socat`. The capacity runner cannot dial `wss://`
+  (its `tokio-tungstenite` has no TLS feature), so `socat` on the
+  runner's CPUs carries its `ws://` over TLS. The relay is not measured.
+- nginx is the cloud repository's local compose pin
+  (`public.ecr.aws/nginx/nginx:1.28.0`). It uses the stock `nginx.conf`
+  and the production server block from
+  `scripts/regional-origin-bootstrap.sh`, changed as follows:
+  - it listens on 8443 with TLS only;
+  - it has no origin-header gate;
+  - it uses a self-signed ECDSA P-256 certificate;
+  - it adds one `location = /metrics/prom`, which the runner scrapes;
+  - `worker_processes` equals the CPUs it may use (registration
+    amendment: `auto` counted the Docker VM's 12 CPUs).
+- nginx runs in a container that joins the server's network namespace.
+  Its CPU is the change in the container's `cpu.stat` `usage_usec`. Server CPU
+  comes from `/proc`. Both are measured over the runner's lifetime and
+  divided by all receipts.
+- In C4, nginx and the server share CPUs 0-1, as on the 2-vCPU origin.
+  C16 uses CPUs 0-7 (the #1928 exception). The order was A B B A A B B A
+  A B, and each position ran C4, then C16.
+
+These outputs were registered on signal-fish-cloud#1320 before the first
+run: the baseline table, and the step 3 trigger (nginx at least 25% of
+origin CPU in A).
+
+Median of the valid runs (min-max), us per receipt. Origin is server
+plus nginx.
+
+| Cell | Topology | Origin | Server | nginx | nginx share | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| C4 | A | 39.9 (39.2-76.6) | 17.0 | 23.3 | 57.5% (53.1-58.4) | 36.7 |
+| C4 | B | 24.5 (22.6-25.1) | 24.5 | - | - | 36.9 |
+| C16 | A | 22.1 (21.5-25.1) | 12.6 | 9.5 | 43.0% (42.7-43.4) | 113 |
+| C16 | B | 15.1 (14.9-15.6) | 15.1 | - | - | 10.0 |
+
+- The step 3 trigger fires in both cells. nginx is 57.5% of origin CPU in
+  C4 and 43.0% in C16. Most of nginx's CPU is system time (19.3 of 23.3
+  us in C4).
+- With the server's own TLS, origin CPU is 38.7% lower in C4 and 31.5%
+  lower in C16. Both medians are below A's minimum. TLS adds 44% to
+  server CPU in C4 and 20% in C16.
+- 19 of 20 runs were valid. The runner marked C16 position 9 (A) invalid
+  for host pauses, and C4 in the same position is the 76.6 us outlier.
+- The relay set no `TCP_NODELAY`: C4 p99 latency was about 36 ms in both
+  topologies, against 3-4 ms without the relay.
+
+Extra evidence, collected after the registered result and not part of the
+rule: the same matrix with `nodelay` on both relay sockets (19 of 20 runs
+valid; C16 position 7 (B) was invalid).
+
+- nginx is 54.3% of origin CPU in C4 and 42.2% in C16.
+- Origin CPU with the server's own TLS is 36.4% lower in C4 and 39.1%
+  lower in C16, below A's minimum in both cells.
+- C4 p99 latency is 10.0 ms in A and 5.8 ms in B.
+
+Next: step 3 compares (a) a tuned nginx with (b) server-side TLS. B gives
+the local CPU of (b); (a) is not measured yet. Step 2, the run on a
+t4g.micro, needs AWS access. Not measured here: CloudFront's TLS and
+TCP behavior on the origin leg. The runs, the configs and the scripts are
+kept locally under `progress/20261208-1320-nginx/`, which is gitignored.
 
 ### #1941 Notify wakeups
 
