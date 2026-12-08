@@ -1253,8 +1253,8 @@ work. It does not change delivery, close, or backpressure behavior.
 
 - The reliable-sojourn watcher wakes only when the first resident
   reliable frame is queued. A later frame is stamped no earlier, so it
-  cannot move the oldest reliable age. With one reliable frame resident, 9
-  enqueues went from 9 notifications to 1.
+  cannot move the oldest reliable age. Nine reliable enqueues into an
+  empty queue went from 9 notifications to 1.
 - The receive tries the queue before it registers a waiter, and tries
   again after it registers one. With items ready, 4 receives went from 4
   waiter registrations to 0.
