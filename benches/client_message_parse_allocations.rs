@@ -1,7 +1,10 @@
 //! Allocation gate for production inbound client-message parsing (#1924).
 //!
-//! Each case parses one frozen frame through the production parser, sizes its
-//! payload, and drops the message. The gate fails when a case uses more
+//! Each case parses one frozen frame through the production parser of a
+//! connection without token binding, sizes its payload, and drops the
+//! message. Since #1929, a `GameData` frame that the fast relay parse takes
+//! keeps an owned copy of its payload as sent and builds no
+//! `serde_json::Value`; every other frame takes the typed parse. The gate fails when a case uses more
 //! allocation operations or bytes per parse than its checked-in ceiling, or
 //! when a sample does not free everything it allocates.
 //!
@@ -15,7 +18,7 @@
 mod client_message_corpus;
 
 use client_message_corpus::{verified_cases, Case};
-use signal_fish_server::websocket::allocation_benchmark::parse_client_text;
+use signal_fish_server::websocket::allocation_benchmark::parse_client_text_raw;
 use stats_alloc::{Region, Stats, StatsAlloc, INSTRUMENTED_SYSTEM};
 use std::alloc::System;
 use std::hint::black_box;
@@ -31,29 +34,29 @@ const REPEATS: usize = 5;
 /// the value measured when the gate was added; lower it when a change
 /// removes work.
 const CEILINGS: &[(&str, usize, usize, usize)] = &[
-    ("game_data_float_64_type_first", 6, 1, 1021),
+    ("game_data_float_64_type_first", 3, 0, 80),
     ("game_data_float_64_data_first", 11, 2, 1917),
-    ("game_data_float_256_type_first", 15, 6, 2173),
+    ("game_data_float_256_type_first", 3, 0, 272),
     ("game_data_float_256_data_first", 29, 12, 4221),
-    ("game_data_float_1024_type_first", 48, 23, 6909),
+    ("game_data_float_1024_type_first", 3, 0, 1040),
     ("game_data_float_1024_data_first", 95, 46, 13693),
-    ("game_data_float_4096_type_first", 177, 89, 26237),
+    ("game_data_float_4096_type_first", 3, 0, 4112),
     ("game_data_float_4096_data_first", 353, 178, 52349),
-    ("game_data_padding_64_type_first", 4, 0, 681),
+    ("game_data_padding_64_type_first", 1, 0, 64),
     ("game_data_padding_64_data_first", 6, 0, 1193),
-    ("game_data_padding_256_type_first", 4, 0, 873),
+    ("game_data_padding_256_type_first", 1, 0, 256),
     ("game_data_padding_256_data_first", 6, 0, 1385),
-    ("game_data_padding_1024_type_first", 4, 0, 1641),
+    ("game_data_padding_1024_type_first", 1, 0, 1024),
     ("game_data_padding_1024_data_first", 6, 0, 2153),
-    ("game_data_padding_4096_type_first", 4, 0, 4713),
+    ("game_data_padding_4096_type_first", 1, 0, 4096),
     ("game_data_padding_4096_data_first", 6, 0, 5225),
     ("signal_sdp_offer", 12, 8, 9747),
     ("v3_sample_01_Authenticate", 7, 0, 153),
     ("v3_sample_02_RoomOperation", 3, 0, 176),
     ("v3_sample_03_RoomOperation", 3, 0, 176),
     ("v3_sample_04_RoomOperation", 3, 0, 176),
-    ("v3_sample_05_GameData", 5, 0, 1274),
-    ("v3_sample_06_GameData", 3, 0, 646),
+    ("v3_sample_05_GameData", 3, 0, 48),
+    ("v3_sample_06_GameData", 1, 0, 22),
     ("v3_sample_07_Signal", 6, 2, 723),
     ("v3_sample_08_Signal", 3, 0, 696),
     ("v3_sample_09_TransportStatus", 0, 0, 0),
@@ -64,14 +67,14 @@ const CEILINGS: &[(&str, usize, usize, usize)] = &[
 fn sample(case: &Case) -> Stats {
     let region = Region::new(GLOBAL);
     for _ in 0..PARSES_PER_SAMPLE {
-        black_box(parse_client_text(black_box(case.frame)).ok());
+        black_box(parse_client_text_raw(black_box(case.frame)).ok());
     }
     region.change()
 }
 
 fn repeated_sample(case: &Case) -> Stats {
     // Warm any lazy process state outside the measured samples.
-    black_box(parse_client_text(case.frame).ok());
+    black_box(parse_client_text_raw(case.frame).ok());
     let first = sample(case);
     for repeat in 1..REPEATS {
         let observed = sample(case);

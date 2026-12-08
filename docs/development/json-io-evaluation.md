@@ -1054,6 +1054,82 @@ for every carrier, so it also needs no `from_utf8` scan.
   relay_serialization_allocations --features allocation-tracking`. Raw
   Criterion output stays in the ignored `progress/` path (see Limits).
 
+Part 5, 2026-12-08: ingress wiring. On a connection without token binding,
+`parse_client_text_frame` tries `parse_raw_game_data` first. A `GameData`
+frame that it takes becomes the hidden `ClientMessage::GameDataRaw` with an
+owned copy of the payload as sent, and the relay sends it as
+`ServerMessage::GameDataRaw` (part 4). Every other frame takes the typed
+parse as before.
+
+- Scope: `GameData` only. `parse_raw_game_data` declines a plain `Signal`
+  tag before the envelope parse, so `Signal` keeps the typed parse and
+  the SDP loss of part 2 is gone. Token-bound connections keep the typed
+  parse, which checks the proof over the canonical message.
+- Repeated keys: the Godot client refuses a frame whose JSON repeats a
+  key (signal-fish-client-godot issue #92). The typed parse keeps the
+  last value, so the relay never sent a repeated key. The payload check
+  now declines a payload object that repeats a key after escape
+  decoding, and the typed parse handles it as before. The check compares
+  the first 8 keys of each object on the stack, so a typical payload
+  allocates nothing for it. This differs from #1929 step 7, which named
+  "verbatim" for the duplicate-key pin.
+- Budgets: the JSON payload cap and the relay byte budgets charge the
+  length as sent on the fast path, and the canonical length on the typed
+  path. On the fast path that is the length that the relay sends.
+- Wire: the payload reaches recipients byte for byte: key order,
+  whitespace, and number spelling. Integer literals outside the
+  `i64`/`u64` range and `-0` now relay as sent. Literals beyond the f64
+  range are still refused.
+- Tests: an end-to-end test sends unsorted keys, spaces, `1.50`, `2E0` and
+  `-0.0` and checks the v3 and v2 frames byte for byte (it fails without
+  the wiring), then checks that a repeated key arrives once. A unit test checks
+  that token-bound frames keep the typed parse. Key-check tests cover
+  objects of 0 to 20 keys with a repeat at every pair of positions, nested
+  wide objects, and escaped keys; the property test has a second reading
+  of repeated keys. Five hand mutations of the key check fail the tests.
+  The `tests/v3_wire_properties.rs` pins now go through the production
+  parse.
+- Allocation gate: `client_message_parse_allocations` now parses on the
+  production path. The ceilings of the 10 fast-path frames fall to the
+  measured values: string payloads from 4 operations to 1 (the copy; a
+  256 B payload allocates 256 B, against 873 B), float payloads from
+  6-177 operations to 3 (the copy and two 8 B stack buffers in
+  serde_json's raw-value scans), `v3_sample_05_GameData` from 5 to 3 and
+  `v3_sample_06_GameData` from 3 to 1. Other frames do not change.
+- Time per parse, ABBA, two runs per arm, one CPU, load average 1.2-2.0.
+  Arm A is the typed parse (`client_message_parse`), arm B the production
+  path (`client_message_parse_raw`).
+
+  | Case | A | B | B against A |
+  | --- | --- | --- | --- |
+  | `game_data_float_64_type_first` | 587-597 ns | 431-456 ns | 25% less |
+  | `game_data_float_256_type_first` | 1.86-1.87 us | 1.19-1.23 us | 35% less |
+  | `game_data_float_1024_type_first` | 6.87-6.91 us | 4.38-4.56 us | 35% less |
+  | `game_data_float_4096_type_first` | 26.68-27.35 us | 18.43-19.71 us | 29% less |
+  | `game_data_padding_64_type_first` | 313-338 ns | 251-260 ns | 22% less |
+  | `game_data_padding_256_type_first` | 360-383 ns | 311-316 ns | 15% less |
+  | `game_data_padding_1024_type_first` | 555-568 ns | 585-600 ns | 6% more |
+  | `game_data_padding_4096_type_first` | 1.25-1.31 us | 1.58-1.62 us | 25% more |
+  | `signal_sdp_offer` | 2.15-2.29 us | 2.10-2.13 us | in the noise |
+  | `v3_sample_05_GameData` | 393-398 ns | 369-382 ns | 5% less |
+  | `v3_sample_06_GameData` | 254-261 ns | 213-214 ns | 17% less |
+  | `v3_sample_07_Signal` | 434-434 ns | 424-447 ns | in the noise |
+  | `v3_sample_08_Signal` | 329-334 ns | 326-334 ns | in the noise |
+
+- Still open: long strings. A 4 KiB string payload takes about 330 ns
+  more. The fast path scans the payload three times, and two of the
+  scans are in serde_json's raw-value path (the skip, and the check in
+  `RawValue::from_borrowed`); the typed parse scans it once. The relay
+  saves the encode of the same string on egress (part 4), so part 6
+  decides the net effect end to end.
+- Method: `taskset -c 3 cargo bench --locked --bench client_message_parse
+  --features allocation-tracking -- --warm-up-time 1 --measurement-time 4
+  --noplot <filter>`, with the filter
+  `^client_message_parse(_raw)?/(game_data_[a-z]+_[0-9]+_type_first|v3_sample_0[5-8]_[A-Za-z]+|signal_sdp_offer)$`,
+  in the order A, B, B, A. A first ABBA, before the keys moved to the
+  stack, gave the same picture. Raw Criterion output stays in the
+  ignored `progress/` path (see Limits).
+
 ### #1930 SIMD JSON bake-off
 
 Rejected: below threshold (#1926). serde_json decode is at most 4.5% of

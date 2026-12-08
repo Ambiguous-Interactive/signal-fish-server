@@ -166,6 +166,24 @@ pub enum ClientMessage {
         )]
         key: Option<u32>,
     },
+    /// Text game data whose payload is the JSON text that the client sent
+    /// (#1929).
+    ///
+    /// The server makes it with the fast relay parse
+    /// ([`crate::protocol::raw_relay`]) for a connection without token
+    /// binding, and relays the payload bytes as received. It serializes
+    /// exactly like [`ClientMessage::GameData`] and is never deserialized.
+    #[doc(hidden)]
+    #[serde(rename = "GameData", skip_deserializing)]
+    GameDataRaw {
+        data: Box<serde_json::value::RawValue>,
+        /// As on [`ClientMessage::GameData`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<DeliveryClass>,
+        /// As on [`ClientMessage::GameData`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<u32>,
+    },
     /// Relay an opaque WebRTC signal to a specific peer in the same room (v3 only).
     ///
     /// The `signal` payload is never parsed by the server — it is forwarded
@@ -256,7 +274,7 @@ impl ClientMessage {
             Self::Authenticate { .. } => "Authenticate",
             Self::JoinRoom { .. } => "JoinRoom",
             Self::LeaveRoom => "LeaveRoom",
-            Self::GameData { .. } => "GameData",
+            Self::GameData { .. } | Self::GameDataRaw { .. } => "GameData",
             Self::Signal { .. } => "Signal",
             Self::AuthorityRequest { .. } => "AuthorityRequest",
             Self::PlayerReady => "PlayerReady",

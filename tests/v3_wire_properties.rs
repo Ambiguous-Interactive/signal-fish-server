@@ -55,6 +55,7 @@
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use signal_fish_server::config::TurnConfig;
+use signal_fish_server::protocol::raw_relay::{parse_raw_game_data, RawRelayMessage};
 use signal_fish_server::protocol::{
     ClientMessage, DirectEndpoint, GameDataEncoding, IceServer, ServerMessage, SessionPeer,
     SessionPlanPayload, Topology, Transport,
@@ -311,12 +312,17 @@ proptest! {
 // JSON ingress decode fidelity: numeric literals and duplicate members (C1)
 // ---------------------------------------------------------------------------
 
-/// Decode a client `GameData` frame exactly as the plain-JSON ingress does
-/// (`serde_json::from_str::<ClientMessage>`) and return the relayed text of
-/// the opaque payload. The relay hop re-serializes the decoded `Value` with
-/// the same serde_json serializer, so this is the exact wire transformation.
+/// Decode a client `GameData` frame as the plain-JSON ingress of a
+/// connection without token binding does, and return the relayed text of
+/// the opaque payload. Since #1929 the fast relay parse keeps the payload
+/// text that the client sent, and the relay sends it as is. A frame that the
+/// fast parse declines takes `serde_json::from_str::<ClientMessage>`, and the
+/// relay re-serializes the decoded `Value` with the same serializer.
 fn relayed_game_data_text(literal: &str) -> Result<String, serde_json::Error> {
     let frame = format!(r#"{{"type":"GameData","data":{{"data":{literal}}}}}"#);
+    if let Some(RawRelayMessage::GameData { data, .. }) = parse_raw_game_data(&frame) {
+        return Ok(data.get().to_owned());
+    }
     match serde_json::from_str::<ClientMessage>(&frame)? {
         ClientMessage::GameData { data, .. } => {
             Ok(serde_json::to_string(&data).expect("payload re-serializes"))
@@ -325,23 +331,22 @@ fn relayed_game_data_text(literal: &str) -> Result<String, serde_json::Error> {
     }
 }
 
-/// Integer literals relay within the pinned fidelity contract: inside the
-/// `i64`/`u64` range they are exact; outside it serde_json parses them on
-/// the f64 path, so the relayed text is the nearest f64's shortest form (the
-/// documented float approximation above; 2^64 + 1 drifts to f64-exact 2^64).
-/// Negative zero is value-equal but re-renders in float form. An exact-text
-/// pin makes any serde_json number-handling or formatting change a loud,
+/// Integer literals relay within the pinned fidelity contract. Since #1929
+/// every integer literal relays as sent, also outside the `i64`/`u64` range
+/// and `-0`. Before #1929 those took serde_json's f64 path (2^64 + 1 drifted
+/// to 2^64, `-0` became `-0.0`); a token-bound connection still does. An
+/// exact-text pin makes any change in the relay's number handling a loud,
 /// reviewable wire-contract event instead of a silent mutation.
 #[test]
 fn json_integer_literals_relay_within_the_pinned_fidelity_contract() {
     let cases: &[(&str, &str)] = &[
         ("0", "0"),
-        ("-9223372036854775808", "-9223372036854775808"), // i64::MIN: exact
-        ("18446744073709551615", "18446744073709551615"), // u64::MAX: exact
-        ("18446744073709551616", "1.8446744073709552e+19"), // 2^64: f64-exact
-        ("18446744073709551617", "1.8446744073709552e+19"), // 2^64 + 1: drifts
-        ("-9223372036854775809", "-9.223372036854776e+18"), // i64::MIN - 1
-        ("-0", "-0.0"),
+        ("-9223372036854775808", "-9223372036854775808"), // i64::MIN
+        ("18446744073709551615", "18446744073709551615"), // u64::MAX
+        ("18446744073709551616", "18446744073709551616"), // 2^64
+        ("18446744073709551617", "18446744073709551617"), // 2^64 + 1
+        ("-9223372036854775809", "-9223372036854775809"), // i64::MIN - 1
+        ("-0", "-0"),
     ];
     for (literal, expected) in cases {
         assert_eq!(
@@ -368,9 +373,11 @@ fn json_out_of_range_float_literals_fail_decode_cleanly() {
 /// the tag, the content member, and the content's own fields — rejects
 /// duplicates outright, matching the token-bound lane's frame-wide
 /// pre-verification strictness. Only opaque payload values (never inspected
-/// by the server) collapse, deterministically to the last member, which is
-/// the only representable outcome once the payload is decoded into a JSON
-/// value map; the MessagePack path collapses the same way.
+/// by the server) collapse, deterministically to the last member; the
+/// MessagePack path collapses the same way. The fast relay parse (#1929)
+/// declines a payload that repeats a key, so the typed parse still collapses
+/// it, and a client that refuses repeated keys (the Godot client) never
+/// gets one.
 #[test]
 fn json_duplicate_members_have_pinned_precedence() {
     let envelope_duplicates = [

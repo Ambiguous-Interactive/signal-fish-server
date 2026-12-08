@@ -1,3 +1,4 @@
+use crate::protocol::raw_relay::{parse_raw_game_data, RawRelayMessage};
 use crate::protocol::{msgpack_depth_within, ClientMessage, ErrorCode, MSGPACK_MAX_NESTING_DEPTH};
 use crate::security::{
     derive_server_nonce_secret, ActiveTokenBinding, ClientCertificateFingerprint,
@@ -178,6 +179,30 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
         }
         Ok(UniqueJsonValue(Value::Object(values)))
     }
+}
+
+/// Parse one inbound client text frame.
+///
+/// On a connection without token binding, a `GameData` frame takes the fast
+/// relay parse (#1929) and keeps its payload as the text that the client
+/// sent. Every other frame, and every frame that the fast parse declines,
+/// takes [`parse_client_message`]. The fast parse takes only frames that the
+/// typed parse also takes, so the errors do not change.
+pub(super) fn parse_client_text_frame(
+    raw_text: &str,
+    binding: Option<&TokenBindingHandshake>,
+) -> Result<ClientMessage, TokenBindingViolation> {
+    if binding.is_none() {
+        if let Some(RawRelayMessage::GameData { data, class, key }) = parse_raw_game_data(raw_text)
+        {
+            return Ok(ClientMessage::GameDataRaw {
+                data: data.to_owned(),
+                class,
+                key,
+            });
+        }
+    }
+    parse_client_message(raw_text, binding)
 }
 
 pub(super) fn parse_client_message(
@@ -666,6 +691,43 @@ mod tests {
         let raw = signed_client_message(secret.as_ref(), &ClientMessage::Ping, 1, None);
         let parsed = parse_client_message(&raw, Some(&handshake)).expect("valid token binding");
         assert!(matches!(parsed, ClientMessage::Ping));
+    }
+
+    /// The fast relay parse (#1929) serves only a connection without token
+    /// binding. A token-bound `GameData` frame keeps the typed parse, which
+    /// checks the proof over the canonical message, and an unsigned one is
+    /// still refused.
+    #[test]
+    fn text_frames_take_the_fast_relay_parse_only_without_token_binding() {
+        let frame = r#"{"type":"GameData","data":{"data":{"b": 1.50,"a":2}}}"#;
+        match parse_client_text_frame(frame, None).expect("unbound GameData") {
+            ClientMessage::GameDataRaw { data, class, key } => {
+                assert_eq!(data.get(), r#"{"b": 1.50,"a":2}"#);
+                assert_eq!((class, key), (None, None));
+            }
+            other => panic!("expected GameDataRaw, got {other:?}"),
+        }
+        let signal = r#"{"type":"Signal","data":{"to":"00000000-0000-4000-8000-000000000001","generation":"00000000-0000-4000-8000-000000000002","signal":{"sdp":"v=0"}}}"#;
+        assert!(matches!(
+            parse_client_text_frame(signal, None).expect("unbound Signal"),
+            ClientMessage::Signal { .. }
+        ));
+
+        let secret: Arc<[u8]> = Arc::from(b"0123456789abcdef".to_vec().into_boxed_slice());
+        let handshake = handshake_with_secret(secret.clone(), false, None);
+        assert!(parse_client_text_frame(frame, Some(&handshake)).is_err());
+        let game_data = ClientMessage::GameData {
+            data: json!({"b": 1, "a": 2}),
+            class: None,
+            key: None,
+        };
+        let signed = signed_client_message(secret.as_ref(), &game_data, 1, None);
+        match parse_client_text_frame(&signed, Some(&handshake)).expect("signed GameData") {
+            ClientMessage::GameData { data, .. } => {
+                assert_eq!(data, json!({"a": 2, "b": 1}));
+            }
+            other => panic!("expected typed GameData, got {other:?}"),
+        }
     }
 
     /// A signed-but-untypeable message consumes its sequence number while the

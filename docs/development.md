@@ -387,8 +387,10 @@ cargo bench --locked --bench client_message_parse --features allocation-tracking
 ```
 
 The corpus is `benches/fixtures/client_message_parse_corpus.tsv`. Both benches check its SHA-256 and each case's parse result before they measure. The allocation bench is a required
-CI gate: it checks five identical samples per case and fails above the per-case operation, reallocation, or byte ceiling. The Criterion bench reports time per parse and frame bytes
-per second. Its `client_message_parse_raw` group times the same frames with the fast relay parse first (#1929). Record parser changes in
+CI gate: it parses on the production path of a connection without token binding, checks five identical samples per case, and fails above the per-case operation,
+reallocation, or byte ceiling. The Criterion bench reports time per parse and frame bytes
+per second. Its `client_message_parse` group times the typed parse, and its `client_message_parse_raw` group times the production path of a connection without token
+binding, where `GameData` takes the fast relay parse (#1929). Record parser changes in
 `docs/development/json-io-evaluation.md`.
 
 The ignored real-WebSocket saturation diagnostic retains the exact 16-player rates used for release-profile comparisons without adding them to default CI:

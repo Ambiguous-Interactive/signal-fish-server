@@ -2430,6 +2430,16 @@ previously undocumented decode behaviors are now pinned.
   `json_integer_literals_relay_within_the_pinned_fidelity_contract` and
   `json_out_of_range_float_literals_fail_decode_cleanly` in
   `tests/v3_wire_properties.rs`.
+- **#1929 update (2026-12-08).** On a connection without token binding,
+  the server now keeps the payload of a `GameData` frame with `type`
+  before `data` as the client sent it. Integer literals of every size and
+  `-0` now relay as sent. Literals beyond the f64 range still fail: the
+  fast parse refuses them and the typed parse rejects them. A payload
+  object that repeats a key still collapses last-wins, because the fast
+  parse declines it and the typed parse decodes it. A client that refuses
+  repeated keys, such as the Godot client, therefore never gets one.
+  Token-bound connections and `data`-first frames keep the decoded form.
+  The same tests pin this now through the production parse.
 - **`trace_validation.rs` is a recorder, not a validator (verified).** No
   wire frame passes through it, so no decode bypass exists; its
   fail-closed divergence labeling and queue-close races are pinned

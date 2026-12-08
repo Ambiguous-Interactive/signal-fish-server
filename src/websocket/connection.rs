@@ -38,7 +38,7 @@ use super::batching::{
 use super::sending::{
     send_immediate_server_message, write_pending_unsupported_report, ImmediateSendError,
 };
-use super::token_binding::{parse_binary_message, parse_client_message, TokenBindingHandshake};
+use super::token_binding::{parse_binary_message, parse_client_text_frame, TokenBindingHandshake};
 use super::{
     complete_before_deadline, deadline_after, CONNECTION_CLOSE_WRITE_TIMEOUT as CLOSE_WRITE_TIMEOUT,
 };
@@ -2379,42 +2379,43 @@ async fn handle_socket_supervised(
                         continue;
                     }
 
-                    let client_message = match parse_client_message(&text, token_binding.as_ref()) {
-                        Ok(message) => message,
-                        Err(err) => {
-                            tracing::warn!(
-                                %active_player_id,
-                                error = %err,
-                                "Rejected client WebSocket frame"
-                            );
-                            if err.should_disconnect() {
-                                // Farewell semantics: closing immediately, so
-                                // never wait or escalate on a full queue.
-                                enqueue_farewell_message(
-                                    &tx_clone,
-                                    &close_signal,
-                                    &active_player_id,
-                                    ServerMessage::Error {
-                                        message: err.user_message().to_string(),
-                                        error_code: Some(err.error_code()),
-                                    },
-                                    "rejected frame (disconnecting)",
+                    let client_message =
+                        match parse_client_text_frame(&text, token_binding.as_ref()) {
+                            Ok(message) => message,
+                            Err(err) => {
+                                tracing::warn!(
+                                    %active_player_id,
+                                    error = %err,
+                                    "Rejected client WebSocket frame"
                                 );
-                                break;
+                                if err.should_disconnect() {
+                                    // Farewell semantics: closing immediately, so
+                                    // never wait or escalate on a full queue.
+                                    enqueue_farewell_message(
+                                        &tx_clone,
+                                        &close_signal,
+                                        &active_player_id,
+                                        ServerMessage::Error {
+                                            message: err.user_message().to_string(),
+                                            error_code: Some(err.error_code()),
+                                        },
+                                        "rejected frame (disconnecting)",
+                                    );
+                                    break;
+                                }
+                                // Connection stays alive: the rejection notice
+                                // rides the reliable delivery path.
+                                let _ = server_clone
+                                    .send_error_to_player_from_lifecycle(
+                                        &active_player_id,
+                                        err.user_message().to_string(),
+                                        Some(err.error_code()),
+                                        Arc::clone(&lifecycle_for_receive),
+                                    )
+                                    .await;
+                                continue;
                             }
-                            // Connection stays alive: the rejection notice
-                            // rides the reliable delivery path.
-                            let _ = server_clone
-                                .send_error_to_player_from_lifecycle(
-                                    &active_player_id,
-                                    err.user_message().to_string(),
-                                    Some(err.error_code()),
-                                    Arc::clone(&lifecycle_for_receive),
-                                )
-                                .await;
-                            continue;
-                        }
-                    };
+                        };
 
                     match client_message {
                         ClientMessage::Authenticate {
