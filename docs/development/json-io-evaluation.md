@@ -1433,11 +1433,40 @@ valid; C16 position 7 (B) was invalid).
   lower in C16, below A's minimum in both cells.
 - C4 p99 latency is 10.0 ms in A and 5.8 ms in B.
 
-Next: step 3 compares (a) a tuned nginx with (b) server-side TLS. B gives
-the local CPU of (b); (a) is not measured yet. Step 2, the run on a
-t4g.micro, needs AWS access. Not measured here: CloudFront's TLS and
-TCP behavior on the origin leg. The runs, the configs and the scripts are
-kept locally under `progress/20261208-1320-nginx/`, which is gitignored.
+Step 3, 2026-12-08: (a) a tuned nginx against (b) server-side TLS,
+locally. Arm T is A plus `proxy_buffer_size 64k` on the two WebSocket
+routes. After an upgrade, nginx moves data through that one buffer, whose
+default is one page (4 KiB). `tcp_nodelay` is already on by default and
+applies to upgraded connections, `ssl_buffer_size` does not apply to this
+path, and session reuse changes only handshakes. nginx refused the
+setting alone, so T also sets `proxy_buffers 4 64k` and
+`proxy_busy_buffers_size 128k`, only to pass its config check
+(registration amendment). The relay had `nodelay`. The order was A T B B
+T A A T B B T A A T B, and each position ran C4, then C16. 29 of 30 runs
+were valid; C16 position 10 (B) had host pauses.
+
+| Cell | Arm | Origin | Server | nginx | nginx share |
+| --- | --- | --- | --- | --- | --- |
+| C4 | A | 36.5 (36.3-36.9) | 16.8 | 19.8 (19.6-20.1) | 54.3% |
+| C4 | T | 38.0 (35.1-40.2) | 17.0 | 20.8 (18.7-22.4) | 54.9% |
+| C4 | B | 22.8 (21.6-23.4) | 22.8 | - | - |
+| C16 | A | 22.0 (21.9-22.6) | 12.6 | 9.4 (9.4-9.6) | 42.7% |
+| C16 | T | 21.3 (21.0-22.4) | 12.6 | 8.8 (8.6-9.3) | 41.4% |
+| C16 | B | 14.8 (14.5-15.7) | 14.8 | - | - |
+
+- Tuning nginx barely helps. nginx CPU rose 4.9% in C4, above A's
+  maximum, and fell 6.3% in C16, below A's minimum.
+- On CPU, (b) wins. Its origin CPU is 40.0% below T's in C4 and 30.2%
+  below in C16, and below T's minimum in both cells.
+- Decision, 2026-12-08: the owner chose (b), to be confirmed on AWS. #1975
+  adds to the server the two jobs nginx does on the origin today: the
+  CloudFront origin-header gate and certificate reload. Production keeps
+  nginx until step 2, the run on a t4g.micro, confirms the gain; the cloud
+  change then gets its own issue.
+
+Not measured here: CloudFront's TLS and TCP behavior on the origin leg.
+The runs, the configs and the scripts are kept locally under
+`progress/20261208-1320-nginx/`, which is gitignored.
 
 ### #1941 Notify wakeups
 
