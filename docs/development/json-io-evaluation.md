@@ -1385,10 +1385,10 @@ docker cp default.conf sf1320-nginx:/etc/nginx/conf.d/default.conf
 docker cp tls/. sf1320-nginx:/etc/nginx/tls
 docker start sf1320-nginx
 docker exec sf1320-nginx cat /sys/fs/cgroup/cpu.stat  # before and after
-# The relay, on the runner CPUs (C16: 8-11). UPSTREAM is 8443 (A) or
-# 3536 (B).
+# The relay, on the runner CPUs: RELAY_CPUS is 4-11 (C4) or 8-11 (C16).
+# UPSTREAM is 8443 (A) or 3536 (B).
 # The extra matrix adds ",nodelay" to both addresses.
-taskset -c 4-11 socat TCP-LISTEN:9100,fork,reuseaddr,bind=127.0.0.1 \
+taskset -c "$RELAY_CPUS" socat TCP-LISTEN:9100,fork,reuseaddr,bind=127.0.0.1 \
   OPENSSL:127.0.0.1:$UPSTREAM,verify=0 &
 ```
 
