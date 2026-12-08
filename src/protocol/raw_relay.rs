@@ -21,6 +21,9 @@
 //!   nesting depth. serde_json 1.0.157 also scans each borrowed `RawValue`
 //!   once more when it creates it, so the payload is scanned three times.
 //!
+//! A byte check of the first key declines most other frames before serde
+//! runs, so that a declined frame costs about what the typed parse costs.
+//!
 //! It leaves these cases to the typed parse:
 //!
 //! - `data` before `type`. serde then buffers the content through `Content`,
@@ -90,6 +93,56 @@ impl<'a> RawRelayMessage<'a> {
 ///
 /// `None` means that the caller must parse the frame with `ClientMessage`.
 pub fn parse_raw_relay(text: &str) -> Option<RawRelayMessage<'_>> {
+    if declines_early(text) {
+        return None;
+    }
+    parse_envelope(text)
+}
+
+/// True when the envelope parse would decline the frame, as judged from its
+/// first key alone: the frame is not an object, its first key is `data`, or
+/// its first key is `type` with a value that is not a relay tag.
+///
+/// A declined envelope parse builds a serde_json error, which cost 75-120 ns
+/// and four allocations per frame (#1929 part 2). This check builds nothing.
+/// It returns false for every frame that it cannot judge from plain bytes,
+/// such as an escaped key or tag; the envelope parse then decides.
+fn declines_early(text: &str) -> bool {
+    let Some(object) = trim_whitespace_start(text.as_bytes()).strip_prefix(b"{") else {
+        return true;
+    };
+    let first_key = trim_whitespace_start(object);
+    if first_key.starts_with(b"\"data\"") {
+        return true;
+    }
+    let Some(after_key) = first_key.strip_prefix(b"\"type\"") else {
+        return false;
+    };
+    let Some(value) = trim_whitespace_start(after_key).strip_prefix(b":") else {
+        return true;
+    };
+    let Some(tag) = trim_whitespace_start(value).strip_prefix(b"\"") else {
+        return true;
+    };
+    match tag.iter().position(|&byte| byte == b'"' || byte == b'\\') {
+        Some(end) if tag.get(end) == Some(&b'"') => {
+            !matches!(tag.get(..end), Some(b"GameData" | b"Signal"))
+        }
+        _ => false,
+    }
+}
+
+/// `bytes` without its leading JSON whitespace.
+fn trim_whitespace_start(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\n' | b'\t' | b'\r'))
+        .unwrap_or(bytes.len());
+    bytes.get(start..).unwrap_or_default()
+}
+
+/// The fast-path parse without the early decline.
+fn parse_envelope(text: &str) -> Option<RawRelayMessage<'_>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let message = Deserializer::deserialize_map(&mut deserializer, Envelope).ok()?;
     deserializer.end().ok()?;
@@ -431,11 +484,11 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::protocol::ClientMessage;
 
     /// The object key that serde_json's `Value` decode reads as an embedded
     /// raw value instead of a member (serde_json `raw_value` feature).
     const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
-    use crate::protocol::ClientMessage;
 
     const TO: &str = "00000000-0000-4000-8000-000000000001";
     const GENERATION: &str = "00000000-0000-4000-8000-000000000002";
@@ -570,6 +623,68 @@ mod tests {
 
     /// The fast path leaves these frames to the typed parse. The second
     /// value records whether the typed parse accepts the frame.
+    /// The early decline refuses only frames that the envelope parse also
+    /// refuses, and it judges every frame it cannot read as plain bytes
+    /// with the envelope parse.
+    #[test]
+    fn early_decline_refuses_only_frames_the_envelope_parse_refuses() {
+        let declined = [
+            "",
+            "  ",
+            r#"["GameData",{"data":1}]"#,
+            r#""GameData""#,
+            r#"{"data":{"data":1},"type":"GameData"}"#,
+            " \t{\r\n \"data\" : {\"data\":1}, \"type\":\"GameData\"}",
+            r#"{"type":"LeaveRoom"}"#,
+            r#"{"type":"Authenticate","data":{}}"#,
+            r#"{"type":"signal","data":{"to":1}}"#,
+            r#"{"type":"GameDataX","data":{"data":1}}"#,
+            r#"{"type":"Game","data":{"data":1}}"#,
+            r#"{"type":"","data":{"data":1}}"#,
+            r#"{"type":{"GameData":null},"data":{"data":1}}"#,
+            r#"{"type":1,"data":{"data":1}}"#,
+            r#"{"type" "GameData","data":{"data":1}}"#,
+            r#"{"type""#,
+        ];
+        for frame in declined {
+            assert!(declines_early(frame), "{frame:?} must decline early");
+            assert!(
+                parse_envelope(frame).is_none(),
+                "the envelope parse takes {frame:?}"
+            );
+        }
+        let judged_by_the_envelope_parse = [
+            (r#"{"type":"GameData","data":{"data":1}}"#, true),
+            (" {\n \"type\" :\t\"Signal\" ,\"data\":{\"to\":\"00000000-0000-4000-8000-000000000001\",\"generation\":\"00000000-0000-4000-8000-000000000002\",\"signal\":1}}", true),
+            (r#"{"type":"Game\u0044ata","data":{"data":1}}"#, true),
+            (r#"{"\u0074ype":"GameData","data":{"data":1}}"#, true),
+            (r#"{"x":1,"type":"GameData","data":{"data":1}}"#, true),
+            (r#"{"\u0074ype":"LeaveRoom"}"#, false),
+            (r#"{"x":1,"type":"LeaveRoom"}"#, false),
+            (r#"{"type":"GameData"#, false),
+            ("{}", false),
+        ];
+        let escaped = judged_by_the_envelope_parse
+            .iter()
+            .filter(|(frame, _)| frame.contains("\\u00"))
+            .count();
+        assert_eq!(
+            escaped, 3,
+            "the escaped keys and tags must keep their backslashes"
+        );
+        for (frame, taken) in judged_by_the_envelope_parse {
+            assert!(
+                !declines_early(frame),
+                "{frame:?} must reach the envelope parse"
+            );
+            assert_eq!(
+                parse_raw_relay(frame).is_some(),
+                taken,
+                "fast-path result for {frame:?}"
+            );
+        }
+    }
+
     #[test]
     fn fast_path_leaves_other_shapes_to_the_typed_parse() {
         let token_payload = format!(r#"{{"{SERDE_JSON_RAW_VALUE_TOKEN}":"[1]"}}"#);
@@ -983,6 +1098,12 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore)]
         fn fast_path_matches_the_typed_parse(frame in frames()) {
+            if declines_early(&frame.text) {
+                prop_assert!(
+                    parse_envelope(&frame.text).is_none(),
+                    "the early decline refused a frame that the envelope parse takes"
+                );
+            }
             let typed = typed(&frame.text);
             let fast = parse_raw_relay(&frame.text);
             if let Some(fast) = fast {

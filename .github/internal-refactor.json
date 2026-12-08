@@ -1,36 +1,11 @@
 {
-  "base": "29bc4c1f39b761900b32a49460f03784ee2aad8c",
-  "reason": "Bench and fuzz the fast JSON relay parse of #1929 (part 2). parse_raw_relay becomes a hidden public module so that the decode_protocol fuzz target can compare it with the typed parse, and parse_client_text_raw joins the allocation-tracking bench exports. The server does not call the fast parse yet (part 5), so no behavior changes.",
+  "base": "1621351580dee2fcd377e1760540eff58450cb95",
+  "reason": "Add a byte check of the first key to the fast JSON relay parse of #1929, so that a declined frame builds no serde_json error. The check declines only frames that the envelope parse also declines, so the fast path takes the same frames. The server does not call the fast parse yet (part 5), so no behavior changes.",
   "files": [
     {
-      "path": "benches/client_message_parse.rs",
-      "before": "eb8cdbd3856e57dbe4f29356c8f80bc41424baaa",
-      "after": "8008fb9ef2edebf7466ee5229514e99920dd82c7"
-    },
-    {
-      "path": "fuzz/README.md",
-      "before": "72d900c4add5a7a2859f6f30c51181a4ad512588",
-      "after": "66e6085113844b6bb8e60c08cb8baeefe736a8b5"
-    },
-    {
-      "path": "fuzz/fuzz_targets/decode_protocol.rs",
-      "before": "5853c3a0261b9f4087998d573de42963782ea07f",
-      "after": "5b3f064f32be8f5b29ef25092b61ef4218892616"
-    },
-    {
-      "path": "src/protocol/mod.rs",
-      "before": "d89fc5e1467dca660360f36ddfe57ca2809d3073",
-      "after": "5532993715894900b3f298687c6d74ea786b9a16"
-    },
-    {
       "path": "src/protocol/raw_relay.rs",
-      "before": "6218109b95bf38536bc661e13bff993f2082fa30",
-      "after": "19f75757df5b173a751a9c52e6cc8b02b8d78383"
-    },
-    {
-      "path": "src/websocket/mod.rs",
-      "before": "0c74fce5cac21ace95e02e36aabe1e560f2c4096",
-      "after": "dd65df811ba4b49b0438d7b1b57f34556d71ca42"
+      "before": "19f75757df5b173a751a9c52e6cc8b02b8d78383",
+      "after": "187ec4760bd1586164c225f37ff202fcc22b7670"
     }
   ]
 }

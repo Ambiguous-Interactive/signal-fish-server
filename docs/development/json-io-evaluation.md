@@ -959,6 +959,28 @@ decline that builds no serde_json error. The payload check must not decode
 escaped strings, or the gain on signaling is lost. The relay share of each
 cell decides the net effect; part 6 measures it end to end.
 
+Part 2b, 2026-12-08: cheap decline. `declines_early` reads the first key as
+plain bytes before serde runs. It declines a frame that is not an object,
+whose first key is `data`, or whose first key is `type` with a value that
+is not a plain `"GameData"` or `"Signal"` string. Every other frame, such
+as an escaped key or tag or an unknown first key, goes to the envelope
+parse as before, so the fast path takes the same frames.
+
+- Tests: a table test, and a proptest check that every early decline is a
+  frame that the envelope parse also declines. Seven hand mutations of the
+  check fail the tests.
+- Allocations: every declined frame now allocates exactly what the typed
+  parse allocates (four operations and 146-152 B less than in part 2).
+  Fast-path frames do not change.
+- Time: two ABBA passes over the 15 declined frames, as in part 2, on a
+  busy host (load average 1-6, another agent session). A declined frame
+  now costs 0-25 ns more than the typed parse, down from 75-120 ns. In
+  the first pass (an earlier form of the same check), 13 of the 15 frames
+  were within the noise. In the second pass (the merged form), 9 frames
+  were 11-25 ns (4-9%) slower, outside typed bands of 0.2-1.7%. A full
+  ABBA showed no change for the fast-path frames beyond the noise.
+- Still open for part 5: escaped strings (the SDP offer) and 4 KiB strings.
+
 ### #1930 SIMD JSON bake-off
 
 Rejected: below threshold (#1926). serde_json decode is at most 4.5% of
