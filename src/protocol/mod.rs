@@ -4,14 +4,11 @@ pub mod binary;
 pub mod delivery;
 pub mod error_codes;
 pub mod messages;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the JSON ingress wiring (#1929 part 5) is the production caller"
-    )
-)]
-pub(crate) mod raw_relay;
+/// Fast relay parse for the parse bench and the `decode_protocol` fuzz
+/// target. Not a supported API: the JSON ingress (#1929 part 5) is its
+/// production caller.
+#[doc(hidden)]
+pub mod raw_relay;
 pub mod room_codes;
 pub mod room_state;
 pub mod types;

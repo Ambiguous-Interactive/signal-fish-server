@@ -874,6 +874,91 @@ part has no CPU measurement.
     bytes. Duplicate payload keys and number spellings pass through as
     sent.
 
+Part 2, 2026-12-08: parse bench and fuzz. Source `2e9349c3`.
+
+- `parse_raw_relay` is now a hidden public module, so that the fuzz crate
+  can call it. The server does not call it yet.
+- `websocket::allocation_benchmark::parse_client_text_raw` tries the fast
+  path first. For a frame that the fast path takes, it returns the tag and
+  the byte length of the payload as sent, and builds no `Value`. Every
+  other frame goes to `parse_client_text`. The `client_message_parse_raw`
+  Criterion group times it on the frozen #1924 corpus.
+- The `decode_protocol` fuzz target now also panics when the fast path
+  takes a text frame and the typed parse refuses it or reads a different
+  tag, `class`, `key`, `to`, `generation`, or payload `Value`. A 184 s
+  local run, seeded with the 28 corpus frames, executed 201,678 inputs and
+  found nothing. 566 of the 5,632 inputs in its corpus start as a
+  `type`-first relay frame.
+
+Method: the #1924 host, serde_json 1.0.157, Rust 1.94.0, `bench` profile.
+ABBA: the typed group, the raw group twice, then the typed group, each
+pinned to CPU 3 with 1 s warm-up and 4 s measurement. Gain is the drop
+from the typed mean to the raw mean. The typed band is the typed arm's
+min-max; a gain inside it is noise. Another agent session ran checks on
+the host during A1. Four small relay frames (²) had bands of 29-52%, so a
+second ABBA for those four frames replaces their rows. Allocations are per
+parse from the allocation bench: typed on this source (equal to the #1924
+ceilings), raw from one run with `parse_client_text_raw` in its place (not
+checked in).
+
+| Case | Fast path | Typed A1 / A2 | Raw B1 / B2 | Gain | Typed band | Alloc ops | Bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `game_data_float_64_type_first` | yes | 568 ns / 583 ns | 425 ns / 404 ns | +28.0% | 2.7% | 6 → 2 | 1021 → 16 |
+| `game_data_float_64_data_first` | no | 870 ns / 867 ns | 980 ns / 972 ns | -12.4% | 0.4% | 11 → 15 | 1917 → 2069 |
+| `game_data_float_256_type_first` | yes | 1.88 µs / 1.92 µs | 1.19 µs / 1.18 µs | +37.6% | 1.8% | 15 → 2 | 2173 → 16 |
+| `game_data_float_256_data_first` | no | 2.80 µs / 2.72 µs | 2.89 µs / 2.87 µs | -4.3% | 2.8% | 29 → 33 | 4221 → 4373 |
+| `game_data_float_1024_type_first` | yes | 6.99 µs / 6.97 µs | 4.45 µs / 4.40 µs | +36.6% | 0.4% | 48 → 2 | 6909 → 16 |
+| `game_data_float_1024_data_first` | no | 10.41 µs / 9.74 µs | 9.95 µs / 9.96 µs | +1.2% (noise) | 6.7% | 95 → 99 | 13693 → 13845 |
+| `game_data_float_4096_type_first` | yes | 27.72 µs / 28.18 µs | 19.99 µs / 19.03 µs | +30.2% | 1.6% | 177 → 2 | 26237 → 16 |
+| `game_data_float_4096_data_first` | no | 40.02 µs / 37.85 µs | 38.64 µs / 37.78 µs | +1.9% (noise) | 5.6% | 353 → 357 | 52349 → 52501 |
+| `game_data_padding_64_type_first` | yes | 320 ns / 305 ns | 224 ns / 218 ns | +29.2% | 4.9% | 4 → 0 | 681 → 0 |
+| `game_data_padding_64_data_first` | no | 399 ns / 382 ns | 490 ns / 466 ns | -22.5% | 4.3% | 6 → 10 | 1193 → 1345 |
+| `game_data_padding_256_type_first` | yes | 359 ns / 349 ns | 294 ns / 280 ns | +19.0% | 2.7% | 4 → 0 | 873 → 0 |
+| `game_data_padding_256_data_first` | no | 441 ns / 424 ns | 530 ns / 510 ns | -20.2% | 3.8% | 6 → 10 | 1385 → 1537 |
+| `game_data_padding_1024_type_first` | yes | 561 ns / 538 ns | 543 ns / 534 ns | +2.0% (noise) | 4.1% | 4 → 0 | 1641 → 0 |
+| `game_data_padding_1024_data_first` | no | 625 ns / 614 ns | 727 ns / 714 ns | -16.4% | 1.8% | 6 → 10 | 2153 → 2305 |
+| `game_data_padding_4096_type_first` | yes | 1.27 µs / 1.24 µs | 1.48 µs / 1.46 µs | -16.6% | 2.4% | 4 → 0 | 4713 → 0 |
+| `game_data_padding_4096_data_first` | no | 1.38 µs / 1.37 µs | 1.45 µs / 1.44 µs | -5.4% | 0.7% | 6 → 10 | 5225 → 5377 |
+| `signal_sdp_offer` | yes | 2.17 µs / 2.07 µs | 3.14 µs / 3.01 µs | -44.8% | 4.8% | 12 → 9 | 9747 → 6016 |
+| `v3_sample_01_Authenticate` | no | 499 ns / 482 ns | 593 ns / 581 ns | -19.7% | 3.3% | 7 → 11 | 153 → 299 |
+| `v3_sample_02_RoomOperation` | no | 284 ns / 269 ns | 383 ns / 368 ns | -36.1% | 5.4% | 3 → 7 | 176 → 322 |
+| `v3_sample_03_RoomOperation` | no | 429 ns / 374 ns | 478 ns / 463 ns | -17.2% | 13.8% | 3 → 7 | 176 → 322 |
+| `v3_sample_04_RoomOperation` | no | 358 ns / 276 ns | 369 ns / 371 ns | -16.9% (noise) | 25.9% | 3 → 7 | 176 → 322 |
+| `v3_sample_05_GameData` ² | yes | 351 ns / 366 ns | 303 ns / 348 ns | +9.1% | 4.1% | 5 → 2 | 1274 → 16 |
+| `v3_sample_06_GameData` ² | yes | 234 ns / 235 ns | 164 ns / 191 ns | +24.3% | 0.5% | 3 → 0 | 646 → 0 |
+| `v3_sample_07_Signal` ² | yes | 428 ns / 401 ns | 379 ns / 430 ns | +2.5% (noise) | 6.6% | 6 → 3 | 723 → 54 |
+| `v3_sample_08_Signal` ² | yes | 332 ns / 310 ns | 241 ns / 269 ns | +20.5% | 6.8% | 3 → 0 | 696 → 0 |
+| `v3_sample_09_TransportStatus` | no | 180 ns / 154 ns | 252 ns / 249 ns | -49.9% | 16.1% | 0 → 4 | 0 → 146 |
+| `v3_sample_10_Authenticate` | no | 466 ns / 441 ns | 548 ns / 545 ns | -20.5% | 5.4% | 7 → 11 | 153 → 299 |
+| `v3_sample_11_RoomOperation` | no | 288 ns / 292 ns | 374 ns / 373 ns | -28.6% | 1.5% | 3 → 7 | 176 → 322 |
+
+Findings:
+
+- **Numbers.** Float payloads take 28-38% less time on the fast path. The
+  typed parse builds an `f64` for every number and grows each array; the
+  fast path does neither. Allocations fall from 6-177 operations to 2
+  (16 B) at every size.
+- **Short strings.** 64 B and 256 B string payloads take 19-29% less time
+  and allocate nothing. Small v3 relay frames gain 9-24%, except
+  `v3_sample_07_Signal` (noise).
+- **Long strings.** No gain at 1 KiB; 17% more time at 4 KiB. The fast
+  path scans the payload three times. The typed parse scans it once and
+  copies it.
+- **Escaped strings.** The SDP offer takes 45% more time. The payload
+  check decodes each escaped string (eight reallocations, as in the typed
+  parse), and the two raw-value scans come on top.
+- **Declined frames.** Each frame that the fast path declines costs about
+  75-120 ns more, where the change is outside the noise, and four more
+  allocations (146-152 B). The likely cause is the serde_json error that
+  the declined parse builds and drops; this was not traced. Control
+  messages take 17-50% more time, and `data`-first relay frames up to 23%
+  more.
+
+For part 5: a declined frame must cost close to nothing, for example by a
+decline that builds no serde_json error. The payload check must not decode
+escaped strings, or the gain on signaling is lost. The relay share of each
+cell decides the net effect; part 6 measures it end to end.
+
 ### #1930 SIMD JSON bake-off
 
 Rejected: below threshold (#1926). serde_json decode is at most 4.5% of
