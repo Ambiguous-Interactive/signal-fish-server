@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 use crate::coordination::ConnectionCloseSignal;
 use crate::protocol::{ClientMessage, PlayerId, RoomOperationRequest, ServerMessage};
 
+use super::game_data::TextGameDataPayload;
 use super::{ClientLifecycle, EnhancedGameServer, TransportStatusUpdate};
 
 #[cfg(test)]
@@ -284,8 +285,24 @@ impl EnhancedGameServer {
                     .await;
             }
             ClientMessage::GameData { data, class, key } => {
-                self.handle_game_data_from_lifecycle(player_id, data, class, key, source_lifecycle)
-                    .await;
+                self.handle_game_data_from_lifecycle(
+                    player_id,
+                    TextGameDataPayload::Value(data),
+                    class,
+                    key,
+                    source_lifecycle,
+                )
+                .await;
+            }
+            ClientMessage::GameDataRaw { data, class, key } => {
+                self.handle_game_data_from_lifecycle(
+                    player_id,
+                    TextGameDataPayload::Raw(data),
+                    class,
+                    key,
+                    source_lifecycle,
+                )
+                .await;
             }
             ClientMessage::Signal {
                 to,

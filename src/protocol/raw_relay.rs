@@ -32,7 +32,13 @@
 //! - Any other message type.
 //! - A payload object key that starts with `$serde_json::private::`, such as
 //!   the raw-value token (#1960).
+//! - A payload object that repeats a key, also when the two spellings differ
+//!   only in escapes. The typed `Value` decode keeps the last value, so the
+//!   relay sends the key once. Sent as received, the repeated key would make
+//!   a client that refuses duplicate keys, such as the Godot client, refuse
+//!   the frame.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -55,6 +61,10 @@ const PAYLOAD_MAX_DEPTH: u8 = 125;
 /// JSON. Other features (`arbitrary_precision`) read more of these keys
 /// specially, so the fast path refuses all of them.
 const SERDE_JSON_PRIVATE_KEY_PREFIX: &str = "$serde_json::private::";
+
+/// The number of keys that the payload check compares on the stack for each
+/// object, before it moves the object's keys to a heap stack (#1929).
+const INLINE_OBJECT_KEYS: usize = 8;
 
 /// A `GameData` or `Signal` client frame with its payload kept as raw JSON.
 #[derive(Debug, Clone, Copy)]
@@ -93,11 +103,25 @@ impl<'a> RawRelayMessage<'a> {
 ///
 /// `None` means that the caller must parse the frame with `ClientMessage`.
 pub fn parse_raw_relay(text: &str) -> Option<RawRelayMessage<'_>> {
-    if declines_early(text) {
+    if declines_early(text, RELAY_TAGS) {
         return None;
     }
     parse_envelope(text)
 }
+
+/// [`parse_raw_relay`] for `GameData` frames only. It declines a `Signal`
+/// frame with a plain tag before it reads the payload.
+pub fn parse_raw_game_data(text: &str) -> Option<RawRelayMessage<'_>> {
+    if declines_early(text, GAME_DATA_TAG) {
+        return None;
+    }
+    parse_envelope(text).filter(|message| matches!(message, RawRelayMessage::GameData { .. }))
+}
+
+/// The plain tags of the frames that [`parse_raw_relay`] takes.
+const RELAY_TAGS: &[&[u8]] = &[b"GameData", b"Signal"];
+/// The plain tag of the frames that [`parse_raw_game_data`] takes.
+const GAME_DATA_TAG: &[&[u8]] = &[b"GameData"];
 
 /// True when the envelope parse would decline the frame, as judged from its
 /// first key alone: the frame is not an object, its first key is `data`, or
@@ -107,7 +131,7 @@ pub fn parse_raw_relay(text: &str) -> Option<RawRelayMessage<'_>> {
 /// and four allocations per frame (#1929 part 2). This check builds nothing.
 /// It returns false for every frame that it cannot judge from plain bytes,
 /// such as an escaped key or tag; the envelope parse then decides.
-fn declines_early(text: &str) -> bool {
+fn declines_early(text: &str, tags: &[&[u8]]) -> bool {
     let Some(object) = trim_whitespace_start(text.as_bytes()).strip_prefix(b"{") else {
         return true;
     };
@@ -126,7 +150,7 @@ fn declines_early(text: &str) -> bool {
     };
     match tag.iter().position(|&byte| byte == b'"' || byte == b'\\') {
         Some(end) if tag.get(end) == Some(&b'"') => {
-            !matches!(tag.get(..end), Some(b"GameData" | b"Signal"))
+            !tag.get(..end).is_some_and(|tag| tags.contains(&tag))
         }
         _ => false,
     }
@@ -153,9 +177,11 @@ fn parse_envelope(text: &str) -> Option<RawRelayMessage<'_>> {
 /// Check the payload with the rules of the typed `Value` decode, and build
 /// nothing.
 fn check_payload(payload: &RawValue) -> Result<(), serde_json::Error> {
+    let mut keys = Vec::new();
     let mut deserializer = serde_json::Deserializer::from_str(payload.get());
     PayloadCheck {
         depth_left: PAYLOAD_MAX_DEPTH,
+        keys: &mut keys,
     }
     .deserialize(&mut deserializer)?;
     deserializer.end()
@@ -358,30 +384,46 @@ impl<'de> Visitor<'de> for Envelope {
     }
 }
 
-/// A visitor that checks one payload value and builds nothing.
+/// A visitor that checks one payload value and builds no value.
 ///
 /// serde_json's `Value` decode rejects a number out of the f64 range and a
 /// lone surrogate escape. This check reads each value through the same
 /// `deserialize_any` path, so it rejects the same text. `depth_left` is the
-/// number of container levels that are still allowed here.
-#[derive(Clone, Copy)]
-struct PayloadCheck {
+/// number of container levels that are still allowed here. `keys` is one
+/// stack of decoded object keys for the whole payload. An object with more
+/// than [`INLINE_OBJECT_KEYS`] keys pushes its keys there, checks them for a
+/// repeat, and removes them.
+struct PayloadCheck<'k, 'de> {
     depth_left: u8,
+    keys: &'k mut Vec<Cow<'de, str>>,
 }
 
-impl PayloadCheck {
-    fn enter<E>(self) -> Result<Self, E>
+impl<'de> PayloadCheck<'_, 'de> {
+    /// The levels left inside this container. A container counts as a level
+    /// also when it is empty, as in the typed parse.
+    fn inner_depth<E>(&self) -> Result<u8, E>
     where
         E: de::Error,
     {
         self.depth_left
             .checked_sub(1)
-            .map(|depth_left| Self { depth_left })
             .ok_or_else(|| E::custom("payload nests too deeply"))
+    }
+
+    /// One container level down, with the same key stack.
+    fn child<E>(&mut self) -> Result<PayloadCheck<'_, 'de>, E>
+    where
+        E: de::Error,
+    {
+        let depth_left = self.inner_depth()?;
+        Ok(PayloadCheck {
+            depth_left,
+            keys: &mut *self.keys,
+        })
     }
 }
 
-impl<'de> DeserializeSeed<'de> for PayloadCheck {
+impl<'de> DeserializeSeed<'de> for PayloadCheck<'_, 'de> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
@@ -392,7 +434,7 @@ impl<'de> DeserializeSeed<'de> for PayloadCheck {
     }
 }
 
-impl<'de> Visitor<'de> for PayloadCheck {
+impl<'de> Visitor<'de> for PayloadCheck<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -423,36 +465,81 @@ impl<'de> Visitor<'de> for PayloadCheck {
         Ok(())
     }
 
-    fn visit_seq<A>(self, mut items: A) -> Result<(), A::Error>
+    fn visit_seq<A>(mut self, mut items: A) -> Result<(), A::Error>
     where
         A: SeqAccess<'de>,
     {
-        let item = self.enter()?;
-        while items.next_element_seed(item)?.is_some() {}
+        while items.next_element_seed(self.child()?)?.is_some() {}
         Ok(())
     }
 
-    fn visit_map<A>(self, mut members: A) -> Result<(), A::Error>
+    fn visit_map<A>(mut self, mut members: A) -> Result<(), A::Error>
     where
         A: MapAccess<'de>,
     {
-        let value = self.enter()?;
-        while members.next_key_seed(PayloadKey)?.is_some() {
-            members.next_value_seed(value)?;
+        // Check the level before the first key: an empty object counts too.
+        self.inner_depth::<A::Error>()?;
+        // The first keys stay in `inline` and are compared one by one, so a
+        // typical payload object allocates nothing. A wider object moves its
+        // keys to the shared stack and sorts them at the end.
+        let mut inline: [Option<Cow<'de, str>>; INLINE_OBJECT_KEYS] = Default::default();
+        let mut inline_len = 0;
+        let mut spilled = false;
+        let start = self.keys.len();
+        while let Some(key) = members.next_key_seed(PayloadKey)? {
+            if spilled {
+                self.keys.push(key);
+            } else if let (seen, [slot, ..]) = inline.split_at_mut(inline_len) {
+                if seen.iter().flatten().any(|seen| *seen == key) {
+                    return Err(repeated_key());
+                }
+                *slot = Some(key);
+                inline_len = inline_len.saturating_add(1);
+            } else {
+                self.keys.extend(inline.iter_mut().filter_map(Option::take));
+                self.keys.push(key);
+                spilled = true;
+            }
+            members.next_value_seed(self.child()?)?;
+        }
+        if !spilled {
+            return Ok(());
+        }
+        // The nested objects removed their keys, so the keys from `start`
+        // are this object's. Sorting finds a repeat in O(k log k).
+        let object_keys = self
+            .keys
+            .get_mut(start..)
+            .ok_or_else(|| de::Error::custom("payload key stack lost its object keys"))?;
+        object_keys.sort_unstable();
+        let repeated = object_keys
+            .windows(2)
+            .any(|pair| matches!(pair, [first, second] if first == second));
+        self.keys.truncate(start);
+        if repeated {
+            return Err(repeated_key());
         }
         Ok(())
     }
 }
 
-/// Check one payload object key. The typed `Value` decode reads the
-/// raw-value token key as embedded JSON with its own rules, so the fast path
-/// refuses that key, and every other serde_json private key, anywhere.
+fn repeated_key<E>() -> E
+where
+    E: de::Error,
+{
+    E::custom("the payload repeats an object key")
+}
+
+/// Check one payload object key and return it decoded. The typed `Value`
+/// decode reads the raw-value token key as embedded JSON with its own rules,
+/// so the fast path refuses that key, and every other serde_json private key,
+/// anywhere.
 struct PayloadKey;
 
 impl<'de> DeserializeSeed<'de> for PayloadKey {
-    type Value = ();
+    type Value = Cow<'de, str>;
 
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -460,14 +547,8 @@ impl<'de> DeserializeSeed<'de> for PayloadKey {
     }
 }
 
-impl Visitor<'_> for PayloadKey {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an object key")
-    }
-
-    fn visit_str<E>(self, key: &str) -> Result<(), E>
+impl PayloadKey {
+    fn check<E>(key: &str) -> Result<(), E>
     where
         E: de::Error,
     {
@@ -475,6 +556,32 @@ impl Visitor<'_> for PayloadKey {
             return Err(E::custom("the payload uses a serde_json private key"));
         }
         Ok(())
+    }
+}
+
+impl<'de> Visitor<'de> for PayloadKey {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    /// A key with no escape, borrowed from the payload text.
+    fn visit_borrowed_str<E>(self, key: &'de str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Self::check(key)?;
+        Ok(Cow::Borrowed(key))
+    }
+
+    /// A key with an escape, decoded into serde_json's scratch buffer.
+    fn visit_str<E>(self, key: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Self::check(key)?;
+        Ok(Cow::Owned(key.to_owned()))
     }
 }
 
@@ -647,7 +754,10 @@ mod tests {
             r#"{"type""#,
         ];
         for frame in declined {
-            assert!(declines_early(frame), "{frame:?} must decline early");
+            assert!(
+                declines_early(frame, RELAY_TAGS),
+                "{frame:?} must decline early"
+            );
             assert!(
                 parse_envelope(frame).is_none(),
                 "the envelope parse takes {frame:?}"
@@ -674,7 +784,7 @@ mod tests {
         );
         for (frame, taken) in judged_by_the_envelope_parse {
             assert!(
-                !declines_early(frame),
+                !declines_early(frame, RELAY_TAGS),
                 "{frame:?} must reach the envelope parse"
             );
             assert_eq!(
@@ -683,6 +793,128 @@ mod tests {
                 "fast-path result for {frame:?}"
             );
         }
+    }
+
+    /// The fast path declines a payload object that repeats a key, also
+    /// when one copy is escaped, at any depth; the typed parse then keeps the
+    /// last value. A key may still appear once in each of several objects.
+    #[test]
+    fn payloads_that_repeat_an_object_key_take_the_typed_parse() {
+        let repeated = [
+            "{\"a\":1,\"a\":2}",
+            "{\"a\":1,\"\\u0061\":2}",
+            "{\"x\":{\"b\":1,\"c\":2,\"b\":3}}",
+            "[1,{\"a\":[],\"a\":{}}]",
+            "{\"\":1,\"\":1}",
+        ];
+        assert!(repeated.iter().any(|payload| payload.contains("\\u0061")));
+        for payload in repeated {
+            let frame = format!(r#"{{"type":"GameData","data":{{"data":{payload}}}}}"#);
+            assert!(
+                parse_raw_relay(&frame).is_none(),
+                "fast path took {payload}"
+            );
+            assert!(typed(&frame).is_ok(), "typed parse refused {payload}");
+            assert!(repeats_a_key(payload), "the test reading missed {payload}");
+        }
+        let distinct = [
+            "{\"a\":{\"a\":1}}",
+            "[{\"a\":1},{\"a\":2}]",
+            "{\"a\":1,\"b\":{\"a\":2,\"b\":3},\"c\":[{\"a\":4}]}",
+            "{\"a\":1,\"A\":2,\"\\u0061b\":3}",
+        ];
+        for payload in distinct {
+            let frame = format!(r#"{{"type":"GameData","data":{{"data":{payload}}}}}"#);
+            assert_eq!(
+                parse_raw_relay(&frame).map(|message| message.payload().get()),
+                Some(payload),
+                "fast path refused {payload}"
+            );
+            assert!(
+                !repeats_a_key(payload),
+                "the test reading flagged {payload}"
+            );
+        }
+    }
+
+    /// The key check gives the same result for objects of 0 to 20 keys, on
+    /// both sides of the inline limit: no repeat, or one repeated pair at
+    /// any two positions. A nested object can use the keys of its parent.
+    #[test]
+    fn wide_payload_objects_are_checked_for_repeated_keys() {
+        fn object(keys: &[String]) -> String {
+            let members: Vec<String> = keys
+                .iter()
+                .map(|key| format!(r#""{key}":{{"{key}":1,"inner":[{{"{key}":2}}]}}"#))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        }
+        fn fast_takes(payload: &str) -> bool {
+            let frame = format!(r#"{{"type":"GameData","data":{{"data":{payload}}}}}"#);
+            assert!(typed(&frame).is_ok(), "typed parse refused {payload}");
+            parse_raw_relay(&frame).is_some()
+        }
+        const { assert!(2 * INLINE_OBJECT_KEYS < 20) };
+        for len in 0..=20usize {
+            let keys: Vec<String> = (0..len).map(|index| format!("k{index}")).collect();
+            let payload = object(&keys);
+            assert!(
+                fast_takes(&payload),
+                "fast path refused {len} distinct keys"
+            );
+            assert!(!repeats_a_key(&payload));
+            for first in 0..len {
+                for second in first + 1..len {
+                    let mut keys = keys.clone();
+                    let repeat = keys.get(first).cloned().expect("first is in range");
+                    *keys.get_mut(second).expect("second is in range") = repeat;
+                    let payload = object(&keys);
+                    assert!(
+                        !fast_takes(&payload),
+                        "fast path took a repeat of {first} at {second} in {len} keys"
+                    );
+                    assert!(repeats_a_key(&payload));
+                }
+            }
+        }
+        // Wide objects inside a wide object, with the same keys at each level.
+        for len in [INLINE_OBJECT_KEYS + 1, 20] {
+            let keys: Vec<String> = (0..len).map(|index| format!("k{index}")).collect();
+            let inner = object(&keys);
+            let members: Vec<String> = keys
+                .iter()
+                .map(|key| format!(r#""{key}":{inner}"#))
+                .collect();
+            let payload = format!("{{{}}}", members.join(","));
+            assert!(
+                fast_takes(&payload),
+                "fast path refused nested wide objects of {len} keys"
+            );
+        }
+    }
+
+    /// The `GameData`-only parse declines a `Signal` frame with a plain tag
+    /// before it reads the payload, and takes the same `GameData` frames as
+    /// `parse_raw_relay`.
+    #[test]
+    fn game_data_parse_declines_signal_frames_early() {
+        let signal = " {\n \"type\" :\t\"Signal\" ,\"data\":{\"to\":\"00000000-0000-4000-8000-000000000001\",\"generation\":\"00000000-0000-4000-8000-000000000002\",\"signal\":1}}";
+        assert!(parse_raw_relay(signal).is_some());
+        assert!(declines_early(signal, GAME_DATA_TAG));
+        assert!(parse_raw_game_data(signal).is_none());
+        let escaped_signal = signal.replacen("Signal", "Sign\\u0061l", 1);
+        assert!(!declines_early(&escaped_signal, GAME_DATA_TAG));
+        assert!(matches!(
+            parse_raw_relay(&escaped_signal),
+            Some(RawRelayMessage::Signal { .. })
+        ));
+        assert!(parse_raw_game_data(&escaped_signal).is_none());
+        let game_data = r#"{"type":"GameData","data":{"data":{"b": 1.50,"a":2}}}"#;
+        assert!(!declines_early(game_data, GAME_DATA_TAG));
+        assert_eq!(
+            parse_raw_game_data(game_data).map(|message| message.payload().get()),
+            Some(r#"{"b": 1.50,"a":2}"#)
+        );
     }
 
     #[test]
@@ -788,32 +1020,40 @@ mod tests {
     }
 
     fn nested(kind: char, depth: usize) -> String {
+        nested_around(kind, depth, "0")
+    }
+
+    /// `depth` levels of arrays or objects around `leaf`.
+    fn nested_around(kind: char, depth: usize, leaf: &str) -> String {
         let (open, close) = match kind {
             '[' => ("[", "]"),
             _ => (r#"{"a":"#, "}"),
         };
-        format!("{}0{}", open.repeat(depth), close.repeat(depth))
+        format!("{}{leaf}{}", open.repeat(depth), close.repeat(depth))
     }
 
     /// The payload depth limit is the typed parse's limit: 125 levels inside
-    /// the envelope and content objects.
+    /// the envelope and content objects. An empty array or object counts as
+    /// a level, also at the innermost position.
     #[test]
     fn payload_depth_limit_matches_the_typed_parse() {
         for depth in 120..=130 {
             for kind in ['[', '{'] {
-                let payload = nested(kind, depth);
-                for frame in [game_data(&payload), signal(&payload)] {
-                    let typed_accepts = typed(&frame).is_ok();
-                    assert_eq!(
-                        typed_accepts,
-                        depth <= usize::from(PAYLOAD_MAX_DEPTH),
-                        "typed depth limit at {depth} {kind}"
-                    );
-                    assert_eq!(
-                        parse_raw_relay(&frame).is_some(),
-                        typed_accepts,
-                        "fast path at depth {depth} {kind}"
-                    );
+                for (leaf, leaf_levels) in [("0", 0), ("[]", 1), ("{}", 1)] {
+                    let payload = nested_around(kind, depth, leaf);
+                    for frame in [game_data(&payload), signal(&payload)] {
+                        let typed_accepts = typed(&frame).is_ok();
+                        assert_eq!(
+                            typed_accepts,
+                            depth + leaf_levels <= usize::from(PAYLOAD_MAX_DEPTH),
+                            "typed depth limit at {depth} {kind} around {leaf}"
+                        );
+                        assert_eq!(
+                            parse_raw_relay(&frame).is_some(),
+                            typed_accepts,
+                            "fast path at depth {depth} {kind} around {leaf}"
+                        );
+                    }
                 }
             }
         }
@@ -854,8 +1094,87 @@ mod tests {
                 Just(format!(r#"{{"{SERDE_JSON_RAW_VALUE_TOKEN}":"[1]","a":2}}"#)),
                 (118usize..=128).prop_map(|depth| nested('[', depth)),
                 (118usize..=128).prop_map(|depth| nested('{', depth)),
+                (118usize..=128).prop_map(|depth| nested_around('[', depth, "{}")),
+                (118usize..=128).prop_map(|depth| nested_around('{', depth, "[]")),
             ],
         ]
+    }
+
+    /// True when some object in `text` repeats a key after escape decoding.
+    /// It is a second reading, apart from `PayloadCheck`, for the property
+    /// test. Text that serde_json refuses counts as no repeat.
+    fn repeats_a_key(text: &str) -> bool {
+        struct Repeats(bool);
+
+        impl<'de> Deserialize<'de> for Repeats {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(RepeatsVisitor)
+            }
+        }
+
+        struct RepeatsVisitor;
+
+        impl<'de> Visitor<'de> for RepeatsVisitor {
+            type Value = Repeats;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Repeats, E> {
+                Ok(Repeats(false))
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Repeats, E> {
+                Ok(Repeats(false))
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Repeats, E> {
+                Ok(Repeats(false))
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Repeats, E> {
+                Ok(Repeats(false))
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Repeats, E> {
+                Ok(Repeats(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Repeats, E> {
+                Ok(Repeats(false))
+            }
+
+            fn visit_seq<A>(self, mut items: A) -> Result<Repeats, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut repeats = false;
+                while let Some(Repeats(item)) = items.next_element()? {
+                    repeats |= item;
+                }
+                Ok(Repeats(repeats))
+            }
+
+            fn visit_map<A>(self, mut members: A) -> Result<Repeats, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut repeats = false;
+                while let Some(key) = members.next_key::<String>()? {
+                    repeats |= !seen.insert(key);
+                    let Repeats(value) = members.next_value()?;
+                    repeats |= value;
+                }
+                Ok(Repeats(repeats))
+            }
+        }
+
+        serde_json::from_str::<Repeats>(text).is_ok_and(|Repeats(repeats)| repeats)
     }
 
     fn json_text() -> impl Strategy<Value = String> {
@@ -941,7 +1260,8 @@ mod tests {
 
     /// Content members for either relay variant, in a random order, with
     /// unknown members, optional duplicates, and a missing payload at times.
-    /// The flag is true when the relay payload has a serde_json private key.
+    /// The flag is true when the relay payload has a serde_json private key
+    /// or repeats an object key: the fast path declines both by design.
     fn content_members() -> impl Strategy<Value = (Vec<(String, String)>, bool)> {
         let payload = proptest::option::weighted(0.95, json_text())
             .prop_map(|payload| payload.into_iter().collect::<Vec<_>>());
@@ -992,9 +1312,9 @@ mod tests {
         )
             .prop_flat_map(
                 |(payload, class, key, to, generation, unknown, duplicate)| {
-                    let payload_private = payload
-                        .iter()
-                        .any(|text| text.contains(SERDE_JSON_PRIVATE_KEY_PREFIX));
+                    let payload_private = payload.iter().any(|text| {
+                        text.contains(SERDE_JSON_PRIVATE_KEY_PREFIX) || repeats_a_key(text)
+                    });
                     let mut members: Vec<(String, String)> = Vec::new();
                     for text in payload {
                         members.push(("data".to_owned(), text.clone()));
@@ -1098,14 +1418,26 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore)]
         fn fast_path_matches_the_typed_parse(frame in frames()) {
-            if declines_early(&frame.text) {
+            if declines_early(&frame.text, RELAY_TAGS) {
                 prop_assert!(
                     parse_envelope(&frame.text).is_none(),
                     "the early decline refused a frame that the envelope parse takes"
                 );
             }
+            if declines_early(&frame.text, GAME_DATA_TAG) {
+                prop_assert!(
+                    !matches!(parse_envelope(&frame.text), Some(RawRelayMessage::GameData { .. })),
+                    "the GameData early decline refused a GameData frame"
+                );
+            }
             let typed = typed(&frame.text);
             let fast = parse_raw_relay(&frame.text);
+            prop_assert_eq!(
+                parse_raw_game_data(&frame.text).map(|message| message.payload().get()),
+                fast.as_ref()
+                    .filter(|message| matches!(message, RawRelayMessage::GameData { .. }))
+                    .map(|message| message.payload().get())
+            );
             if let Some(fast) = fast {
                 let typed = typed.as_ref().map_err(|error| {
                     TestCaseError::fail(format!("typed parse refused a fast-path frame: {error}"))

@@ -5,10 +5,12 @@
 //! parse and the frame bytes per second. The allocator is not instrumented
 //! here; `client_message_parse_allocations` owns the allocation gate.
 //!
-//! The `client_message_parse_raw` group times the same frames with the fast
-//! relay parse first (#1929). For a frame that the fast path takes, it sizes
-//! the payload as sent and builds no `serde_json::Value`. Other frames fall
-//! back to the production parser.
+//! The `client_message_parse` group times the typed parse that every frame
+//! took before #1929. The `client_message_parse_raw` group times the same
+//! frames on the production path of a connection without token binding: a
+//! `GameData` frame that the fast relay parse takes keeps an owned copy of
+//! its payload as sent and builds no `serde_json::Value`. Every other frame,
+//! `Signal` included, takes the typed parse.
 //!
 //! Run explicitly:
 //!
@@ -21,7 +23,7 @@ mod client_message_corpus;
 
 use client_message_corpus::verified_cases;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use signal_fish_server::protocol::raw_relay::parse_raw_relay;
+use signal_fish_server::protocol::raw_relay::parse_raw_game_data;
 use signal_fish_server::websocket::allocation_benchmark::{
     parse_client_text, parse_client_text_raw,
 };
@@ -52,7 +54,7 @@ fn client_message_parse_raw(criterion: &mut Criterion) {
     let cases = verified_cases();
     let mut group = criterion.benchmark_group("client_message_parse_raw");
     for case in &cases {
-        let fast = parse_raw_relay(case.frame).is_some();
+        let fast = parse_raw_game_data(case.frame).is_some();
         let Ok((type_name, payload_len)) = parse_client_text_raw(case.frame) else {
             panic!("raw parse refused corpus case {}", case.name);
         };

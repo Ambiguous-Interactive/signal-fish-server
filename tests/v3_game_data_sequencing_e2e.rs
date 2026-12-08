@@ -537,6 +537,74 @@ async fn latest_coalescing_reports_exact_gap_before_successor() {
     running_server.shutdown().await;
 }
 
+/// (b2) The relay sends a JSON payload as the sender wrote it (#1929): key
+/// order, spaces, and number spelling reach a v3 and a v2 recipient byte for
+/// byte. The typed parse would sort the keys and rewrite the numbers. A
+/// payload that repeats a key keeps the typed form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_payload_reaches_recipients_byte_for_byte() {
+    let (running_server, server) = start_test_server(test_server_config()).await;
+    let addr = running_server.addr();
+    let metrics = server.metrics();
+
+    let mut sender = connect(addr).await;
+    let mut v3_recipient = connect(addr).await;
+    let mut v2_recipient = connect(addr).await;
+    authenticate_v3(&mut sender).await;
+    authenticate_v3(&mut v3_recipient).await;
+    authenticate_v2(&mut v2_recipient).await;
+    join_room(&mut sender, "SEQRAW", "RawSender").await;
+    join_room(&mut v3_recipient, "SEQRAW", "RawV3").await;
+    join_room(&mut v2_recipient, "SEQRAW", "RawV2").await;
+
+    let payload = r#"{"z": [1.50, 2E0, -0.0], "a": {"y": true, "b": null}}"#;
+    sender
+        .send(Message::Text(
+            format!(
+                r#"{{"type":"GameData","data":{{"data":{payload},"class":"latest","key":7}}}}"#
+            )
+            .into(),
+        ))
+        .await
+        .expect("send raw game data");
+
+    let v3_raw = next_raw_game_data(&mut v3_recipient, "v3 recipient raw frame").await;
+    let v2_raw = next_raw_game_data(&mut v2_recipient, "v2 recipient raw frame").await;
+    assert!(
+        v3_raw.ends_with(&format!(
+            r#","data":{payload},"seq":1,"epoch":1,"class":"latest","key":7}}}}"#
+        )),
+        "v3 recipient must get the payload as sent: {v3_raw}"
+    );
+    assert!(
+        v2_raw.ends_with(&format!(r#","data":{payload}}}}}"#)),
+        "v2 recipient must get the payload as sent: {v2_raw}"
+    );
+
+    // A payload that repeats a key takes the typed parse, as before #1929:
+    // the relay sends the key once, with its last value, so a client that
+    // refuses duplicate keys (the Godot client) still accepts the frame.
+    sender
+        .send(Message::Text(
+            r#"{"type":"GameData","data":{"data":{"b":1,"a":2,"b":3}}}"#.into(),
+        ))
+        .await
+        .expect("send game data with a repeated key");
+    let v3_raw = next_raw_game_data(&mut v3_recipient, "v3 repeated-key frame").await;
+    let v2_raw = next_raw_game_data(&mut v2_recipient, "v2 repeated-key frame").await;
+    assert!(
+        v3_raw.ends_with(r#","data":{"a":2,"b":3},"seq":2,"epoch":1}}"#),
+        "v3 recipient must get the key once: {v3_raw}"
+    );
+    assert!(
+        v2_raw.ends_with(r#","data":{"a":2,"b":3}}}"#),
+        "v2 recipient must get the key once: {v2_raw}"
+    );
+
+    assert_message_conservation(&metrics).await;
+    running_server.shutdown().await;
+}
+
 /// Read raw text frames until the next GameData frame, returning the raw JSON
 /// text so field presence/absence can be asserted without deserialization
 /// (mirrors `next_raw_server_message_of_type` in tests/v3_ice_pregather_e2e.rs,

@@ -90,13 +90,12 @@ pub mod allocation_benchmark {
         materialize_game_data_frame, preflight_binary_fallback, GameDataMaterializationError,
     };
     use crate::coordination::allocation_benchmark::DeliveryMessage;
-    use crate::protocol::raw_relay::{parse_raw_relay, RawRelayMessage};
     use crate::protocol::{ClientMessage, GameDataEncoding};
     use crate::server::allocation_benchmark::game_data_json_len;
     use axum::extract::ws::Message;
 
-    /// Decode one inbound text frame on the production path, without token
-    /// binding.
+    /// Decode one inbound text frame with the typed parse only, as a
+    /// connection without token binding did before #1929.
     ///
     /// Returns the wire `type` tag and the payload size the server charges:
     /// the canonical JSON length of `GameData.data` or `Signal.signal`, or zero
@@ -113,22 +112,24 @@ pub mod allocation_benchmark {
         Ok((message.type_name(), payload_len))
     }
 
-    /// Decode one inbound text frame with the fast relay parse first (#1929).
+    /// Decode one inbound text frame on the production path, without token
+    /// binding (#1929): a `GameData` frame takes the fast relay parse and
+    /// keeps an owned copy of its payload as sent; every other frame takes
+    /// the typed parse of [`parse_client_text`].
     ///
-    /// A `GameData` or `Signal` frame that the fast path takes returns its tag
-    /// and the byte length of the payload as sent; nothing is decoded into a
-    /// `serde_json::Value`. Every other frame goes to [`parse_client_text`].
-    /// The message is dropped before return, as in [`parse_client_text`].
+    /// Returns the wire `type` tag and the payload size the server charges:
+    /// the length of a fast-path payload as sent, or the size that
+    /// [`parse_client_text`] returns. The message is dropped before return.
     pub fn parse_client_text_raw(text: &str) -> Result<(&'static str, usize), String> {
-        match parse_raw_relay(text) {
-            Some(message @ RawRelayMessage::GameData { .. }) => {
-                Ok(("GameData", message.payload().get().len()))
-            }
-            Some(message @ RawRelayMessage::Signal { .. }) => {
-                Ok(("Signal", message.payload().get().len()))
-            }
-            None => parse_client_text(text),
-        }
+        let message = super::token_binding::parse_client_text_frame(text, None)
+            .map_err(|error| error.to_string())?;
+        let payload_len = match &message {
+            ClientMessage::GameDataRaw { data, .. } => data.get().len(),
+            ClientMessage::GameData { data, .. } => game_data_json_len(data),
+            ClientMessage::Signal { signal, .. } => game_data_json_len(signal),
+            _ => 0,
+        };
+        Ok((message.type_name(), payload_len))
     }
 
     pub struct MaterializedFrame {

@@ -337,15 +337,21 @@ impl EnhancedGameServer {
         class: Option<DeliveryClass>,
         key: Option<u32>,
     ) {
-        self.handle_game_data_from_lifecycle(player_id, data, class, key, None)
-            .await;
+        self.handle_game_data_from_lifecycle(
+            player_id,
+            TextGameDataPayload::Value(data),
+            class,
+            key,
+            None,
+        )
+        .await;
     }
 
     /// Count payload bytes once before the coordinated JSON relay handoff.
     pub(crate) async fn handle_game_data_from_lifecycle(
         &self,
         player_id: &PlayerId,
-        data: serde_json::Value,
+        data: TextGameDataPayload,
         class: Option<DeliveryClass>,
         key: Option<u32>,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
@@ -385,18 +391,18 @@ impl EnhancedGameServer {
 
         // Optional text-lane ceiling (issue #634): a configured
         // `security.max_game_data_bytes.json` bounds the sender-controlled
-        // payload bytes (the same canonical-JSON measure the relay budgets
-        // charge) before anything is charged or fanned out. Absent knob keeps
+        // payload bytes (the same `charged_len` measure the relay budgets
+        // charge: the length as sent on the fast path, the canonical JSON
+        // length on the typed path) before anything is charged or fanned out. Absent knob keeps
         // the frame cap as the only limit, byte-identical to the pre-#634
         // behavior. Rejected frames charge no budget and relay nothing; like
         // delivery-class rejections, the router has already recorded client
         // liveness before dispatch (a pre-existing lane shape).
-        // The canonical-JSON measure is memoized: computed only when a
+        // The measure is memoized: computed only when a
         // consumer needs it (the cap or the relay-byte charge), at most once
         // per frame.
         let mut payload_bytes_cache: Option<usize> = None;
-        let mut payload_bytes =
-            || *payload_bytes_cache.get_or_insert_with(|| game_data_json_len(&data));
+        let mut payload_bytes = || *payload_bytes_cache.get_or_insert_with(|| data.charged_len());
         if let Some(cap) = self
             .config
             .max_game_data_bytes
@@ -482,14 +488,7 @@ impl EnhancedGameServer {
                     &expected_room,
                     source_ref.as_ref(),
                 )?;
-                Some(ServerMessage::GameData {
-                    from_player: *player_id,
-                    data,
-                    seq: Some(stamp.seq),
-                    epoch: Some(stamp.epoch),
-                    class,
-                    key,
-                })
+                Some(data.into_message(*player_id, stamp.seq, stamp.epoch, class, key))
             });
             #[cfg(all(test, signal_fish_repository_tests))]
             pause_relay_admission(player_id, RelayAdmissionStage::StampBoundary).await;
@@ -989,6 +988,55 @@ where
                     RelayEnqueueOutcome::OrderingBlocked(wait) => wait.await,
                 }
             }
+        }
+    }
+}
+
+/// The payload of one text game-data relay (#1929): a decoded tree, or the
+/// JSON text as the client sent it.
+pub(crate) enum TextGameDataPayload {
+    /// Decoded by the typed parse. The relay writes it in serde_json's form.
+    Value(serde_json::Value),
+    /// Kept as received by the fast relay parse. The relay writes it as is.
+    Raw(Box<serde_json::value::RawValue>),
+}
+
+impl TextGameDataPayload {
+    /// The payload bytes that the JSON cap and the relay budgets charge: the
+    /// canonical JSON length of a decoded tree, or the length of the text as
+    /// received, which is also the length that the relay sends.
+    fn charged_len(&self) -> usize {
+        match self {
+            Self::Value(value) => game_data_json_len(value),
+            Self::Raw(raw) => raw.get().len(),
+        }
+    }
+
+    fn into_message(
+        self,
+        from_player: PlayerId,
+        seq: u64,
+        epoch: u32,
+        class: Option<DeliveryClass>,
+        key: Option<u32>,
+    ) -> ServerMessage {
+        match self {
+            Self::Value(data) => ServerMessage::GameData {
+                from_player,
+                data,
+                seq: Some(seq),
+                epoch: Some(epoch),
+                class,
+                key,
+            },
+            Self::Raw(data) => ServerMessage::GameDataRaw {
+                from_player,
+                data,
+                seq: Some(seq),
+                epoch: Some(epoch),
+                class,
+                key,
+            },
         }
     }
 }

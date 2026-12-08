@@ -127,7 +127,13 @@ Send arbitrary game data to other players in the room.
 
 ```
 
-The outer `data` is the serde content tag. The inner `data` is the variant field and can be any JSON value (object, array, scalar, or null) and is relayed verbatim.
+The outer `data` is the serde content tag. The inner `data` is the variant field and can be any JSON value (object, array, scalar, or null).
+
+On a connection without token binding, the server relays the inner `data` byte for byte as the client sent it: key order, whitespace, and number spelling do not change. This
+path needs `type` before `data` in the message, no object in the payload can repeat a key, and no payload key can start with `$serde_json::private::`. In every other case
+the server relays the value in serde_json's form: sorted keys, no whitespace, and numbers as serde_json writes them (for example, `1E+2` becomes `100.0`). On a connection
+without token binding, a payload object that repeats a key keeps each key once, with its last value. A token-bound connection refuses a message that repeats a key anywhere
+(`INVALID_INPUT`). The JSON payload cap (`security.max_game_data_bytes.json`) and the relay byte budgets charge the length of the payload that the server relays.
 
 Omitting delivery metadata selects the reliable relay-floor behavior used by protocol v2. A negotiated-v3 client may instead classify JSON `GameData`:
 
@@ -159,7 +165,8 @@ never relayed. Other per-frame validation runs first: delivery-metadata violatio
 regardless of seat state. This includes spectators, whose connections are never seated in the player roster.
 
 Every relayed frame also consumes the sender's per-window relay byte budget (`rate_limit.max_relay_bytes`, default 256 MiB per `rate_limit.time_window`), measured on the
-sender-controlled payload (binary payload length; canonical JSON length for the text lane). An over-budget frame is answered with `RATE_LIMIT_EXCEEDED` and is not relayed; the
+sender-controlled payload (binary payload length; for the text lane, the length of the JSON payload that the server relays, as the `GameData` section describes). An
+over-budget frame is answered with `RATE_LIMIT_EXCEEDED` and is not relayed; the
 budget resets with the shared fixed window. This bounds a flooding sender to a metered share of the host's egress instead of letting one player run up the bandwidth bill at line
 rate (issue #519). Allowlisted deployments can replace the server-wide budget per tenant with `security.allowed_apps[].max_relay_bytes` (issue #530): the override changes only the
 budget value — the fixed window stays anchored to the sender — and open-mode deployments (client-chosen app labels) never carry one. The relaying room's aggregate per-window
@@ -465,7 +472,8 @@ release of the server implementation (for example `0.9.2`). A client can pin the
 absent from negotiated-v2 `ProtocolInfo` to preserve its frozen wire shape.
 
 Negotiated-v3 responses also include `game_data_limits` when the deployment configures `security.max_game_data_bytes`: one entry per capped encoding the connection can negotiate
-(`encoding` + `max_bytes`), in canonical encoding order. A client that honors the cap avoids sending payloads the server will refuse with `MESSAGE_TOO_LARGE`. The field is absent
+(`encoding` + `max_bytes`), in canonical encoding order. A client that honors the cap avoids sending payloads the server will refuse with `MESSAGE_TOO_LARGE`. For `json`, the
+cap applies to the length of the payload that the server relays, as the `GameData` section above describes. The field is absent
 when no cap is configured, when every capped encoding is disabled, and from negotiated-v2 `ProtocolInfo` (frozen wire shape).
 
 Every client, including browser and negotiated-v2 clients, can fetch the same version-neutral JSON before opening a socket: replace the endpoint's `/ws` suffix with

@@ -97,28 +97,35 @@ fn enum_variants(src: &str, enum_name: &str) -> Vec<String> {
     variants
 }
 
-/// `ServerMessage` variants that go on the wire under another variant's
-/// `type` token: `GameDataRaw` is a second in-memory carrier of `GameData`
-/// (#1929).
-const SERVER_WIRE_ALIASES: &[(&str, &str)] = &[("GameDataRaw", "GameData")];
+/// Message variants that go on the wire under another variant's `type`
+/// token, as `(enum, variant, wire variant)`: `GameDataRaw` is a second
+/// in-memory carrier of `GameData` in both directions (#1929).
+const WIRE_ALIASES: &[(&str, &str, &str)] = &[
+    ("ServerMessage", "GameDataRaw", "GameData"),
+    ("ClientMessage", "GameDataRaw", "GameData"),
+];
 
-/// The wire `type` token of each `ServerMessage` variant, with every alias in
-/// [`SERVER_WIRE_ALIASES`] replaced by its wire variant.
-fn server_wire_variants(src: &str) -> Vec<String> {
-    let variants = enum_variants(src, "ServerMessage");
-    for (alias, _) in SERVER_WIRE_ALIASES {
+/// The wire `type` token of each variant of `enum_name`, with every alias in
+/// [`WIRE_ALIASES`] replaced by its wire variant.
+fn wire_variants(src: &str, enum_name: &str) -> Vec<String> {
+    let variants = enum_variants(src, enum_name);
+    let aliases: Vec<_> = WIRE_ALIASES
+        .iter()
+        .filter(|(alias_enum, _, _)| *alias_enum == enum_name)
+        .collect();
+    for (_, alias, _) in &aliases {
         assert!(
             variants.iter().any(|variant| variant == alias),
-            "stale wire alias {alias}: ServerMessage has no such variant"
+            "stale wire alias {alias}: {enum_name} has no such variant"
         );
     }
     variants
         .into_iter()
         .map(|variant| {
-            SERVER_WIRE_ALIASES
+            aliases
                 .iter()
-                .find(|(alias, _)| *alias == variant)
-                .map_or(variant, |(_, wire)| (*wire).to_string())
+                .find(|(_, alias, _)| *alias == variant)
+                .map_or(variant, |(_, _, wire)| (*wire).to_string())
         })
         .collect()
 }
@@ -2109,7 +2116,9 @@ fn outbound_schema_operation_reaches_exact_rust_message_set() {
         "only GameDataBinary has two outbound messages"
     );
     let source = read_file(&repo_root().join("src/protocol/messages.rs"));
-    let mut expected: BTreeSet<_> = server_wire_variants(&source).into_iter().collect();
+    let mut expected: BTreeSet<_> = wire_variants(&source, "ServerMessage")
+        .into_iter()
+        .collect();
     assert!(
         !expected.is_empty(),
         "Rust server message inventory must not be empty"
@@ -2216,7 +2225,9 @@ fn outbound_schema_accepts_canonical_server_samples() {
         }
     }
     let source = read_file(&repo_root().join("src/protocol/messages.rs"));
-    let mut expected: BTreeSet<_> = server_wire_variants(&source).into_iter().collect();
+    let mut expected: BTreeSet<_> = wire_variants(&source, "ServerMessage")
+        .into_iter()
+        .collect();
     // These two variants use separate physical frame controls instead of JSON samples.
     assert!(expected.remove("GameDataBinary"));
     assert!(expected.remove("AddressedGameDataBinary"));
@@ -2694,7 +2705,7 @@ fn inbound_schema_unions_match_exact_rust_operation_sets() {
             declared.len(),
             "{enum_name}: duplicate inbound branch"
         );
-        let expected: BTreeSet<_> = enum_variants(&source, enum_name).into_iter().collect();
+        let expected: BTreeSet<_> = wire_variants(&source, enum_name).into_iter().collect();
         assert!(
             !expected.is_empty(),
             "{enum_name}: source inventory must not be empty"
@@ -2804,7 +2815,7 @@ fn inbound_schema_accepts_wire_samples_and_only_supported_nested_commands() {
     }
     assert_eq!(
         covered,
-        enum_variants(&source, "ClientMessage")
+        wire_variants(&source, "ClientMessage")
             .into_iter()
             .collect(),
         "canonical samples must exercise every top-level command"
@@ -3165,8 +3176,8 @@ fn spec_documents_every_client_and_server_message_variant() {
     let source = read_file(&repo_root().join("src/protocol/messages.rs"));
     let declared = spec_declared_tokens();
 
-    let mut variants = enum_variants(&source, "ClientMessage");
-    variants.extend(server_wire_variants(&source));
+    let mut variants = wire_variants(&source, "ClientMessage");
+    variants.extend(wire_variants(&source, "ServerMessage"));
     let unique: BTreeSet<String> = variants.into_iter().collect();
     assert!(
         unique.len() >= 35,
