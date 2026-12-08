@@ -1157,12 +1157,11 @@ pub enum ServerMessage {
     DeliveryReport(Box<DeliveryReportPayload>),
 }
 
-/// The relay fields of a text `GameData` message: everything except the
-/// payload.
+/// The relay fields of a text game-data message, `GameData` or
+/// `GameDataRaw`: everything except the payload.
 ///
 /// Code that only reads these fields uses [`ServerMessage::text_game_data`]
-/// instead of matching `ServerMessage::GameData`. A second text carrier with
-/// a raw JSON payload (#1929) then needs only that accessor to change.
+/// instead of matching the two text carriers (#1929).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextGameDataFields {
     pub(crate) from_player: PlayerId,
