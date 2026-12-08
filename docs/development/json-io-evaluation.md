@@ -1147,6 +1147,30 @@ divided by all receipts, C2 and C4 on 2 server CPUs, C16 on CPUs 0-7
 per arm in C4 came first (both valid). Then the order was A B B A A B B A
 A B, and each position ran C2, C4 and C16: 5 runs per arm per cell.
 
+Commands. The builds:
+
+```bash
+git worktree add --detach ../m1929-a 53d8bea1
+(cd ../m1929-a && CARGO_TARGET_DIR=../target-m1929-a \
+  cargo build --locked --profile profiling --features tls --bin signal-fish-server)
+git switch --detach 13e00f6b
+cargo test --locked --profile profiling --test capacity_runner --no-run
+cargo build --locked --profile profiling --features tls --bin signal-fish-server
+```
+
+The server uses `profile-config.json` and the launch of the "CPU Profiling"
+recipe in `docs/development.md`, without perf, under `taskset -c 0-1` for C2
+and C4 and `taskset -c 0-7` for C16. The runner is the `capacity_runner`
+executable that `--no-run` prints, under `taskset -c 4-11` (C16: `8-11`),
+with the cell environment of the #1925 block above plus
+`CAPACITY_RUNNER_WARMUP_SECS=2 CAPACITY_RUNNER_DURATION_SECS=10
+CAPACITY_RUNNER_ENDPOINT=ws://127.0.0.1:3536`. Each run calls it with
+`--include-ignored --nocapture --exact
+a_standalone_env_configured_run_writes_artifacts_and_replays`. CPU is the
+change in `utime + stime` (fields 14 and 15 of `/proc/$PID/stat`) over the
+runner's lifetime, divided by `totals.receipts` in the runner's
+`summary.json`.
+
 These targets were registered before the first build. #1929's Green asks
 that "the end-to-end gain meets the #1921 rules on C2 and C4", and the
 rule of #1921 for a code-only change is a median gain of at least 3%,
@@ -1177,7 +1201,8 @@ receipt.
   User time fell 6.6%, below A's minimum, but system time rose 12.2%,
   above A's maximum. Socket reads and writes per receipt are the same in
   both arms (1.001). All 10 runs were valid.
-- C16 (reported only): CPU fell 0.8%, inside the noise.
+- C16 (reported only): CPU fell 0.8%. B's median is 0.04 us below A's
+  minimum, so it is outside the noise band by this ledger's definition.
 - As registered, #1929's Green fails on C2. The decision goes to the
   owner.
 - Decision, 2026-12-08: the owner accepted #1929 on C4, the cell where
