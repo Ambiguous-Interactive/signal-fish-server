@@ -569,6 +569,9 @@ Rejected: below threshold (#1926). The tokio timer bucket is 1.2% (C2), 1.3%
 (C4), and 4.8% (C16) of server CPU. Reopen if #1939 measures it at 5% or
 more on Graviton. The `Notify` wakeups moved to #1941.
 
+Confirmed, 2026-12-09: on c6g.large the timer bucket is 3.4-3.5% (#1939
+window 2), so this stays closed.
+
 ### #1928 coalesced flushes
 
 Decision: accepted under the parent's rule, by the owner's decision on
@@ -1238,6 +1241,11 @@ server CPU in every cell, inlined frames included. A new dependency needs a
 gain of 5% or more. Reopen if #1939 measures decode at 5% or more on
 Graviton.
 
+Reopened, 2026-12-09. The #1939 issue's rule says "in any cell", and the
+owner chose that text over "on Graviton". In #1939 window 2, decode is
+6.4% of server CPU in c6i.large C4 (one profile, 1,038 samples). On
+c6g.large it is at most 4.9%.
+
 ### #1931 tuned builds
 
 Part 1, 2026-12-08: local aarch64 measurement. All arms build `b3632b43`
@@ -1558,6 +1566,12 @@ rule:
 Reopened, 2026-12-09: the #1939 step 9 rule fired on c6g.large. C4 was
 +2.4%, and C16 fell 6.5%. See "#1939 AWS confirmation of #1926".
 
+Closed again, 2026-12-09: the window 2 replication on a new c6g.large gave
+C4 -1.8%, inside A's range. Both windows pooled (10 runs per arm) give
++0.4%. That pool mixes two hosts whose CPU per receipt differs by about
+10%, so it is context only; the A/B result is the one inside each window.
+The owner accepted #1941 on C16 again, and #1971 stays.
+
 ### #1939 AWS confirmation of #1926
 
 Window 1, 2026-12-08: the base cells on c6g.large and c6i.large, and
@@ -1651,10 +1665,80 @@ Reopen checks on c6g.large, ABBA (A B B A A B B A A B), 5 runs per arm.
   cost, or revert it.
 - Cost: three hosts for 42 minutes, about $0.37. All tagged resources
   were deleted.
-- Still open: step 2 (t4g.micro), the step 4 profiles, step 5 (clock
-  reads), step 6 (saturation), and the decision on the #1921 order.
 - The runs, the scripts and the analysis are kept locally under
   `progress/20261208-1939-aws/`, which is gitignored.
+
+Window 2, 2026-12-09: the #1941 replication, the step 4 profiles, step 5,
+and step 6. The hosts and the method were the same as in window 1. All 33
+matrix runs and the 3 resumed saturation runs were valid.
+
+- Profiles: one user-space profile (the "CPU Profiling" recipe) and one
+  kernel profile for each cell on each host, at `58eacca0`.
+  `perf_event_paranoid` was -1 on these throwaway hosts.
+- Amendment, before any matrix run: the call graphs. On c6g.large, perf
+  7.0.14 unwinds DWARF with libdw only. There, 88-90% of the samples had
+  no frames at all, so the recipe used `--call-graph fp`; Rust keeps frame
+  pointers on aarch64. On c6i.large the recipe used
+  `--call-graph dwarf,65528`, because the default 8 KiB stack copy gave
+  stacks 4.5 frames deep. The named-leaf share was 0.97-0.99 in every
+  profile.
+
+```bash
+# c6g.large; on c6i.large use --call-graph dwarf,65528 --user-callchains.
+perf record -F 999 --all-user --call-graph fp -p "$PID" -o perf.data
+perf script --no-inline -i perf.data > server.noinline.txt
+python3 scripts/perf_cpu_buckets.py server.noinline.txt \
+  --utime "$UT" --stime "$ST"
+# Kernel profile.
+perf record -F 999 --all-kernel -g -p "$PID" -o perf.data
+perf report -i perf.data --stdio --no-children --sort sym -g none
+# Step 5: the #1926 clock counter.
+LD_PRELOAD="$PWD/libclockcount.so" CLOCKCOUNT_REPORT="$PWD/clockcount.txt" \
+  ./signal-fish-server
+```
+
+Shares of server CPU, one profile per cell:
+
+| Bucket | c6g C2 | c6g C4 | c6g C16 | c6i C2 | c6i C4 | c6i C16 |
+| --- | --- | --- | --- | --- | --- | --- |
+| kernel (stime) | 33.6% | 40.4% | 46.9% | 45.6% | 42.8% | 49.1% |
+| locks and atomics | 14.8% | 12.8% | 14.6% | 4.6% | 4.7% | 4.7% |
+| tungstenite | 5.7% | 5.0% | 4.8% | 6.1% | 7.5% | 6.0% |
+| tokio scheduler | 5.5% | 5.1% | 3.8% | 5.0% | 5.1% | 4.1% |
+| serde_json decode | 3.6% | 4.9% | 1.3% | 3.7% | 6.4% | 2.8% |
+| tokio timer | 3.4% | 3.5% | 3.5% | 2.5% | 2.3% | 2.5% |
+| allocation and memcpy | 1.6% | 1.4% | 0.6% | 3.8% | 5.1% | 4.4% |
+| clock reads outside tokio | 1.1% | 1.2% | 1.5% | 1.9% | 1.0% | 1.7% |
+| other | 29.0% | 24.6% | 22.4% | 24.6% | 23.5% | 23.5% |
+
+- On c6g.large, locks and atomics take 13-15% of server CPU, about 3
+  times the c6i.large share. The frames are the `__aarch64_*`
+  outline-atomic helpers. A `target-cpu=neoverse-n1` build (#1931 arm B)
+  inlines LSE atomics instead.
+- The kernel profiles show TCP transmit, softirq handling and the ENA
+  driver on top. On c6g.large, no kernel symbol is above 4.5% of kernel
+  samples. On c6i.large, `handle_softirqs` is 12%.
+- Step 5: the server reads the clock 13.2 (C2), 6.4 (C4) and 4.0 (C16)
+  times per receipt on c6g.large, and 13.6, 6.7 and 2.5 times on
+  c6i.large. The #1926 probe measured 32 ns per `clock_gettime` on
+  c6g.large and 20 ns on c6i.large, with no system time, so the reads
+  stay out of the kernel. Clock reads cost about 1-2% of server CPU here,
+  against 18-30% on the local host (#1926 H3).
+- Step 6: C4 on c6g.large passes at 180 messages/s per sender, 6 times
+  the cell's rate (54k receipts/s, p99 5.4 ms). At 240/s, p99 was 225 ms.
+  A harness bug stopped the ladder after a valid run at 60/s; it resumed
+  at 120/s after the fix.
+- #1941 replication: see "#1941 Notify wakeups". The same build used
+  about 10% more CPU per receipt on the window 2 c6g.large than on the
+  window 1 host, so A/B comparisons must stay inside one window.
+- Rules, as written: #1930 reopens (decode 6.4% in c6i.large C4), and
+  #1927 stays closed (timer 3.4-3.5% on Graviton).
+- The #1921 order: the shares put #1931 first, because a tuned build
+  targets the atomics share on Graviton. #1930 follows on amd64.
+- Cost: three hosts for 32 minutes, about $0.28. All tagged resources
+  were deleted.
+- Still open: step 2, the t4g.micro behind the production nginx. It is
+  the same run as signal-fish-cloud#1320 step 2.
 
 ## Limits
 
