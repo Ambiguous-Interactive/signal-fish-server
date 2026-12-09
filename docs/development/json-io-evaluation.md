@@ -1579,7 +1579,9 @@ the reopen checks for #1928, #1929 and #1941 on c6g.large.
 - Amendment, before any matrix run: C16 ran at 250 messages/s per sender.
   At 500/s a 2-vCPU host cannot carry C16: in a smoke run the server
   delivered 681k of about 2.4M receipts, and p99 was 1.94 s.
-- All 80 runs were valid. Steal time was 0-1 tick per run.
+- All 80 runs were valid: 30 base runs, 10 for step 7, and 20 each for
+  steps 8 and 9, which ran two cells each. Steal time was 0-1 tick per
+  run.
 
 ```bash
 # Builds: aarch64 natively; amd64 with a cross compiler (glibc 2.36).
