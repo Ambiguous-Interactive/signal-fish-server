@@ -144,6 +144,29 @@ cargo build --release
 
 Optimized and stripped for production.
 
+### PGO Release Build
+
+A profile-guided (PGO) build cut server CPU per receipt by 14-25% on
+c6g.large and c6i.large (issue #1931, in
+[the JSON and I/O evaluation](development/json-io-evaluation.md)). Train the
+profile on a native host of the target, then build with it:
+
+```bash
+scripts/pgo-train.sh x86_64-unknown-linux-gnu pgo/x86_64.profdata
+RUSTFLAGS="-Cprofile-use=$PWD/pgo/x86_64.profdata" cargo build --locked \
+  --release --features tls --target x86_64-unknown-linux-gnu \
+  --bin signal-fish-server
+```
+
+The script needs the `llvm-tools-preview` rustup component, `curl` and `jq`.
+It runs the capacity runner cells C2, C4 and C16 of issue #1921 against an
+instrumented server. That server listens on port 3536 with authentication
+off, so run the script where other machines cannot reach that port. The
+runner's test build also writes a test build of the server to
+`target/release/`, so run `cargo build --release` again before you use that
+binary. A profile is specific to its source and target, so train it again
+for every release.
+
 ### With Optional Features
 
 ```bash
