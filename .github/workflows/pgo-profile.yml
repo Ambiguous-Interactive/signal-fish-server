@@ -1,0 +1,89 @@
+# PGO Profile Workflow (issue #1931 step 4)
+#
+# Trains the release PGO profile for each Linux architecture on a native
+# runner with scripts/pgo-train.sh, and uploads one <triple>.profdata artifact
+# per architecture. A profile is specific to its source and target, so a
+# release trains a fresh one from its own source. The runners are GitHub-hosted:
+# they are free for this public repository, and the owner chose them over the
+# self-hosted fleet. The workflow runs only on workflow_call and
+# workflow_dispatch, never on pull requests.
+
+name: PGO Profile
+
+on:
+  workflow_call:
+    inputs:
+      source_revision:
+        description: Commit to train on.
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      source_revision:
+        description: Commit, branch, or tag to train on. Empty trains on the dispatched ref.
+        required: false
+        type: string
+        default: ""
+
+# One group per run. Called from release.yml, the github context is the
+# caller's, so the run ID keeps this group apart from the caller's own group and
+# from other workflows it calls.
+concurrency:
+  group: pgo-profile-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    name: Train (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
+          persist-credentials: false
+
+      - name: Read Rust toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANNEL=$(bash scripts/read-toml-string.sh rust-toolchain.toml channel toolchain || true)
+          if [ -z "$CHANNEL" ]; then
+            echo "ERROR: Could not extract channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: llvm-tools-preview
+
+      - name: Train the profile
+        shell: bash
+        # scripts/pgo-train.sh exists from #1981 on; older sources cannot train.
+        run: bash scripts/pgo-train.sh "$TARGET" "$RUNNER_TEMP/pgo/$TARGET.profdata"
+
+      - name: Upload the profile
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pgo-profile-${{ matrix.target }}
+          path: ${{ runner.temp }}/pgo/${{ matrix.target }}.profdata
+          if-no-files-found: error
+          retention-days: 30
