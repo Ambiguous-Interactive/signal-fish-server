@@ -1590,8 +1590,9 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
   cargo build --locked --target x86_64-unknown-linux-gnu \
   --profile profiling --features tls --bin signal-fish-server
 # One run, on the generator. SERVER is the server host's private IP.
-ssh "$SERVER" "SIGNAL_FISH_CONFIG_PATH=profile-config.json \
-  nohup ./signal-fish-server > server.log 2>&1 < /dev/null & echo \$!"
+PID=$(ssh "$SERVER" "SIGNAL_FISH_CONFIG_PATH=profile-config.json \
+  nohup ./signal-fish-server > server.log 2>&1 < /dev/null & echo \$!")
+until curl -sf "http://$SERVER:3536/v2/health" > /dev/null; do sleep 0.2; done
 ssh "$SERVER" "awk '{print \$14, \$15}' /proc/$PID/stat"  # before and after
 CAPACITY_RUNNER_ENDPOINT=ws://$SERVER:3536 ./capacity_runner \
   --include-ignored --exact \
@@ -1613,12 +1614,12 @@ CPU; CPU is server CPU per receipt in us.
 | c6i.large | C4 | 15.5 (15.3-16.0) | 40% | 0.76 | 3.11 |
 | c6i.large | C16 | 5.0 (4.7-5.2) | 45% | 0.32 | 2.73 |
 
-- System time is 30-45% of server CPU on AWS, against 59-65% locally.
+- System time is 30-45% of server CPU on AWS, against 58-65% locally.
   Two local effects add to the local share. Each local clock read is a
   syscall. Over loopback, the kernel charges the receive path of the
   client side to the sending server. So this table does not compare
   directly with the local tables.
-- c6i.large uses 33-37% less server CPU per receipt than c6g.large.
+- c6i.large uses 32-37% less server CPU per receipt than c6g.large.
 
 Reopen checks on c6g.large, ABBA (A B B A A B B A A B), 5 runs per arm.
 
