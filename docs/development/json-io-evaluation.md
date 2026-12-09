@@ -1347,10 +1347,12 @@ Part 2, 2026-12-09: steps 1 and 2 on AWS (#1939 window 4).
   each position ran C4, then C16. All 80 runs and the 6 training runs
   were valid. Steal time was 0-1 tick per run.
 
-The amd64 builds, cross-built here. `PROFDATA` and `PGO` are as in part
-1:
+The amd64 builds, cross-built on the local aarch64 host:
 
 ```bash
+# llvm-profdata from rustup's llvm-tools-preview, toolchain 1.94.0.
+PROFDATA="$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/llvm-profdata"
+PGO=$HOME/pgo-1931-amd64
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS= \
   CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
@@ -1366,6 +1368,8 @@ build dgen "$V3 -Cprofile-generate=/tmp/pgo-1931"
 # On the c6i.large, each instrumented server runs once for each of C2, C4
 # and C16 at CAPACITY_RUNNER_SEED=2, and stops with SIGTERM:
 #   LLVM_PROFILE_FILE="$HOME/pgo/<arm>-%p.profraw" ./signal-fish-server
+# Then copy the profiles to the build host:
+mkdir -p "$PGO" && ssh ubuntu@"$C6I" 'tar -C pgo -cf - .' | tar -C "$PGO" -xf -
 "$PROFDATA" merge -o "$PGO/c.profdata" "$PGO"/cgen-*.profraw
 "$PROFDATA" merge -o "$PGO/d.profdata" "$PGO"/dgen-*.profraw
 build c "-Cprofile-use=$PGO/c.profdata"
