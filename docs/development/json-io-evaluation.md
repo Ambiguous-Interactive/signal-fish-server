@@ -1618,10 +1618,12 @@ CPU; CPU is server CPU per receipt in us.
 | c6i.large | C16 | 5.0 (4.7-5.2) | 45% | 0.32 | 2.73 |
 
 - System time is 30-45% of server CPU on AWS, against 58-65% locally.
-  Two local effects add to the local share. Each local clock read is a
-  syscall. Over loopback, the kernel charges the receive path of the
-  client side to the sending server. So this table does not compare
-  directly with the local tables.
+  Two local effects add to the local share. On the local WSL2 host, the
+  clocksource has no vDSO path, so each `clock_gettime` is a syscall
+  (#1926 measured this). The AWS clocksources support the vDSO; step 5
+  checks that the reads stay out of the kernel. Over loopback, the
+  kernel charges the receive path of the client side to the sending
+  server. So this table does not compare directly with the local tables.
 - c6i.large uses 32-37% less server CPU per receipt than c6g.large.
 
 Reopen checks on c6g.large, ABBA (A B B A A B B A A B), 5 runs per arm.
