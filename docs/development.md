@@ -153,7 +153,9 @@ profile on a native host of the target, then build with it:
 
 ```bash
 scripts/pgo-train.sh x86_64-unknown-linux-gnu pgo/x86_64.profdata
-RUSTFLAGS="-Cprofile-use=$PWD/pgo/x86_64.profdata" cargo build --locked \
+# CARGO_ENCODED_RUSTFLAGS would take precedence over RUSTFLAGS.
+env -u CARGO_ENCODED_RUSTFLAGS \
+  RUSTFLAGS="-Cprofile-use=$PWD/pgo/x86_64.profdata" cargo build --locked \
   --release --features tls --target x86_64-unknown-linux-gnu \
   --bin signal-fish-server
 ```

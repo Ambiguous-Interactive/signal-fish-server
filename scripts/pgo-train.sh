@@ -9,7 +9,8 @@
 # server, and merges the profiles with llvm-profdata from the toolchain's
 # llvm-tools-preview component. Then build with the profile:
 #
-#   RUSTFLAGS="-Cprofile-use=$PWD/<output.profdata>" cargo build --locked \
+#   env -u CARGO_ENCODED_RUSTFLAGS \
+#     RUSTFLAGS="-Cprofile-use=$PWD/<output.profdata>" cargo build --locked \
 #     --release --features tls --target <triple> --bin signal-fish-server
 #
 # A profile is specific to its source and target: train it again for every
