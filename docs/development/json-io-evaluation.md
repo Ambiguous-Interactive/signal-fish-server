@@ -1567,9 +1567,10 @@ Reopened, 2026-12-09: the #1939 step 9 rule fired on c6g.large. C4 was
 +2.4%, and C16 fell 6.5%. See "#1939 AWS confirmation of #1926".
 
 Closed again, 2026-12-09: the window 2 replication on a new c6g.large gave
-C4 -1.8%, inside A's range. Both windows together (10 runs per arm) give
-+0.4%, inside A's range. The owner accepted #1941 on C16 again, and #1971
-stays.
+C4 -1.8%, inside A's range. Both windows pooled (10 runs per arm) give
++0.4%. That pool mixes two hosts whose CPU per receipt differs by about
+10%, so it is context only; the A/B result is the one inside each window.
+The owner accepted #1941 on C16 again, and #1971 stays.
 
 ### #1939 AWS confirmation of #1926
 
@@ -1692,7 +1693,7 @@ python3 scripts/perf_cpu_buckets.py server.noinline.txt \
 perf record -F 999 --all-kernel -g -p "$PID" -o perf.data
 perf report -i perf.data --stdio --no-children --sort sym -g none
 # Step 5: the #1926 clock counter.
-LD_PRELOAD=libclockcount.so CLOCKCOUNT_REPORT=clockcount.txt \
+LD_PRELOAD="$PWD/libclockcount.so" CLOCKCOUNT_REPORT="$PWD/clockcount.txt" \
   ./signal-fish-server
 ```
 
@@ -1722,7 +1723,7 @@ Shares of server CPU, one profile per cell:
   c6i.large. The #1926 probe measured 32 ns per `clock_gettime` on
   c6g.large and 20 ns on c6i.large, with no system time, so the reads
   stay out of the kernel. Clock reads cost about 1-2% of server CPU here,
-  against 20-34% on the local host (#1926 H3).
+  against 18-30% on the local host (#1926 H3).
 - Step 6: C4 on c6g.large passes at 180 messages/s per sender, 6 times
   the cell's rate (54k receipts/s, p99 5.4 ms). At 240/s, p99 was 225 ms.
   A harness bug stopped the ladder after a valid run at 60/s; it resumed
