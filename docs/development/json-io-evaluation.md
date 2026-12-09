@@ -1597,6 +1597,7 @@ ssh "$SERVER" "awk '{print \$14, \$15}' /proc/$PID/stat"  # before and after
 CAPACITY_RUNNER_ENDPOINT=ws://$SERVER:3536 ./capacity_runner \
   --include-ignored --exact \
   a_standalone_env_configured_run_writes_artifacts_and_replays
+ssh "$SERVER" "kill -TERM $PID; while kill -0 $PID 2> /dev/null; do sleep 0.1; done"
 ```
 
 The cell variables are the ones in the #1928 commands, except
