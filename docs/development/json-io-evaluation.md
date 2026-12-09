@@ -1330,6 +1330,101 @@ Median of 5 runs (min-max). CPU in us per receipt.
 - The runs, the build logs, the scripts and the analysis are kept locally
   under `progress/20261208-1931-local/`, which is gitignored.
 
+Part 2, 2026-12-09: steps 1 and 2 on AWS (#1939 window 4).
+
+- Hosts and method: as in "#1939 AWS confirmation of #1926", with C16 at
+  250/s. The generator was a c6g.2xlarge, and the servers were a
+  c6g.large (Neoverse-N1) and a c6i.large (Xeon Platinum 8375C), with
+  Ubuntu 24.04, kernel 7.0.0-1021-aws and glibc 2.39.
+- c6g.large: the four part 1 binaries, unchanged (A `477cf4de`, B
+  `3a4a5553`, C `9b94cfe0`, D `d33850fb`). Their PGO profile came from
+  the local Oryon host.
+- c6i.large: four amd64 arms from `b3632b43`: A', B'
+  (`-C target-cpu=x86-64-v3`), C' (PGO) and D' (B' plus C'). Their PGO
+  training ran on the c6i.large: each instrumented build ran C2, C4 and
+  C16 at seed 2.
+- The order on each host was A B C D D C B A A B C D D C B A A B C D, and
+  each position ran C4, then C16. All 80 runs and the 6 training runs
+  were valid. Steal time was 0-1 tick per run.
+
+The amd64 builds, cross-built on the local aarch64 host:
+
+```bash
+# llvm-profdata from rustup's llvm-tools-preview, toolchain 1.94.0.
+PROFDATA="$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/llvm-profdata"
+PGO=$HOME/pgo-1931-amd64
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS= \
+  CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+  AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar
+build() { RUSTFLAGS="$2" CARGO_TARGET_DIR="../target-1931-amd64-$1" \
+  cargo build --locked --release --target x86_64-unknown-linux-gnu \
+  --features tls --bin signal-fish-server; }
+V3="-C target-cpu=x86-64-v3"
+build a ""
+build b "$V3"
+build cgen "-Cprofile-generate=/tmp/pgo-1931"
+build dgen "$V3 -Cprofile-generate=/tmp/pgo-1931"
+# On the c6i.large, each instrumented server runs once for each of C2, C4
+# and C16 at CAPACITY_RUNNER_SEED=2, and stops with SIGTERM:
+#   LLVM_PROFILE_FILE="$HOME/pgo/<arm>-%p.profraw" ./signal-fish-server
+# Then copy the profiles to the build host:
+mkdir -p "$PGO" && ssh ubuntu@"$C6I" 'tar -C pgo -cf - .' | tar -C "$PGO" -xf -
+"$PROFDATA" merge -o "$PGO/c.profdata" "$PGO"/cgen-*.profraw
+"$PROFDATA" merge -o "$PGO/d.profdata" "$PGO"/dgen-*.profraw
+build c "-Cprofile-use=$PGO/c.profdata"
+build d "$V3 -Cprofile-use=$PGO/d.profdata"
+```
+
+Median of 5 runs (min-max). CPU in us per receipt.
+
+| Host | Cell | Arm | CPU | User | System | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| c6g | C4 | A | 24.1 (22.6-28.2) | 13.9 | 11.5 | 3.59 |
+| c6g | C4 | B | 23.5 (22.4-28.4) | 14.5 | 10.3 | 3.63 |
+| c6g | C4 | C | 18.9 (17.2-22.3) | 10.0 | 8.0 | 3.11 |
+| c6g | C4 | D | 18.1 (17.5-21.7) | 9.9 | 9.1 | 3.04 |
+| c6g | C16 | A | 8.8 (8.4-18.8) | 4.9 | 4.0 | 12.8 |
+| c6g | C16 | B | 8.7 (7.8-17.8) | 4.9 | 3.8 | 5.75 |
+| c6g | C16 | C | 6.6 (5.6-7.5) | 3.5 | 3.0 | 3.33 |
+| c6g | C16 | D | 6.7 (5.8-6.9) | 3.4 | 3.3 | 3.16 |
+| c6i | C4 | A' | 17.5 (16.7-17.8) | 10.5 | 6.4 | 3.19 |
+| c6i | C4 | B' | 17.5 (17.2-17.6) | 11.0 | 6.4 | 3.24 |
+| c6i | C4 | C' | 15.0 (14.2-15.0) | 8.4 | 6.6 | 3.15 |
+| c6i | C4 | D' | 14.7 (14.2-14.9) | 8.5 | 6.0 | 3.10 |
+| c6i | C16 | A' | 4.8 (4.8-5.1) | 2.6 | 2.2 | 2.75 |
+| c6i | C16 | B' | 4.7 (4.7-5.2) | 2.6 | 2.1 | 2.96 |
+| c6i | C16 | C' | 4.0 (3.8-4.4) | 2.0 | 2.0 | 2.70 |
+| c6i | C16 | D' | 4.2 (4.0-4.3) | 2.0 | 2.1 | 2.67 |
+
+- The rule, as registered: C and D pass on aarch64, in both cells, below
+  A's minimum, and they pass the amd64 check. B fails on aarch64: -2.7%
+  (C4) and -0.9% (C16), inside A's range.
+- B inlines the atomics. Window 2 put locks and atomics at 13-15% of
+  server CPU on c6g.large, but inlining them saved at most 2.7%.
+- On c6g.large, PGO cut CPU by 21.5% (C4) and 25.2% (C16), more than on
+  the local host (11.0% and 7.8%), with a profile trained on the local
+  host.
+- On c6i.large, PGO trained there cut CPU by 14.3% (C4) and 18.3% (C16),
+  below A's minimum. `x86-64-v3` alone (B') stays inside the noise
+  (+0.5% and -2.4%).
+- D is not better than C beyond the noise on either host.
+- Drift on c6g.large: positions 15-20 ran about 20% slower in C4 for
+  every arm. In C16, A and B fell behind in four runs (positions 7 and
+  15-17: p99 96 ms to 1.7 s, and about twice the usual CPU per receipt).
+  C and D never did. The ABBA order spreads the drift over the arms.
+- Decision, 2026-12-09: the owner accepted C, PGO in the generic image for
+  both architectures. B is rejected (inside the noise), and so is D (no
+  gain over C, and it needs a tuned tag). Step 4 follows for C:
+  per-architecture training in the release build, a stored profile, and a
+  regeneration rule. The CPU check and the cloud tag pin of step 4 are
+  for a tuned tag, so C does not need them.
+- Limits: the training cells are the measured cells (other seed), so the
+  gains are likely upper bounds for other traffic.
+- Cost: three hosts for 40 minutes, about $0.35. All tagged resources were
+  deleted. The runs and scripts are kept locally under
+  `progress/20261209-1931-aws/`, which is gitignored.
+
 ### signal-fish-cloud#1320 nginx CPU on the origin
 
 Step 1, 2026-12-08: local measurement. Server `b3632b43` (release,
