@@ -169,6 +169,11 @@ runner's test build also writes a test build of the server to
 binary. A profile is specific to its source and target, so train it again
 for every release.
 
+The `PGO Profile` workflow (`.github/workflows/pgo-profile.yml`) runs the
+script on GitHub-hosted x86_64 (`ubuntu-latest`) and aarch64
+(`ubuntu-24.04-arm`) runners and uploads one `<triple>.profdata` artifact per
+architecture. Start it by hand, or call it with a `source_revision`.
+
 ### With Optional Features
 
 ```bash
