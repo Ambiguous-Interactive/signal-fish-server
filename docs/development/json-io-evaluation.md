@@ -1555,9 +1555,106 @@ rule:
 - The runs, the build logs, the scripts and the analysis are kept locally
   under `progress/20261208-1941-part2/`, which is gitignored.
 
+Reopened, 2026-12-09: the #1939 step 9 rule fired on c6g.large. C4 was
++2.4%, and C16 fell 6.5%. See "#1939 AWS confirmation of #1926".
+
 ### #1939 AWS confirmation of #1926
 
-Pending.
+Window 1, 2026-12-08: the base cells on c6g.large and c6i.large, and
+the reopen checks for #1928, #1929 and #1941 on c6g.large.
+
+- Hosts: us-west-1a, one cluster placement group, Ubuntu 24.04, kernel
+  7.0.0-1021-aws. The generator was a c6g.2xlarge. The servers were a
+  c6g.large (Neoverse-N1, clocksource `arch_sys_counter`) and a c6i.large
+  (Xeon Platinum 8375C, clocksource `tsc`). Unattended upgrades and snapd
+  were stopped on all three hosts.
+- Method: the #1928 method, with these changes, because a server host has
+  2 vCPUs:
+  - The runner ran on the generator and connected over the private
+    network, not loopback.
+  - The server was not pinned. It had both vCPUs of its host in every
+    cell.
+  - The generator started a fresh server for each run over SSH and read
+    the server's `/proc/<pid>/stat` before and after the runner.
+- Amendment, before any matrix run: C16 ran at 250 messages/s per sender.
+  At 500/s a 2-vCPU host cannot carry C16: in a smoke run the server
+  delivered 681k of about 2.4M receipts, and p99 was 1.94 s.
+- All 80 runs were valid: 30 base runs, 10 for step 7, and 20 each for
+  steps 8 and 9, which ran two cells each. Steal time was 0-1 tick per
+  run.
+
+```bash
+# Builds: aarch64 natively; amd64 with a cross compiler (glibc 2.36).
+cargo build --locked --profile profiling --features tls --bin signal-fish-server
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS= \
+  CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+  cargo build --locked --target x86_64-unknown-linux-gnu \
+  --profile profiling --features tls --bin signal-fish-server
+# One run, on the generator. SERVER is the server host's private IP.
+PID=$(ssh "$SERVER" "SIGNAL_FISH_CONFIG_PATH=profile-config.json \
+  nohup ./signal-fish-server > server.log 2>&1 < /dev/null & echo \$!")
+until curl -sf "http://$SERVER:3536/v2/health" > /dev/null; do sleep 0.2; done
+ssh "$SERVER" "awk '{print \$14, \$15}' /proc/$PID/stat"  # before and after
+CAPACITY_RUNNER_ENDPOINT=ws://$SERVER:3536 ./capacity_runner \
+  --include-ignored --exact \
+  a_standalone_env_configured_run_writes_artifacts_and_replays
+ssh "$SERVER" "kill -TERM $PID; while kill -0 $PID 2> /dev/null; do sleep 0.1; done"
+```
+
+The cell variables are the ones in the #1928 commands, except
+`CAPACITY_RUNNER_RATE_PER_SENDER=250` for C16.
+
+Base cells at `58eacca0`, 5 runs per cell. Medians, with the range for
+CPU; CPU is server CPU per receipt in us.
+
+| Host | Cell | CPU | System share | Writes per receipt | p99 (ms) |
+| --- | --- | --- | --- | --- | --- |
+| c6g.large | C2 | 39.8 (38.0-41.7) | 30% | 1.00 | 3.26 |
+| c6g.large | C4 | 22.7 (22.4-23.6) | 34% | 0.73 | 3.42 |
+| c6g.large | C16 | 7.5 (7.0-7.6) | 39% | 0.28 | 3.59 |
+| c6i.large | C2 | 25.0 (24.8-25.7) | 37% | 1.00 | 2.61 |
+| c6i.large | C4 | 15.5 (15.3-16.0) | 40% | 0.76 | 3.11 |
+| c6i.large | C16 | 5.0 (4.7-5.2) | 45% | 0.32 | 2.73 |
+
+- System time is 30-45% of server CPU on AWS, against 58-65% locally.
+  Two local effects add to the local share. On the local WSL2 host, the
+  clocksource has no vDSO path, so each `clock_gettime` is a syscall
+  (#1926 measured this). The AWS clocksources support the vDSO; step 5
+  checks that the reads stay out of the kernel. Over loopback, the
+  kernel charges the receive path of the client side to the sending
+  server. So this table does not compare directly with the local tables.
+- c6i.large uses 32-37% less server CPU per receipt than c6g.large.
+
+Reopen checks on c6g.large, ABBA (A B B A A B B A A B), 5 runs per arm.
+
+| Step | Measure | A | B | B vs A | Result |
+| --- | --- | --- | --- | --- | --- |
+| 7, #1928 | C4 p99 (ms) | 4.27 (4.00-4.57) | 3.99 | -6.7% | stays closed |
+| 7 | C4 CPU | 30.0 (29.0-31.4) | 27.3 | -8.9% | below A's min |
+| 8, #1929 | C2 CPU | 41.7 (40.4-43.6) | 42.3 | +1.3% | stays closed |
+| 8 | C4 CPU | 26.9 (26.1-28.0) | 23.4 | -13.1% | below A's min |
+| 9, #1941 | C4 CPU | 23.18 (22.72-23.64) | 23.73 | +2.4% | reopens |
+| 9 | C16 CPU | 7.7 (7.3-8.1) | 7.2 | -6.5% | below A's min |
+
+- Arms: step 7 `d2c3178b` (A) and `a5cbb557` (B); step 8 `53d8bea1` and
+  `13e00f6b`; step 9 `6874989a` and `00482a11`.
+- #1928 stays closed: B's C4 p99 median is below A's range. On Graviton,
+  coalescing also cuts C4 CPU by 8.9%. Locally the C4 change was inside
+  the noise.
+- #1929 stays closed: B's C2 CPU median is inside A's range.
+- #1941 reopens: B's C4 CPU median is 0.09 us above A's maximum. The C16
+  gain holds on Graviton.
+- Decision, 2026-12-09: the owner chose to replicate and profile before
+  deciding. Window 2 runs a second C4 ABBA for #1941 on c6g.large and
+  profiles each arm. Then the owner chooses to keep #1971, fix the C4
+  cost, or revert it.
+- Cost: three hosts for 42 minutes, about $0.37. All tagged resources
+  were deleted.
+- Still open: step 2 (t4g.micro), the step 4 profiles, step 5 (clock
+  reads), step 6 (saturation), and the decision on the #1921 order.
+- The runs, the scripts and the analysis are kept locally under
+  `progress/20261208-1939-aws/`, which is gitignored.
 
 ## Limits
 
