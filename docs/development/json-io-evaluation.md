@@ -1476,6 +1476,70 @@ were valid; C16 position 10 (B) had host pauses.
   nginx until step 2, the run on a t4g.micro, confirms the gain; the cloud
   change then gets its own issue.
 
+Step 2, 2026-12-09: the production-shaped run, on AWS (#1939 window 3).
+
+- Origin: a t4g.micro (Graviton2, 2 vCPUs) in unlimited mode, AMI
+  `al2023-ami-2023.12.20261204.0-kernel-6.18-arm64` (Amazon Linux 2023,
+  the production origin's family), kernel 6.18.65, clocksource
+  `arch_sys_counter`. The generator was a c6g.2xlarge in the same zone
+  (us-west-1a).
+- Server: `58eacca0`, built with `--profile profiling --features tls`
+  (ring provider), run natively with the #1926 profile config.
+- nginx: the production image with host networking and the image's own
+  `nginx.conf` (`worker_processes auto`, 2 workers here). The site is the
+  production server block with the step 1 changes, on port 443.
+- The runner connected through a socat TLS relay on the generator, with
+  `nodelay` on both sockets. nginx CPU came from its container's cgroup
+  `cpu.stat`, and server CPU from `/proc/<pid>/stat`.
+- The order was A B B A A B B A A B, and each position ran C4, then C16.
+  C16 ran at 250 messages/s per sender, the highest probed rate at which
+  both topologies were valid. 19 of 20 runs were valid; C16 position 8
+  (A) had a 12 ms host pause on the generator.
+- Amendment, posted after the registered matrix and before these runs:
+  C16 at 125/s in the same order, and one profile of B. It is extra
+  evidence, not the registered result. All 11 runs were valid.
+
+| Cell | Arm | Origin | Server | nginx | nginx share | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| C4 | A | 45.2 (44.0-46.1) | 24.3 | 20.9 | 46.3% (45.8-46.6) | 7.4 |
+| C4 | B | 30.5 (29.9-33.2) | 30.5 | - | - | 4.6 |
+| C16, 250/s | A | 14.9 (14.0-17.5) | 7.5 | 7.4 | 49.7% (48.6-51.3) | 7.0 |
+| C16, 250/s | B | 16.1 (14.8-18.9) | 16.1 | - | - | 274 |
+| C16, 125/s | A | 16.0 (13.8-16.8) | 8.0 | 8.1 | 50.3% (48.6-53.4) | 5.7 |
+| C16, 125/s | B | 10.8 (10.0-11.2) | 10.8 | - | - | 4.5 |
+
+- The step 3 trigger fires again: nginx is 46.3% of origin CPU in C4 and
+  49.7% in C16.
+- C4: with the server's own TLS, origin CPU is 32.5% lower, below A's
+  minimum.
+- C16 at 250/s, the registered result: B is 8.6% higher, inside A's
+  range. At this rate the load needs 1.78 vCPUs in A and 1.94 in B, of
+  2. B fell behind in every run (p50 latency 70 ms to 1.2 s), and A was
+  at its edge (one valid A run had p99 1.4 s). CPU per receipt at
+  saturation does not compare, and B's was 50% above its value at 125/s.
+  These runs do not show why.
+- C16 at 125/s: with the server's own TLS, origin CPU is 32.7% lower,
+  below A's minimum. The server's TLS adds 2.8 us per receipt (2.5 us
+  locally).
+- Profile of B in C16 at 125/s (10,715 samples, none lost): ring's
+  AES-GCM (`ring_core_0_17_14__aes_gcm_enc_kernel`, 5.6%) and the other
+  ring and rustls leaf frames are 9.0% of server CPU, about 1.0 us per
+  receipt. The kernel is 48% (`handle_softirqs` 13.5%), and the
+  outline-atomic helpers are 11.7%.
+- Steal time was 0-1 tick per run. The host used 9.0 CPU credits, all
+  surplus, because an unlimited t4g.micro launches with no balance. The
+  surplus balance peaked at 5.3 credits, and nothing was charged while
+  the host ran. The ENA counters `bw_out_allowance_exceeded` and
+  `pps_allowance_exceeded` stayed at 0. `bw_in_allowance_exceeded` was
+  705 since boot and did not grow during the 125/s runs.
+- Decision, 2026-12-09: the owner confirmed (b). The gain holds in C4 and
+  in C16 below saturation. Reopen condition: if the cloud change's
+  capacity check shows the server's own TLS saturating an origin at a
+  lower rate than nginx does, as in C16 at 250/s here, the decision
+  reopens. #1975 proceeds, and the cloud change is signal-fish-cloud#1329.
+- Step 4 (re-measure after write coalescing) is met: every #1320 run used
+  a build that contains #1928.
+
 Not measured here: CloudFront's TLS and TCP behavior on the origin leg.
 The runs, the configs and the scripts are kept locally under
 `progress/20261208-1320-nginx/`, which is gitignored.
@@ -1737,8 +1801,13 @@ Shares of server CPU, one profile per cell:
   targets the atomics share on Graviton. #1930 follows on amd64.
 - Cost: three hosts for 32 minutes, about $0.28. All tagged resources
   were deleted.
-- Still open: step 2, the t4g.micro behind the production nginx. It is
-  the same run as signal-fish-cloud#1320 step 2.
+
+Window 3, 2026-12-09: step 2, a t4g.micro behind the production nginx.
+It is also signal-fish-cloud#1320 step 2; see "signal-fish-cloud#1320
+nginx CPU on the origin" for the host, the method and the results. Steal
+time was 0-1 tick per run, and the host used 9.0 CPU credits, all
+surplus. Cost: two hosts for 36 minutes, about $0.20. All tagged
+resources were deleted. With window 3, every #1939 step is done.
 
 ## Limits
 
