@@ -34,6 +34,31 @@ pub const WEBSOCKET_UPGRADE_OUTCOME_HEADER: &str = "x-signal-fish-upgrade-outcom
 pub const WEBSOCKET_MAX_OUTBOUND_MESSAGE_SIZE_HEADER: &str =
     "x-signal-fish-max-outbound-message-size";
 
+/// Request header that an upgrade probe sends with a fresh ID for each
+/// attempt (`scripts/probe-websocket-upgrades.sh`). The upgrade log records a
+/// valid ID as `probe_attempt_id`, so one probe failure can be joined to the
+/// server log line (#1994).
+pub const WEBSOCKET_PROBE_ATTEMPT_ID_HEADER: &str = "x-signal-fish-probe-attempt-id";
+
+/// The longest probe attempt ID that the upgrade log records.
+const PROBE_ATTEMPT_ID_MAX_LEN: usize = 64;
+
+/// The probe attempt ID of a request, when it carries exactly one valid one:
+/// 1 to 64 ASCII letters, digits or hyphens. Any other value is not logged,
+/// so a client cannot write free text into the log.
+fn probe_attempt_id(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(WEBSOCKET_PROBE_ATTEMPT_ID_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let value = value.to_str().ok()?;
+    let valid = (1..=PROBE_ATTEMPT_ID_MAX_LEN).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    valid.then_some(value)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpgradeOutcome {
     Accepted,
@@ -195,6 +220,8 @@ async fn websocket_handler_with_default(
     default_protocol_version: u16,
 ) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
+    let probe_attempt_id = probe_attempt_id(&headers).map(str::to_owned);
+    let probe_attempt_id_ref = probe_attempt_id.as_deref();
     server.metrics().increment_websocket_upgrade_attempts();
 
     if !origin_policy.allows_upgrade(&headers) {
@@ -202,6 +229,7 @@ async fn websocket_handler_with_default(
             &server,
             addr,
             &request_id,
+            probe_attempt_id_ref,
             UpgradeOutcome::RejectedOrigin,
             (StatusCode::FORBIDDEN, "WebSocket Origin is not allowed").into_response(),
         );
@@ -212,6 +240,7 @@ async fn websocket_handler_with_default(
             &server,
             addr,
             &request_id,
+            probe_attempt_id_ref,
             UpgradeOutcome::RejectedDraining,
             (StatusCode::SERVICE_UNAVAILABLE, "server is draining").into_response(),
         )
@@ -227,6 +256,7 @@ async fn websocket_handler_with_default(
             &server,
             addr,
             &request_id,
+            probe_attempt_id_ref,
             UpgradeOutcome::RejectedTokenBindingOffer,
             (
                 StatusCode::BAD_REQUEST,
@@ -252,7 +282,14 @@ async fn websocket_handler_with_default(
         Ok(session) => session,
         Err(response) => {
             let outcome = negotiation_outcome_for(response.status());
-            return finish_upgrade_response(&server, addr, &request_id, outcome, response);
+            return finish_upgrade_response(
+                &server,
+                addr,
+                &request_id,
+                probe_attempt_id_ref,
+                outcome,
+                response,
+            );
         }
     };
 
@@ -285,6 +322,7 @@ async fn websocket_handler_with_default(
     };
     let failure_server = Arc::clone(&server);
     let failure_request_id = request_id.clone();
+    let failure_probe_attempt_id = probe_attempt_id.clone();
     let socket_request_id = request_id.clone();
     let response = upgrade
         .on_failed_upgrade(move |error| {
@@ -297,6 +335,7 @@ async fn websocket_handler_with_default(
                 .increment_websocket_upgrades_failed_after_accept();
             tracing::warn!(
                 request_id = %failure_request_id,
+                probe_attempt_id = failure_probe_attempt_id.as_deref(),
                 peer_ip = %addr.ip(),
                 %error,
                 "WebSocket upgrade failed after the 101 response; the accepted \
@@ -317,6 +356,7 @@ async fn websocket_handler_with_default(
         &server,
         addr,
         &request_id,
+        probe_attempt_id.as_deref(),
         UpgradeOutcome::Accepted,
         response,
     )
@@ -339,6 +379,7 @@ fn finish_upgrade_response(
     server: &EnhancedGameServer,
     addr: SocketAddr,
     request_id: &str,
+    probe_attempt_id: Option<&str>,
     outcome: UpgradeOutcome,
     mut response: Response,
 ) -> Response {
@@ -368,6 +409,7 @@ fn finish_upgrade_response(
     if outcome == UpgradeOutcome::Accepted {
         tracing::info!(
             request_id,
+            probe_attempt_id,
             peer_ip = %addr.ip(),
             outcome = outcome.header_value(),
             http_status = response.status().as_u16(),
@@ -378,6 +420,7 @@ fn finish_upgrade_response(
             addr.ip(),
             outcome.header_value(),
             request_id,
+            probe_attempt_id,
             response.status().as_u16(),
         );
     }
@@ -395,6 +438,137 @@ fn rejects_unsupported_token_binding_offer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe_headers(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                WEBSOCKET_PROBE_ATTEMPT_ID_HEADER,
+                HeaderValue::from_str(value).expect("test header value"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn only_one_valid_probe_attempt_id_is_kept() {
+        let longest = "a".repeat(PROBE_ATTEMPT_ID_MAX_LEN);
+        for valid in [
+            "0123456789abcdef0123456789abcdef",
+            "Probe-1",
+            longest.as_str(),
+        ] {
+            assert_eq!(probe_attempt_id(&probe_headers(&[valid])), Some(valid));
+        }
+        let too_long = "a".repeat(PROBE_ATTEMPT_ID_MAX_LEN + 1);
+        for invalid in [
+            "",
+            "x access_request_notification_failed",
+            "probe_1",
+            "probe.1",
+            "probe\"1",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                probe_attempt_id(&probe_headers(&[invalid])),
+                None,
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(probe_attempt_id(&HeaderMap::new()), None);
+        assert_eq!(
+            probe_attempt_id(&probe_headers(&["probe-1", "probe-2"])),
+            None
+        );
+    }
+
+    /// Run `body` with a subscriber that formats every event into a buffer,
+    /// and return the formatted text.
+    fn captured_logs(body: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, body);
+        let bytes = buffer
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn upgrade_log_lines_carry_the_probe_attempt_id() {
+        let server = EnhancedGameServer::new(
+            crate::server::ServerConfig::default(),
+            crate::config::ProtocolConfig::default(),
+            crate::config::RelayTypeConfig::default(),
+            crate::config::SessionConfig::default(),
+            crate::config::TurnConfig::default(),
+            crate::database::DatabaseConfig::InMemory,
+            crate::config::MetricsConfig::default(),
+            crate::config::CoordinationConfig::default(),
+            crate::config::TransportSecurityConfig::default(),
+            Vec::new(),
+        )
+        .await
+        .expect("construct probe log test server");
+        let addr = "127.0.0.1:3536".parse().expect("test address parses");
+
+        let logs = captured_logs(|| {
+            for (probe, outcome, status) in [
+                (
+                    Some("accepted-probe"),
+                    UpgradeOutcome::Accepted,
+                    StatusCode::SWITCHING_PROTOCOLS,
+                ),
+                (
+                    Some("rejected-probe"),
+                    UpgradeOutcome::RejectedDraining,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
+                (None, UpgradeOutcome::RejectedOrigin, StatusCode::FORBIDDEN),
+            ] {
+                let _ = finish_upgrade_response(
+                    &server,
+                    addr,
+                    "00000000-0000-4000-8000-000000000004",
+                    probe,
+                    outcome,
+                    status.into_response(),
+                );
+            }
+        });
+
+        let line = |needle: &str| {
+            logs.lines()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle:?} line in:\n{logs}"))
+                .to_owned()
+        };
+        assert!(line("WebSocket upgrade accepted").contains("probe_attempt_id=\"accepted-probe\""));
+        assert!(
+            line("outcome=\"rejected_draining\"").contains("probe_attempt_id=\"rejected-probe\"")
+        );
+        assert!(!line("outcome=\"rejected_origin\"").contains("probe_attempt_id"));
+    }
 
     #[test]
     fn negotiation_failures_split_by_fault_owner() {
@@ -442,6 +616,7 @@ mod tests {
             &server,
             "127.0.0.1:3536".parse().expect("test address parses"),
             "00000000-0000-4000-8000-000000000003",
+            None,
             UpgradeOutcome::RejectedServerFault,
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -508,6 +683,7 @@ mod tests {
             &server,
             "127.0.0.1:3536".parse().expect("test address parses"),
             "00000000-0000-4000-8000-000000000001",
+            None,
             UpgradeOutcome::RejectedDraining,
             StatusCode::SERVICE_UNAVAILABLE.into_response(),
         );
@@ -583,6 +759,7 @@ mod tests {
                 &server,
                 addr,
                 request_id,
+                None,
                 outcome,
                 (expected_status, "rejected").into_response(),
             );

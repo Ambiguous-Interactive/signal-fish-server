@@ -147,12 +147,14 @@ impl UpgradeRejectionLogThrottle {
         peer_ip: IpAddr,
         outcome: &'static str,
         request_id: &str,
+        probe_attempt_id: Option<&str>,
         http_status: u16,
     ) {
         match self.record_at(peer_ip, outcome, Instant::now()) {
             Some(UpgradeRejectionLogEmission::First) => {
                 tracing::warn!(
                     request_id,
+                    probe_attempt_id,
                     peer_ip = %peer_ip,
                     outcome,
                     http_status,
@@ -162,6 +164,7 @@ impl UpgradeRejectionLogThrottle {
             Some(UpgradeRejectionLogEmission::WithSuppressedCount { suppressed }) => {
                 tracing::warn!(
                     request_id,
+                    probe_attempt_id,
                     peer_ip = %peer_ip,
                     outcome,
                     http_status,
