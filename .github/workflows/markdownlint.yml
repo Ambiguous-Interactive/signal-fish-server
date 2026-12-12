@@ -32,7 +32,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
       - name: Install cargo-binstall
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.13
         with:
           tool: cargo-binstall
       - name: Install pinned rumdl
