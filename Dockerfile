@@ -41,6 +41,18 @@ COPY benches ./benches
 COPY build.rs ./
 RUN cargo chef prepare --recipe-path recipe.json
 
+# PGO (issue #1931). This empty stage keeps a build generic. A release replaces
+# it with a named build context of <rust-triple>.profdata files
+# (`--build-context pgo=<dir>`): a target with a profile (amd64, arm64) builds
+# with -Cprofile-use, and a target without one (arm/v7) stays generic.
+# .github/workflows/pgo-profile.yml trains these profiles. It builds
+# instrumented binaries with this Dockerfile (`--build-arg PGO_GENERATE=1
+# --target binary`) on the runner type that builds the release image, runs them
+# on native hosts, and merges their profiles. A profile matches only a build
+# with the same source, rustc release, and build host architecture, so the
+# image cannot use the profiles of the release binaries.
+FROM scratch AS pgo
+
 # Stage 3: Builder - Cross-compile to $TARGETARCH on the native build host.
 FROM --platform=$BUILDPLATFORM chef AS builder
 
@@ -88,9 +100,22 @@ RUN set -eux; \
 # Copy the recipe from planner stage
 COPY --from=planner /app/recipe.json recipe.json
 
+# Set only by pgo-profile.yml: build an instrumented server for PGO training.
+ARG PGO_GENERATE=
+
 # Build dependencies ONLY for the target triple - this layer is cached until
-# Cargo.toml/Cargo.lock (and thus recipe.json) change.
-RUN SIGNAL_FISH_CARGO_CHEF_SKELETON=1 cargo chef cook --release --locked --features tls --target "$(cat /tmp/rust-triple)" --recipe-path recipe.json
+# Cargo.toml/Cargo.lock (and thus recipe.json) change. The dependency and
+# application layers set the same RUSTFLAGS, so cargo reuses the cooked
+# dependencies.
+RUN --mount=type=bind,from=pgo,target=/pgo \
+    set -eu; \
+    triple="$(cat /tmp/rust-triple)"; \
+    if [ -n "$PGO_GENERATE" ]; then \
+      export RUSTFLAGS="-Cprofile-generate=/tmp/pgo-raw"; \
+    elif [ -f "/pgo/$triple.profdata" ]; then \
+      export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function"; \
+    fi; \
+    SIGNAL_FISH_CARGO_CHEF_SKELETON=1 cargo chef cook --release --locked --features tls --target "$triple" --recipe-path recipe.json
 
 # Copy actual source code
 COPY Cargo.toml Cargo.lock build.rs ./
@@ -99,9 +124,39 @@ COPY benches ./benches
 
 # Build the application for the target triple - only recompiles when source
 # changes. Copy the produced binary to a fixed, arch-independent path so the
-# runtime stage's COPY does not need to know the triple.
-RUN cargo build --release --locked --features tls --target "$(cat /tmp/rust-triple)" \
-    && cp "target/$(cat /tmp/rust-triple)/release/signal-fish-server" /app/signal-fish-server
+# runtime stage's COPY does not need to know the triple. With a PGO profile,
+# -pgo-warn-missing-function makes LLVM warn for each function that the profile
+# does not cover. The profile comes from this exact source, so any such warning
+# (or a hash mismatch) in the server crate means that the profile was not used,
+# and the build fails.
+RUN --mount=type=bind,from=pgo,target=/pgo \
+    set -eu; \
+    triple="$(cat /tmp/rust-triple)"; \
+    profile="/pgo/$triple.profdata"; \
+    if [ -n "$PGO_GENERATE" ]; then \
+      export RUSTFLAGS="-Cprofile-generate=/tmp/pgo-raw"; \
+      cargo build --release --locked --features tls --target "$triple"; \
+    elif [ -f "$profile" ]; then \
+      export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function"; \
+      if ! cargo build --release --locked --features tls --target "$triple" 2> /tmp/cargo-build.log; then \
+        cat /tmp/cargo-build.log >&2; \
+        exit 1; \
+      fi; \
+      cat /tmp/cargo-build.log >&2; \
+      if grep -E '^warning: signal_fish_server\.[0-9a-f]+-cgu\.[0-9]+: .* count discarded$' /tmp/cargo-build.log; then \
+        echo "PGO: $profile does not cover this source" >&2; \
+        exit 1; \
+      fi; \
+      echo "PGO: built $triple with $profile"; \
+    else \
+      cargo build --release --locked --features tls --target "$triple"; \
+    fi; \
+    cp "target/$triple/release/signal-fish-server" /app/signal-fish-server
+
+# The server binary alone, for `--target binary --output type=local,dest=<dir>`.
+# pgo-profile.yml exports the instrumented binaries this way.
+FROM scratch AS binary
+COPY --from=builder /app/signal-fish-server /signal-fish-server
 
 # Stage 4: Runtime image (slim Debian).
 # NOT pinned to $BUILDPLATFORM: buildx builds this stage once per target

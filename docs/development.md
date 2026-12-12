@@ -153,26 +153,41 @@ profile on a native host of the target, then build with it:
 
 ```bash
 scripts/pgo-train.sh x86_64-unknown-linux-gnu pgo/x86_64.profdata
-# CARGO_ENCODED_RUSTFLAGS would take precedence over RUSTFLAGS.
-env -u CARGO_ENCODED_RUSTFLAGS \
-  RUSTFLAGS="-Cprofile-use=$PWD/pgo/x86_64.profdata" cargo build --locked \
-  --release --features tls --target x86_64-unknown-linux-gnu \
-  --bin signal-fish-server
+scripts/pgo-build.sh pgo/x86_64.profdata --locked --release --features tls \
+  --target x86_64-unknown-linux-gnu
 ```
 
-The script needs the `llvm-tools-preview` rustup component, `curl` and `jq`.
-It runs the capacity runner cells C2, C4 and C16 of issue #1921 against an
-instrumented server. That server listens on port 3536 with authentication
+`pgo-train.sh` needs the `llvm-tools-preview` rustup component, `curl` and
+`jq`. It runs the capacity runner cells C2, C4 and C16 of issue #1921 against
+an instrumented server. That server listens on port 3536 with authentication
 off, so run the script where other machines cannot reach that port. The
 runner's test build also writes a test build of the server to
-`target/release/`, so run `cargo build --release` again before you use that
-binary. A profile is specific to its source and target, so train it again
-for every release.
+`target/release/`, so build again before you use that binary.
 
-The `PGO Profile` workflow (`.github/workflows/pgo-profile.yml`) runs the
-script on GitHub-hosted x86_64 (`ubuntu-latest`) and aarch64
-(`ubuntu-24.04-arm`) runners and uploads one `<triple>.profdata` artifact per
-architecture. Start it by hand, or call it with a `source_revision`.
+`pgo-build.sh` runs `cargo build` with `-Cprofile-use` and
+`-Cllvm-args=-pgo-warn-missing-function`. It fails when the profile does not
+cover the server crate. A profile matches only a build with the same source,
+target, rustc release, and build host architecture. Cargo mixes the host of
+the build scripts and proc macros into every crate's symbol names, so a
+profile trained on an aarch64 host does not match an aarch64 build
+cross-compiled on an x86_64 host. Train again for every release.
+
+The `PGO Profile` workflow (`.github/workflows/pgo-profile.yml`) trains two
+sets of profiles on GitHub-hosted x86_64 (`ubuntu-latest`) and aarch64
+(`ubuntu-24.04-arm`) runners:
+
+- `pgo-profile-<triple>`, for binaries built natively with the pinned
+  toolchain;
+- `pgo-image-profile-<triple>`, for the amd64 and arm64 images. The Dockerfile
+  builds the instrumented servers (`--build-arg PGO_GENERATE=1 --target
+  binary`) on an x86_64 runner, like the release image, and the native runners
+  train them with `PGO_TRAIN_SERVER`. An image build uses the profiles when
+  they are passed as the `pgo` build context
+  (`--build-context pgo=<directory of <triple>.profdata>`), and fails when a
+  profile does not cover the server.
+
+Start the workflow by hand, or call it with a `source_revision`. A dispatch
+with `verify` also builds the binaries and the images with the new profiles.
 
 ### With Optional Features
 
