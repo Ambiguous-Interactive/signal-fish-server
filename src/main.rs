@@ -491,6 +491,21 @@ async fn main() -> anyhow::Result<()> {
         // post-serve shutdown join, which must observe the drain state.
         .with_state(game_server.clone())
         .layer(cors);
+    // The origin-header gate (#1975) wraps every route and the CORS layer, so
+    // a refused request reaches no handler: it never upgrades, never takes a
+    // connection slot, and gets no CORS headers.
+    let combined_router = signal_fish_server::security::origin_gate::apply(
+        combined_router,
+        &cfg.security.origin_gate,
+    )?;
+    if cfg.security.origin_gate.enabled {
+        tracing::info!(
+            header = %cfg.security.origin_gate.header,
+            previous_secret = cfg.security.origin_gate.previous_secret.is_some(),
+            exempt_loopback = cfg.security.origin_gate.exempt_loopback,
+            "origin gate enabled: requests without a matching header get 403"
+        );
+    }
 
     let make_service = combined_router.into_make_service_with_connect_info::<SocketAddr>();
 

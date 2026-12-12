@@ -817,10 +817,78 @@ fn validate_logging_policy(logging: &super::LoggingConfig) -> anyhow::Result<()>
 }
 
 /// Validate configuration security and warn about potential credential leaks
+/// Check the origin-header gate (#1975) when it is on. The gate compares the
+/// raw configured strings with the request header, so a padded or
+/// non-header-safe secret would refuse every request.
+fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
+    if !gate.enabled {
+        return Ok(());
+    }
+    if axum::http::HeaderName::from_bytes(gate.header.as_bytes()).is_err() {
+        anyhow::bail!(
+            "security.origin_gate.header must be a valid HTTP header name, got {:?}",
+            gate.header
+        );
+    }
+    let Some(secret) = gate.secret.as_deref() else {
+        anyhow::bail!(
+            "security.origin_gate.secret must be set when the origin gate is enabled \
+             (for example SIGNAL_FISH__SECURITY__ORIGIN_GATE__SECRET)"
+        );
+    };
+    for (field, value) in [
+        ("security.origin_gate.secret", Some(secret)),
+        // An empty previous secret means none, as an empty environment
+        // variable does after a rotation. The gate skips it the same way.
+        (
+            "security.origin_gate.previous_secret",
+            gate.previous_secret
+                .as_deref()
+                .filter(|value| !value.is_empty()),
+        ),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        if value.trim().is_empty() {
+            anyhow::bail!("{field} must not be empty when the origin gate is enabled");
+        }
+        if value.trim() != value {
+            anyhow::bail!(
+                "{field} must not carry leading or trailing whitespace: the gate compares the \
+                 raw configured string, which a proxy cannot send in a header, so every \
+                 request would be refused"
+            );
+        }
+        // The gate reads the request header with `HeaderValue::to_str`, so
+        // a secret must be text that a header can carry as-is. Check the
+        // bytes here instead of relying on the `http` crate's rules.
+        if !value
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        {
+            anyhow::bail!(
+                "{field} must contain only visible ASCII characters and spaces, as an HTTP \
+                 header value does"
+            );
+        }
+        if value.len() < 16 {
+            eprintln!(
+                "\nWARNING: {field} is very short ({} chars).\n\
+                 Recommended: At least 32 characters.\n\
+                 Generate a strong secret: openssl rand -hex 32\n",
+                value.len()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_config_security(config: &Config) -> anyhow::Result<()> {
     let is_prod = is_production_mode();
 
     crate::security::OriginPolicy::parse(&config.security.cors_origins)?;
+    validate_origin_gate(&config.security.origin_gate)?;
 
     // Validate metrics authentication
     if config.security.require_metrics_auth {
@@ -1534,6 +1602,76 @@ mod tests {
             validate_config_security(&config).is_ok(),
             "the unpadded token is the real credential and must be admitted"
         );
+    }
+
+    fn origin_gate_config(secret: Option<&str>) -> Config {
+        let mut config = Config::default();
+        config.security.require_metrics_auth = false;
+        config.security.origin_gate.enabled = true;
+        config.security.origin_gate.secret = secret.map(str::to_owned);
+        config
+    }
+
+    #[test]
+    fn a_disabled_origin_gate_needs_no_secret() {
+        let mut config = origin_gate_config(None);
+        config.security.origin_gate.enabled = false;
+        assert!(validate_config_security(&config).is_ok());
+    }
+
+    #[test]
+    fn an_empty_previous_origin_secret_means_none() {
+        let mut config = origin_gate_config(Some("abcdef0123456789abcdef0123456789"));
+        config.security.origin_gate.previous_secret = Some(String::new());
+        assert!(validate_config_security(&config).is_ok());
+    }
+
+    #[test]
+    fn an_enabled_origin_gate_accepts_a_clean_secret() {
+        let mut config = origin_gate_config(Some("abcdef0123456789abcdef0123456789"));
+        config.security.origin_gate.previous_secret =
+            Some("0123456789abcdef0123456789abcdef".to_owned());
+        assert!(validate_config_security(&config).is_ok());
+    }
+
+    #[test]
+    fn an_enabled_origin_gate_refuses_an_unusable_secret_or_header() {
+        let clean = "abcdef0123456789abcdef0123456789";
+        let cases: [(&str, Config); 7] = [
+            ("must be set", origin_gate_config(None)),
+            ("must not be empty", origin_gate_config(Some("  "))),
+            (
+                "must not carry leading or trailing whitespace",
+                origin_gate_config(Some(" abcdef0123456789abcdef0123456789")),
+            ),
+            (
+                "visible ASCII",
+                origin_gate_config(Some("abcdef0123456789\u{e9}bcdef0123456789")),
+            ),
+            (
+                "visible ASCII",
+                origin_gate_config(Some("abcdef0123456789\tabcdef0123456789")),
+            ),
+            ("valid HTTP header name", {
+                let mut config = origin_gate_config(Some(clean));
+                config.security.origin_gate.header = "x origin".to_owned();
+                config
+            }),
+            ("previous_secret must not carry", {
+                let mut config = origin_gate_config(Some(clean));
+                config.security.origin_gate.previous_secret = Some(format!("{clean}\n"));
+                config
+            }),
+        ];
+        for (expected, config) in cases {
+            let error = validate_config_security(&config)
+                .expect_err("an unusable origin gate must fail startup")
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "expected {expected:?} in: {error}"
+            );
+        }
     }
 
     #[cfg(feature = "tls")]

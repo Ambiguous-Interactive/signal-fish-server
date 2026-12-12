@@ -548,6 +548,10 @@ name = "no_panic_policy_scan"
 path = "tests/no_panic_policy_scan.rs"
 
 [[test]]
+name = "origin_gate_tests"
+path = "tests/origin_gate_tests.rs"
+
+[[test]]
 name = "package_contents_tests"
 path = "tests/package_contents_tests.rs"
 

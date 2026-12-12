@@ -525,6 +525,31 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("null"),
     },
     ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED",
+        path: "security.origin_gate.enabled",
+        default: Some("false"),
+    },
+    ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__ORIGIN_GATE__HEADER",
+        path: "security.origin_gate.header",
+        default: Some("x-signal-fish-origin"),
+    },
+    ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__ORIGIN_GATE__SECRET",
+        path: "security.origin_gate.secret",
+        default: Some("null"),
+    },
+    ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__ORIGIN_GATE__PREVIOUS_SECRET",
+        path: "security.origin_gate.previous_secret",
+        default: Some("null"),
+    },
+    ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__ORIGIN_GATE__EXEMPT_LOOPBACK",
+        path: "security.origin_gate.exempt_loopback",
+        default: Some("false"),
+    },
+    ConfigReferenceRow {
         env: "SIGNAL_FISH__COORDINATION__MEMBERSHIP_SNAPSHOT_INTERVAL_SECS",
         path: "coordination.membership_snapshot_interval_secs",
         default: Some("30"),

@@ -74,6 +74,7 @@ impl Config {
     /// Redacted fields (keep in sync with `redaction_covers_every_secret_field`
     /// in this module's tests when adding credential-like config):
     /// - `security.metrics_auth_token`
+    /// - `security.origin_gate.secret` and `security.origin_gate.previous_secret`
     /// - `session.ice_servers[*].credential` (static TURN credentials)
     /// - `turn.static_auth_secret`
     ///
@@ -83,6 +84,8 @@ impl Config {
     pub fn redacted_for_display(&self) -> Self {
         let mut redacted = self.clone();
         redact_optional(&mut redacted.security.metrics_auth_token);
+        redact_optional(&mut redacted.security.origin_gate.secret);
+        redact_optional(&mut redacted.security.origin_gate.previous_secret);
         for ice_server in &mut redacted.session.ice_servers {
             redact_optional(&mut ice_server.credential);
         }
@@ -114,10 +117,12 @@ mod tests {
     use crate::protocol::IceServer;
 
     /// Sentinel secret literals that must never survive redaction.
-    const SECRETS: [&str; 3] = [
+    const SECRETS: [&str; 5] = [
         "metrics-token-sentinel",
         "ice-credential-sentinel",
         "turn-static-secret-sentinel",
+        "origin-gate-secret-sentinel",
+        "origin-gate-previous-secret-sentinel",
     ];
 
     /// A config with every known secret field populated with a sentinel value.
@@ -141,6 +146,9 @@ mod tests {
         config.turn.enabled = true;
         config.turn.static_auth_secret = SECRETS[2].to_string();
         config.turn.urls = vec!["turn:turn.example.com:3478".to_string()];
+        config.security.origin_gate.enabled = true;
+        config.security.origin_gate.secret = Some(SECRETS[3].to_string());
+        config.security.origin_gate.previous_secret = Some(SECRETS[4].to_string());
         config
     }
 
@@ -174,6 +182,14 @@ mod tests {
             Some(REDACTED_SECRET)
         );
         assert_eq!(redacted.turn.static_auth_secret, REDACTED_SECRET);
+        assert_eq!(
+            redacted.security.origin_gate.secret.as_deref(),
+            Some(REDACTED_SECRET)
+        );
+        assert_eq!(
+            redacted.security.origin_gate.previous_secret.as_deref(),
+            Some(REDACTED_SECRET)
+        );
     }
 
     #[test]
@@ -206,6 +222,8 @@ mod tests {
         let redacted = Config::default().redacted_for_display();
 
         assert!(redacted.security.metrics_auth_token.is_none());
+        assert!(redacted.security.origin_gate.secret.is_none());
+        assert!(redacted.security.origin_gate.previous_secret.is_none());
         assert!(redacted.security.allowed_apps.is_empty());
         assert!(redacted.turn.static_auth_secret.is_empty());
 

@@ -376,6 +376,11 @@ pub const fn default_client_auth_mode() -> ClientAuthMode {
     ClientAuthMode::None
 }
 
+/// The header that carries the CloudFront origin secret (#1975).
+pub fn default_origin_gate_header() -> String {
+    "x-signal-fish-origin".to_string()
+}
+
 pub fn default_token_binding_subprotocol() -> String {
     crate::security::token_binding::TOKEN_BINDING_SUBPROTOCOL_V2.to_string()
 }

@@ -3,8 +3,8 @@
 use super::defaults::{
     default_client_auth_mode, default_cors_origins, default_max_connection_info_bytes,
     default_max_connections, default_max_connections_per_ip, default_max_message_size,
-    default_max_outbound_message_size, default_max_signal_bytes, default_require_auth,
-    default_token_binding_subprotocol,
+    default_max_outbound_message_size, default_max_signal_bytes, default_origin_gate_header,
+    default_require_auth, default_token_binding_subprotocol,
 };
 use crate::protocol::GameDataEncoding;
 use crate::security::token_binding::TokenBindingScheme;
@@ -150,6 +150,9 @@ pub struct SecurityConfig {
     /// tokens keep the public-app_id semantics.
     #[serde(default)]
     pub connect_token: Option<ConnectTokenConfig>,
+    /// Optional origin-header gate (#1975). Off by default.
+    #[serde(default)]
+    pub origin_gate: OriginGateConfig,
 }
 
 // Debug preserves configuration metadata and omits the stored credential.
@@ -170,6 +173,7 @@ impl std::fmt::Debug for SecurityConfig {
             .field("allowed_apps", &self.allowed_apps)
             .field("app_auth_path", &self.app_auth_path)
             .field("connect_token", &self.connect_token)
+            .field("origin_gate", &self.origin_gate)
             .finish_non_exhaustive()
     }
 }
@@ -227,7 +231,65 @@ impl Default for SecurityConfig {
             allowed_apps: Vec::new(),
             app_auth_path: None,
             connect_token: None,
+            origin_gate: OriginGateConfig::default(),
         }
+    }
+}
+
+/// The origin-header gate (#1975).
+///
+/// A reverse proxy or CDN in front of the server, such as CloudFront, adds a
+/// secret header to every request it forwards. With the gate on, the server
+/// refuses every HTTP request, the WebSocket upgrade included, with 403 unless
+/// that header carries the current or the previous secret. Two secrets let a
+/// rotation proceed without refusals: add the new secret as `secret` and keep
+/// the old one as `previous_secret` until the proxy sends only the new one.
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct OriginGateConfig {
+    /// Refuse requests without a matching header. Off by default.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The header name, matched case-insensitively.
+    #[serde(default = "default_origin_gate_header")]
+    pub header: String,
+    /// The current secret. Required when the gate is on.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// The previous secret, accepted during a rotation.
+    #[serde(default)]
+    pub previous_secret: Option<String>,
+    /// Admit requests from a loopback peer without the header, as a health
+    /// server that listens only on loopback does. Off by default: a proxy on
+    /// the same host also connects from loopback, so its requests would skip
+    /// the gate.
+    #[serde(default)]
+    pub exempt_loopback: bool,
+}
+
+impl Default for OriginGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            header: default_origin_gate_header(),
+            secret: None,
+            previous_secret: None,
+            exempt_loopback: false,
+        }
+    }
+}
+
+// Debug shows whether each secret is set and never its value.
+impl std::fmt::Debug for OriginGateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |secret: &Option<String>| secret.as_ref().map(|_| super::REDACTED_SECRET);
+        f.debug_struct("OriginGateConfig")
+            .field("enabled", &self.enabled)
+            .field("header", &self.header)
+            .field("secret", &redact(&self.secret))
+            .field("previous_secret", &redact(&self.previous_secret))
+            .field("exempt_loopback", &self.exempt_loopback)
+            .finish()
     }
 }
 
