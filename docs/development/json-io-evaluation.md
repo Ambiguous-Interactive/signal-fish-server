@@ -1334,6 +1334,69 @@ a new dependency needs a gain of 5% or more in one aarch64 cell. Step 2
 still needs c6g.large and x86-64, with the default target and with
 `-C target-cpu=x86-64-v3`, which needs AWS.
 
+Step 2 on AWS, 2026-12-12, in the v0.16.0 window (with #1931 part 4).
+Both benches are from tag v0.16.0 (`94884a66`) with `--features
+json-bakeoff`, built locally: aarch64 natively, x86-64 cross-built with the
+default target and with `-C target-cpu=x86-64-v3`. The v3 binary has BMI2
+instructions, which the default build does not. The method is the method
+of steps 1-3: two full Criterion passes per binary, pinned to CPU 1, then
+the allocation bench. The aarch64 benches ran on the c6g.large
+(Neoverse-N1) and the x86-64 benches on the c6i.large (Xeon 8375C), each
+while its host was not being measured. Every pass and every allocation run
+exited 0. The median difference between the passes is 0.6% (c6g.large,
+c6i.large default) and 1.3% (c6i.large v3).
+
+Ratio of time per parse to `serde_json` (the mean of the two middle
+estimates). "All 28 frames" gives the range, and how many frames are
+slower than `serde_json`:
+
+| Host | Frame | typed `sonic_rs` | typed `simd_json` | typed `simd_json_reuse` | relay `sonic_rs` |
+| --- | --- | --- | --- | --- | --- |
+| c6g.large | C4 shape | 0.95 | 1.08 | 0.97 | 0.81 |
+| c6g.large | C16 shape | 1.04 | 1.88 | 1.33 | 0.81 |
+| c6g.large | all 28 frames | 0.86-1.11 (3) | 0.96-2.19 (24) | 0.82-1.57 (14) | 0.70-1.03 (3) |
+| c6i.large default | C4 shape | 1.01 | 1.22 | 1.11 | 0.80 |
+| c6i.large default | C16 shape | 0.96 | 1.58 | 1.08 | 0.60 |
+| c6i.large default | all 28 frames | 0.84-1.05 (12) | 0.94-2.14 (27) | 0.76-1.23 (18) | 0.46-1.05 (8) |
+| c6i.large v3 | C4 shape | 1.02 | 1.24 | 1.11 | 0.92 |
+| c6i.large v3 | C16 shape | 0.91 | 1.60 | 1.05 | 0.61 |
+| c6i.large v3 | all 28 frames | 0.79-1.09 (12) | 0.95-2.19 (27) | 0.75-1.23 (19) | 0.40-1.18 (8) |
+
+The C4 shape is `game_data_float_256_type_first` and the C16 shape is
+`game_data_padding_1024_type_first`. `serde_json` takes 2.56 us (c6g),
+1.46 us (c6i default) and 1.44 us (c6i v3) on the C4 shape's relay path.
+
+- Allocations for the C4 shape are the local counts on all three binaries
+  (typed 15 / 2173 for `serde_json` and `sonic_rs`, 25 / 7993 for
+  `simd_json`; relay 3 / 272 and 2 / 264). The two x86-64 binaries give
+  the same counts on all frames. On aarch64, `sonic_rs` makes one more
+  reallocation on two `Signal` frames.
+- On the relay path, which carries every game frame, `sonic_rs` takes
+  0.80-0.81 of `serde_json`'s time for the C4 shape, as on the local host
+  (0.81), except with `x86-64-v3` (0.92).
+- simd-json with a fresh frame copy is slower than `serde_json` on 24-27
+  of 28 frames, and with reused buffers on 14-19.
+
+The bound, decode share x (1 - relay ratio of `sonic_rs`), with the #1939
+window 2 decode shares. It is evidence, not a decision rule:
+
+| Host | C4 share | C4 bound | C16 share | C16 bound |
+| --- | --- | --- | --- | --- |
+| c6g.large | 4.9% | 0.93% | 1.3% | 0.24% |
+| c6i.large default | 6.4% | 1.29% | 2.8% | 1.12% |
+| c6i.large v3 | 6.4% | 0.53% | 2.8% | 1.10% |
+
+The largest bound is 1.29% of server CPU, and 0.93% on aarch64. The #1921
+rule for a new dependency needs a gain of 5% or more in one aarch64 cell.
+As registered, the decision stays with the owner, because the bound is not
+a registered rule. The output is kept under the ignored
+`progress/20261212-v0160-aws/` path.
+
+Decision, 2026-12-12: the owner did not take the bound as the decision,
+and chose an end-to-end measurement. sonic-rs replaces the relay decode
+behind a cargo feature, and an AWS ABBA measures server CPU per receipt
+against the same source without the feature.
+
 ### #1931 tuned builds
 
 Part 1, 2026-12-08: local aarch64 measurement. All arms build `b3632b43`
@@ -1512,6 +1575,58 @@ Median of 5 runs (min-max). CPU in us per receipt.
 - Cost: three hosts for 40 minutes, about $0.35. All tagged resources were
   deleted. The runs and scripts are kept locally under
   `progress/20261209-1931-aws/`, which is gitignored.
+
+Part 4, 2026-12-12: the released PGO binary on AWS (registered before any
+run). v0.16.0 (`94884a66`) is the first release built with PGO: its
+binaries use profiles that the release run trained per architecture with
+`scripts/pgo-train.sh`.
+
+- A: a generic build of the same tag, with the release command minus PGO
+  (`cargo build --release --locked --features tls --target <triple>`),
+  linked with the default `cc` and GNU ld, as on the release runners.
+  aarch64 built natively and x86-64 cross-built on the local host.
+- B: the released binary from `signal-fish-server-v0.16.0-<triple>.tar.gz`,
+  with its `.sha256` checked.
+- Hosts and method: part 2's. The generator was a c6g.2xlarge, and the
+  servers a c6g.large and a c6i.large, in us-west-1a (Ubuntu 24.04, kernel
+  7.0.0-1021-aws). `run-cell.sh` was unchanged. C4, and C16 at 250/s, seed
+  1. The order was A B B A A B B A A B on each host, and each position ran
+  C4, then C16.
+- All 40 runs were valid. Steal time was 0-1 tick per run. The #1930
+  benches ran only on the host that was not being measured.
+
+Median of 5 runs (min-max). CPU in us per receipt.
+
+| Host | Cell | Arm | CPU | User | System | p99 latency (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| c6g | C4 | A | 25.5 (24.8-26.5) | 16.3 | 9.2 | 3.78 |
+| c6g | C4 | B | 20.8 (19.0-21.2) | 11.5 | 9.3 | 3.18 |
+| c6g | C16 | A | 14.9 (9.0-17.0) | 7.7 | 7.2 | 286 |
+| c6g | C16 | B | 6.5 (5.7-7.2) | 3.4 | 3.2 | 3.47 |
+| c6i | C4 | A | 16.3 (16.2-17.0) | 10.4 | 6.0 | 3.21 |
+| c6i | C4 | B | 13.9 (13.8-14.1) | 8.1 | 5.9 | 3.05 |
+| c6i | C16 | A | 4.8 (4.8-5.4) | 2.6 | 2.2 | 2.88 |
+| c6i | C16 | B | 4.1 (3.9-4.4) | 2.0 | 2.1 | 2.80 |
+
+- The rule, as registered, holds in both cells on both hosts, below A's
+  minimum: -18.5% (c6g C4), -56.2% (c6g C16), -15.3% (c6i C4) and -15.5%
+  (c6i C16). Part 4 is green.
+- c6g C16: A fell behind in 4 of 5 runs (p99 84-488 ms), and B in none.
+  CPU per receipt grows when the server falls behind, so -56.2% overstates
+  the gain. Against A's best run (9.0 us, p99 9.8 ms), B's median is 27%
+  lower.
+- The release-trained profiles give gains close to those of part 2's
+  hand-trained arm C (c6g -21.5% and -25.2%, c6i -14.3% and -18.3%, in
+  another window).
+- Decision: #1931 is complete. Arm C ships in every release from v0.16.0:
+  the profiles are trained in the release run and attached to the release
+  as `.profdata` assets, and the build commands are in
+  `docs/development.md`.
+- Cost: the window ran the generator and the t4g.micro for 1 h 35 min and
+  the two servers for 1 h 21 min, about $0.80 in all, with the #1930
+  benches and the signal-fish-cloud#1329 capacity check. All tagged
+  resources were deleted. The runs and scripts are kept locally under
+  `progress/20261212-v0160-aws/`, which is gitignored.
 
 ### signal-fish-cloud#1320 nginx CPU on the origin
 
@@ -1722,6 +1837,56 @@ Step 2, 2026-12-09: the production-shaped run, on AWS (#1939 window 3).
   reopens. #1975 proceeds, and the cloud change is signal-fish-cloud#1329.
 - Step 4 (re-measure after write coalescing) is met: every #1320 run used
   a build that contains #1928.
+
+signal-fish-cloud#1329 step 3, 2026-12-12: the capacity check, registered
+on signal-fish-cloud#1329 before the run. It ran in the v0.16.0 window,
+after the #1931 part 4 matrix.
+
+- Setup as in step 2: a t4g.micro (unlimited) on Amazon Linux 2023, the
+  c6g.2xlarge generator with the socat relay, and the production nginx
+  server block. The server in both topologies is the v0.16.1 aarch64
+  release binary (PGO).
+- C16 at 150, 200, 250, 300 and 350 messages/s per sender, in the order
+  A B B A A B at each rate: 3 runs per topology and rate.
+- The rule, as registered:
+  - a run trips when its p99 exceeds 50 ms or the generator-lag check
+    fails;
+  - a run that the runner marks invalid for another reason does not count;
+  - a rate trips when at least 2 counted runs trip, and has no result with
+    fewer than 2 counted runs;
+  - if B saturates at a lower rate than A, (b) reopens.
+
+p99 latency of each run, in ms (* invalid: missing and outstanding
+deliveries, so the run does not count):
+
+| Rate | A | B | Origin CPU, A / B (us per receipt) |
+| --- | --- | --- | --- |
+| 150 | 5.4, 5.5, 5.4 | 4.2, 4.3, 4.2 | 13.9 / 9.0 |
+| 200 | 6.2, 6.0, 53.1 | 4.4, 3.7, 4.2 | 13.0 / 8.6 |
+| 250 | 5.8, 5.7, 5.4 | 4.1, 3.8, 175 | 13.2 / 8.6 |
+| 300 | 7.9, 2,615\*, 2,148 | 416, 1,776, 918 | - |
+| 350 | 1,487, 3,750\*, 2,241\* | 2,523\*, 1,883, 1,846 | - |
+
+- The result, as registered: B trips at 300 (3 of 3). A passes at 300 (1
+  trip of 2 counted runs), and 350 has no result for A (1 counted run). So
+  A's saturation rate is at least 350, and B's is 300. B saturates at a
+  lower rate, and (b) reopens.
+- The excluded runs fell behind: their p99 was 2.2-3.7 s. If they counted,
+  both topologies would trip at 300, and (b) would stand. The rule did not
+  foresee that a saturated run can also lose deliveries.
+- Below saturation, B's origin CPU per receipt is 34-35% lower than A's,
+  and its p99 is lower. Each topology had one marginal trip below 300: A
+  at 200 (53 ms) and B at 250 (175 ms).
+- With the release build, B no longer falls behind at 250 in most runs: in
+  step 2 (server `58eacca0`), B fell behind in every C16 run at 250.
+- Diagnostic, not registered: one more run per topology at 300, with
+  per-CPU counters. Both vCPUs were 92-100% busy in both topologies, with
+  21-28% in softirq. The ENA counters `bw_out_allowance_exceeded` and
+  `pps_allowance_exceeded` stayed at 0. No surplus credits were charged.
+- Decision, 2026-12-12: the owner chose a rerun with an amended rule
+  before deciding (b): every run with p99 above 50 ms trips, and the sweep
+  covers 250-300 messages/s in finer steps, with 5 runs per topology and
+  rate. The cloud change waits for that result.
 
 Not measured here: CloudFront's TLS and TCP behavior on the origin leg.
 The runs, the configs and the scripts are kept locally under
