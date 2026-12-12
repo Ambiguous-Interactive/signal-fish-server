@@ -9,12 +9,18 @@
 # server, and merges the profiles with llvm-profdata from the toolchain's
 # llvm-tools-preview component. Then build with the profile:
 #
-#   env -u CARGO_ENCODED_RUSTFLAGS \
-#     RUSTFLAGS="-Cprofile-use=$PWD/<output.profdata>" cargo build --locked \
-#     --release --features tls --target <triple> --bin signal-fish-server
+#   scripts/pgo-build.sh <output.profdata> --locked --release --features tls \
+#     --target <triple>
 #
-# A profile is specific to its source and target: train it again for every
-# release. Environment:
+# A profile matches only a build with the same source, target, rustc release,
+# and build host architecture: train it again for every release, and build on
+# the same host architecture. scripts/pgo-build.sh builds with a profile and
+# checks that the profile covers the server. Environment:
+#   PGO_TRAIN_SERVER      an instrumented server (-Cprofile-generate) to train,
+#                         built elsewhere for <triple> from this source; the
+#                         script then builds only the capacity runner. The
+#                         image profiles use this: pgo-profile.yml builds their
+#                         servers with the Dockerfile.
 #   PGO_TRAIN_TARGET_DIR  Cargo target dir of the instrumented server
 #                         (default: target/pgo-instrumented).
 #   PGO_TRAIN_PORT        server port (default: 3536). The server listens on
@@ -78,12 +84,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-printf 'pgo-train: building the instrumented server for %s\n' "$triple"
-# RUSTFLAGS replaces any [target] rustflags from Cargo config; with --target,
-# build scripts and proc macros stay uninstrumented.
-env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="-Cprofile-generate=$raw" CARGO_TARGET_DIR="$target_dir" \
-    cargo build --locked --release --features tls --target "$triple" --bin signal-fish-server
-server="$target_dir/$triple/release/signal-fish-server"
+if [[ -n ${PGO_TRAIN_SERVER:-} ]]; then
+    [[ -f $PGO_TRAIN_SERVER && -x $PGO_TRAIN_SERVER ]] || {
+        printf 'pgo-train: PGO_TRAIN_SERVER %s is not an executable file\n' "$PGO_TRAIN_SERVER" >&2
+        exit 2
+    }
+    # Train a copy: the capacity runner build below also builds the package
+    # binaries, and it would replace a server in target/release.
+    server=$work/signal-fish-server
+    cp "$PGO_TRAIN_SERVER" "$server"
+    printf 'pgo-train: training the instrumented server %s\n' "$PGO_TRAIN_SERVER"
+else
+    printf 'pgo-train: building the instrumented server for %s\n' "$triple"
+    # RUSTFLAGS replaces any [target] rustflags from Cargo config; with --target,
+    # build scripts and proc macros stay uninstrumented.
+    env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="-Cprofile-generate=$raw" CARGO_TARGET_DIR="$target_dir" \
+        cargo build --locked --release --features tls --target "$triple" --bin signal-fish-server
+    server="$target_dir/$triple/release/signal-fish-server"
+fi
 
 printf 'pgo-train: building the capacity runner\n'
 runner=$(cargo test --locked --release --features tls --test capacity_runner --no-run --message-format=json |

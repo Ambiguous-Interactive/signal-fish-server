@@ -1,12 +1,23 @@
 # PGO Profile Workflow (issue #1931 step 4)
 #
-# Trains the release PGO profile for each Linux architecture on a native
-# runner with scripts/pgo-train.sh, and uploads one <triple>.profdata artifact
-# per architecture. A profile is specific to its source and target, so a
-# release trains a fresh one from its own source. The runners are GitHub-hosted:
-# they are free for this public repository, and the owner chose them over the
-# self-hosted fleet. The workflow runs only on workflow_call and
-# workflow_dispatch, never on pull requests.
+# Trains the release PGO profiles from one source revision with
+# scripts/pgo-train.sh. A profile matches only a build with the same source,
+# target, rustc release, and build host architecture, so there are two sets:
+#   - pgo-profile-<triple>: for the Linux release binaries. The `train` jobs
+#     build an instrumented server with the pinned toolchain on a native runner
+#     of the triple, the runner type that builds the release binary.
+#   - pgo-image-profile-<triple>: for the amd64 and arm64 images. Docker builds
+#     the release image on an x86_64 runner with the Dockerfile's Rust image, so
+#     `image-instrument` builds the instrumented servers with the Dockerfile on
+#     that runner type, and `image-train` runs them on native runners.
+# A dispatch with `verify` then builds the binaries (scripts/pgo-build.sh) and
+# the images with the new profiles; both fail when a profile does not cover the
+# server. A source without this training support trains nothing and sets the
+# `trained` output to false, so a retry of an old tag builds generic artifacts.
+#
+# The runners are GitHub-hosted: they are free for this public repository, and
+# the owner chose them over the self-hosted fleet. The workflow runs only on
+# workflow_call and workflow_dispatch, never on pull requests.
 
 name: PGO Profile
 
@@ -17,6 +28,10 @@ on:
         description: Commit to train on.
         required: true
         type: string
+    outputs:
+      trained:
+        description: "'true' when every profile was uploaded; 'false' when the source cannot train."
+        value: ${{ jobs.source.outputs.trained }}
   workflow_dispatch:
     inputs:
       source_revision:
@@ -24,6 +39,11 @@ on:
         required: false
         type: string
         default: ""
+      verify:
+        description: Also build the binaries and the images with the new profiles.
+        required: false
+        type: boolean
+        default: false
 
 # One group per run. Called from release.yml, the github context is the
 # caller's, so the run ID keeps this group apart from the caller's own group and
@@ -36,8 +56,41 @@ permissions:
   contents: read
 
 jobs:
+  source:
+    name: Check the source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      trained: ${{ steps.source.outputs.trained }}
+      # The commit that every other job checks out, so that a branch which
+      # moves during the run cannot give two jobs different sources.
+      revision: ${{ steps.source.outputs.revision }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
+          persist-credentials: false
+
+      - name: Check that the source can train
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          train_script=scripts/pgo-train.sh
+          if [ -f "$train_script" ] && grep -q PGO_TRAIN_SERVER "$train_script" \
+            && grep -q '^ARG PGO_GENERATE=' Dockerfile; then
+            echo "trained=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::This source has no PGO training support (#1931), so it trains no profile and its release builds stay generic."
+            echo "trained=false" >> "$GITHUB_OUTPUT"
+          fi
+
   train:
-    name: Train (${{ matrix.target }})
+    name: Train binary (${{ matrix.target }})
+    needs: [source]
+    if: needs.source.outputs.trained == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -54,7 +107,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: ${{ needs.source.outputs.revision }}
           persist-credentials: false
 
       - name: Read Rust toolchain
@@ -77,7 +130,6 @@ jobs:
 
       - name: Train the profile
         shell: bash
-        # scripts/pgo-train.sh exists from #1981 on; older sources cannot train.
         run: bash scripts/pgo-train.sh "$TARGET" "$RUNNER_TEMP/pgo/$TARGET.profdata"
 
       - name: Upload the profile
@@ -87,3 +139,240 @@ jobs:
           path: ${{ runner.temp }}/pgo/${{ matrix.target }}.profdata
           if-no-files-found: error
           retention-days: 30
+
+  image-instrument:
+    name: Build instrumented image servers
+    needs: [source]
+    if: needs.source.outputs.trained == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout publication tooling
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: publication-tools
+          sparse-checkout: |
+            .github/actions/setup-docker-builder
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          path: source
+          persist-credentials: false
+
+      - name: Prepare Docker builder
+        uses: ./publication-tools/.github/actions/setup-docker-builder
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+        with:
+          driver: docker
+
+      # The same runner type, Dockerfile, and cross-compilation as the release
+      # image, with -Cprofile-generate. The cache is read-only here, so the
+      # instrumented layers do not evict the release layers.
+      - name: Build the instrumented servers
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: source
+          platforms: linux/amd64,linux/arm64
+          target: binary
+          build-args: PGO_GENERATE=1
+          outputs: type=local,dest=${{ runner.temp }}/instrumented
+          cache-from: type=gha
+
+      - name: Name the instrumented servers
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in amd64:x86_64-unknown-linux-gnu arm64:aarch64-unknown-linux-gnu; do
+            mkdir -p "$RUNNER_TEMP/servers/${pair#*:}"
+            cp "$RUNNER_TEMP/instrumented/linux_${pair%%:*}/signal-fish-server" "$RUNNER_TEMP/servers/${pair#*:}/"
+          done
+
+      - name: Upload the x86_64 server
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pgo-image-server-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/servers/x86_64-unknown-linux-gnu/signal-fish-server
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload the aarch64 server
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pgo-image-server-aarch64-unknown-linux-gnu
+          path: ${{ runner.temp }}/servers/aarch64-unknown-linux-gnu/signal-fish-server
+          if-no-files-found: error
+          retention-days: 1
+
+  image-train:
+    name: Train image (${{ matrix.target }})
+    needs: [source, image-instrument]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          persist-credentials: false
+
+      - name: Read Rust toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANNEL=$(bash scripts/read-toml-string.sh rust-toolchain.toml channel toolchain || true)
+          if [ -z "$CHANNEL" ]; then
+            echo "ERROR: Could not extract channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      # The pinned toolchain builds the capacity runner and supplies
+      # llvm-profdata. The server comes from the Dockerfile's Rust image, a
+      # release of the same minor version and LLVM.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: llvm-tools-preview
+
+      - name: Download the instrumented server
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: pgo-image-server-${{ matrix.target }}
+          path: ${{ runner.temp }}/server
+
+      - name: Train the profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/server/signal-fish-server"
+          PGO_TRAIN_SERVER="$RUNNER_TEMP/server/signal-fish-server" \
+            bash scripts/pgo-train.sh "$TARGET" "$RUNNER_TEMP/pgo/$TARGET.profdata"
+
+      - name: Upload the profile
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pgo-image-profile-${{ matrix.target }}
+          path: ${{ runner.temp }}/pgo/${{ matrix.target }}.profdata
+          if-no-files-found: error
+          retention-days: 30
+
+  verify-binaries:
+    name: Verify binary (${{ matrix.target }})
+    needs: [source, train]
+    if: inputs.verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          persist-credentials: false
+
+      - name: Read Rust toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANNEL=$(bash scripts/read-toml-string.sh rust-toolchain.toml channel toolchain || true)
+          if [ -z "$CHANNEL" ]; then
+            echo "ERROR: Could not extract channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Download the profile
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: pgo-profile-${{ matrix.target }}
+          path: ${{ runner.temp }}/pgo
+
+      - name: Build with the profile
+        shell: bash
+        run: bash scripts/pgo-build.sh "$RUNNER_TEMP/pgo/$TARGET.profdata" --locked --release --features tls --target "$TARGET"
+
+  verify-image:
+    name: Verify images
+    needs: [source, image-train]
+    if: inputs.verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout publication tooling
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: publication-tools
+          sparse-checkout: |
+            .github/actions/setup-docker-builder
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          path: source
+          persist-credentials: false
+
+      - name: Prepare Docker builder
+        uses: ./publication-tools/.github/actions/setup-docker-builder
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+        with:
+          driver: docker
+
+      - name: Download the profiles
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: pgo-image-profile-*
+          path: ${{ runner.temp }}/pgo
+          merge-multiple: true
+
+      # The Dockerfile fails this build when a profile does not cover the server.
+      - name: Build the image servers with the profiles
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: source
+          platforms: linux/amd64,linux/arm64
+          target: binary
+          build-contexts: pgo=${{ runner.temp }}/pgo
+          outputs: type=local,dest=${{ runner.temp }}/verified
+          cache-from: type=gha

@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- The Dockerfile accepts an optional `pgo` build context of `<rust-triple>.profdata` files. With it, the amd64 and arm64 builds use profile-guided optimization,
+  and a build fails when a profile does not cover every server function or does not match one. `--build-arg PGO_GENERATE=1` builds an instrumented
+  server for training. Without these, the image builds as before (#1931).
 - `signal_fish_websocket_flush_frames`, a Prometheus histogram of the frames each live write of queued items flushes to the socket, with buckets at 1, 2, 4, 8 and 16. Its mean
   (`_sum / _count`) shows how many frames each socket write carries; control and report writes count as 1. The JSON snapshot has the same data at
   `connections.websocket_flush_frames`, and the capacity runner records `_sum` and `_count` in every interval sample (#1928).

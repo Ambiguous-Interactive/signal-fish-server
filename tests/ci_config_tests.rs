@@ -8187,6 +8187,165 @@ fn test_official_binaries_compile_built_in_tls_support() {
     }
 }
 
+#[test]
+fn test_pgo_profiles_train_on_the_hosts_that_build_the_release() {
+    // Issue #1931: a PGO profile matches only a build with the same source,
+    // rustc release, and build host architecture. The binary profiles train on
+    // native runners of each triple; the image profiles train servers that the
+    // Dockerfile built on the release image's runner type. Training never runs
+    // on pull requests, and every PGO build fails when the profile does not
+    // cover the server crate.
+    let pgo_check = r"'^warning: signal_fish_server\.[0-9a-f]+-cgu\.[0-9]+: .* count discarded$'";
+    let root = repo_root();
+    let workflow = read_live_file(&root.join(".github/workflows/pgo-profile.yml"));
+    let documents = Yaml::load_from_str(&workflow).expect("pgo-profile.yml must parse");
+    let triggers: BTreeSet<_> = documents[0]
+        .as_mapping_get("on")
+        .and_then(Yaml::as_mapping)
+        .expect("pgo-profile.yml must declare triggers")
+        .keys()
+        .filter_map(Yaml::as_str)
+        .collect();
+    assert_eq!(
+        triggers,
+        BTreeSet::from(["workflow_call", "workflow_dispatch"]),
+        "PGO training runs only for releases and manual dispatches, never on pull requests"
+    );
+
+    let jobs = &documents[0]["jobs"];
+    let native = BTreeMap::from([
+        ("aarch64-unknown-linux-gnu", "ubuntu-24.04-arm"),
+        ("x86_64-unknown-linux-gnu", "ubuntu-latest"),
+    ]);
+    for job in ["train", "image-train", "verify-binaries"] {
+        let runners: BTreeMap<_, _> = jobs[job]["strategy"]["matrix"]["include"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("pgo-profile.yml job {job} must declare a matrix"))
+            .iter()
+            .filter_map(|entry| {
+                Some((
+                    entry.as_mapping_get("target")?.as_str()?,
+                    entry.as_mapping_get("os")?.as_str()?,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            runners, native,
+            "pgo-profile.yml job {job} must run each triple on a native runner"
+        );
+    }
+
+    let docker_publish = read_live_file(&root.join(".github/workflows/docker-publish.yml"));
+    let docker_documents =
+        Yaml::load_from_str(&docker_publish).expect("docker-publish.yml must parse");
+    assert_eq!(
+        jobs["image-instrument"]["runs-on"].as_str(),
+        docker_documents[0]["jobs"]["docker-publish"]["runs-on"].as_str(),
+        "the instrumented image servers must build on the runner type that builds the image"
+    );
+    for required in [
+        "value: ${{ jobs.source.outputs.trained }}",
+        "train_script=scripts/pgo-train.sh",
+        "bash scripts/pgo-train.sh",
+        "PGO_TRAIN_SERVER=",
+        "platforms: linux/amd64,linux/arm64",
+        "target: binary",
+        "build-args: PGO_GENERATE=1",
+        "name: pgo-profile-${{ matrix.target }}",
+        "name: pgo-image-profile-${{ matrix.target }}",
+        "build-contexts: pgo=${{ runner.temp }}/pgo",
+        "bash scripts/pgo-build.sh",
+    ] {
+        assert!(
+            workflow.contains(required),
+            "pgo-profile.yml must train and verify both profile sets; missing `{required}`"
+        );
+    }
+
+    let dockerfile = read_live_file(&root.join("Dockerfile"));
+    for stage in [
+        "FROM scratch AS pgo",
+        "FROM scratch AS binary",
+        "ARG PGO_GENERATE=",
+    ] {
+        assert!(
+            dockerfile.lines().any(|line| line.trim() == stage),
+            "the Dockerfile must keep `{stage}`: an empty `pgo` stage keeps a build generic, \
+             and pgo-profile.yml exports the instrumented servers"
+        );
+    }
+    for (needle, why) in [
+        (
+            "RUN --mount=type=bind,from=pgo,target=/pgo",
+            "the cook and build layers must both see the profile",
+        ),
+        (
+            r#"export RUSTFLAGS="-Cprofile-generate=/tmp/pgo-raw""#,
+            "the cook and build layers must set the same RUSTFLAGS, or cargo rebuilds every \
+             dependency",
+        ),
+        (
+            r#"export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function -Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false""#,
+            "the cook and build layers must set the same RUSTFLAGS, or cargo rebuilds every \
+             dependency",
+        ),
+    ] {
+        assert_eq!(dockerfile.matches(needle).count(), 2, "{why}: `{needle}`");
+    }
+    let build_script = read_live_file(&root.join("scripts/pgo-build.sh"));
+    for (file, content) in [
+        ("Dockerfile", &dockerfile),
+        ("scripts/pgo-build.sh", &build_script),
+    ] {
+        assert!(
+            content.contains(pgo_check),
+            "{file} must fail a PGO build whose profile does not cover the server crate"
+        );
+        // LLVM skips hash-mismatch warnings in COMDAT and weak functions by
+        // default; this flag makes the check see them too.
+        assert!(
+            content.contains("-Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false"),
+            "{file} must also fail on a hash mismatch in a COMDAT or weak function"
+        );
+    }
+    assert!(
+        build_script.contains("--message-format | --message-format=*)"),
+        "scripts/pgo-build.sh must reject JSON diagnostics, which hide the warnings it checks"
+    );
+
+    // Every job builds the commit that `source` resolved, so a branch that
+    // moves during the run cannot give two jobs different sources.
+    assert!(
+        workflow.contains("revision: ${{ steps.source.outputs.revision }}")
+            && workflow.contains(r#"echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT""#),
+        "pgo-profile.yml source must resolve the source revision to one commit"
+    );
+    assert_eq!(
+        workflow
+            .matches("ref: ${{ inputs.source_revision || github.sha }}")
+            .count(),
+        1,
+        "only the source job may check out the unresolved source revision"
+    );
+    for job_name in [
+        "train",
+        "image-instrument",
+        "image-train",
+        "verify-binaries",
+        "verify-image",
+    ] {
+        let job = extract_workflow_job_block(&workflow, job_name)
+            .unwrap_or_else(|| panic!("pgo-profile.yml must define {job_name}"));
+        assert!(
+            job.contains("ref: ${{ needs.source.outputs.revision }}")
+                && job
+                    .lines()
+                    .any(|line| line.trim().starts_with("needs: [source")),
+            "pgo-profile.yml {job_name} must check out the commit that `source` resolved"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_release_binary_feature_selection_preserves_historical_sources() {
