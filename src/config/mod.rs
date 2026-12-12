@@ -59,7 +59,7 @@ pub use protocol::{
 pub use relay::RelayTypeConfig;
 
 pub use security::{
-    AppRegistrationEntry, ClientAuthMode, ConnectTokenConfig, GameDataBytesLimits,
+    AppRegistrationEntry, ClientAuthMode, ClientIpSource, ConnectTokenConfig, GameDataBytesLimits,
     OriginGateConfig, SecurityConfig, TlsServerConfig, TokenBindingConfig, TransportSecurityConfig,
 };
 

@@ -270,6 +270,28 @@ pub struct OriginGateConfig {
     /// every path. An exempt loopback peer reaches every path.
     #[serde(default)]
     pub allowed_paths: Vec<String>,
+    /// Where to read the client address of a request that passed the header
+    /// check (#1993). Unset, the default, keeps the TCP peer address, which
+    /// behind a proxy or CDN is the proxy's. The header is trusted only on
+    /// requests that carried the gate secret, so a direct client cannot
+    /// choose its own address.
+    #[serde(default)]
+    pub client_ip_source: Option<ClientIpSource>,
+}
+
+/// The request header that carries the client address behind a trusted
+/// proxy (#1993).
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientIpSource {
+    /// CloudFront's `CloudFront-Viewer-Address`: the viewer's IP and source
+    /// port, such as `198.51.100.10:46532` or `2001:db8::1:46532`. The origin
+    /// request policy must forward it.
+    CloudfrontViewerAddress,
+    /// The last `X-Forwarded-For` entry: the address that the proxy in front
+    /// of the server saw. Earlier entries come from the client and are not
+    /// trusted.
+    XForwardedFor,
 }
 
 impl Default for OriginGateConfig {
@@ -281,6 +303,7 @@ impl Default for OriginGateConfig {
             previous_secret: None,
             exempt_loopback: false,
             allowed_paths: Vec::new(),
+            client_ip_source: None,
         }
     }
 }
@@ -296,6 +319,7 @@ impl std::fmt::Debug for OriginGateConfig {
             .field("previous_secret", &redact(&self.previous_secret))
             .field("exempt_loopback", &self.exempt_loopback)
             .field("allowed_paths", &self.allowed_paths)
+            .field("client_ip_source", &self.client_ip_source)
             .finish()
     }
 }

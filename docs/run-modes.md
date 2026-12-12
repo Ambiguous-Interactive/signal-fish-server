@@ -152,6 +152,11 @@ SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED=true \
   the header check (a missing header still gets 403). For a signaling origin behind CloudFront that serves only health and WebSockets, set
   `SIGNAL_FISH__SECURITY__ORIGIN_GATE__ALLOWED_PATHS='["/v2/health","/v2/ws","/v3/ws"]'`. Paths match exactly, so list each alias. Empty allows every
   path.
+- `security.origin_gate.client_ip_source` names the header that carries the client address behind the CDN (#1993). Without it, every connection
+  seems to come from the CDN's edge address, so the per-IP connection limit counts all clients of one edge together. Set
+  `cloudfront-viewer-address` and forward `CloudFront-Viewer-Address` in the origin request policy, or set `x-forwarded-for` to use the last
+  `X-Forwarded-For` entry, which the proxy appends. The server reads it only on a request that carries the gate secret, so a client cannot choose
+  its own address. The per-IP limit, the app rate budgets and the upgrade log lines then use the client address.
 - `security.origin_gate.exempt_loopback=true` admits loopback peers without the header and to every path, so a health probe on the same host keeps working. Leave it
   off while a proxy on the same host forwards requests: the proxy also connects from loopback, so its requests would skip the gate.
 - The gate is off by default. Startup fails when the gate is on and a secret is missing, padded with whitespace, or not a valid header value.

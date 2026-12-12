@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The WebSocket upgrade log lines (accepted, rejected, and failed after the 101 response) now carry `probe_attempt_id` when the request has one valid
   `x-signal-fish-probe-attempt-id` header: 1 to 64 ASCII letters, digits or hyphens. Other values are not logged. This joins an upgrade probe failure to
   the server log without a reverse proxy (#1994).
+- `security.origin_gate.client_ip_source` (`cloudfront-viewer-address` or `x-forwarded-for`) takes the client address from that header on a request
+  that carries the gate secret, so the per-IP connection limit, the app rate budgets and the logs count each client behind a CDN, not the CDN edge.
+  Startup fails when it is set and the gate is off (#1993).
 
 ## [0.16.0] - 2026-12-12
 
