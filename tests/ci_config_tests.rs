@@ -8600,10 +8600,36 @@ fn test_release_workflow_skips_binary_attach_when_no_artifacts_exist() {
         );
     }
 
-    for step_name in [
-        "Checkout repository",
-        "Download all binary artifacts",
-        "Attach binaries to release",
+    // `attach` also covers the PGO profiles (issue #1931): the container
+    // profiles describe the published image even when every binary build
+    // failed, so they attach on their own. The binary download alone stays on
+    // the artifact count.
+    assert!(
+        attach_job.contains(r#"if [ "$artifact_count" -gt 0 ] || [ "$PGO_TRAINED" = true ]; then"#),
+        "attach-binaries must attach when there are binaries or trained PGO profiles.\n\
+         Job block:\n{attach_job}"
+    );
+    for (step_name, gate) in [
+        (
+            "Checkout repository",
+            "if: steps.binary-artifacts.outputs.attach == 'true'",
+        ),
+        (
+            "Download all binary artifacts",
+            "if: steps.binary-artifacts.outputs.count != '0'",
+        ),
+        (
+            "Download binary PGO profiles",
+            "if: needs.pgo-profile.outputs.trained == 'true'",
+        ),
+        (
+            "Download image PGO profiles",
+            "if: needs.pgo-profile.outputs.trained == 'true'",
+        ),
+        (
+            "Attach binaries to release",
+            "if: steps.binary-artifacts.outputs.attach == 'true'",
+        ),
     ] {
         let marker = format!("      - name: {step_name}");
         let step_start = attach_job
@@ -8617,9 +8643,9 @@ fn test_release_workflow_skips_binary_attach_when_no_artifacts_exist() {
         let step_block = &attach_job[step_start..step_end];
 
         assert!(
-            step_block.contains("if: steps.binary-artifacts.outputs.count != '0'"),
-            "attach-binaries step `{step_name}` must be skipped when no binary \
-             artifacts exist.\nStep block:\n{step_block}"
+            step_block.contains(gate),
+            "attach-binaries step `{step_name}` must run only when `{gate}`, so that a \
+             release without binaries or profiles skips it.\nStep block:\n{step_block}"
         );
     }
 
