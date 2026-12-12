@@ -881,7 +881,40 @@ fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
             );
         }
     }
+    for path in &gate.allowed_paths {
+        if !is_request_path(path) {
+            anyhow::bail!(
+                "security.origin_gate.allowed_paths entries must be request paths (RFC 3986 \
+                 absolute-path: '/' then unreserved, sub-delim, ':', '@' or %XX characters, \
+                 with no query or fragment), got {path:?}"
+            );
+        }
+    }
     Ok(())
+}
+
+/// True when `path` is an RFC 3986 `absolute-path`, the path form that a
+/// request carries. The gate compares the request path exactly, so an entry
+/// outside this grammar, such as one with a backslash or a broken `%XX`,
+/// could never match a request.
+fn is_request_path(path: &str) -> bool {
+    let mut bytes = path.bytes();
+    if bytes.next() != Some(b'/') {
+        return false;
+    }
+    let hex = |bytes: &mut std::str::Bytes<'_>| bytes.next().is_some_and(|b| b.is_ascii_hexdigit());
+    while let Some(byte) = bytes.next() {
+        let valid = match byte {
+            b'%' => hex(&mut bytes) && hex(&mut bytes),
+            b'/' | b':' | b'@' | b'-' | b'.' | b'_' | b'~' => true,
+            b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' => true,
+            _ => byte.is_ascii_alphanumeric(),
+        };
+        if !valid {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn validate_config_security(config: &Config) -> anyhow::Result<()> {
@@ -1617,6 +1650,40 @@ mod tests {
         let mut config = origin_gate_config(None);
         config.security.origin_gate.enabled = false;
         assert!(validate_config_security(&config).is_ok());
+    }
+
+    #[test]
+    fn origin_gate_allowed_paths_must_be_request_paths() {
+        let mut config = origin_gate_config(Some("abcdef0123456789abcdef0123456789"));
+        config.security.origin_gate.allowed_paths = vec![
+            "/v2/health".to_owned(),
+            "/v2/ws".to_owned(),
+            "/v3/ws".to_owned(),
+        ];
+        assert!(validate_config_security(&config).is_ok());
+        for good in ["/", "/v2/ws", "/a%2Fb", "/a~b_c.d-e", "/a:b@c!$&'()*+,;="] {
+            config.security.origin_gate.allowed_paths = vec![good.to_owned()];
+            assert!(validate_config_security(&config).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "v2/ws",
+            "",
+            "/v2/ws?x=1",
+            "/v2/ws#x",
+            "/v2 ws",
+            "/v2/\u{e9}",
+            "/v2\\ws",
+            "/v2/%",
+            "/v2/%4",
+            "/v2/%zz",
+            "/v2/\"ws\"",
+        ] {
+            config.security.origin_gate.allowed_paths = vec![bad.to_owned()];
+            let error = validate_config_security(&config)
+                .expect_err("an unusable allowed path must fail startup")
+                .to_string();
+            assert!(error.contains("allowed_paths"), "{bad:?}: {error}");
+        }
     }
 
     #[test]
