@@ -126,6 +126,8 @@ On each `SIGHUP` the server:
 2. Validates the new `security.allowed_apps` set with the exact startup rules (unique IDs, log-safe IDs, registry-file contract).
 3. Swaps the set atomically. New handshakes resolve against the new set; handshakes already in flight complete against the set they resolved.
 4. Logs the change (`added`/`removed` app IDs).
+5. With built-in TLS on, reads the certificate and key again from the startup paths (#1975). See
+   [reload the TLS certificate](run-modes.md#reload-the-tls-certificate).
 
 Failure behavior:
 

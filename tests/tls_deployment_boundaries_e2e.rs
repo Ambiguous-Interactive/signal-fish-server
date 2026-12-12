@@ -79,13 +79,31 @@ impl SpawnedServer {
     }
 
     fn send_sigterm(&self) {
-        // Tokio exposes only SIGKILL. Use the system command to send SIGTERM.
+        self.send_signal("TERM");
+    }
+
+    fn send_signal(&self, signal: &str) {
+        // Tokio exposes only SIGKILL. Use the system command for others.
         let pid = self.child.id().expect("server child pid");
         let delivered = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+            .args([&format!("-{signal}"), &pid.to_string()])
             .status()
-            .expect("run kill -TERM");
-        assert!(delivered.success(), "deliver SIGTERM to the server");
+            .expect("run kill");
+        assert!(delivered.success(), "deliver SIG{signal} to the server");
+    }
+
+    /// Poll the logs until `needle` appears, or panic after `bound`.
+    async fn wait_for_log(&self, needle: &str, bound: Duration) {
+        let deadline = tokio::time::Instant::now() + bound;
+        while !self.stdout().contains(needle) && !self.stderr().contains(needle) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "log line {needle:?} did not appear within {bound:?}\nstdout:\n{}\nstderr:\n{}",
+                self.stdout(),
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     /// Poll until the process exits or `bound` elapses.
@@ -478,6 +496,63 @@ async fn shutdown_drain_over_tls_advises_then_closes_4000_and_exits_bounded() {
         status.success(),
         "a completed drain must exit cleanly (status {status})"
     );
+}
+
+/// The certificate that a new TLS handshake on `port` presents.
+async fn served_certificate(port: u16) -> CertificateDer<'static> {
+    let tls = connect_tls(port, client_config()).await;
+    tls.get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .expect("the server presents a certificate")
+        .clone()
+        .into_owned()
+}
+
+/// SIGHUP reads the certificate and key again (#1975): new handshakes get
+/// the renewed certificate, an open WebSocket stays up, and a failed reload
+/// keeps the running certificate.
+#[tokio::test]
+async fn sighup_reloads_the_tls_certificate_and_keeps_open_connections() {
+    let certs = tempfile::tempdir().expect("create certificate directory");
+    let cert_path = certs.path().join("fullchain.pem");
+    let key_path = certs.path().join("privkey.pem");
+    std::fs::copy(fixture("server-cert.pem"), &cert_path).expect("copy certificate");
+    std::fs::copy(fixture("server-key.pem"), &key_path).expect("copy private key");
+    let original =
+        CertificateDer::from_pem_file(fixture("server-cert.pem")).expect("parse certificate");
+    let renewed = CertificateDer::from_pem_file(fixture("server-renewed-cert.pem"))
+        .expect("parse renewed certificate");
+    assert_ne!(original, renewed);
+
+    let server = spawn_ready_tls_server(|| tls_server_config(&cert_path, &key_path)).await;
+    assert_eq!(served_certificate(server.port).await, original);
+    let mut socket = connect_wss(server.port).await;
+    authenticate_v3(&mut socket).await;
+
+    // Renew in place, as an ACME client does. Without a signal, the server
+    // keeps the certificate that it loaded at startup.
+    std::fs::copy(fixture("server-renewed-cert.pem"), &cert_path).expect("renew certificate");
+    std::fs::copy(fixture("server-renewed-key.pem"), &key_path).expect("renew private key");
+    assert_eq!(served_certificate(server.port).await, original);
+
+    server.send_signal("HUP");
+    server
+        .wait_for_log("TLS certificate and key reloaded", CONNECT_DEADLINE)
+        .await;
+    assert_eq!(served_certificate(server.port).await, renewed);
+    // The connection opened before the reload still works.
+    join_room(&mut socket).await;
+
+    // A broken file fails the reload, and the running certificate stays.
+    std::fs::write(&cert_path, b"not a certificate").expect("corrupt certificate");
+    server.send_signal("HUP");
+    server
+        .wait_for_log("TLS certificate reload failed", CONNECT_DEADLINE)
+        .await;
+    assert_eq!(served_certificate(server.port).await, renewed);
+    drop(socket);
 }
 
 #[tokio::test]

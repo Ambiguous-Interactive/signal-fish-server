@@ -136,6 +136,24 @@ pub fn build_rustls_config(tls: &TlsServerConfig) -> Result<RustlsConfig> {
     Ok(RustlsConfig::from_config(server))
 }
 
+/// Read the certificate chain, private key and client CA bundle again from
+/// the paths in `tls`, and swap them into `config` (#1975).
+///
+/// New TLS handshakes present the new certificate. Open connections keep the
+/// session they negotiated. When a file is missing or invalid, `config` is
+/// not changed and keeps serving the old certificate. The file reads block,
+/// so call this from a blocking task.
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_rustls_config`].
+#[cfg(feature = "tls")]
+pub fn reload_rustls_config(config: &RustlsConfig, tls: &TlsServerConfig) -> Result<()> {
+    let server = build_server_config(tls)?;
+    config.reload_from_config(Arc::new(server));
+    Ok(())
+}
+
 #[cfg(feature = "tls")]
 fn build_server_config(tls: &TlsServerConfig) -> Result<RustlsServerConfig> {
     let cert_chain = load_cert_chain(tls)?;
