@@ -1869,8 +1869,8 @@ deliveries, so the run does not count):
 
 - The result, as registered: B trips at 300 (3 of 3). A passes at 300 (1
   trip of 2 counted runs), and 350 has no result for A (1 counted run). So
-  A's saturation rate is at least 350, and B's is 300. B saturates at a
-  lower rate, and (b) reopens.
+  A saturates above 300, at a rate that the sweep does not fix, and B at
+  300. B saturates at a lower rate, and (b) reopens.
 - The excluded runs fell behind: their p99 was 2.2-3.7 s. If they counted,
   both topologies would trip at 300, and (b) would stand. The rule did not
   foresee that a saturated run can also lose deliveries.
@@ -1884,9 +1884,10 @@ deliveries, so the run does not count):
   21-28% in softirq. The ENA counters `bw_out_allowance_exceeded` and
   `pps_allowance_exceeded` stayed at 0. No surplus credits were charged.
 - Decision, 2026-12-12: the owner chose a rerun with an amended rule
-  before deciding (b): every run with p99 above 50 ms trips, and the sweep
-  covers 250-300 messages/s in finer steps, with 5 runs per topology and
-  rate. The cloud change waits for that result.
+  before deciding (b). Every run with p99 above 50 ms trips, also a run
+  that the runner marks invalid, and the sweep covers 250-300 messages/s in
+  finer steps, with 5 runs per topology and rate. The cloud change waits
+  for that result.
 
 Not measured here: CloudFront's TLS and TCP behavior on the origin leg.
 The runs, the configs and the scripts are kept locally under
