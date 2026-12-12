@@ -856,7 +856,13 @@ fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
                  request would be refused"
             );
         }
-        if axum::http::HeaderValue::from_str(value).is_err() {
+        // The gate reads the request header with `HeaderValue::to_str`, so
+        // a secret must be text that a header can carry as-is. Check the
+        // bytes here instead of relying on the `http` crate's rules.
+        if !value
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        {
             anyhow::bail!(
                 "{field} must contain only visible ASCII characters and spaces, as an HTTP \
                  header value does"
@@ -1620,7 +1626,7 @@ mod tests {
     #[test]
     fn an_enabled_origin_gate_refuses_an_unusable_secret_or_header() {
         let clean = "abcdef0123456789abcdef0123456789";
-        let cases: [(&str, Config); 6] = [
+        let cases: [(&str, Config); 7] = [
             ("must be set", origin_gate_config(None)),
             ("must not be empty", origin_gate_config(Some("  "))),
             (
@@ -1630,6 +1636,10 @@ mod tests {
             (
                 "visible ASCII",
                 origin_gate_config(Some("abcdef0123456789\u{e9}bcdef0123456789")),
+            ),
+            (
+                "visible ASCII",
+                origin_gate_config(Some("abcdef0123456789\tabcdef0123456789")),
             ),
             ("valid HTTP header name", {
                 let mut config = origin_gate_config(Some(clean));
