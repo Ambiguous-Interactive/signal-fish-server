@@ -336,16 +336,33 @@ async fn main() -> anyhow::Result<()> {
             .await;
     });
 
+    // Built before the SIGHUP handler, so that a reload can swap the
+    // certificate (#1975). A failure still stops startup before any bind.
+    #[cfg(feature = "tls")]
+    let tls_config = if cfg.security.transport.tls.enabled {
+        Some(
+            signal_fish_server::security::build_rustls_config(&cfg.security.transport.tls)
+                .map_err(|err| anyhow::anyhow!("failed to initialize TLS configuration: {err}"))?,
+        )
+    } else {
+        None
+    };
+
     // SIGHUP reloads the application allowlist — and the tenant
     // connect-token verification key (issue #517) — from the same
     // configuration sources as startup (issue #522). Only those two security
     // surfaces are applied live; every other field still requires a restart,
     // and the reload log says so. A reload that fails to load or fails
     // security validation keeps the running allowlist and key, and logs the
-    // error.
+    // error. With TLS on, SIGHUP also reads the certificate and key again
+    // from the startup paths (#1975), so a renewal needs no restart.
     #[cfg(unix)]
     {
         let reload_server = game_server.clone();
+        #[cfg(feature = "tls")]
+        let tls_reload = tls_config
+            .clone()
+            .map(|config| (config, cfg.security.transport.tls.clone()));
         tokio::spawn(async move {
             let mut sighup =
                 match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
@@ -364,6 +381,10 @@ async fn main() -> anyhow::Result<()> {
                 // stdin) reads: keep them off the async workers.
                 let loaded = tokio::task::spawn_blocking(config::load).await;
                 reload_allowed_apps_from_config(&reload_server, loaded).await;
+                #[cfg(feature = "tls")]
+                if let Some((config, tls)) = &tls_reload {
+                    reload_tls_certificate(config, tls).await;
+                }
             }
         });
     }
@@ -517,11 +538,7 @@ async fn main() -> anyhow::Result<()> {
     let post_drain_settle_budget = websocket::registered_connection_shutdown_settle_timeout();
 
     #[cfg(feature = "tls")]
-    if cfg.security.transport.tls.enabled {
-        let tls_config =
-            signal_fish_server::security::build_rustls_config(&cfg.security.transport.tls)
-                .map_err(|err| anyhow::anyhow!("failed to initialize TLS configuration: {err}"))?;
-
+    if let Some(tls_config) = tls_config {
         let tls_handle = axum_server::Handle::new();
         let listener = websocket::bind_tcp_listener(addr, cfg.websocket.socket_send_buffer_bytes)?;
         let listener = tls_listener::DrainableTlsListener::new(
@@ -797,6 +814,35 @@ async fn reload_allowed_apps_from_config(
             "SIGHUP reload is a no-op: allowlist enforcement is disabled (open mode), so \
              there is no configured set to swap"
         );
+    }
+}
+
+/// Read the TLS certificate and key again and swap them in (#1975). New
+/// handshakes present the new certificate, and open connections keep theirs.
+/// A failure keeps the running certificate and logs an error.
+#[cfg(all(unix, feature = "tls"))]
+async fn reload_tls_certificate(
+    config: &axum_server::tls_rustls::RustlsConfig,
+    tls: &signal_fish_server::config::TlsServerConfig,
+) {
+    let (config, tls) = (config.clone(), tls.clone());
+    let reloaded = tokio::task::spawn_blocking(move || {
+        signal_fish_server::security::reload_rustls_config(&config, &tls)
+    })
+    .await;
+    match reloaded {
+        Ok(Ok(())) => tracing::info!(
+            "SIGHUP reload: TLS certificate and key reloaded; new connections use them, \
+             open connections keep theirs"
+        ),
+        Ok(Err(error)) => tracing::error!(
+            error = %error,
+            "SIGHUP reload: TLS certificate reload failed; keeping the running certificate"
+        ),
+        Err(error) => tracing::error!(
+            error = %error,
+            "SIGHUP reload: TLS certificate reader failed; keeping the running certificate"
+        ),
     }
 }
 

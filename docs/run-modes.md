@@ -112,6 +112,23 @@ SIGNAL_FISH__SECURITY__TRANSPORT__TLS__ENABLED=true \
 Reverse-proxy TLS terminates at nginx or Caddy and forwards plain `ws://` to the server on loopback; the server needs no TLS keys. This is the common deployment — see the [reverse
 proxy setup](deployment.md#reverse-proxy-setup). The [TLS recipe](configuration-recipes.md#tls) shows both as JSON.
 
+#### Reload the TLS certificate
+
+With built-in TLS, send `SIGHUP` after a certificate renewal (#1975). The server reads the certificate, the key and the client CA bundle again from the paths it started with,
+for example from a certbot renewal hook. Signal the exact server process, through its process manager or its PID:
+
+```bash
+systemctl kill --signal=HUP signal-fish.service   # systemd
+docker kill --signal=HUP signal-fish              # Docker
+kill -HUP "$SERVER_PID"                           # a known PID
+```
+
+- New TLS handshakes present the new certificate. Open connections, WebSockets included, keep theirs and stay up.
+- When a file is missing or invalid, the server keeps the running certificate and logs `SIGHUP reload: TLS certificate reload failed`. A success logs
+  `SIGHUP reload: TLS certificate and key reloaded`.
+- Write the new files before the signal. The paths cannot change without a restart.
+- The same signal also reloads the app allowlist (see [authentication](authentication.md#reload-the-allowlist-at-runtime-sighup)).
+
 ### Origin-header gate
 
 A CDN in front of the server, such as CloudFront, can add a secret header to every request that it forwards. With the origin-header gate on, the server refuses every HTTP
