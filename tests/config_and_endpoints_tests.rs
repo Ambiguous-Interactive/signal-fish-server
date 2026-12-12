@@ -525,6 +525,11 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("null"),
     },
     ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__SECURITY_HEADERS",
+        path: "security.security_headers",
+        default: Some("false"),
+    },
+    ConfigReferenceRow {
         env: "SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED",
         path: "security.origin_gate.enabled",
         default: Some("false"),

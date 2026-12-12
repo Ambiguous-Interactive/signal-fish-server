@@ -161,6 +161,23 @@ SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED=true \
   off while a proxy on the same host forwards requests: the proxy also connects from loopback, so its requests would skip the gate.
 - The gate is off by default. Startup fails when the gate is on and a secret is missing, padded with whitespace, or not a valid header value.
 
+### Security headers
+
+A reverse proxy often adds security headers to every response. With `security.security_headers=true`
+(`SIGNAL_FISH__SECURITY__SECURITY_HEADERS=true`), the server adds the same five headers that the Signal Fish origin nginx adds, on every HTTP
+response of the main listener (#1994):
+
+| Header | Value |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` |
+| `Content-Security-Policy` | `frame-ancestors 'none'` |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` |
+
+The headers are the outermost layer, so the WebSocket upgrade, error responses and the origin gate's 403 and 404 carry them too. They are off
+by default. Leave them off while a proxy in front of the server adds its own, or a response gets each header twice.
+
 ### Metrics + Prometheus
 
 Metrics are served at `/metrics` (and `/v1/metrics`) as JSON and at `/metrics/prom` for Prometheus. Per-room session records (one record per room, active and completed: identity,

@@ -9,6 +9,7 @@ pub mod connect_token;
 pub mod crypto;
 pub mod origin;
 pub mod origin_gate;
+pub mod response_headers;
 pub mod tls;
 pub mod token_binding; // Always include tls module (ClientCertificateFingerprint is always needed)
 pub mod turn_credentials;

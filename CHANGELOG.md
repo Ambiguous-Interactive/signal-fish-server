@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `security.security_headers`, off by default, adds the five security headers that the origin nginx sets (`X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`, `Content-Security-Policy: frame-ancestors 'none'` and `Permissions-Policy`) to every HTTP response of the main listener, the
+  WebSocket upgrade and the origin gate's refusals included (#1994).
 - `security.origin_gate`, an optional origin-header gate, off by default. When it is on, every HTTP request on the main listener, the WebSocket upgrade included, gets 403
   unless the gate header (`x-signal-fish-origin` by default) carries the current or the previous secret. This lets a server behind a CDN such as CloudFront refuse direct
   requests without a reverse proxy. `exempt_loopback` admits local health probes, also on a dual-stack listener. Startup fails when a secret is missing or has anything but visible

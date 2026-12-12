@@ -153,6 +153,11 @@ pub struct SecurityConfig {
     /// Optional origin-header gate (#1975). Off by default.
     #[serde(default)]
     pub origin_gate: OriginGateConfig,
+    /// Add the five security headers that the origin nginx sets to every
+    /// HTTP response (#1994), so the server can face the CDN without it.
+    /// Off by default.
+    #[serde(default)]
+    pub security_headers: bool,
 }
 
 // Debug preserves configuration metadata and omits the stored credential.
@@ -174,6 +179,7 @@ impl std::fmt::Debug for SecurityConfig {
             .field("app_auth_path", &self.app_auth_path)
             .field("connect_token", &self.connect_token)
             .field("origin_gate", &self.origin_gate)
+            .field("security_headers", &self.security_headers)
             .finish_non_exhaustive()
     }
 }
@@ -232,6 +238,7 @@ impl Default for SecurityConfig {
             app_auth_path: None,
             connect_token: None,
             origin_gate: OriginGateConfig::default(),
+            security_headers: false,
         }
     }
 }

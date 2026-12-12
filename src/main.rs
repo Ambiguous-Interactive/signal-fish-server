@@ -527,6 +527,11 @@ async fn main() -> anyhow::Result<()> {
             "origin gate enabled: requests without a matching header get 403"
         );
     }
+    // Outermost, so the gate's refusals carry the headers too (#1994).
+    let combined_router = signal_fish_server::security::response_headers::apply(
+        combined_router,
+        cfg.security.security_headers,
+    );
 
     let make_service = combined_router.into_make_service_with_connect_info::<SocketAddr>();
 
