@@ -985,7 +985,7 @@ mod tests {
         };
         let raw = ServerMessage::GameDataRaw {
             from_player,
-            data: serde_json::value::RawValue::from_string(r#"{"x":1}"#.to_owned())
+            data: crate::protocol::raw_relay::RelayPayload::from_json(r#"{"x":1}"#.to_owned())
                 .expect("raw payload"),
             seq: Some(3),
             epoch: Some(2),

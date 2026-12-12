@@ -5499,7 +5499,9 @@ mod tests {
                 key,
             } => ServerMessage::GameDataRaw {
                 from_player: *from_player,
-                data: serde_json::value::to_raw_value(data).expect("raw twin payload"),
+                data: crate::protocol::raw_relay::RelayPayload::from(
+                    &*serde_json::value::to_raw_value(data).expect("raw twin payload"),
+                ),
                 seq: *seq,
                 epoch: *epoch,
                 class: *class,
@@ -5666,7 +5668,7 @@ mod tests {
                 .expect("payload text");
                 let raw = |seq, epoch, class, key| ServerMessage::GameDataRaw {
                     from_player: Uuid::from_u128(sender),
-                    data: serde_json::value::RawValue::from_string(payload.clone())
+                    data: crate::protocol::raw_relay::RelayPayload::from_json(payload.clone())
                         .expect("raw payload"),
                     seq,
                     epoch,
@@ -5715,7 +5717,7 @@ mod tests {
     ) -> ServerMessage {
         ServerMessage::GameDataRaw {
             from_player: player_a(),
-            data: serde_json::value::RawValue::from_string(payload.to_owned())
+            data: crate::protocol::raw_relay::RelayPayload::from_json(payload.to_owned())
                 .expect("raw payload fixture"),
             seq,
             epoch,

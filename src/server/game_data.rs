@@ -998,7 +998,7 @@ pub(crate) enum TextGameDataPayload {
     /// Decoded by the typed parse. The relay writes it in serde_json's form.
     Value(serde_json::Value),
     /// Kept as received by the fast relay parse. The relay writes it as is.
-    Raw(Box<serde_json::value::RawValue>),
+    Raw(crate::protocol::raw_relay::RelayPayload),
 }
 
 impl TextGameDataPayload {

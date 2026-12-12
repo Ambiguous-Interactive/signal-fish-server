@@ -43,6 +43,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -95,6 +96,104 @@ impl<'a> RawRelayMessage<'a> {
         match self {
             Self::GameData { data, .. } => data,
             Self::Signal { signal, .. } => signal,
+        }
+    }
+}
+
+/// The serde name of serde_json's raw value. serde_json writes a struct with
+/// this name, and a field with this name, as the field's text, byte for byte.
+/// [`RawValue`] serializes through it, and so does [`RelayPayload`].
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// A relayed payload, kept as the JSON text that the client sent (#1929).
+///
+/// The text is one JSON value with no whitespace around it, which a fast
+/// relay parse checked. It serializes exactly as [`RawValue`] does, so every
+/// serializer writes the same output for both. It holds `Box<str>` and not
+/// `Box<RawValue>` because serde_json makes a `Box<RawValue>` only after a
+/// scan of its own, and the #1930 sonic-rs parse checks the text without
+/// serde_json.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayPayload(Box<str>);
+
+impl RelayPayload {
+    /// The payload text, as the client sent it.
+    pub fn get(&self) -> &str {
+        &self.0
+    }
+
+    /// A payload from `json`, which serde_json checks as one JSON value. It
+    /// drops whitespace around the value, as [`RawValue::from_string`] does.
+    /// For fixtures and tests; the relay parses use
+    /// [`parse_raw_game_data_owned`].
+    ///
+    /// # Errors
+    ///
+    /// When `json` is not one JSON value.
+    pub fn from_json(json: String) -> Result<Self, serde_json::Error> {
+        RawValue::from_string(json).map(|raw| Self::from(&*raw))
+    }
+}
+
+impl From<&RawValue> for RelayPayload {
+    fn from(raw: &RawValue) -> Self {
+        Self(raw.get().into())
+    }
+}
+
+impl fmt::Debug for RelayPayload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("RelayPayload")
+            .field(&format_args!("{}", self.get()))
+            .finish()
+    }
+}
+
+impl Serialize for RelayPayload {
+    /// The serialization of [`RawValue`] (serde_json 1.0.157, `raw.rs`).
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut raw = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
+        raw.serialize_field(RAW_VALUE_TOKEN, self.get())?;
+        raw.end()
+    }
+}
+
+/// A `GameData` frame that the fast path takes, with its payload owned.
+#[derive(Debug, Clone)]
+pub struct RawGameData {
+    /// The relayed payload.
+    pub data: RelayPayload,
+    /// The delivery class, if the frame names one.
+    pub class: Option<DeliveryClass>,
+    /// The coalescing key, if the frame names one.
+    pub key: Option<u32>,
+}
+
+/// The fast `GameData` parse that the server runs, with the payload owned.
+///
+/// The default build reads the frame with serde_json
+/// ([`parse_raw_game_data`]). With the `relay-sonic` feature, it reads the
+/// frame with sonic-rs (#1930): an experiment for measurement, without the
+/// differential fuzz parity that #1930 requires before any adoption.
+/// `None` means that the caller must parse the frame with `ClientMessage`.
+pub fn parse_raw_game_data_owned(text: &str) -> Option<RawGameData> {
+    #[cfg(feature = "relay-sonic")]
+    {
+        sonic::parse_game_data(text)
+    }
+    #[cfg(not(feature = "relay-sonic"))]
+    {
+        match parse_raw_game_data(text)? {
+            RawRelayMessage::GameData { data, class, key } => Some(RawGameData {
+                data: RelayPayload::from(data),
+                class,
+                key,
+            }),
+            RawRelayMessage::Signal { .. } => None,
         }
     }
 }
@@ -582,6 +681,99 @@ impl<'de> Visitor<'de> for PayloadKey {
     {
         Self::check(key)?;
         Ok(Cow::Owned(key.to_owned()))
+    }
+}
+
+/// The fast `GameData` parse read through sonic-rs (#1930, `relay-sonic`).
+///
+/// It runs the serde_json fast path's steps with sonic-rs: the same early
+/// decline, the same envelope rules and content field rules, and the same
+/// payload check. sonic-rs checks the payload syntax while it skips the
+/// payload into a `LazyValue`, so it scans the payload twice, where
+/// serde_json scans it three times. It takes only `GameData` frames.
+#[cfg(feature = "relay-sonic")]
+mod sonic {
+    use std::marker::PhantomData;
+
+    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, Visitor};
+    use serde::Deserialize;
+
+    use super::{
+        declines_early, next_relevant_key, EnvelopeKey, ObjectOnly, PayloadCheck, RawGameData,
+        RelayKind, RelayKindSeed, RelayPayload, GAME_DATA_TAG, PAYLOAD_MAX_DEPTH,
+    };
+    use crate::protocol::delivery::DeliveryClass;
+    use crate::protocol::messages::deserialize_present_optional;
+
+    /// The `GameData` content, with the field rules of
+    /// `ClientMessage::GameData` and the payload kept as sent.
+    #[derive(Deserialize)]
+    struct GameDataFields<'a> {
+        #[serde(borrow)]
+        data: sonic_rs::LazyValue<'a>,
+        #[serde(default, deserialize_with = "deserialize_present_optional")]
+        class: Option<DeliveryClass>,
+        #[serde(default, deserialize_with = "deserialize_present_optional")]
+        key: Option<u32>,
+    }
+
+    /// The envelope object, as [`super::Envelope`] reads it, for `GameData`
+    /// only.
+    struct Envelope;
+
+    impl<'de> Visitor<'de> for Envelope {
+        type Value = GameDataFields<'de>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a GameData client message object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            if !matches!(next_relevant_key(&mut map)?, Some(EnvelopeKey::Tag)) {
+                return Err(de::Error::custom("the fast path needs `type` first"));
+            }
+            if !matches!(map.next_value_seed(RelayKindSeed)?, RelayKind::GameData) {
+                return Err(de::Error::custom(
+                    "the sonic-rs fast path takes GameData only",
+                ));
+            }
+            if !matches!(next_relevant_key(&mut map)?, Some(EnvelopeKey::Content)) {
+                return Err(de::Error::custom("the fast path needs `data` after `type`"));
+            }
+            let fields: GameDataFields<'de> = map.next_value_seed(ObjectOnly(PhantomData))?;
+            if next_relevant_key(&mut map)?.is_some() {
+                return Err(de::Error::custom("duplicate `type` or `data`"));
+            }
+            Ok(fields)
+        }
+    }
+
+    /// [`super::parse_raw_game_data_owned`] with sonic-rs.
+    pub(super) fn parse_game_data(text: &str) -> Option<RawGameData> {
+        if declines_early(text, GAME_DATA_TAG) {
+            return None;
+        }
+        let mut deserializer = sonic_rs::Deserializer::from_str(text);
+        let fields = Deserializer::deserialize_map(&mut deserializer, Envelope).ok()?;
+        deserializer.end().ok()?;
+        let payload = fields.data.as_raw_str();
+        let mut keys = Vec::new();
+        let mut check = sonic_rs::Deserializer::from_str(payload);
+        PayloadCheck {
+            depth_left: PAYLOAD_MAX_DEPTH,
+            keys: &mut keys,
+        }
+        .deserialize(&mut check)
+        .ok()?;
+        check.end().ok()?;
+        Some(RawGameData {
+            data: RelayPayload(payload.into()),
+            class: fields.class,
+            key: fields.key,
+        })
     }
 }
 
@@ -1437,8 +1629,159 @@ mod tests {
             )
     }
 
+    /// [`RelayPayload`] serializes as [`RawValue`] does, with serde_json and
+    /// with MessagePack.
+    #[test]
+    fn relay_payload_serializes_like_raw_value() {
+        for text in [
+            r#"{"b":1, "a":[1.50,2]}"#,
+            "null",
+            r#""\u00e9""#,
+            "[1e2]",
+            "-0",
+        ] {
+            let raw = RawValue::from_string(text.to_owned()).expect("valid raw value");
+            let payload = RelayPayload::from_json(text.to_owned()).expect("valid payload");
+            assert_eq!(payload.get(), text);
+            assert_eq!(
+                serde_json::to_string(&payload).expect("payload encodes"),
+                serde_json::to_string(&raw).expect("raw value encodes"),
+            );
+            assert_eq!(
+                serde_json::to_string(&payload).expect("payload encodes"),
+                text
+            );
+            assert_eq!(
+                rmp_serde::to_vec_named(&payload).expect("payload encodes"),
+                rmp_serde::to_vec_named(&raw).expect("raw value encodes"),
+            );
+        }
+        assert_eq!(
+            RelayPayload::from_json(" [1] ".to_owned())
+                .expect("valid payload")
+                .get(),
+            "[1]"
+        );
+        assert!(RelayPayload::from_json("[1".to_owned()).is_err());
+        assert!(RelayPayload::from_json("1 2".to_owned()).is_err());
+    }
+
+    /// The owned `GameData` parse that the default build runs: the payload
+    /// text, the class, and the key.
+    #[cfg(feature = "relay-sonic")]
+    fn serde_json_game_data(text: &str) -> Option<(String, Option<DeliveryClass>, Option<u32>)> {
+        match parse_raw_game_data(text)? {
+            RawRelayMessage::GameData { data, class, key } => {
+                Some((data.get().to_owned(), class, key))
+            }
+            RawRelayMessage::Signal { .. } => None,
+        }
+    }
+
+    /// The same parse with the `relay-sonic` feature.
+    #[cfg(feature = "relay-sonic")]
+    fn sonic_game_data(text: &str) -> Option<(String, Option<DeliveryClass>, Option<u32>)> {
+        sonic::parse_game_data(text)
+            .map(|message| (message.data.get().to_owned(), message.class, message.key))
+    }
+
+    /// The owned parse keeps what the borrowed parse reads.
+    #[test]
+    fn owned_game_data_parse_keeps_the_payload_class_and_key() {
+        let frame = r#"{"type":"GameData","data":{"key":7,"class":"latest","data":{ "x" : 1 }}}"#;
+        let owned = parse_raw_game_data_owned(frame).expect("the fast path takes the frame");
+        assert_eq!(owned.data.get(), r#"{ "x" : 1 }"#);
+        assert_eq!(owned.class, Some(DeliveryClass::Latest));
+        assert_eq!(owned.key, Some(7));
+        assert!(parse_raw_game_data_owned(&signal("{}")).is_none());
+    }
+
+    /// Frames at the edges of the fast path's rules. The sonic-rs parse must
+    /// take the frames that the serde_json parse takes, with the same payload
+    /// text, class, and key, and decline the others.
+    #[cfg(feature = "relay-sonic")]
+    #[test]
+    fn sonic_parse_matches_the_serde_json_parse_on_edge_frames() {
+        let mut frames = vec![
+            game_data(r#"{"b":1, "a":[1.50,2]}"#),
+            game_data("null"),
+            game_data(r#""\u00e9""#),
+            game_data("1e400"),
+            game_data("-1e400"),
+            game_data("1e-400"),
+            game_data("18446744073709551616"),
+            game_data(r#""\ud800""#),
+            game_data(r#""\udc00x""#),
+            game_data(r#""\ud83d\ude00""#),
+            game_data(r#"{"a":1,"a":2}"#),
+            game_data(r#"{"a":1,"\u0061":2}"#),
+            game_data(r#"{"$serde_json::private::RawValue":"[1]"}"#),
+            game_data(r#"{"$serde_json::private::Number":"1"}"#),
+            game_data("[1,]"),
+            game_data("01"),
+            game_data(r#""a\x""#),
+            game_data("tru"),
+            game_data(&nested('[', 125)),
+            game_data(&nested('[', 126)),
+            game_data(&nested('{', 125)),
+            game_data(&nested('{', 126)),
+            r#"{"type":"GameData","data":{"key":7,"class":"latest","data":[1e2]}}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1,"class":null}}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1,"key":null}}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1,"key":4294967296}}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1,"key":-1}}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1,"class":"loud"}}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1,"data":2}}"#.to_owned(),
+            r#"{"type":"GameData","data":{"class":"latest"}}"#.to_owned(),
+            r#"{"type":"GameData","data":[1]}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1},"type":"GameData"}"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1}} x"#.to_owned(),
+            r#"{"type":"GameData","data":{"data":1}"#.to_owned(),
+            r#"{"data":{"data":1},"type":"GameData"}"#.to_owned(),
+            r#"{"type":"Game\u0044ata","data":{"data":1}}"#.to_owned(),
+            r#"{"\u0074ype":"GameData","dat\u0061":{"dat\u0061":2}}"#.to_owned(),
+            r#" { "type" : "GameData" , "data" : { "data" : { "x" : 1 } , "class" : "volatile" } } "#
+                .to_owned(),
+            r#"{"x":1e400,"type":"GameData","y":"\ud800","data":{"data":1,"z":1e400},"w":[[[]]]}"#
+                .to_owned(),
+            r#"{"type":"GameData","data":{"q":"\udc00","data":{"a":1},"key":1,"class":"latest"}}"#
+                .to_owned(),
+            r#"{"type":"Signal","data":{"data":1}}"#.to_owned(),
+            r#"{"type":"Sign\u0061l","data":{"data":1}}"#.to_owned(),
+            r#"{"type":1,"data":{"data":1}}"#.to_owned(),
+            "[]".to_owned(),
+            String::new(),
+            signal(r#"{"Offer":"v=0"}"#),
+        ];
+        let wide: Vec<String> = (0..12)
+            .map(|index| format!(r#""k{index}":{index}"#))
+            .collect();
+        frames.push(game_data(&format!("{{{}}}", wide.join(","))));
+        frames.push(game_data(&format!("{{{},\"k3\":0}}", wide.join(","))));
+        let mut differences = Vec::new();
+        for frame in &frames {
+            let expected = serde_json_game_data(frame);
+            let found = sonic_game_data(frame);
+            if found != expected {
+                differences.push(format!(
+                    "{frame}: serde_json {expected:?}, sonic-rs {found:?}"
+                ));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// The sonic-rs parse takes the frames that the serde_json parse takes,
+        /// with the same payload text, class, and key.
+        #[cfg(feature = "relay-sonic")]
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn sonic_parse_matches_the_serde_json_parse(frame in frames()) {
+            prop_assert_eq!(sonic_game_data(&frame.text), serde_json_game_data(&frame.text));
+        }
 
         /// Each fast-path result has the typed parse's meaning. For a frame
         /// with `type` first, a string relay tag, object content, and no

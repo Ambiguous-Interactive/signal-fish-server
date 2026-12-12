@@ -1,4 +1,4 @@
-use crate::protocol::raw_relay::{parse_raw_game_data, RawRelayMessage};
+use crate::protocol::raw_relay::{parse_raw_game_data_owned, RawGameData};
 use crate::protocol::{msgpack_depth_within, ClientMessage, ErrorCode, MSGPACK_MAX_NESTING_DEPTH};
 use crate::security::{
     derive_server_nonce_secret, ActiveTokenBinding, ClientCertificateFingerprint,
@@ -193,13 +193,8 @@ pub(super) fn parse_client_text_frame(
     binding: Option<&TokenBindingHandshake>,
 ) -> Result<ClientMessage, TokenBindingViolation> {
     if binding.is_none() {
-        if let Some(RawRelayMessage::GameData { data, class, key }) = parse_raw_game_data(raw_text)
-        {
-            return Ok(ClientMessage::GameDataRaw {
-                data: data.to_owned(),
-                class,
-                key,
-            });
+        if let Some(RawGameData { data, class, key }) = parse_raw_game_data_owned(raw_text) {
+            return Ok(ClientMessage::GameDataRaw { data, class, key });
         }
     }
     parse_client_message(raw_text, binding)

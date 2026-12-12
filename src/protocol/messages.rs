@@ -176,7 +176,7 @@ pub enum ClientMessage {
     #[doc(hidden)]
     #[serde(rename = "GameData", skip_deserializing)]
     GameDataRaw {
-        data: Box<serde_json::value::RawValue>,
+        data: crate::protocol::raw_relay::RelayPayload,
         /// As on [`ClientMessage::GameData`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<DeliveryClass>,
@@ -900,7 +900,7 @@ pub enum ServerMessage {
     #[serde(rename = "GameData", skip_deserializing)]
     GameDataRaw {
         from_player: PlayerId,
-        data: Box<serde_json::value::RawValue>,
+        data: crate::protocol::raw_relay::RelayPayload,
         /// The relay sequence number, as on [`ServerMessage::GameData`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,

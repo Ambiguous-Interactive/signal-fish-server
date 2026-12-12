@@ -657,8 +657,11 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
         }),
         Scenario::V3JsonRawText => Arc::new(ServerMessage::GameDataRaw {
             from_player: SENDER_ID,
-            data: serde_json::value::to_raw_value(&data)
-                .expect("representative payload must encode as raw JSON text"),
+            data: signal_fish_server::protocol::raw_relay::RelayPayload::from_json(
+                serde_json::to_string(&data)
+                    .expect("representative payload must encode as JSON text"),
+            )
+            .expect("representative payload must be one JSON value"),
             seq: Some(seq),
             epoch: Some(1),
             class: Some(DeliveryClass::Reliable),

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `relay-sonic`, an experimental cargo feature, off by default. The fast `GameData` relay parse then reads frames with sonic-rs instead of serde_json, with the
+  same rules and the same payload check. It exists for the #1930 end-to-end CPU measurement and lacks the differential fuzz parity that #1930 requires before
+  any adoption, so production builds must not enable it (#1930).
+
+### Changed
+
+- The relayed `GameData` payload is held as checked JSON text instead of a serde_json `RawValue`, and serializes the same way. The wire does not change (#1930).
+
 ## [0.16.1] - 2026-12-12
 
 ### Added

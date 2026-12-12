@@ -70,6 +70,10 @@ allocation-tracking = []
 # simd-json for the `json_parser_bakeoff` benchmark only; production code never
 # uses them.
 json-bakeoff = ["allocation-tracking", "dep:simd-json", "dep:sonic-rs"]
+# Experiment for the #1930 end-to-end measurement: the fast GameData relay parse
+# reads frames with sonic-rs instead of serde_json. Off by default, and without
+# the differential fuzz parity that #1930 requires before any adoption.
+relay-sonic = ["dep:sonic-rs"]
 
 # The signaling server carries no `unsafe` block and must not acquire one by
 # accident. `forbid` (not `deny`) is deliberate: it cannot be re-enabled by a
