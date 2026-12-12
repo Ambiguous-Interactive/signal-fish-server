@@ -238,6 +238,50 @@ signal.yourgame.com {
 
 ```
 
+### Without a reverse proxy, behind a CDN
+
+A CDN such as CloudFront can face clients while the server terminates TLS and takes over the jobs that an origin nginx does (#1975, #1993, #1994).
+Each nginx job has a server setting:
+
+| nginx job | Server setting |
+| --- | --- |
+| TLS termination and certificate renewal | `security.transport.tls` (built-in TLS), and `SIGHUP` reloads a renewed certificate ([reload](run-modes.md#reload-the-tls-certificate)) |
+| Refuse requests that did not come through the CDN | `security.origin_gate` with the secret that the CDN adds as a custom origin header ([gate](run-modes.md#origin-header-gate)) |
+| Route only some paths | `security.origin_gate.allowed_paths`; other paths get 404 |
+| Pass the client address | `security.origin_gate.client_ip_source`, so the per-IP limit counts clients, not CDN edges |
+| Add security headers | `security.security_headers` ([headers](run-modes.md#security-headers)) |
+| Log the probe attempt ID | The upgrade log lines carry `probe_attempt_id` from `X-Signal-Fish-Probe-Attempt-Id` ([health checks](#health-checks)) |
+| Local health check on loopback | `security.origin_gate.exempt_loopback`: loopback peers need no header and reach every path |
+
+```bash
+export SIGNAL_FISH__SECURITY__TRANSPORT__TLS__ENABLED=true
+export SIGNAL_FISH__SECURITY__TRANSPORT__TLS__CERTIFICATE_PATH=/etc/ssl/signal-fish/fullchain.pem
+export SIGNAL_FISH__SECURITY__TRANSPORT__TLS__PRIVATE_KEY_PATH=/etc/ssl/signal-fish/privkey.pem
+export SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED=true
+export SIGNAL_FISH__SECURITY__ORIGIN_GATE__SECRET="$ORIGIN_SECRET"
+export SIGNAL_FISH__SECURITY__ORIGIN_GATE__ALLOWED_PATHS='["/v2/health","/v2/ws","/v3/ws"]'
+export SIGNAL_FISH__SECURITY__ORIGIN_GATE__EXEMPT_LOOPBACK=true
+export SIGNAL_FISH__SECURITY__ORIGIN_GATE__CLIENT_IP_SOURCE=cloudfront-viewer-address
+export SIGNAL_FISH__SECURITY__SECURITY_HEADERS=true
+```
+
+On the CDN side:
+
+- Add the secret as a custom origin header named `x-signal-fish-origin` (or the name in `security.origin_gate.header`).
+- With `cloudfront-viewer-address`, add `CloudFront-Viewer-Address` to the origin request policy. Without it, the server keeps the CDN edge address and logs the
+  missing header at debug level.
+- Keep the CDN's own response headers policy, if any, from adding the same five headers again.
+
+The release binaries and the container image include built-in TLS (`--features tls`). A renewal hook sends `SIGHUP` to the server process after it
+writes the new files.
+
+Limits:
+
+- The gate answers a request, not a connection. A client that reaches the origin address directly can still open TCP and TLS connections and get 403. Allow only
+  the CDN to reach the port, for example with CloudFront's origin-facing managed prefix list in the security group.
+- A proxy also absorbs idle and slowloris-style connections; see [idle connections](#idle-connections-and-http2) for the deadlines that the server applies itself.
+- The gate does not cover the `legacy-fullmesh` listener. Do not expose that port.
+
 ### Idle Connections and HTTP/2
 
 The signaling routes accept HTTP/1.1 WebSocket upgrades with GET and HTTP/2 WebSocket upgrades with extended CONNECT (RFC 8441). A reverse proxy must support extended CONNECT to
