@@ -273,8 +273,9 @@ On the CDN side:
 - Forward the viewer headers that the server reads. CloudFront's managed `AllViewerExceptHostHeader` origin request policy forwards every viewer header
   except `Host`, plus the viewer location headers, `CloudFront-Viewer-Address` among them. A custom policy must list at least `Sec-WebSocket-Key`,
   `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions` (the WebSocket handshake), `X-Signal-Fish-Probe-Attempt-Id` (probe
-  correlation), and `CloudFront-Viewer-Address` (with `cloudfront-viewer-address`). Without that header, the server keeps the CDN edge address and logs the
-  missing header at debug level.
+  correlation), and `CloudFront-Viewer-Address` (with `cloudfront-viewer-address`). Without that header, the server keeps the CDN edge address. To confirm
+  that it arrives, run with `RUST_LOG=signal_fish_server::security::origin_gate=debug`: a request without it logs `origin gate: no valid client address
+  header`.
 - Keep the CDN's own response headers policy, if any, from adding the same five headers again.
 
 Limits:
