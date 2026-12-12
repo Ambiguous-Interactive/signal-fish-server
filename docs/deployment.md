@@ -270,12 +270,16 @@ On the CDN side:
 - Point the origin at the server's TLS listener: protocol policy HTTPS only, and the HTTPS port of the server (3536 unless `port` or a port mapping changes
   it). The origin domain name must match a name in the server certificate.
 - Add the secret as a custom origin header named `x-signal-fish-origin` (or the name in `security.origin_gate.header`).
-- Forward the viewer headers that the server reads. CloudFront's managed `AllViewerExceptHostHeader` origin request policy forwards every viewer header
-  except `Host`, plus the viewer location headers, `CloudFront-Viewer-Address` among them. A custom policy must list at least `Sec-WebSocket-Key`,
-  `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions` (the WebSocket handshake), `X-Signal-Fish-Probe-Attempt-Id` (probe
-  correlation), and `CloudFront-Viewer-Address` (with `cloudfront-viewer-address`). Without that header, the server keeps the CDN edge address. To confirm
-  that it arrives, run with `RUST_LOG=signal_fish_server::security::origin_gate=debug`: a request without it logs `origin gate: no valid client address
-  header`.
+- Use the managed `CachingDisabled` cache policy. The server sends no `Cache-Control` header, so a caching policy can keep serving a `/v2/health` 200
+  after the origin fails.
+- Forward the viewer headers that the server reads. AWS documents that the managed `AllViewerExceptHostHeader` origin request policy forwards every
+  viewer header except `Host`, plus the viewer location headers, `CloudFront-Viewer-Address` among them. A custom policy must list at least:
+  - `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions`, for the WebSocket handshake;
+  - `Origin`, when `security.cors_origins` is a list. The server accepts an upgrade without `Origin` for native clients, so a policy that drops it
+    bypasses the browser origin check;
+  - `X-Signal-Fish-Probe-Attempt-Id`, for probe correlation;
+  - `CloudFront-Viewer-Address`, with `cloudfront-viewer-address`. Without it, the server keeps the CDN edge address. To confirm that it arrives, run
+    with `RUST_LOG=signal_fish_server::security::origin_gate=debug`: a request without it logs `origin gate: no valid client address header`.
 - Keep the CDN's own response headers policy, if any, from adding the same five headers again.
 
 Limits:
@@ -285,8 +289,8 @@ Limits:
 - A proxy also absorbs idle and slowloris-style connections; see [idle connections](#idle-connections-and-http2) for the deadlines that the server applies itself.
 - The gate does not cover the `legacy-fullmesh` listener. Do not expose that port.
 - A health checker that is not on loopback, such as a load balancer or a Kubernetes kubelet, gets 403 without the gate header and 404 for a path outside
-  `allowed_paths`. It must use HTTPS and send the header (a kubelet `httpGet` probe takes `httpHeaders`), or the check must run on the host or in the
-  container and reach the server over loopback.
+  `allowed_paths`. The security group must also admit the checker's source address, which is not in the CDN's prefix list. The checker must use
+  HTTPS and send the header (a kubelet `httpGet` probe takes `httpHeaders`). Otherwise, run the check on the host or in the container over loopback.
 
 ### Idle Connections and HTTP/2
 
