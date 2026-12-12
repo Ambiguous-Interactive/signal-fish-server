@@ -1720,7 +1720,7 @@ mod tests {
             game_data("[1,]"),
             game_data("01"),
             game_data(r#""a\x""#),
-            game_data("tru"),
+            game_data("NaN"),
             game_data(&nested('[', 125)),
             game_data(&nested('[', 126)),
             game_data(&nested('{', 125)),
