@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `security.origin_gate.allowed_paths`, an optional list of exact paths. With it, a request that passes the origin gate may reach only those paths; any other path
   gets 404, as a proxy that routes only some locations does. Empty, the default, allows every path. Exempt loopback peers reach every path. Startup
   refuses an entry that is not an RFC 3986 request path, such as one with a query, a backslash or a broken `%XX` escape (#1975).
+- The WebSocket upgrade log lines (accepted, rejected, and failed after the 101 response) now carry `probe_attempt_id` when the request has one valid
+  `x-signal-fish-probe-attempt-id` header: 1 to 64 ASCII letters, digits or hyphens. Other values are not logged. This joins an upgrade probe failure to
+  the server log without a reverse proxy (#1994).
 
 ## [0.16.0] - 2026-12-12
 

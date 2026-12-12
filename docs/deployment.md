@@ -432,9 +432,11 @@ HTTP rejections identify `rejected_origin`, `rejected_draining`, `rejected_token
 server regression cannot masquerade as a client attack). An accepted upgrade whose socket handover fails after the 101 response (the transport died mid-handover) additionally logs
 a warning with the same request ID and counts `signal_fish_websocket_upgrades_failed_after_accept_total` (reported beside the outcome lanes, not part of them: the attempts/outcomes
 conservation sum is unaffected). The server logs the same fields with the transport peer IP and status. Behind a reverse proxy, `peer_ip` is normally the proxy's address; Signal
-Fish does not infer an end-client address from untrusted forwarding headers. Missing headers mean the probe cannot confirm that the handler completed; possible causes include DNS,
-TLS, listener or reverse-proxy failure, framework rejection, and an intermediary stripping response headers. Correlate the printed probe attempt ID and nginx request ID before
-assigning the boundary.
+Fish does not infer an end-client address from untrusted forwarding headers. Each probe request sends a fresh `x-signal-fish-probe-attempt-id`. When the request carries exactly
+one such header of 1 to 64 ASCII letters, digits or hyphens, the server adds it to the same log lines as `probe_attempt_id` (#1994); other values are not logged. Missing headers
+mean the probe cannot confirm that the handler completed; possible causes include DNS, TLS, listener or reverse-proxy failure, framework rejection, and an intermediary stripping
+response headers. Correlate the printed probe attempt ID with the server log, and with the proxy's request ID when a proxy is in front, before assigning the boundary. Rejected
+upgrades are logged at most once per peer and outcome in each quiet period, so a repeated rejection may appear only as a `suppressed_repeats` count.
 
 The JSON snapshot exposes the same conservation boundary at `metricsSnapshot.connections.websocket_upgrades`. Prometheus exports `signal_fish_websocket_upgrade_attempts_total` and
 `signal_fish_websocket_upgrade_outcomes_total{outcome=...}`; after in-flight handlers settle, attempts equal the sum of all outcomes. The repository's scheduled Public WebSocket
