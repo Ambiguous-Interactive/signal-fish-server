@@ -9,6 +9,14 @@
 # Human tag pushes enter through release.yml so required CI is verified before
 # this workflow is called; Docker Publish has no independent tag-push path.
 #
+# PGO (issue #1931): when release.yml passes `pgo_profiles: true`, this
+# workflow downloads the `pgo-image-profile-*` artifacts that pgo-profile.yml
+# uploaded in the same run and passes them to the build as the `pgo` named
+# context, so the amd64 and arm64 images build with -Cprofile-use. The
+# Dockerfile fails the build when a profile does not cover the server.
+# Main-branch pushes and manual backfills pass no profiles and build generic
+# images.
+#
 # Every release image is one multi-architecture manifest covering linux/amd64,
 # linux/arm64, and linux/arm/v7. Version tags are immutable: retries reuse a
 # verified digest and repair missing aliases, but never move an existing version
@@ -78,6 +86,11 @@ on:
         description: "Exact 40-character source commit SHA"
         required: true
         type: string
+      pgo_profiles:
+        description: "Build amd64 and arm64 with the pgo-image-profile-* artifacts of this run"
+        required: false
+        type: boolean
+        default: false
     outputs:
       digest:
         description: "Verified multi-architecture manifest digest"
@@ -332,6 +345,26 @@ jobs:
           VERIFY_RELEASE_IMAGE_SCRIPT: ${{ github.workspace }}/publication-tools/scripts/verify-release-image.sh
         run: bash publication-tools/scripts/reuse-verified-image.sh
 
+      - name: Download PGO profiles
+        if: inputs.pgo_profiles && steps.existing.outputs.reuse != 'true'
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: pgo-image-profile-*
+          path: ${{ runner.temp }}/pgo
+          merge-multiple: true
+
+      - name: Check PGO profiles
+        if: inputs.pgo_profiles && steps.existing.outputs.reuse != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            if [ ! -s "$RUNNER_TEMP/pgo/$triple.profdata" ]; then
+              echo "::error::The image PGO profile for $triple is missing."
+              exit 1
+            fi
+          done
+
       - name: Prepare Docker metadata
         id: meta
         if: steps.existing.outputs.reuse != 'true'
@@ -414,6 +447,9 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
+          # The Dockerfile's empty `pgo` stage keeps the build generic unless
+          # this context replaces it.
+          build-contexts: ${{ inputs.pgo_profiles && format('pgo={0}/pgo', runner.temp) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

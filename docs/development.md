@@ -190,6 +190,12 @@ sets of profiles on GitHub-hosted x86_64 (`ubuntu-latest`) and aarch64
 Start the workflow by hand, or call it with a `source_revision`. A dispatch
 with `verify` also builds the binaries and the images with the new profiles.
 
+`release.yml` calls the workflow for every release. The Linux x86_64 and
+aarch64 binaries build natively with `scripts/pgo-build.sh`, the amd64 and
+arm64 images get the image profiles as the `pgo` build context, and the
+release attaches both sets of profiles. A source without training support
+builds generic artifacts.
+
 ### With Optional Features
 
 ```bash

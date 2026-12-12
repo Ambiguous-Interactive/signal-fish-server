@@ -8346,6 +8346,94 @@ fn test_pgo_profiles_train_on_the_hosts_that_build_the_release() {
     }
 }
 
+#[test]
+fn test_release_builds_with_the_trained_pgo_profiles() {
+    // Issue #1931: a release trains its PGO profiles (pgo-profile.yml) and
+    // builds the Linux binaries and the amd64/arm64 images with them. Each
+    // Linux binary builds natively on the runner type that trained its
+    // profile, because a profile matches only a build on the same host
+    // architecture. Main-branch images and the other targets stay generic.
+    let root = repo_root();
+    let release = read_live_file(&root.join(".github/workflows/release.yml"));
+    for (name, required) in [
+        ("pgo-profile", "uses: ./.github/workflows/pgo-profile.yml"),
+        (
+            "pgo-profile",
+            "source_revision: ${{ needs.resolve-release.outputs.source_revision }}",
+        ),
+        (
+            "publish-container",
+            "pgo_profiles: ${{ needs.pgo-profile.outputs.trained == 'true' }}",
+        ),
+        (
+            "build-binaries",
+            "needs: [resolve-release, ensure-tag, pgo-profile]",
+        ),
+        (
+            "build-binaries",
+            r#"bash scripts/pgo-build.sh "$PGO_PROFILE""#,
+        ),
+        ("attach-binaries", "pattern: pgo-profile-*"),
+        ("attach-binaries", "pattern: pgo-image-profile-*"),
+        ("attach-binaries", "-name '*.profdata'"),
+    ] {
+        let job = extract_workflow_job_block(&release, name)
+            .unwrap_or_else(|| panic!("release.yml must define {name}"));
+        assert!(
+            job.contains(required),
+            "release.yml job {name} must wire the PGO profiles; missing `{required}`"
+        );
+    }
+
+    let pgo_workflow = read_live_file(&root.join(".github/workflows/pgo-profile.yml"));
+    let pgo_documents = Yaml::load_from_str(&pgo_workflow).expect("pgo-profile.yml must parse");
+    let training_runners: BTreeMap<_, _> = pgo_documents[0]["jobs"]["train"]["strategy"]["matrix"]
+        ["include"]
+        .as_sequence()
+        .expect("pgo-profile.yml train must declare a matrix")
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry.as_mapping_get("target")?.as_str()?,
+                entry.as_mapping_get("os")?.as_str()?,
+            ))
+        })
+        .collect();
+    let release_documents = Yaml::load_from_str(&release).expect("release.yml must parse");
+    let pgo_builds: BTreeMap<_, _> = release_documents[0]["jobs"]["build-binaries"]["strategy"]
+        ["matrix"]["include"]
+        .as_sequence()
+        .expect("build-binaries must declare a matrix")
+        .iter()
+        .filter(|entry| entry.as_mapping_get("pgo").and_then(Yaml::as_bool) == Some(true))
+        .filter_map(|entry| {
+            Some((
+                entry.as_mapping_get("target")?.as_str()?,
+                entry.as_mapping_get("os")?.as_str()?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        pgo_builds, training_runners,
+        "each PGO binary must build natively on the runner type that trained its profile"
+    );
+
+    let docker_publish = read_live_file(&root.join(".github/workflows/docker-publish.yml"));
+    for required in [
+        "pgo_profiles:",
+        "default: false",
+        "pattern: pgo-image-profile-*",
+        "x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu",
+        "build-contexts: ${{ inputs.pgo_profiles && format('pgo={0}/pgo', runner.temp) || '' }}",
+    ] {
+        assert!(
+            docker_publish.contains(required),
+            "docker-publish.yml must pass the image profiles only when a release asks; \
+             missing `{required}`"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_release_binary_feature_selection_preserves_historical_sources() {
@@ -8457,10 +8545,13 @@ fn test_release_binary_attach_job_preserves_partial_success_gate() {
         .expect("attach-binaries must define an explicit job-level if condition");
 
     assert!(
-        attach_job.contains("needs: [resolve-release, publish-container, publish, build-binaries]"),
-        "attach-binaries must depend on release identity, the verified container digest, \
-         `publish`, and `build-binaries` so the Release can be revalidated and all binary matrix \
-         legs have finished before the single asset upload starts.\nJob block:\n{attach_job}"
+        attach_job.contains(
+            "needs: [resolve-release, pgo-profile, publish-container, publish, build-binaries]"
+        ),
+        "attach-binaries must depend on release identity, the PGO profiles, the verified \
+         container digest, `publish`, and `build-binaries` so the Release can be revalidated and \
+         all binary matrix legs have finished before the single asset upload starts.\nJob \
+         block:\n{attach_job}"
     );
     assert!(
         attach_if.contains("!cancelled()")
@@ -8509,10 +8600,36 @@ fn test_release_workflow_skips_binary_attach_when_no_artifacts_exist() {
         );
     }
 
-    for step_name in [
-        "Checkout repository",
-        "Download all binary artifacts",
-        "Attach binaries to release",
+    // `attach` also covers the PGO profiles (issue #1931): the container
+    // profiles describe the published image even when every binary build
+    // failed, so they attach on their own. The binary download alone stays on
+    // the artifact count.
+    assert!(
+        attach_job.contains(r#"if [ "$artifact_count" -gt 0 ] || [ "$PGO_TRAINED" = true ]; then"#),
+        "attach-binaries must attach when there are binaries or trained PGO profiles.\n\
+         Job block:\n{attach_job}"
+    );
+    for (step_name, gate) in [
+        (
+            "Checkout repository",
+            "if: steps.binary-artifacts.outputs.attach == 'true'",
+        ),
+        (
+            "Download all binary artifacts",
+            "if: steps.binary-artifacts.outputs.count != '0'",
+        ),
+        (
+            "Download binary PGO profiles",
+            "if: needs.pgo-profile.outputs.trained == 'true'",
+        ),
+        (
+            "Download image PGO profiles",
+            "if: needs.pgo-profile.outputs.trained == 'true'",
+        ),
+        (
+            "Attach binaries to release",
+            "if: steps.binary-artifacts.outputs.attach == 'true'",
+        ),
     ] {
         let marker = format!("      - name: {step_name}");
         let step_start = attach_job
@@ -8526,9 +8643,9 @@ fn test_release_workflow_skips_binary_attach_when_no_artifacts_exist() {
         let step_block = &attach_job[step_start..step_end];
 
         assert!(
-            step_block.contains("if: steps.binary-artifacts.outputs.count != '0'"),
-            "attach-binaries step `{step_name}` must be skipped when no binary \
-             artifacts exist.\nStep block:\n{step_block}"
+            step_block.contains(gate),
+            "attach-binaries step `{step_name}` must run only when `{gate}`, so that a \
+             release without binaries or profiles skips it.\nStep block:\n{step_block}"
         );
     }
 
@@ -8554,7 +8671,7 @@ fn test_release_path_calls_container_publication_directly() {
     );
 
     for required in [
-        "needs: [resolve-release, ensure-tag]",
+        "needs: [resolve-release, ensure-tag, pgo-profile]",
         "uses: ./.github/workflows/docker-publish.yml",
         "release_version: ${{ needs.resolve-release.outputs.version }}",
         "release_tag: ${{ needs.resolve-release.outputs.tag }}",
@@ -21367,7 +21484,7 @@ fn test_release_workflow_requires_preflight() {
     assert!(
         publication_readiness.contains("needs: [resolve-release, preflight]")
             && ensure_tag.contains("needs: [resolve-release, publication-readiness]")
-            && publish_container.contains("needs: [resolve-release, ensure-tag]")
+            && publish_container.contains("needs: [resolve-release, ensure-tag, pgo-profile]")
             && publish
                 .contains("needs: [resolve-release, publication-readiness, publish-container]"),
         "release.yml publication jobs must preserve the fail-closed dependency chain \
