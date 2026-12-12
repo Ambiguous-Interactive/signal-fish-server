@@ -104,12 +104,19 @@ pub mod allocation_benchmark {
     pub fn parse_client_text(text: &str) -> Result<(&'static str, usize), String> {
         let message = super::token_binding::parse_client_message(text, None)
             .map_err(|error| error.to_string())?;
-        let payload_len = match &message {
+        Ok(summarize_client_message(&message))
+    }
+
+    /// The wire `type` tag and the charged payload size of a typed message,
+    /// as [`parse_client_text`] returns them. The #1930 bake-off benches size
+    /// the messages of other parsers with it.
+    pub fn summarize_client_message(message: &ClientMessage) -> (&'static str, usize) {
+        let payload_len = match message {
             ClientMessage::GameData { data, .. } => game_data_json_len(data),
             ClientMessage::Signal { signal, .. } => game_data_json_len(signal),
             _ => 0,
         };
-        Ok((message.type_name(), payload_len))
+        (message.type_name(), payload_len)
     }
 
     /// Decode one inbound text frame on the production path, without token

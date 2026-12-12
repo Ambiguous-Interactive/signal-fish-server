@@ -1246,6 +1246,94 @@ owner chose that text over "on Graviton". In #1939 window 2, decode is
 6.4% of server CPU in c6i.large C4 (one profile, 1,038 samples). On
 c6g.large it is at most 4.9%.
 
+Steps 1-3 on local aarch64, 2026-12-12. The `json-bakeoff` feature adds
+sonic-rs 0.5.12 and simd-json 0.19.0 for two benches only:
+`json_parser_bakeoff` (Criterion) and `json_parser_bakeoff_allocations`.
+Both use the frozen #1924 corpus, and production code does not change.
+
+- Typed arms decode a `ClientMessage` with its `Value` payload:
+  `serde_json` (production), `sonic_rs` (`from_str`), `simd_json`
+  (`serde::from_slice` on a fresh copy of the frame; the server's frame is
+  shared and immutable, and simd-json parses in place) and
+  `simd_json_reuse` (the copy and the parse buffers kept between parses).
+- Relay arms decode the production path of a connection without token
+  binding: `serde_json` (production; three scans of the payload) and
+  `sonic_rs`, which runs the same early decline and the same payload check
+  through sonic-rs (`raw_relay::bakeoff`). sonic-rs checks the payload
+  syntax while it skips it into a `LazyValue`, so it scans the payload
+  twice.
+- Before they measure, both benches check every arm on all 28 frames.
+  Typed messages must re-encode to the bytes of the serde_json message, the
+  relay payloads must match, and every arm must return the tag and size of
+  production. All arms passed. This check covers only the corpus; parity
+  on invalid input is the job of the step 4 differential fuzz target.
+
+Host and method: the #1924 host (Qualcomm Oryon-1, not Neoverse), Rust
+1.94.0, the `bench` profile, serde_json 1.0.157. Source: `a6945ecc` plus
+this slice. Two full Criterion passes, each pinned to CPU 3 with `taskset`
+(`--warm-up-time 1 --measurement-time 4 --noplot`). The tables give the
+mean of the two middle estimates. The median difference between the
+passes is 3.4%. Allocation counts are per parse and repeat exactly.
+Raw output stays in the ignored `progress/` path.
+
+`json_bakeoff_typed`, time per parse (ratio to serde_json):
+
+| Case | `serde_json` | `sonic_rs` | `simd_json` | `simd_json_reuse` |
+| --- | --- | --- | --- | --- |
+| `game_data_float_64_type_first` | 546 ns | 499 ns (0.91) | 675 ns (1.24) | 520 ns (0.95) |
+| `game_data_float_256_type_first` (C4 shape) | 1.69 µs | 1.65 µs (0.97) | 1.88 µs (1.11) | 1.61 µs (0.96) |
+| `game_data_float_1024_type_first` | 6.23 µs | 6.44 µs (1.03) | 6.25 µs (1.00) | 5.98 µs (0.96) |
+| `game_data_float_4096_type_first` | 25.10 µs | 26.31 µs (1.05) | 24.00 µs (0.96) | 23.91 µs (0.95) |
+| `game_data_padding_64_type_first` | 309 ns | 274 ns (0.89) | 418 ns (1.35) | 254 ns (0.82) |
+| `game_data_padding_256_type_first` | 335 ns | 293 ns (0.87) | 561 ns (1.67) | 300 ns (0.90) |
+| `game_data_padding_1024_type_first` | 516 ns | 454 ns (0.88) | 824 ns (1.60) | 549 ns (1.06) |
+| `game_data_padding_4096_type_first` | 1.34 µs | 1.17 µs (0.87) | 1.78 µs (1.32) | 1.53 µs (1.14) |
+| `game_data_float_256_data_first` | 2.51 µs | 2.50 µs (1.00) | 2.66 µs (1.06) | 2.51 µs (1.00) |
+| `signal_sdp_offer` | 2.16 µs | 2.08 µs (0.96) | 2.31 µs (1.07) | 2.04 µs (0.94) |
+| `v3_sample_01_Authenticate` | 457 ns | 373 ns (0.82) | 702 ns (1.53) | 422 ns (0.92) |
+
+`json_bakeoff_relay`, time per parse (ratio to serde_json):
+
+| Case | `serde_json` | `sonic_rs` |
+| --- | --- | --- |
+| `game_data_float_64_type_first` | 425 ns | 349 ns (0.82) |
+| `game_data_float_256_type_first` (C4 shape) | 1.15 µs | 925 ns (0.81) |
+| `game_data_float_1024_type_first` | 4.33 µs | 3.44 µs (0.79) |
+| `game_data_float_4096_type_first` | 18.86 µs | 14.84 µs (0.79) |
+| `game_data_padding_64_type_first` | 293 ns | 252 ns (0.86) |
+| `game_data_padding_256_type_first` | 306 ns | 249 ns (0.81) |
+| `game_data_padding_1024_type_first` | 571 ns | 359 ns (0.63) |
+| `game_data_padding_4096_type_first` | 1.50 µs | 854 ns (0.57) |
+| `game_data_float_256_data_first` | 2.67 µs | 2.61 µs (0.98) |
+| `signal_sdp_offer` | 2.11 µs | 2.06 µs (0.97) |
+| `v3_sample_01_Authenticate` | 468 ns | 382 ns (0.82) |
+
+Allocation operations / bytes per parse, `game_data_float_256_type_first`:
+
+| Path | `serde_json` | `sonic_rs` | `simd_json` | `simd_json_reuse` |
+| --- | --- | --- | --- | --- |
+| typed | 15 / 2173 | 15 / 2173 | 25 / 7993 | 16 / 4309 |
+| relay | 3 / 272 | 2 / 264 | - | - |
+
+Result:
+
+- On the relay path, which carries every C4 frame, sonic-rs takes 0.81
+  of serde_json's time for the C4 frame shape (0.79-0.82 on the float
+  frames, 0.57-0.86 on string padding). It makes one allocation less.
+- On the typed path, sonic-rs is within 0.82-1.05 of serde_json. Building
+  the `Value` tree dominates.
+- simd-json with a fresh frame copy is slower than serde_json on 9 of these
+  11 frames and faster only on the 4 KiB float frame (0.96). It allocates
+  3.7 times the bytes for the C4 shape. With
+  reused buffers it is within 0.82-1.14 and still allocates twice the bytes.
+
+A projection, not a decision rule: a 19% cheaper decode on 6.4% of server
+CPU (c6i.large C4, the largest decode share measured) saves about 1.2% of
+server CPU. On c6g.large C4 (4.9%) it saves about 0.9%. The #1921 rule for
+a new dependency needs a gain of 5% or more in one aarch64 cell. Step 2
+still needs c6g.large and x86-64, with the default target and with
+`-C target-cpu=x86-64-v3`, which needs AWS.
+
 ### #1931 tuned builds
 
 Part 1, 2026-12-08: local aarch64 measurement. All arms build `b3632b43`

@@ -585,6 +585,35 @@ impl<'de> Visitor<'de> for PayloadKey {
     }
 }
 
+/// Bench-only access to the fast path for the #1930 SIMD JSON parser
+/// bake-off. The `json_parser_bakeoff` benches run the same early decline and
+/// the same payload check with other parsers' serde deserializers.
+#[cfg(feature = "json-bakeoff")]
+#[doc(hidden)]
+pub mod bakeoff {
+    use serde::de::{DeserializeSeed, Deserializer};
+
+    /// True when [`super::parse_raw_game_data`] declines `text` from its first
+    /// key alone.
+    pub fn declines_early_game_data(text: &str) -> bool {
+        super::declines_early(text, super::GAME_DATA_TAG)
+    }
+
+    /// The fast path's payload check, read through `deserializer`. The caller
+    /// checks that the input ends after the value.
+    pub fn check_payload<'de, D>(deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut keys = Vec::new();
+        super::PayloadCheck {
+            depth_left: super::PAYLOAD_MAX_DEPTH,
+            keys: &mut keys,
+        }
+        .deserialize(deserializer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
