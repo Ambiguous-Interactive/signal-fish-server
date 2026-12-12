@@ -1,21 +1,36 @@
 {
-  "base": "96dd2fd651e78bf8854440859dba804d83df903f",
-  "reason": "Build the text frame of the hidden ServerMessage::GameDataRaw carrier without serde (#1929 part 4): a fixed head, the payload as received, and the cohort suffix. A relay cohort that derives its frame from its sibling's frame now joins two str parts instead of scanning the bytes with from_utf8. Nothing creates GameDataRaw yet, and every frame keeps its exact bytes, so users see no change. A raw frame reports no JSON encode in the codec work counter, which only tests and benches read. The relay serialization benches add a raw twin scenario with the same wire digests, and its allocation ceilings.",
+  "base": "a6945ecc425bc7ef6f07b818fe57c34d28db26c8",
+  "reason": "Add the dev-only #1930 SIMD JSON parser bake-off: a json-bakeoff feature that adds sonic-rs and simd-json as optional dependencies for two benches only, the benches and their shared parser arms, and two feature-gated seams (the fast relay parse's early decline and payload check behind json-bakeoff, and a typed-message summary in the existing allocation-tracking bench module, which parse_client_text now uses with the same result). The release binary, protocol, and runtime behavior do not change, and no production build enables the feature.",
   "files": [
     {
-      "path": "benches/relay_serialization_allocations.rs",
-      "before": "fe514792b32ba651e729a6cdcda7e986e813d12e",
-      "after": "db3468a4453f8c04f87a84a5f673e43fc04e3b6f"
+      "path": "Cargo.toml",
+      "before": "94aac878696c415b622f3d5f68aa760d7166611f",
+      "after": "0e7fee35e86374c156e30f051d113b26643397dd"
     },
     {
-      "path": "benches/support/relay_serialization.rs",
-      "before": "235c26c5afe0a8361dc3b42ea31dad236ab85b37",
-      "after": "18caad693671e746ca1f74fa0750bbdc25a4fb3f"
+      "path": "benches/json_parser_bakeoff.rs",
+      "before": null,
+      "after": "c56e8a3f8827cd67c3944cbe5bf2385b2a749ec0"
     },
     {
-      "path": "src/websocket/sending.rs",
-      "before": "a915303ff83e95ab1bad32f058ab76cfc840e15b",
-      "after": "5ef46545ed9ce10f178972822752e5466c03a3a0"
+      "path": "benches/json_parser_bakeoff_allocations.rs",
+      "before": null,
+      "after": "c65c2b90897e4356a45bf075719b84f15d190c82"
+    },
+    {
+      "path": "benches/support/json_bakeoff.rs",
+      "before": null,
+      "after": "4d01da6d807152144afc7d6b258b8a5128dc77c6"
+    },
+    {
+      "path": "src/protocol/raw_relay.rs",
+      "before": "15284cc7359e9b9ec2a846a620a467a112bb4598",
+      "after": "dcd92dc5c6ac3fe098927531d0ecf3bbdeb88d5d"
+    },
+    {
+      "path": "src/websocket/mod.rs",
+      "before": "091b42707cc0e966c5291fb521739dd14b2bfe90",
+      "after": "a133912baa4f80d2b75d6e21cff09cff579bae64"
     }
   ]
 }

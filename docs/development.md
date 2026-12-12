@@ -445,6 +445,19 @@ per second. Its `client_message_parse` group times the typed parse, and its `cli
 binding, where `GameData` takes the fast relay parse (#1929). Record parser changes in
 `docs/development/json-io-evaluation.md`.
 
+Compare SIMD JSON parsers with serde_json on the same corpus (#1930):
+
+```bash
+
+cargo bench --locked --bench json_parser_bakeoff_allocations --features json-bakeoff
+cargo bench --locked --bench json_parser_bakeoff --features json-bakeoff
+
+```
+
+The `json-bakeoff` feature adds sonic-rs and simd-json for these two benches only. Both check that every parser arm decodes every corpus frame as production does before they
+measure. `json_bakeoff_typed` times the typed parse with serde_json, sonic-rs and simd-json (with a fresh frame copy, and with reused buffers). `json_bakeoff_relay` times the
+production relay path with serde_json and with sonic-rs. The allocation bench prints the allocation operations and bytes per parse of each arm and sets no ceiling.
+
 The ignored real-WebSocket saturation diagnostic retains the exact 16-player rates used for release-profile comparisons without adding them to default CI:
 
 ```bash
