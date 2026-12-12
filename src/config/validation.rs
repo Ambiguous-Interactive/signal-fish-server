@@ -898,22 +898,14 @@ fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
 /// outside this grammar, such as one with a backslash or a broken `%XX`,
 /// could never match a request.
 fn is_request_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    if bytes.first() != Some(&b'/') {
+    let mut bytes = path.bytes();
+    if bytes.next() != Some(b'/') {
         return false;
     }
-    let mut index = 0;
-    while let Some(&byte) = bytes.get(index) {
+    let hex = |bytes: &mut std::str::Bytes<'_>| bytes.next().is_some_and(|b| b.is_ascii_hexdigit());
+    while let Some(byte) = bytes.next() {
         let valid = match byte {
-            b'%' => {
-                let hex =
-                    |offset: usize| bytes.get(index + offset).is_some_and(u8::is_ascii_hexdigit);
-                if !(hex(1) && hex(2)) {
-                    return false;
-                }
-                index += 2;
-                true
-            }
+            b'%' => hex(&mut bytes) && hex(&mut bytes),
             b'/' | b':' | b'@' | b'-' | b'.' | b'_' | b'~' => true,
             b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' => true,
             _ => byte.is_ascii_alphanumeric(),
@@ -921,7 +913,6 @@ fn is_request_path(path: &str) -> bool {
         if !valid {
             return false;
         }
-        index += 1;
     }
     true
 }
