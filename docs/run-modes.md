@@ -148,8 +148,12 @@ SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED=true \
   2. Change the CDN to send the new value.
   3. Remove `previous_secret` (an empty value also means none), then restart again. Until then, the old value stays valid.
 - The `legacy-fullmesh` listener, when that feature is compiled in, is a separate server on the next port. The gate does not cover it, so it must still never face the internet.
-- `security.origin_gate.exempt_loopback=true` admits loopback peers without the header, so a health probe on the same host keeps working. Leave it off while a proxy on the same
-  host forwards requests: the proxy also connects from loopback, so its requests would skip the gate.
+- `security.origin_gate.allowed_paths` limits which paths a request with a matching header may reach, as a proxy's `location` blocks do. Any other path gets 404, after
+  the header check (a missing header still gets 403). For a signaling origin behind CloudFront that serves only health and WebSockets, set
+  `SIGNAL_FISH__SECURITY__ORIGIN_GATE__ALLOWED_PATHS='["/v2/health","/v2/ws","/v3/ws"]'`. Paths match exactly, so list each alias. Empty allows every
+  path.
+- `security.origin_gate.exempt_loopback=true` admits loopback peers without the header and to every path, so a health probe on the same host keeps working. Leave it
+  off while a proxy on the same host forwards requests: the proxy also connects from loopback, so its requests would skip the gate.
 - The gate is off by default. Startup fails when the gate is on and a secret is missing, padded with whitespace, or not a valid header value.
 
 ### Metrics + Prometheus

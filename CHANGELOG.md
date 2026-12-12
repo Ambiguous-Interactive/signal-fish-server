@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   ASCII and inner spaces. `--print-config` redacts both secrets (#1975).
 - With built-in TLS, `SIGHUP` to the server process now also reads the certificate, the key and the client CA bundle again, so a renewed certificate needs
   no restart. New handshakes get the new certificate, and open connections stay up. A failed reload keeps the running certificate and logs an error (#1975).
+- `security.origin_gate.allowed_paths`, an optional list of exact paths. With it, a request that passes the origin gate may reach only those paths; any other path
+  gets 404, as a proxy that routes only some locations does. Empty, the default, allows every path. Exempt loopback peers reach every path (#1975).
 
 ## [0.16.0] - 2026-12-12
 

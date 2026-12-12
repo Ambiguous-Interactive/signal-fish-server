@@ -550,6 +550,11 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("false"),
     },
     ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__ORIGIN_GATE__ALLOWED_PATHS",
+        path: "security.origin_gate.allowed_paths",
+        default: Some("[]"),
+    },
+    ConfigReferenceRow {
         env: "SIGNAL_FISH__COORDINATION__MEMBERSHIP_SNAPSHOT_INTERVAL_SECS",
         path: "coordination.membership_snapshot_interval_secs",
         default: Some("30"),

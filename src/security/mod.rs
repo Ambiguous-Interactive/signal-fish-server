@@ -20,7 +20,7 @@ pub use connect_token::{
 
 pub use crypto::EnvelopeEncryptor;
 pub use origin::{OriginPolicy, OriginPolicyError};
-pub use origin_gate::{OriginGate, OriginGateError};
+pub use origin_gate::{GateDecision, OriginGate, OriginGateError};
 pub use token_binding::{
     derive_server_nonce_secret, derive_session_secret, ActiveTokenBinding, TokenBindingChallenge,
     TokenBindingError, TokenBindingProof, TokenBoundBinaryFrame, TOKEN_BINDING_BINARY_DOMAIN,

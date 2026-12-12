@@ -881,6 +881,19 @@ fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
             );
         }
     }
+    for path in &gate.allowed_paths {
+        // The gate compares the request path exactly, so each entry must be
+        // a path as a request carries it: no query, fragment or spaces.
+        let valid = path.starts_with('/')
+            && !path.contains(['?', '#'])
+            && path.bytes().all(|byte| byte.is_ascii_graphic());
+        if !valid {
+            anyhow::bail!(
+                "security.origin_gate.allowed_paths entries must be request paths that start with \
+                 '/' and have no query, fragment, spaces or non-ASCII bytes, got {path:?}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1617,6 +1630,31 @@ mod tests {
         let mut config = origin_gate_config(None);
         config.security.origin_gate.enabled = false;
         assert!(validate_config_security(&config).is_ok());
+    }
+
+    #[test]
+    fn origin_gate_allowed_paths_must_be_request_paths() {
+        let mut config = origin_gate_config(Some("abcdef0123456789abcdef0123456789"));
+        config.security.origin_gate.allowed_paths = vec![
+            "/v2/health".to_owned(),
+            "/v2/ws".to_owned(),
+            "/v3/ws".to_owned(),
+        ];
+        assert!(validate_config_security(&config).is_ok());
+        for bad in [
+            "v2/ws",
+            "",
+            "/v2/ws?x=1",
+            "/v2/ws#x",
+            "/v2 ws",
+            "/v2/\u{e9}",
+        ] {
+            config.security.origin_gate.allowed_paths = vec![bad.to_owned()];
+            let error = validate_config_security(&config)
+                .expect_err("an unusable allowed path must fail startup")
+                .to_string();
+            assert!(error.contains("allowed_paths"), "{bad:?}: {error}");
+        }
     }
 
     #[test]

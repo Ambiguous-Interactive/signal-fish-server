@@ -134,3 +134,38 @@ async fn an_exempt_loopback_peer_passes_without_the_header() {
     );
     running.shutdown().await;
 }
+
+#[tokio::test]
+async fn allowed_paths_route_only_the_listed_paths() {
+    let config = OriginGateConfig {
+        allowed_paths: vec!["/ws".to_owned(), "/health".to_owned()],
+        ..gate(true, false)
+    };
+    let running = spawn(&config).await;
+    assert_eq!(get_status(&running, "/health", Some(CURRENT)).await, 200);
+    assert_eq!(
+        upgrade_status(&running, Some(CURRENT)).await,
+        StatusCode::SWITCHING_PROTOCOLS
+    );
+    for path in ["/client-config", "/readyz", "/metrics", "/no-such-path"] {
+        assert_eq!(
+            get_status(&running, path, Some(CURRENT)).await,
+            404,
+            "{path}"
+        );
+    }
+    // The header check still comes first.
+    assert_eq!(get_status(&running, "/metrics", None).await, 403);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_exempt_loopback_peer_reaches_paths_outside_the_list() {
+    let config = OriginGateConfig {
+        allowed_paths: vec!["/ws".to_owned()],
+        ..gate(true, true)
+    };
+    let running = spawn(&config).await;
+    assert_eq!(get_status(&running, "/health", None).await, 200);
+    running.shutdown().await;
+}

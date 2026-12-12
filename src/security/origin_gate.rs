@@ -9,6 +9,10 @@
 //! The gate runs before routing. A refused request reaches no handler, so it
 //! never upgrades, never counts against a connection limit, and never reads a
 //! body.
+//!
+//! With `allowed_paths` set, a request that passed the header check reaches
+//! only those paths; any other path gets 404, as nginx routes only its
+//! `location` blocks.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,6 +30,18 @@ pub struct OriginGate {
     header: HeaderName,
     secrets: Vec<String>,
     exempt_loopback: bool,
+    allowed_paths: Vec<String>,
+}
+
+/// What the gate does with one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateDecision {
+    /// Route the request.
+    Pass,
+    /// 403: the gate header is missing or does not match.
+    Forbidden,
+    /// 404: the header matched, but the path is not in `allowed_paths`.
+    NotFound,
 }
 
 impl std::fmt::Debug for OriginGate {
@@ -34,6 +50,7 @@ impl std::fmt::Debug for OriginGate {
             .field("header", &self.header)
             .field("secrets", &self.secrets.len())
             .field("exempt_loopback", &self.exempt_loopback)
+            .field("allowed_paths", &self.allowed_paths)
             .finish()
     }
 }
@@ -76,6 +93,7 @@ impl OriginGate {
             header,
             secrets,
             exempt_loopback: config.exempt_loopback,
+            allowed_paths: config.allowed_paths.clone(),
         }))
     }
 
@@ -86,9 +104,7 @@ impl OriginGate {
     /// also after a match, so the time does not show which secret matched.
     #[must_use]
     pub fn admits(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
-        // A dual-stack listener reports an IPv4 peer as `::ffff:a.b.c.d`, so
-        // compare the canonical address.
-        if self.exempt_loopback && peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback()) {
+        if self.exempts(peer) {
             return true;
         }
         let mut values = headers.get_all(&self.header).iter();
@@ -101,6 +117,35 @@ impl OriginGate {
         self.secrets.iter().fold(false, |matched, secret| {
             super::constant_time_eq(value, secret) | matched
         })
+    }
+
+    /// The decision for a request to `path`. An exempt loopback peer passes
+    /// with no header and to any path. Otherwise the header is checked first
+    /// (403), then the path (404), in nginx's order.
+    #[must_use]
+    pub fn decide(
+        &self,
+        headers: &HeaderMap,
+        path: &str,
+        peer: Option<SocketAddr>,
+    ) -> GateDecision {
+        if !self.admits(headers, peer) {
+            GateDecision::Forbidden
+        } else if self.exempts(peer)
+            || self.allowed_paths.is_empty()
+            || self.allowed_paths.iter().any(|allowed| allowed == path)
+        {
+            GateDecision::Pass
+        } else {
+            GateDecision::NotFound
+        }
+    }
+
+    /// True for a loopback peer when `exempt_loopback` is on. A dual-stack
+    /// listener reports an IPv4 peer as `::ffff:a.b.c.d`, so the canonical
+    /// address is compared.
+    fn exempts(&self, peer: Option<SocketAddr>) -> bool {
+        self.exempt_loopback && peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback())
     }
 }
 
@@ -119,7 +164,8 @@ pub fn apply(router: Router, config: &OriginGateConfig) -> Result<Router, Origin
     })
 }
 
-/// Axum middleware: refuse a request that the gate does not admit with 403.
+/// Axum middleware: refuse a request without a matching header with 403, and
+/// a request to a path outside `allowed_paths` with 404.
 pub async fn enforce(
     State(gate): State<Arc<OriginGate>>,
     request: Request,
@@ -129,15 +175,19 @@ pub async fn enforce(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| *peer);
-    if gate.admits(request.headers(), peer) {
-        return next.run(request).await;
-    }
+    let decision = gate.decide(request.headers(), request.uri().path(), peer);
+    let refusal = match decision {
+        GateDecision::Pass => return next.run(request).await,
+        GateDecision::Forbidden => (StatusCode::FORBIDDEN, "Forbidden"),
+        GateDecision::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
+    };
     tracing::debug!(
         peer = ?peer,
         path = request.uri().path(),
+        ?decision,
         "origin gate refused a request"
     );
-    (StatusCode::FORBIDDEN, "Forbidden").into_response()
+    refusal.into_response()
 }
 
 #[cfg(test)]
@@ -265,6 +315,60 @@ mod tests {
         assert!(!gate(None, true).admits(&HeaderMap::new(), mapped_remote));
         assert!(!gate(None, true).admits(&HeaderMap::new(), remote()));
         assert!(!gate(None, true).admits(&HeaderMap::new(), None));
+    }
+
+    #[test]
+    fn allowed_paths_answer_404_after_the_header_check() {
+        let config = OriginGateConfig {
+            allowed_paths: vec!["/v2/health".to_owned(), "/v2/ws".to_owned()],
+            ..config(None, true)
+        };
+        let gate = OriginGate::from_config(&config)
+            .ok()
+            .flatten()
+            .expect("the test gate builds");
+        let with = headers(&[CURRENT]);
+        let without = HeaderMap::new();
+        assert_eq!(gate.decide(&with, "/v2/ws", remote()), GateDecision::Pass);
+        assert_eq!(
+            gate.decide(&with, "/v2/health", remote()),
+            GateDecision::Pass
+        );
+        assert_eq!(
+            gate.decide(&with, "/metrics", remote()),
+            GateDecision::NotFound
+        );
+        assert_eq!(
+            gate.decide(&with, "/v2/ws/", remote()),
+            GateDecision::NotFound
+        );
+        assert_eq!(
+            gate.decide(&with, "/v2/wsx", remote()),
+            GateDecision::NotFound
+        );
+        // The header is checked first, as nginx does.
+        assert_eq!(
+            gate.decide(&without, "/metrics", remote()),
+            GateDecision::Forbidden
+        );
+        assert_eq!(
+            gate.decide(&without, "/v2/ws", remote()),
+            GateDecision::Forbidden
+        );
+        // An exempt loopback peer reaches every path, as the loopback port does today.
+        assert_eq!(
+            gate.decide(&without, "/metrics", loopback()),
+            GateDecision::Pass
+        );
+    }
+
+    #[test]
+    fn without_allowed_paths_every_path_passes() {
+        let gate = gate(None, false);
+        assert_eq!(
+            gate.decide(&headers(&[CURRENT]), "/anything", remote()),
+            GateDecision::Pass
+        );
     }
 
     #[test]

@@ -265,6 +265,11 @@ pub struct OriginGateConfig {
     /// the gate.
     #[serde(default)]
     pub exempt_loopback: bool,
+    /// When not empty, a request that passed the header check may reach only
+    /// these exact paths; any other path gets 404. Empty, the default, allows
+    /// every path. An exempt loopback peer reaches every path.
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
 }
 
 impl Default for OriginGateConfig {
@@ -275,6 +280,7 @@ impl Default for OriginGateConfig {
             secret: None,
             previous_secret: None,
             exempt_loopback: false,
+            allowed_paths: Vec::new(),
         }
     }
 }
@@ -289,6 +295,7 @@ impl std::fmt::Debug for OriginGateConfig {
             .field("secret", &redact(&self.secret))
             .field("previous_secret", &redact(&self.previous_secret))
             .field("exempt_loopback", &self.exempt_loopback)
+            .field("allowed_paths", &self.allowed_paths)
             .finish()
     }
 }
