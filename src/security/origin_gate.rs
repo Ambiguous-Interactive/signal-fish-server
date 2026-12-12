@@ -86,7 +86,9 @@ impl OriginGate {
     /// also after a match, so the time does not show which secret matched.
     #[must_use]
     pub fn admits(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
-        if self.exempt_loopback && peer.is_some_and(|peer| peer.ip().is_loopback()) {
+        // A dual-stack listener reports an IPv4 peer as `::ffff:a.b.c.d`, so
+        // compare the canonical address.
+        if self.exempt_loopback && peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback()) {
             return true;
         }
         let mut values = headers.get_all(&self.header).iter();
@@ -246,8 +248,21 @@ mod tests {
 
     #[test]
     fn loopback_passes_without_the_header_only_when_exempt() {
+        let ipv6 = Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 50_000)));
+        let mapped = Some(SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            50_000,
+        )));
+        let mapped_remote = Some(SocketAddr::from((
+            std::net::Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped(),
+            443,
+        )));
         assert!(!gate(None, false).admits(&HeaderMap::new(), loopback()));
+        assert!(!gate(None, false).admits(&HeaderMap::new(), mapped));
         assert!(gate(None, true).admits(&HeaderMap::new(), loopback()));
+        assert!(gate(None, true).admits(&HeaderMap::new(), ipv6));
+        assert!(gate(None, true).admits(&HeaderMap::new(), mapped));
+        assert!(!gate(None, true).admits(&HeaderMap::new(), mapped_remote));
         assert!(!gate(None, true).admits(&HeaderMap::new(), remote()));
         assert!(!gate(None, true).admits(&HeaderMap::new(), None));
     }
