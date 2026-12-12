@@ -164,9 +164,10 @@ off, so run the script where other machines cannot reach that port. The
 runner's test build also writes a test build of the server to
 `target/release/`, so build again before you use that binary.
 
-`pgo-build.sh` runs `cargo build` with `-Cprofile-use` and
-`-Cllvm-args=-pgo-warn-missing-function`. It fails when the profile does not
-cover the server crate. A profile matches only a build with the same source,
+`pgo-build.sh` runs `cargo build` with `-Cprofile-use`,
+`-Cllvm-args=-pgo-warn-missing-function` and
+`-Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false`. It fails when the
+profile does not cover the server crate. A profile matches only a build with the same source,
 target, rustc release, and build host architecture. Cargo mixes the host of
 the build scripts and proc macros into every crate's symbol names, so a
 profile trained on an aarch64 host does not match an aarch64 build

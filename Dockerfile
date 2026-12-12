@@ -113,7 +113,7 @@ RUN --mount=type=bind,from=pgo,target=/pgo \
     if [ -n "$PGO_GENERATE" ]; then \
       export RUSTFLAGS="-Cprofile-generate=/tmp/pgo-raw"; \
     elif [ -f "/pgo/$triple.profdata" ]; then \
-      export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function"; \
+      export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function -Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false"; \
     fi; \
     SIGNAL_FISH_CARGO_CHEF_SKELETON=1 cargo chef cook --release --locked --features tls --target "$triple" --recipe-path recipe.json
 
@@ -126,9 +126,10 @@ COPY benches ./benches
 # changes. Copy the produced binary to a fixed, arch-independent path so the
 # runtime stage's COPY does not need to know the triple. With a PGO profile,
 # -pgo-warn-missing-function makes LLVM warn for each function that the profile
-# does not cover. The profile comes from this exact source, so any such warning
-# (or a hash mismatch) in the server crate means that the profile was not used,
-# and the build fails.
+# does not cover, and -no-pgo-warn-mismatch-comdat-weak=false makes it also
+# warn for a hash mismatch in a COMDAT or weak function. The profile comes from
+# this exact source, so any such warning in the server crate means that the
+# profile was not used, and the build fails.
 RUN --mount=type=bind,from=pgo,target=/pgo \
     set -eu; \
     triple="$(cat /tmp/rust-triple)"; \
@@ -137,7 +138,7 @@ RUN --mount=type=bind,from=pgo,target=/pgo \
       export RUSTFLAGS="-Cprofile-generate=/tmp/pgo-raw"; \
       cargo build --release --locked --features tls --target "$triple"; \
     elif [ -f "$profile" ]; then \
-      export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function"; \
+      export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function -Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false"; \
       if ! cargo build --release --locked --features tls --target "$triple" 2> /tmp/cargo-build.log; then \
         cat /tmp/cargo-build.log >&2; \
         exit 1; \

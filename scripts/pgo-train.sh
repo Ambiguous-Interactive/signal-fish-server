@@ -85,12 +85,15 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -n ${PGO_TRAIN_SERVER:-} ]]; then
-    server=$PGO_TRAIN_SERVER
-    [[ -f $server && -x $server ]] || {
-        printf 'pgo-train: PGO_TRAIN_SERVER %s is not an executable file\n' "$server" >&2
+    [[ -f $PGO_TRAIN_SERVER && -x $PGO_TRAIN_SERVER ]] || {
+        printf 'pgo-train: PGO_TRAIN_SERVER %s is not an executable file\n' "$PGO_TRAIN_SERVER" >&2
         exit 2
     }
-    printf 'pgo-train: training the instrumented server %s\n' "$server"
+    # Train a copy: the capacity runner build below also builds the package
+    # binaries, and it would replace a server in target/release.
+    server=$work/signal-fish-server
+    cp "$PGO_TRAIN_SERVER" "$server"
+    printf 'pgo-train: training the instrumented server %s\n' "$PGO_TRAIN_SERVER"
 else
     printf 'pgo-train: building the instrumented server for %s\n' "$triple"
     # RUSTFLAGS replaces any [target] rustflags from Cargo config; with --target,

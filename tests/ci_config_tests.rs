@@ -8285,7 +8285,7 @@ fn test_pgo_profiles_train_on_the_hosts_that_build_the_release() {
              dependency",
         ),
         (
-            r#"export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function""#,
+            r#"export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function -Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false""#,
             "the cook and build layers must set the same RUSTFLAGS, or cargo rebuilds every \
              dependency",
         ),
@@ -8300,6 +8300,48 @@ fn test_pgo_profiles_train_on_the_hosts_that_build_the_release() {
         assert!(
             content.contains(pgo_check),
             "{file} must fail a PGO build whose profile does not cover the server crate"
+        );
+        // LLVM skips hash-mismatch warnings in COMDAT and weak functions by
+        // default; this flag makes the check see them too.
+        assert!(
+            content.contains("-Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false"),
+            "{file} must also fail on a hash mismatch in a COMDAT or weak function"
+        );
+    }
+    assert!(
+        build_script.contains("--message-format | --message-format=*)"),
+        "scripts/pgo-build.sh must reject JSON diagnostics, which hide the warnings it checks"
+    );
+
+    // Every job builds the commit that `source` resolved, so a branch that
+    // moves during the run cannot give two jobs different sources.
+    assert!(
+        workflow.contains("revision: ${{ steps.source.outputs.revision }}")
+            && workflow.contains(r#"echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT""#),
+        "pgo-profile.yml source must resolve the source revision to one commit"
+    );
+    assert_eq!(
+        workflow
+            .matches("ref: ${{ inputs.source_revision || github.sha }}")
+            .count(),
+        1,
+        "only the source job may check out the unresolved source revision"
+    );
+    for job_name in [
+        "train",
+        "image-instrument",
+        "image-train",
+        "verify-binaries",
+        "verify-image",
+    ] {
+        let job = extract_workflow_job_block(&workflow, job_name)
+            .unwrap_or_else(|| panic!("pgo-profile.yml must define {job_name}"));
+        assert!(
+            job.contains("ref: ${{ needs.source.outputs.revision }}")
+                && job
+                    .lines()
+                    .any(|line| line.trim().starts_with("needs: [source")),
+            "pgo-profile.yml {job_name} must check out the commit that `source` resolved"
         );
     }
 }

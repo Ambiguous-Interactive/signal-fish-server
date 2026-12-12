@@ -62,6 +62,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       trained: ${{ steps.source.outputs.trained }}
+      # The commit that every other job checks out, so that a branch which
+      # moves during the run cannot give two jobs different sources.
+      revision: ${{ steps.source.outputs.revision }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v7.0.1
@@ -74,6 +77,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           train_script=scripts/pgo-train.sh
           if [ -f "$train_script" ] && grep -q PGO_TRAIN_SERVER "$train_script" \
             && grep -q '^ARG PGO_GENERATE=' Dockerfile; then
@@ -103,7 +107,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: ${{ needs.source.outputs.revision }}
           persist-credentials: false
 
       - name: Read Rust toolchain
@@ -157,7 +161,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: ${{ needs.source.outputs.revision }}
           path: source
           persist-credentials: false
 
@@ -209,7 +213,7 @@ jobs:
 
   image-train:
     name: Train image (${{ matrix.target }})
-    needs: [image-instrument]
+    needs: [source, image-instrument]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -226,7 +230,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: ${{ needs.source.outputs.revision }}
           persist-credentials: false
 
       - name: Read Rust toolchain
@@ -274,7 +278,7 @@ jobs:
 
   verify-binaries:
     name: Verify binary (${{ matrix.target }})
-    needs: [train]
+    needs: [source, train]
     if: inputs.verify
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -292,7 +296,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: ${{ needs.source.outputs.revision }}
           persist-credentials: false
 
       - name: Read Rust toolchain
@@ -324,7 +328,7 @@ jobs:
 
   verify-image:
     name: Verify images
-    needs: [image-train]
+    needs: [source, image-train]
     if: inputs.verify
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -343,7 +347,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: ${{ needs.source.outputs.revision }}
           path: source
           persist-credentials: false
 
