@@ -259,13 +259,18 @@ export SIGNAL_FISH__SECURITY__TRANSPORT__TLS__CERTIFICATE_PATH=/etc/ssl/signal-f
 export SIGNAL_FISH__SECURITY__TRANSPORT__TLS__PRIVATE_KEY_PATH=/etc/ssl/signal-fish/privkey.pem
 export SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED=true
 export SIGNAL_FISH__SECURITY__ORIGIN_GATE__SECRET="$ORIGIN_SECRET"
-export SIGNAL_FISH__SECURITY__ORIGIN_GATE__ALLOWED_PATHS='["/v2/health","/v2/ws","/v3/ws"]'
+export SIGNAL_FISH__SECURITY__ORIGIN_GATE__ALLOWED_PATHS='["/v2/health","/v2/ws","/v3/ws","/v2/client-config","/v3/client-config"]'
 export SIGNAL_FISH__SECURITY__ORIGIN_GATE__EXEMPT_LOOPBACK=true
 export SIGNAL_FISH__SECURITY__ORIGIN_GATE__CLIENT_IP_SOURCE=cloudfront-viewer-address
 export SIGNAL_FISH__SECURITY__SECURITY_HEADERS=true
 ```
 
+List every path that clients use. Clients read `/v2/client-config` or `/v3/client-config` before they connect (see above), so the example keeps
+them; leave them out only when clients get their configuration elsewhere.
+
 On the CDN side:
+
+- Set the viewer protocol policy to HTTPS only, so clients connect with `wss://` and never in plain text.
 
 - Point the origin at the server's TLS listener: protocol policy HTTPS only, and the HTTPS port of the server (3536 unless `port` or a port mapping changes
   it). The origin domain name must match a name in the server certificate.
@@ -278,8 +283,9 @@ On the CDN side:
   - `Origin`, when `security.cors_origins` is a list. The server accepts an upgrade without `Origin` for native clients, so a policy that drops it
     bypasses the browser origin check;
   - `X-Signal-Fish-Probe-Attempt-Id`, for probe correlation;
-  - `CloudFront-Viewer-Address`, with `cloudfront-viewer-address`. Without it, the server keeps the CDN edge address. To confirm that it arrives, run
-    with `RUST_LOG=signal_fish_server::security::origin_gate=debug`: a request without it logs `origin gate: no valid client address header`.
+  - `CloudFront-Viewer-Address`, with `cloudfront-viewer-address`. Without it, the server keeps the CDN edge address. To confirm that it arrives, leave `logging.level` unset
+    (the default) and run with `RUST_LOG=signal_fish_server::security::origin_gate=debug`: a request without it logs `origin gate: no valid client
+    address header`.
 - Keep the CDN's own response headers policy, if any, from adding the same five headers again.
 
 Limits:

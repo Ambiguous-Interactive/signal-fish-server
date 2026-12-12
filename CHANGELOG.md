@@ -27,8 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that carries the gate secret, so the per-IP connection limit, the app rate budgets and the logs count each client behind a CDN, not the CDN edge.
   Startup fails when it is set and the gate is off (#1993).
 - The deployment guide has a recipe for running behind a CDN without a reverse proxy: built-in TLS with `SIGHUP` reload, the origin gate, the route
-  allowlist, the client address header and the security headers, the CDN origin, cache and header settings, a check
-  that the viewer address header arrives, and the limits that remain (#1975).
+  allowlist, the client address header and the security headers, the CDN viewer, origin, cache and header settings, a
+  check that the viewer address header arrives, and the limits that remain (#1975).
 
 ## [0.16.0] - 2026-12-12
 
