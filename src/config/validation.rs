@@ -882,19 +882,48 @@ fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
         }
     }
     for path in &gate.allowed_paths {
-        // The gate compares the request path exactly, so each entry must be
-        // a path as a request carries it: no query, fragment or spaces.
-        let valid = path.starts_with('/')
-            && !path.contains(['?', '#'])
-            && path.bytes().all(|byte| byte.is_ascii_graphic());
-        if !valid {
+        if !is_request_path(path) {
             anyhow::bail!(
-                "security.origin_gate.allowed_paths entries must be request paths that start with \
-                 '/' and have no query, fragment, spaces or non-ASCII bytes, got {path:?}"
+                "security.origin_gate.allowed_paths entries must be request paths (RFC 3986 \
+                 absolute-path: '/' then unreserved, sub-delim, ':', '@' or %XX characters, \
+                 with no query or fragment), got {path:?}"
             );
         }
     }
     Ok(())
+}
+
+/// True when `path` is an RFC 3986 `absolute-path`, the path form that a
+/// request carries. The gate compares the request path exactly, so an entry
+/// outside this grammar, such as one with a backslash or a broken `%XX`,
+/// could never match a request.
+fn is_request_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return false;
+    }
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        let valid = match byte {
+            b'%' => {
+                let hex =
+                    |offset: usize| bytes.get(index + offset).is_some_and(u8::is_ascii_hexdigit);
+                if !(hex(1) && hex(2)) {
+                    return false;
+                }
+                index += 2;
+                true
+            }
+            b'/' | b':' | b'@' | b'-' | b'.' | b'_' | b'~' => true,
+            b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' => true,
+            _ => byte.is_ascii_alphanumeric(),
+        };
+        if !valid {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 pub fn validate_config_security(config: &Config) -> anyhow::Result<()> {
@@ -1641,6 +1670,10 @@ mod tests {
             "/v3/ws".to_owned(),
         ];
         assert!(validate_config_security(&config).is_ok());
+        for good in ["/", "/v2/ws", "/a%2Fb", "/a~b_c.d-e", "/a:b@c!$&'()*+,;="] {
+            config.security.origin_gate.allowed_paths = vec![good.to_owned()];
+            assert!(validate_config_security(&config).is_ok(), "{good:?}");
+        }
         for bad in [
             "v2/ws",
             "",
@@ -1648,6 +1681,11 @@ mod tests {
             "/v2/ws#x",
             "/v2 ws",
             "/v2/\u{e9}",
+            "/v2\\ws",
+            "/v2/%",
+            "/v2/%4",
+            "/v2/%zz",
+            "/v2/\"ws\"",
         ] {
             config.security.origin_gate.allowed_paths = vec![bad.to_owned()];
             let error = validate_config_security(&config)
