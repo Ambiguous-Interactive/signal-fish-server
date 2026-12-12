@@ -13,8 +13,14 @@
 //! With `allowed_paths` set, a request that passed the header check reaches
 //! only those paths; any other path gets 404, as nginx routes only its
 //! `location` blocks.
+//!
+//! With `client_ip_source` set, a request that passed the header check gets
+//! the client address from that header (#1993): the gate replaces the
+//! request's `ConnectInfo<SocketAddr>`, so every handler, connection limit,
+//! rate budget and log line that reads the peer address uses the client's.
+//! A request admitted only as an exempt loopback peer keeps its TCP peer.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -23,7 +29,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 
-use crate::config::OriginGateConfig;
+use crate::config::{ClientIpSource, OriginGateConfig};
 
 /// A built origin-header gate.
 pub struct OriginGate {
@@ -31,6 +37,7 @@ pub struct OriginGate {
     secrets: Vec<String>,
     exempt_loopback: bool,
     allowed_paths: Vec<String>,
+    client_ip_source: Option<ClientIpSource>,
 }
 
 /// What the gate does with one request.
@@ -51,6 +58,7 @@ impl std::fmt::Debug for OriginGate {
             .field("secrets", &self.secrets.len())
             .field("exempt_loopback", &self.exempt_loopback)
             .field("allowed_paths", &self.allowed_paths)
+            .field("client_ip_source", &self.client_ip_source)
             .finish()
     }
 }
@@ -94,6 +102,7 @@ impl OriginGate {
             secrets,
             exempt_loopback: config.exempt_loopback,
             allowed_paths: config.allowed_paths.clone(),
+            client_ip_source: config.client_ip_source,
         }))
     }
 
@@ -104,9 +113,13 @@ impl OriginGate {
     /// also after a match, so the time does not show which secret matched.
     #[must_use]
     pub fn admits(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
-        if self.exempts(peer) {
-            return true;
-        }
+        self.exempts(peer) || self.carries_secret(headers)
+    }
+
+    /// True when the gate header occurs exactly once and carries the current
+    /// or the previous secret.
+    #[must_use]
+    pub fn carries_secret(&self, headers: &HeaderMap) -> bool {
         let mut values = headers.get_all(&self.header).iter();
         let (Some(value), None) = (values.next(), values.next()) else {
             return false;
@@ -141,12 +154,53 @@ impl OriginGate {
         }
     }
 
+    /// The client address that the configured source header gives, or `None`
+    /// when no source is set or the header is missing or malformed. Call it
+    /// only for a request that carried the gate secret.
+    #[must_use]
+    pub fn client_addr(&self, headers: &HeaderMap) -> Option<SocketAddr> {
+        match self.client_ip_source? {
+            ClientIpSource::CloudfrontViewerAddress => {
+                let mut values = headers.get_all("cloudfront-viewer-address").iter();
+                let (Some(value), None) = (values.next(), values.next()) else {
+                    return None;
+                };
+                parse_viewer_address(value.to_str().ok()?.trim())
+            }
+            ClientIpSource::XForwardedFor => {
+                // The proxy appends its entry last, to the last header line.
+                let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+                let entry = last.to_str().ok()?.rsplit(',').next()?.trim();
+                entry
+                    .parse::<IpAddr>()
+                    .map(|ip| SocketAddr::new(ip, 0))
+                    .or_else(|_| entry.parse::<SocketAddr>())
+                    .ok()
+            }
+        }
+    }
+
     /// True for a loopback peer when `exempt_loopback` is on. A dual-stack
     /// listener reports an IPv4 peer as `::ffff:a.b.c.d`, so the canonical
     /// address is compared.
     fn exempts(&self, peer: Option<SocketAddr>) -> bool {
         self.exempt_loopback && peer.is_some_and(|peer| peer.ip().to_canonical().is_loopback())
     }
+}
+
+/// Parse `ip:port`. CloudFront writes an IPv6 viewer address without
+/// brackets (`2001:db8::1:46532`), so the port is the text after the last
+/// colon; a bracketed form is accepted too.
+fn parse_viewer_address(value: &str) -> Option<SocketAddr> {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let (ip, port) = value.rsplit_once(':')?;
+    let ip = ip
+        .strip_prefix('[')
+        .and_then(|ip| ip.strip_suffix(']'))
+        .unwrap_or(ip);
+    Some(SocketAddr::new(ip.parse().ok()?, port.parse().ok()?))
 }
 
 /// Put the gate in front of every route of `router` when `config` turns it on.
@@ -168,7 +222,7 @@ pub fn apply(router: Router, config: &OriginGateConfig) -> Result<Router, Origin
 /// a request to a path outside `allowed_paths` with 404.
 pub async fn enforce(
     State(gate): State<Arc<OriginGate>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let peer = request
@@ -177,7 +231,22 @@ pub async fn enforce(
         .map(|ConnectInfo(peer)| *peer);
     let decision = gate.decide(request.headers(), request.uri().path(), peer);
     let refusal = match decision {
-        GateDecision::Pass => return next.run(request).await,
+        GateDecision::Pass => {
+            // Trust the client address header only on a request that carried
+            // the secret, never on one admitted only as a loopback peer.
+            if gate.client_ip_source.is_some() && gate.carries_secret(request.headers()) {
+                if let Some(client) = gate.client_addr(request.headers()) {
+                    request.extensions_mut().insert(ConnectInfo(client));
+                } else {
+                    tracing::debug!(
+                        peer = ?peer,
+                        source = ?gate.client_ip_source,
+                        "origin gate: no valid client address header; keeping the TCP peer"
+                    );
+                }
+            }
+            return next.run(request).await;
+        }
         GateDecision::Forbidden => (StatusCode::FORBIDDEN, "Forbidden"),
         GateDecision::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
     };
@@ -369,6 +438,90 @@ mod tests {
             gate.decide(&headers(&[CURRENT]), "/anything", remote()),
             GateDecision::Pass
         );
+    }
+
+    fn source_gate(source: ClientIpSource) -> OriginGate {
+        let config = OriginGateConfig {
+            client_ip_source: Some(source),
+            ..config(None, false)
+        };
+        match OriginGate::from_config(&config) {
+            Ok(Some(gate)) => gate,
+            other => panic!("the test gate must build: {other:?}"),
+        }
+    }
+
+    fn named(name: &'static str, values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                name,
+                HeaderValue::from_str(value).expect("test header value"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn the_cloudfront_viewer_address_gives_the_client() {
+        let gate = source_gate(ClientIpSource::CloudfrontViewerAddress);
+        let name = "cloudfront-viewer-address";
+        for (value, expected) in [
+            ("198.51.100.10:46532", "198.51.100.10:46532"),
+            ("2001:db8::1:46532", "[2001:db8::1]:46532"),
+            ("[2001:db8::1]:46532", "[2001:db8::1]:46532"),
+            (" 198.51.100.10:1 ", "198.51.100.10:1"),
+        ] {
+            let expected: SocketAddr = expected.parse().expect("test address");
+            assert_eq!(
+                gate.client_addr(&named(name, &[value])),
+                Some(expected),
+                "{value}"
+            );
+        }
+        for bad in [
+            &["198.51.100.10"][..],
+            &["not-an-address:1"],
+            &["198.51.100.10:99999"],
+            &[],
+        ] {
+            assert_eq!(gate.client_addr(&named(name, bad)), None, "{bad:?}");
+        }
+        let twice = named(name, &["198.51.100.10:1", "198.51.100.11:2"]);
+        assert_eq!(
+            gate.client_addr(&twice),
+            None,
+            "a repeated header is not trusted"
+        );
+    }
+
+    #[test]
+    fn x_forwarded_for_gives_the_last_entry() {
+        let gate = source_gate(ClientIpSource::XForwardedFor);
+        let name = "x-forwarded-for";
+        let ip = |text: &str| Some(SocketAddr::new(text.parse().expect("test ip"), 0));
+        assert_eq!(
+            gate.client_addr(&named(name, &["198.51.100.10"])),
+            ip("198.51.100.10")
+        );
+        // A client can write the earlier entries; the proxy appends the last.
+        assert_eq!(
+            gate.client_addr(&named(name, &["203.0.113.66, 198.51.100.10"])),
+            ip("198.51.100.10")
+        );
+        assert_eq!(
+            gate.client_addr(&named(name, &["203.0.113.66", "2001:db8::7"])),
+            ip("2001:db8::7")
+        );
+        for bad in [&["198.51.100.10, junk"][..], &[""], &[]] {
+            assert_eq!(gate.client_addr(&named(name, bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_source_there_is_no_client_address() {
+        let headers = named("x-forwarded-for", &["198.51.100.10"]);
+        assert_eq!(gate(None, false).client_addr(&headers), None);
     }
 
     #[test]

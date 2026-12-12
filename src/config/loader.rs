@@ -1316,6 +1316,10 @@ mod tests {
                     "SIGNAL_FISH__SECURITY__ORIGIN_GATE__ALLOWED_PATHS",
                     r#"["/v2/health","/v2/ws","/v3/ws"]"#,
                 ),
+                (
+                    "SIGNAL_FISH__SECURITY__ORIGIN_GATE__CLIENT_IP_SOURCE",
+                    "cloudfront-viewer-address",
+                ),
             ],
         )
         .expect("override applies cleanly");
@@ -1330,6 +1334,10 @@ mod tests {
         assert_eq!(gate.previous_secret.as_deref(), Some("previous-env-secret"));
         assert!(gate.exempt_loopback);
         assert_eq!(gate.allowed_paths, ["/v2/health", "/v2/ws", "/v3/ws"]);
+        assert_eq!(
+            gate.client_ip_source,
+            Some(crate::config::ClientIpSource::CloudfrontViewerAddress)
+        );
     }
 
     /// The happy path is unchanged: every documented key — including the

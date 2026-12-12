@@ -822,6 +822,14 @@ fn validate_logging_policy(logging: &super::LoggingConfig) -> anyhow::Result<()>
 /// non-header-safe secret would refuse every request.
 fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
     if !gate.enabled {
+        // Without the gate, nothing proves that the header came from the
+        // trusted proxy, so the server never reads it (#1993).
+        if let Some(source) = gate.client_ip_source {
+            anyhow::bail!(
+                "security.origin_gate.client_ip_source is {source:?}, but the origin gate is off; \
+                 the client address header is trusted only behind an enabled gate"
+            );
+        }
         return Ok(());
     }
     if axum::http::HeaderName::from_bytes(gate.header.as_bytes()).is_err() {
@@ -1650,6 +1658,19 @@ mod tests {
         let mut config = origin_gate_config(None);
         config.security.origin_gate.enabled = false;
         assert!(validate_config_security(&config).is_ok());
+    }
+
+    #[test]
+    fn a_client_ip_source_needs_the_enabled_gate() {
+        let mut config = origin_gate_config(Some("abcdef0123456789abcdef0123456789"));
+        config.security.origin_gate.client_ip_source =
+            Some(crate::config::ClientIpSource::CloudfrontViewerAddress);
+        assert!(validate_config_security(&config).is_ok());
+        config.security.origin_gate.enabled = false;
+        let error = validate_config_security(&config)
+            .expect_err("a source without the gate must fail startup")
+            .to_string();
+        assert!(error.contains("client_ip_source"), "{error}");
     }
 
     #[test]

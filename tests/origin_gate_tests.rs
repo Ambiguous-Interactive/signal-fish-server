@@ -2,14 +2,18 @@
 
 mod test_helpers;
 
-use signal_fish_server::config::OriginGateConfig;
+use futures_util::StreamExt;
+use signal_fish_server::config::{ClientIpSource, OriginGateConfig};
 use signal_fish_server::security::origin_gate;
 use signal_fish_server::websocket::create_router;
 use std::time::Duration;
-use test_helpers::{create_test_server, RunningTestServer};
+use test_helpers::{
+    create_test_server, create_test_server_with_config, test_server_config, RunningTestServer,
+};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::Message;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const CURRENT: &str = "current-origin-secret-0123456789";
@@ -26,7 +30,13 @@ fn gate(enabled: bool, exempt_loopback: bool) -> OriginGateConfig {
 }
 
 async fn spawn(config: &OriginGateConfig) -> RunningTestServer {
-    let server = create_test_server().await;
+    spawn_server(create_test_server().await, config).await
+}
+
+async fn spawn_server(
+    server: std::sync::Arc<signal_fish_server::server::EnhancedGameServer>,
+    config: &OriginGateConfig,
+) -> RunningTestServer {
     let router = create_router("http://localhost:3000").with_state(server.clone());
     let router = origin_gate::apply(router, config).expect("the test gate builds");
     RunningTestServer::spawn(server, router).await
@@ -167,5 +177,97 @@ async fn an_exempt_loopback_peer_reaches_paths_outside_the_list() {
     };
     let running = spawn(&config).await;
     assert_eq!(get_status(&running, "/health", None).await, 200);
+    running.shutdown().await;
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open a WebSocket with the given gate header and `X-Forwarded-For` value.
+async fn open(running: &RunningTestServer, secret: Option<&str>, forwarded_for: &str) -> Socket {
+    let mut request = format!("ws://{}/ws", running.addr())
+        .into_client_request()
+        .expect("test request");
+    let headers = request.headers_mut();
+    if let Some(secret) = secret {
+        headers.insert(
+            "x-signal-fish-origin",
+            HeaderValue::from_str(secret).expect("secret"),
+        );
+    }
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_str(forwarded_for).expect("address"),
+    );
+    let (socket, response) =
+        tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+            .await
+            .expect("the upgrade answers before the deadline")
+            .expect("the upgrade succeeds");
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    socket
+}
+
+/// True when the server refused the registration with the per-IP limit. An
+/// admitted connection sends nothing until the client authenticates.
+async fn refused_for_the_ip_limit(socket: &mut Socket) -> bool {
+    match tokio::time::timeout(Duration::from_millis(750), socket.next()).await {
+        Err(_) => false,
+        Ok(Some(Ok(Message::Text(text)))) => {
+            assert!(
+                text.contains("TOO_MANY_CONNECTIONS"),
+                "unexpected frame: {text}"
+            );
+            true
+        }
+        Ok(other) => panic!("unexpected first event: {other:?}"),
+    }
+}
+
+async fn spawn_with_ip_cap_one(config: &OriginGateConfig) -> RunningTestServer {
+    let mut server_config = test_server_config();
+    server_config.max_connections_per_ip = 1;
+    let server = create_test_server_with_config(server_config, Default::default()).await;
+    spawn_server(server, config).await
+}
+
+#[tokio::test]
+async fn the_per_ip_cap_counts_the_forwarded_client_behind_the_gate() {
+    let config = OriginGateConfig {
+        client_ip_source: Some(ClientIpSource::XForwardedFor),
+        ..gate(true, false)
+    };
+    let running = spawn_with_ip_cap_one(&config).await;
+    // Every TCP connection comes from loopback, yet two clients both fit.
+    let mut first = open(&running, Some(CURRENT), "198.51.100.1").await;
+    let mut second = open(&running, Some(CURRENT), "203.0.113.66, 198.51.100.2").await;
+    assert!(!refused_for_the_ip_limit(&mut first).await);
+    assert!(!refused_for_the_ip_limit(&mut second).await);
+    // The same client a second time is over its cap of one.
+    let mut again = open(&running, Some(CURRENT), "198.51.100.1").await;
+    assert!(refused_for_the_ip_limit(&mut again).await);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn without_a_source_or_the_secret_the_tcp_peer_counts() {
+    // Without a source, the forwarded address is ignored.
+    let running = spawn_with_ip_cap_one(&gate(true, false)).await;
+    let mut first = open(&running, Some(CURRENT), "198.51.100.1").await;
+    let mut second = open(&running, Some(CURRENT), "198.51.100.2").await;
+    assert!(!refused_for_the_ip_limit(&mut first).await);
+    assert!(refused_for_the_ip_limit(&mut second).await);
+    running.shutdown().await;
+
+    // A loopback peer admitted without the secret cannot choose its address.
+    let config = OriginGateConfig {
+        client_ip_source: Some(ClientIpSource::XForwardedFor),
+        ..gate(true, true)
+    };
+    let running = spawn_with_ip_cap_one(&config).await;
+    let mut first = open(&running, None, "198.51.100.1").await;
+    let mut second = open(&running, None, "198.51.100.2").await;
+    assert!(!refused_for_the_ip_limit(&mut first).await);
+    assert!(refused_for_the_ip_limit(&mut second).await);
     running.shutdown().await;
 }
