@@ -267,13 +267,15 @@ export SIGNAL_FISH__SECURITY__SECURITY_HEADERS=true
 
 On the CDN side:
 
+- Point the origin at the server's TLS listener: protocol policy HTTPS only, and the HTTPS port of the server (3536 unless `port` or a port mapping changes
+  it). The origin domain name must match a name in the server certificate.
 - Add the secret as a custom origin header named `x-signal-fish-origin` (or the name in `security.origin_gate.header`).
-- With `cloudfront-viewer-address`, add `CloudFront-Viewer-Address` to the origin request policy. Without it, the server keeps the CDN edge address and logs the
+- Forward the viewer headers that the server reads. CloudFront's managed `AllViewerExceptHostHeader` origin request policy forwards every viewer header
+  except `Host`, plus the viewer location headers, `CloudFront-Viewer-Address` among them. A custom policy must list at least `Sec-WebSocket-Key`,
+  `Sec-WebSocket-Version`, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions` (the WebSocket handshake), `X-Signal-Fish-Probe-Attempt-Id` (probe
+  correlation), and `CloudFront-Viewer-Address` (with `cloudfront-viewer-address`). Without that header, the server keeps the CDN edge address and logs the
   missing header at debug level.
 - Keep the CDN's own response headers policy, if any, from adding the same five headers again.
-
-The release binaries and the container image include built-in TLS (`--features tls`). A renewal hook sends `SIGHUP` to the server process after it
-writes the new files.
 
 Limits:
 
@@ -281,6 +283,9 @@ Limits:
   the CDN to reach the port, for example with CloudFront's origin-facing managed prefix list in the security group.
 - A proxy also absorbs idle and slowloris-style connections; see [idle connections](#idle-connections-and-http2) for the deadlines that the server applies itself.
 - The gate does not cover the `legacy-fullmesh` listener. Do not expose that port.
+- A health checker that is not on loopback, such as a load balancer or a Kubernetes kubelet, gets 403 without the gate header and 404 for a path outside
+  `allowed_paths`. It must use HTTPS and send the header (a kubelet `httpGet` probe takes `httpHeaders`), or the check must run on the host or in the
+  container and reach the server over loopback.
 
 ### Idle Connections and HTTP/2
 
