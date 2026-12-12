@@ -8,6 +8,7 @@
 pub mod connect_token;
 pub mod crypto;
 pub mod origin;
+pub mod origin_gate;
 pub mod tls;
 pub mod token_binding; // Always include tls module (ClientCertificateFingerprint is always needed)
 pub mod turn_credentials;
@@ -19,6 +20,7 @@ pub use connect_token::{
 
 pub use crypto::EnvelopeEncryptor;
 pub use origin::{OriginPolicy, OriginPolicyError};
+pub use origin_gate::{OriginGate, OriginGateError};
 pub use token_binding::{
     derive_server_nonce_secret, derive_session_secret, ActiveTokenBinding, TokenBindingChallenge,
     TokenBindingError, TokenBindingProof, TokenBoundBinaryFrame, TOKEN_BINDING_BINARY_DOMAIN,

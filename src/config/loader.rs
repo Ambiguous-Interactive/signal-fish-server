@@ -1286,6 +1286,47 @@ mod tests {
         );
     }
 
+    /// The origin gate (#1975) takes its secrets from the environment, so
+    /// that no secret has to sit in a config file.
+    #[test]
+    fn origin_gate_env_overrides_deserialize() {
+        let defaults = serde_json::to_value(Config::default()).expect("default config serializes");
+        let mut merged = defaults;
+        apply_env_overrides_from_iter(
+            &mut merged,
+            [
+                ("SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED", "true"),
+                (
+                    "SIGNAL_FISH__SECURITY__ORIGIN_GATE__HEADER",
+                    "x-origin-check",
+                ),
+                (
+                    "SIGNAL_FISH__SECURITY__ORIGIN_GATE__SECRET",
+                    "current-env-secret",
+                ),
+                (
+                    "SIGNAL_FISH__SECURITY__ORIGIN_GATE__PREVIOUS_SECRET",
+                    "previous-env-secret",
+                ),
+                (
+                    "SIGNAL_FISH__SECURITY__ORIGIN_GATE__EXEMPT_LOOPBACK",
+                    "true",
+                ),
+            ],
+        )
+        .expect("override applies cleanly");
+
+        let gate = deserialize_merged_config(merged)
+            .expect("the origin gate keys are known")
+            .security
+            .origin_gate;
+        assert!(gate.enabled);
+        assert_eq!(gate.header, "x-origin-check");
+        assert_eq!(gate.secret.as_deref(), Some("current-env-secret"));
+        assert_eq!(gate.previous_secret.as_deref(), Some("previous-env-secret"));
+        assert!(gate.exempt_loopback);
+    }
+
     /// The happy path is unchanged: every documented key — including the
     /// deprecated aliases inside the security subtree, renamed by the
     /// intake's legacy normalization — still deserializes through the
