@@ -115,18 +115,22 @@ proxy setup](deployment.md#reverse-proxy-setup). The [TLS recipe](configuration-
 ### Origin-header gate
 
 A CDN in front of the server, such as CloudFront, can add a secret header to every request that it forwards. With the origin-header gate on, the server refuses every HTTP
-request, the WebSocket upgrade included, with 403 unless that header carries the current or the previous secret. A refused request reaches no route: it does not upgrade, does not
-take a connection slot, and gets no CORS headers. The gate does the job of a proxy rule such as nginx's `if ($origin_request_authorized != 1) { return 403; }`.
+request on its main listener, the WebSocket upgrade included, with 403 unless that header carries the current or the previous secret. A refused request reaches no route: it does
+not upgrade, does not take a connection slot, and gets no CORS headers. The gate does the job of a proxy rule such as nginx's
+`if ($origin_request_authorized != 1) { return 403; }`.
 
 ```bash
 SIGNAL_FISH__SECURITY__ORIGIN_GATE__ENABLED=true \
-  SIGNAL_FISH__SECURITY__ORIGIN_GATE__SECRET="$CURRENT_ORIGIN_SECRET" \
-  SIGNAL_FISH__SECURITY__ORIGIN_GATE__PREVIOUS_SECRET="$PREVIOUS_ORIGIN_SECRET" \
+  SIGNAL_FISH__SECURITY__ORIGIN_GATE__SECRET="$ORIGIN_SECRET" \
   cargo run
 ```
 
 - The header is `x-signal-fish-origin` unless `security.origin_gate.header` names another one. The request must carry it exactly once.
-- To rotate the secret, set the new one as `secret` and the old one as `previous_secret`, change the CDN, then remove `previous_secret`. Neither step refuses a request.
+- The server reads the secrets at startup only. `SIGHUP` does not change them. To rotate the secret without 403s:
+  1. Set the new value as `secret` and the old value as `previous_secret`, then restart the server.
+  2. Change the CDN to send the new value.
+  3. Remove `previous_secret` (an empty value also means none), then restart again. Until then, the old value stays valid.
+- The `legacy-fullmesh` listener, when that feature is compiled in, is a separate server on the next port. The gate does not cover it, so it must still never face the internet.
 - `security.origin_gate.exempt_loopback=true` admits loopback peers without the header, so a health probe on the same host keeps working. Leave it off while a proxy on the same
   host forwards requests: the proxy also connects from loopback, so its requests would skip the gate.
 - The gate is off by default. Startup fails when the gate is on and a secret is missing, padded with whitespace, or not a valid header value.

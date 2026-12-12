@@ -10,8 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- `security.origin_gate`, an optional origin-header gate, off by default. When it is on, every HTTP request, the WebSocket upgrade included, gets 403 unless the
-  gate header (`x-signal-fish-origin` by default) carries the current or the previous secret. This lets a server behind a CDN such as CloudFront refuse direct
+- `security.origin_gate`, an optional origin-header gate, off by default. When it is on, every HTTP request on the main listener, the WebSocket upgrade included, gets 403
+  unless the gate header (`x-signal-fish-origin` by default) carries the current or the previous secret. This lets a server behind a CDN such as CloudFront refuse direct
   requests without a reverse proxy. `exempt_loopback` admits local health probes. Startup fails when a secret is missing or has anything but visible
   ASCII and inner spaces. `--print-config` redacts both secrets (#1975).
 - The Dockerfile accepts an optional `pgo` build context of `<rust-triple>.profdata` files. With it, the amd64 and arm64 builds use profile-guided optimization,

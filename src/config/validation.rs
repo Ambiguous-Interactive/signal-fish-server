@@ -838,9 +838,13 @@ fn validate_origin_gate(gate: &super::OriginGateConfig) -> anyhow::Result<()> {
     };
     for (field, value) in [
         ("security.origin_gate.secret", Some(secret)),
+        // An empty previous secret means none, as an empty environment
+        // variable does after a rotation. The gate skips it the same way.
         (
             "security.origin_gate.previous_secret",
-            gate.previous_secret.as_deref(),
+            gate.previous_secret
+                .as_deref()
+                .filter(|value| !value.is_empty()),
         ),
     ] {
         let Some(value) = value else {
@@ -1612,6 +1616,13 @@ mod tests {
     fn a_disabled_origin_gate_needs_no_secret() {
         let mut config = origin_gate_config(None);
         config.security.origin_gate.enabled = false;
+        assert!(validate_config_security(&config).is_ok());
+    }
+
+    #[test]
+    fn an_empty_previous_origin_secret_means_none() {
+        let mut config = origin_gate_config(Some("abcdef0123456789abcdef0123456789"));
+        config.security.origin_gate.previous_secret = Some(String::new());
         assert!(validate_config_security(&config).is_ok());
     }
 
