@@ -115,10 +115,12 @@ proxy setup](deployment.md#reverse-proxy-setup). The [TLS recipe](configuration-
 #### Reload the TLS certificate
 
 With built-in TLS, send `SIGHUP` after a certificate renewal (#1975). The server reads the certificate, the key and the client CA bundle again from the paths it started with,
-for example from a certbot renewal hook:
+for example from a certbot renewal hook. Signal the exact server process, through its process manager or its PID:
 
 ```bash
-kill -HUP "$(pgrep -f signal-fish-server)"
+systemctl kill --signal=HUP signal-fish.service   # systemd
+docker kill --signal=HUP signal-fish              # Docker
+kill -HUP "$SERVER_PID"                           # a known PID
 ```
 
 - New TLS handshakes present the new certificate. Open connections, WebSockets included, keep theirs and stay up.
