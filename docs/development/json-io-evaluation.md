@@ -2016,11 +2016,12 @@ rule):
   most 0.2% CPU, and no packet was dropped or squeezed.
 - H3, TCP retransmits on the origin: rejected. The origin retransmitted 0-1
   segments per run.
-- H4, a change of mode in the server: found. Frames per flush separates all
-  80 runs of windows 6 and 7. B runs with 1.56 frames per flush or fewer all
-  tripped (14 of 14), and B runs with 2.98 or more all passed (18 of 18). A
-  runs with 1.63-2.58 tripped (9 of 9), and A runs with 2.70 or more passed
-  (31 of 31).
+- H4, a change of mode in the server: found. Frames per flush separates
+  the results of 72 of the 80 runs of windows 6 and 7. B runs with 1.56
+  frames per flush or fewer all tripped (14 of 14), and B runs with 2.98 or
+  more all passed (18 of 18). The 8 B runs between, at 1.73-2.69, were
+  mixed: 5 tripped. A runs with 1.63-2.58 tripped (9 of 9), and A runs with
+  2.70 or more passed (31 of 31).
 - In the low mode, a delivery costs 0.72-0.75 socket writes (0.28-0.31 in
   the good mode), about twice the TCP segments per receipt, and 13-15 us of
   origin CPU per receipt (8-9 us). A run that enters the low mode stays
