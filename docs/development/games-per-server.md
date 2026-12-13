@@ -118,8 +118,11 @@ with its own TLS (ECDSA P-256). The runner is the release build of
 
 Every limit is a p99 trip. Two overloaded runs above a limit (c7g.xlarge
 G16 at 99 rooms, and one profiling run) ended with deliveries still
-outstanding. No GI run reached the memory limit. Generator CPU stayed at 15% or less of its host at every
-trip, so no limit comes from a generator. Server CPU is measured over the
+outstanding. No GI run reached the memory limit. At every trip, generator
+CPU was 15% or less of its host, and the generators sent on schedule: the
+largest send lag in a tripping run was 29 ms, and the runner marks a run
+invalid above 250 ms. These checks do not show a limit on one generator
+core or in the generators' receive path. Server CPU is measured over the
 10 s measurement phase only.
 
 | Cell | t4g.micro rooms (connections) | c7g.xlarge rooms (connections) | Server vCPU at the trip (t4g / c7g) | µs per delivery (t4g / c7g) | KB per connection, RSS plus TCP (t4g / c7g) |
