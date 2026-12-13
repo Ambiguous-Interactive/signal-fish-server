@@ -224,9 +224,11 @@ pub(super) async fn send_batch(
 /// Write one item that the live writer loop received from the queue.
 ///
 /// A control item is written at once. A data item goes through the batcher.
-/// For a data item, the player id is read after the item is staged, so a
-/// cancelled read leaves it in the batcher, where teardown can still flush or
-/// count it.
+/// For a data item, the writer yields once to the runtime and then reads the
+/// player id, both after the item is staged, so a cancelled yield or read
+/// leaves it in the batcher, where teardown can still flush or count it. With
+/// timer batching off, the yield lets runnable fan-outs queue their frames
+/// before [`send_coalesced`] drains the queue (#2009).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_live_selection(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
@@ -262,6 +264,16 @@ pub(super) async fn write_live_selection(
     // one exception is an item that cannot join a coalesced write: it waits
     // here for the length of that write's flush (see `send_coalesced`).
     batcher.queue(selected);
+    // With timer batching off, yield once before the drain (#2009). A
+    // fan-out that became runnable with this writer then queues its frames
+    // for the same flush. Without the yield, under load the writers and the
+    // fan-outs interleave, each flush carries about one frame, and the extra
+    // writes keep the server in that state. The item is staged first, so a
+    // cancelled yield leaves it in the batcher, as the player-id read below
+    // does.
+    if !server.config().websocket_config.enable_batching {
+        tokio::task::yield_now().await;
+    }
     let player_id = *effective_player_id.read().await;
     send_batch(
         sender,
@@ -359,7 +371,8 @@ fn coalescible_frame(
 /// with one socket flush (#1928).
 ///
 /// The caller selected `first` and drained queued control first, as
-/// [`send_batch`] does. The writer never waits for more items: it takes only items already queued,
+/// [`send_batch`] does. The writer never waits for more items: it takes only items already queued
+/// (the live writer yields once before it calls this, see [`write_live_selection`]),
 /// stops at queued control, and stops at
 /// [`MAX_COALESCED_FRAMES`](super::sending::MAX_COALESCED_FRAMES) items or
 /// [`MAX_COALESCED_BYTES`]. The sink is ready before each pop, so an item

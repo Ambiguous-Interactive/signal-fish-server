@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- With timer batching off (the default), the live WebSocket writer yields once to the runtime before it drains its queue, so frames that a runnable fan-out
+  queues join the same flush. Under load, writes stay coalesced instead of falling to about one frame per write (#2009).
+
 ## [0.16.1] - 2026-12-12
 
 ### Added

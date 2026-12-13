@@ -5903,6 +5903,71 @@ mod tests {
         pair.shutdown().await;
     }
 
+    /// #2009: a fan-out that becomes runnable together with the writer joins
+    /// the writer's flush. On this current-thread runtime, the spawned task
+    /// runs only when the writer yields. The writer yields once after it
+    /// stages the selected item, so the task queues seq 2-4 before the drain,
+    /// and one flush carries all four frames instead of seq 1 alone.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn live_selection_lets_a_runnable_fan_out_join_the_flush() {
+        let server = test_server().await;
+        assert!(!server.config().websocket_config.enable_batching);
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        tx.try_enqueue_data(ledger_data(1)).expect("queue seq 1");
+        let selected = rx.try_recv().expect("select seq 1");
+        let (mut pair, transport) = counting_socket_pair().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        let fan_out = tokio::spawn(async move {
+            for seq in 2..=4 {
+                tx.try_enqueue_data(ledger_data(seq))
+                    .unwrap_or_else(|_| panic!("queue seq {seq}"));
+            }
+            tx
+        });
+        transport.writes.store(0, Ordering::Release);
+
+        live_select_once(
+            &mut pair,
+            &mut batcher,
+            &mut rx,
+            selected,
+            &server,
+            &close_signal,
+        )
+        .await
+        .expect("live write");
+        let transport_writes = transport.writes.load(Ordering::Acquire);
+        let _tx = fan_out.await.expect("fan-out task");
+
+        let flushes = server
+            .metrics()
+            .snapshot()
+            .await
+            .connections
+            .websocket_flush_frames;
+        assert_eq!(
+            (flushes.count, flushes.frames),
+            (1, 4),
+            "one live write that flushed seq 1 with the fan-out's 3 frames"
+        );
+        assert_eq!(transport_writes, 1, "one flush for seq 1 and the fan-out");
+        assert_eq!(pair.read_game_data(4).await.0, vec![1, 2, 3, 4]);
+        assert_eq!(
+            server
+                .metrics()
+                .delivery_metrics_by_class()
+                .reliable
+                .delivered,
+            4
+        );
+        assert_eq!((rx.len(), batcher.len()), (0, 0));
+        pair.shutdown().await;
+    }
+
     /// Control keeps its priority over coalesced data: queued data, data,
     /// control reaches the wire as control, data, data in at most 2 writes.
     #[tokio::test]
