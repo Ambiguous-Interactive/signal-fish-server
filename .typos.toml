@@ -238,6 +238,10 @@ ccontains = "ccontains"
 # Proper nouns and company names with mixed case
 HashiCorp = "HashiCorp"
 
+# A binary hash prefix in docs/development/json-io-evaluation.md (#1930 window 6);
+# the word splitter would read its "dbe" as a typo.
+dbe7551f = "dbe7551f"
+
 [type.changelog]
 extend-glob = ["CHANGELOG.md"]
 extend-ignore-words-re = ["(?i)\\btrun\\b"]
