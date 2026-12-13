@@ -2709,16 +2709,26 @@ pub struct InMemoryMessageCoordinator {
 /// The directory stores weak entries so inactive rooms and players do not
 /// accumulate. Owned guards retain the gate identity until they release the
 /// lock; pointer-checked cleanup prevents a stale destructor from deleting a
-/// replacement installed by a concurrent acquisition.
+/// replacement installed by a concurrent acquisition. The directory is a
+/// sharded map (issue #2017): a lookup locks one shard, so relayed frames
+/// of different players and rooms do not queue behind one server-wide lock.
 #[derive(Clone, Default)]
 struct RoutingGateRegistry {
     inner: Arc<RoutingGateRegistryInner>,
 }
 
-#[derive(Default)]
 struct RoutingGateRegistryInner {
-    gates: StdMutex<HashMap<Uuid, std::sync::Weak<RoutingGate>>>,
+    gates: DashMap<Uuid, std::sync::Weak<RoutingGate>>,
     active: StdMutex<HashMap<Uuid, Arc<RoutingGate>>>,
+}
+
+impl Default for RoutingGateRegistryInner {
+    fn default() -> Self {
+        Self {
+            gates: DashMap::with_capacity(crate::rate_limit::SHARDED_MAP_CAPACITY),
+            active: StdMutex::default(),
+        }
+    }
 }
 
 struct RoutingGate {
@@ -2726,6 +2736,86 @@ struct RoutingGate {
     owner: std::sync::Weak<RoutingGateRegistryInner>,
     lock: Arc<RwLock<()>>,
     released: tokio::sync::Notify,
+    /// Room gates only: the room's routes, built by a relay that holds the
+    /// read side and cleared by every [`RoutingGateRegistry::write`]
+    /// (issue #2017). Every route change of a room holds the room's gate for
+    /// writing, so a snapshot read under the read side is the same as a read
+    /// of the server-wide maps, without their locks.
+    routes: StdMutex<Option<Arc<RoomRoutes>>>,
+}
+
+impl RoutingGate {
+    fn new(key: Uuid, owner: std::sync::Weak<RoutingGateRegistryInner>) -> Self {
+        Self {
+            key,
+            owner,
+            lock: Arc::new(RwLock::new(())),
+            released: tokio::sync::Notify::new(),
+            routes: StdMutex::new(None),
+        }
+    }
+
+    fn cached_routes(&self) -> Option<Arc<RoomRoutes>> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn store_routes(&self, routes: &Arc<RoomRoutes>) {
+        *self
+            .routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(routes));
+    }
+
+    fn clear_routes(&self) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+/// One room's routed members, their delivery handles, and the members with
+/// a spectator route.
+#[derive(Default)]
+struct RoomRoutes {
+    players: HashSet<PlayerId>,
+    clients: HashMap<PlayerId, ClientDeliveryHandle>,
+    spectators: HashSet<PlayerId>,
+}
+
+/// One room's routes, read from the server-wide maps under their locks or
+/// from the room's snapshot.
+#[derive(Clone, Copy)]
+struct RoomRouteView<'a> {
+    players: Option<&'a HashSet<PlayerId>>,
+    clients: &'a HashMap<PlayerId, ClientDeliveryHandle>,
+    /// `None` reads the server-wide spectator routes.
+    spectators: Option<&'a HashSet<PlayerId>>,
+}
+
+impl<'a> RoomRouteView<'a> {
+    fn shared(
+        room_players: &'a HashMap<RoomId, HashSet<PlayerId>>,
+        clients: &'a HashMap<PlayerId, ClientDeliveryHandle>,
+        room_id: &RoomId,
+    ) -> Self {
+        Self {
+            players: room_players.get(room_id),
+            clients,
+            spectators: None,
+        }
+    }
+
+    fn snapshot(routes: &'a RoomRoutes) -> Self {
+        Self {
+            players: Some(&routes.players),
+            clients: &routes.clients,
+            spectators: Some(&routes.spectators),
+        }
+    }
 }
 
 struct RoutingReadGuard {
@@ -2760,22 +2850,25 @@ struct PlayerRoutingWriteGuards {
 
 impl RoutingGateRegistry {
     fn gate(&self, key: Uuid) -> Arc<RoutingGate> {
-        let mut gates = self
+        // Fast path: a live gate under a shared shard lock.
+        let live = self
             .inner
             .gates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
+            .get(&key)
+            .and_then(|gate| std::sync::Weak::upgrade(&gate));
+        if let Some(gate) = live {
             return gate;
         }
 
-        let gate = Arc::new(RoutingGate {
-            key,
-            owner: Arc::downgrade(&self.inner),
-            lock: Arc::new(RwLock::new(())),
-            released: tokio::sync::Notify::new(),
-        });
-        gates.insert(key, Arc::downgrade(&gate));
+        // The entry holds the shard's write lock, so two concurrent misses
+        // install one gate. Only a dead `Weak` is replaced here; dropping it
+        // runs no `RoutingGate` destructor, so this never re-enters the map.
+        let mut entry = self.inner.gates.entry(key).or_default();
+        if let Some(gate) = entry.upgrade() {
+            return gate;
+        }
+        let gate = Arc::new(RoutingGate::new(key, Arc::downgrade(&self.inner)));
+        *entry = Arc::downgrade(&gate);
         gate
     }
 
@@ -2806,9 +2899,12 @@ impl RoutingGateRegistry {
         }))
     }
 
+    /// Take the gate for writing. A room's routes change only under this
+    /// guard, so it clears the room's route snapshot.
     async fn write(&self, key: Uuid) -> RoutingWriteGuard {
         let gate = self.gate(key);
         let guard = Arc::clone(&gate.lock).write_owned().await;
+        gate.clear_routes();
         RoutingWriteGuard {
             guard: Some(guard),
             _gate: gate,
@@ -2837,16 +2933,9 @@ impl Drop for RoutingGate {
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
-        let mut gates = owner
+        owner
             .gates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if gates
-            .get(&self.key)
-            .is_some_and(|gate| std::ptr::eq(gate.as_ptr(), self))
-        {
-            gates.remove(&self.key);
-        }
+            .remove_if(&self.key, |_, gate| std::ptr::eq(gate.as_ptr(), self));
     }
 }
 
@@ -3208,8 +3297,7 @@ impl InMemoryMessageCoordinator {
         match build_message() {
             Some(message) => {
                 let started = self.start_routed_owned_deliveries(
-                    &room_players,
-                    &clients,
+                    RoomRouteView::shared(&room_players, &clients, room_id),
                     room_id,
                     Some(except_player),
                     message,
@@ -3459,15 +3547,15 @@ impl InMemoryMessageCoordinator {
     /// dropped.
     fn start_routed_deliveries(
         &self,
-        room_players: &HashMap<RoomId, HashSet<PlayerId>>,
-        clients: &HashMap<PlayerId, ClientDeliveryHandle>,
+        routes: RoomRouteView<'_>,
         room_id: &RoomId,
         except_player: Option<&PlayerId>,
         message: &Arc<ServerMessage>,
     ) -> StartedDeliveries {
-        let Some(players) = room_players.get(room_id) else {
+        let Some(players) = routes.players else {
             return StartedDeliveries::default();
         };
+        let clients = routes.clients;
         let shared_relay = relay_projection_work_repeats(
             players
                 .iter()
@@ -3482,8 +3570,7 @@ impl InMemoryMessageCoordinator {
             crate::coordination::outbound_queue::DeliveryMessage::shared_relay(Arc::clone(message))
         });
         self.start_routed_deliveries_with_shared(
-            room_players,
-            clients,
+            routes,
             room_id,
             except_player,
             message,
@@ -3493,23 +3580,25 @@ impl InMemoryMessageCoordinator {
 
     fn start_routed_owned_deliveries(
         &self,
-        room_players: &HashMap<RoomId, HashSet<PlayerId>>,
-        clients: &HashMap<PlayerId, ClientDeliveryHandle>,
+        routes: RoomRouteView<'_>,
         room_id: &RoomId,
         except_player: Option<&PlayerId>,
         message: ServerMessage,
     ) -> StartedDeliveries {
-        let Some(players) = room_players.get(room_id) else {
+        let Some(players) = routes.players else {
             return StartedDeliveries::default();
         };
+        let clients = routes.clients;
         if let ServerMessage::AddressedGameDataBinary { recipient, .. } = &message {
             // Routes and generation-scoped handles are captured under the
             // same locks as broadcast. No other recipient starts delivery.
             let recipient = *recipient;
+            let is_spectator = match routes.spectators {
+                Some(spectators) => spectators.contains(&recipient),
+                None => self.is_spectator_route(&recipient),
+            };
             let handle = clients.get(&recipient).filter(|_| {
-                players.contains(&recipient)
-                    && Some(&recipient) != except_player
-                    && !self.is_spectator_route(&recipient)
+                players.contains(&recipient) && Some(&recipient) != except_player && !is_spectator
             });
             let Some(handle) = handle else {
                 return StartedDeliveries::default();
@@ -3547,8 +3636,7 @@ impl InMemoryMessageCoordinator {
             crate::coordination::outbound_queue::DeliveryMessage::shared_relay(Arc::clone(&message))
         });
         self.start_routed_deliveries_with_shared(
-            room_players,
-            clients,
+            routes,
             room_id,
             except_player,
             &message,
@@ -3558,16 +3646,16 @@ impl InMemoryMessageCoordinator {
 
     fn start_routed_deliveries_with_shared(
         &self,
-        room_players: &HashMap<RoomId, HashSet<PlayerId>>,
-        clients: &HashMap<PlayerId, ClientDeliveryHandle>,
+        routes: RoomRouteView<'_>,
         room_id: &RoomId,
         except_player: Option<&PlayerId>,
         message: &Arc<ServerMessage>,
         shared_relay: Option<crate::coordination::outbound_queue::DeliveryMessage>,
     ) -> StartedDeliveries {
-        let Some(players) = room_players.get(room_id) else {
+        let Some(players) = routes.players else {
             return StartedDeliveries::default();
         };
+        let clients = routes.clients;
         let recipients = players
             .iter()
             .filter(|player_id| Some(*player_id) != except_player)
@@ -3581,33 +3669,66 @@ impl InMemoryMessageCoordinator {
         })
     }
 
+    /// The room's routes from its snapshot, built on the first relay after a
+    /// route change (issue #2017). `routing` holds the room's gate for
+    /// reading, so no route of this room changes while the snapshot is built
+    /// or used. Only the build takes the server-wide maps' locks; `None`
+    /// means one of them is held for writing, and the caller takes the
+    /// contention path as before.
+    fn room_routes(&self, routing: &RoutingReadGuard, room_id: &RoomId) -> Option<Arc<RoomRoutes>> {
+        let gate = &routing._gate;
+        if let Some(routes) = gate.cached_routes() {
+            return Some(routes);
+        }
+        let room_players = self.room_players.try_read().ok()?;
+        let clients = self.local_clients.try_read().ok()?;
+        let routes = match room_players.get(room_id) {
+            Some(players) => {
+                let spectator_routes = self.read_spectator_routes();
+                RoomRoutes {
+                    clients: players
+                        .iter()
+                        .filter_map(|player| {
+                            clients.get(player).map(|handle| (*player, handle.clone()))
+                        })
+                        .collect(),
+                    spectators: players
+                        .iter()
+                        .filter(|player| spectator_routes.contains(player))
+                        .copied()
+                        .collect(),
+                    players: players.clone(),
+                }
+            }
+            None => RoomRoutes::default(),
+        };
+        let routes = Arc::new(routes);
+        gate.store_routes(&routes);
+        Some(routes)
+    }
+
     fn try_borrowed_room_broadcast<'a>(
         &'a self,
         room_id: &RoomId,
         except_player: &PlayerId,
         build_message: &mut (dyn FnMut() -> Option<Arc<ServerMessage>> + Send),
     ) -> BorrowedBroadcastStart<'a> {
-        let Some(_routing) = self.room_routing_gates.try_read(*room_id) else {
+        let Some(routing) = self.room_routing_gates.try_read(*room_id) else {
             return BorrowedBroadcastStart::Unavailable;
         };
-        let Ok(room_players) = self.room_players.try_read() else {
-            return BorrowedBroadcastStart::Unavailable;
-        };
-        let Ok(clients) = self.local_clients.try_read() else {
+        let Some(routes) = self.room_routes(&routing, room_id) else {
             return BorrowedBroadcastStart::Unavailable;
         };
         let Some(message) = build_message() else {
             return BorrowedBroadcastStart::Complete;
         };
         let started = self.start_routed_deliveries(
-            &room_players,
-            &clients,
+            RoomRouteView::snapshot(&routes),
             room_id,
             Some(except_player),
             &message,
         );
-        drop(clients);
-        drop(room_players);
+        drop(routes);
 
         if started.pending.is_empty() && started.slow_consumers.is_empty() {
             BorrowedBroadcastStart::Complete
@@ -3627,8 +3748,7 @@ impl InMemoryMessageCoordinator {
         let clients = self.local_clients.read().await;
         let started = build_message().map(|message| {
             self.start_routed_deliveries(
-                &room_players,
-                &clients,
+                RoomRouteView::shared(&room_players, &clients, room_id),
                 room_id,
                 Some(except_player),
                 &message,
@@ -6274,27 +6394,22 @@ impl MessageCoordinator for InMemoryMessageCoordinator {
                 self.wait_for_relay_order(*except_player),
             );
         };
-        let Some(_routing) = self.room_routing_gates.try_read(*room_id) else {
+        let Some(routing) = self.room_routing_gates.try_read(*room_id) else {
             return ImmediateGameDataBroadcast::Unavailable;
         };
-        let Ok(room_players) = self.room_players.try_read() else {
-            return ImmediateGameDataBroadcast::Unavailable;
-        };
-        let Ok(clients) = self.local_clients.try_read() else {
+        let Some(routes) = self.room_routes(&routing, room_id) else {
             return ImmediateGameDataBroadcast::Unavailable;
         };
         let Some(message) = build_message() else {
             return ImmediateGameDataBroadcast::Complete;
         };
         let started = self.start_routed_owned_deliveries(
-            &room_players,
-            &clients,
+            RoomRouteView::snapshot(&routes),
             room_id,
             Some(except_player),
             message,
         );
-        drop(clients);
-        drop(room_players);
+        drop(routes);
 
         if started.pending.is_empty() && started.slow_consumers.is_empty() {
             ImmediateGameDataBroadcast::Complete

@@ -5810,13 +5810,7 @@ async fn assert_live_moderation_signal(
 }
 
 fn assert_moderation_players_released(server: &EnhancedGameServer) {
-    assert!(server
-        .moderation_player_gates
-        .inner
-        .gates
-        .lock()
-        .unwrap()
-        .is_empty());
+    assert!(server.moderation_player_gates.inner.gates.is_empty());
     assert!(server
         .moderation_player_gates
         .inner
