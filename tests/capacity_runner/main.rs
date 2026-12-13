@@ -89,6 +89,151 @@ async fn raw_event_budget_refuses_work_before_artifacts_or_connections() {
     );
 }
 
+#[tokio::test]
+/// #2015: the games-per-server limits refuse a run before any file or
+/// connection exists.
+async fn games_per_server_limits_refuse_work_before_artifacts_or_connections() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls/cert.pem");
+    type Change = Box<dyn Fn(&mut RunConfig)>;
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "rooms must be at most 34696",
+            Box::new(|config| config.rooms = RunConfig::MAX_ROOMS + 1),
+        ),
+        (
+            "room-replacement churn supports at most 999 rooms",
+            Box::new(|config| {
+                config.rooms = RunConfig::DECIMAL_ROOMS;
+                config.churn = ChurnSchedule::RoomReplacement {
+                    fraction_percent: 10,
+                    start: Duration::from_millis(400),
+                    window: Duration::from_millis(150),
+                    interval: Duration::from_millis(600),
+                };
+            }),
+        ),
+        (
+            "prepare_rooms must be at least 1",
+            Box::new(|config| config.prepare_rooms = 0),
+        ),
+        (
+            "a wss:// endpoint needs the CA file",
+            Box::new(|config| {
+                let endpoint = config.endpoint.take().unwrap();
+                config.endpoint = Some(endpoint.replacen("ws://", "wss://", 1));
+            }),
+        ),
+        (
+            "the CA file needs a wss:// endpoint",
+            Box::new(move |config| config.tls_ca_file = Some(fixture.clone())),
+        ),
+    ];
+    for (expected, change) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("refused");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = scenario_config(Encoding::V3Json);
+        config.output_dir = output.clone();
+        config.endpoint = Some(format!("ws://{}", listener.local_addr().unwrap()));
+        change(&mut config);
+        let error = tokio::time::timeout(Duration::from_millis(100), runner::run(config))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+        assert!(!output.exists(), "{expected}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{expected}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+/// #2015: a run past 999 rooms (letter-first room codes) with 1 Hz senders,
+/// prepared many rooms at a time, delivers every message exactly once.
+async fn a_run_past_999_rooms_with_one_hertz_senders_delivers_exactly() {
+    let output = tempfile::tempdir().unwrap();
+    let mut config = wire_correctness_config(Encoding::V3Json);
+    config.output_dir = output.path().to_path_buf();
+    config.rooms = 1_050;
+    config.players_per_room = 2;
+    config.send_rate_per_sender = 1.0;
+    config.prepare_rooms = 64;
+    let outcome = runner::run(config.clone())
+        .await
+        .expect("run past 999 rooms");
+    assert!(
+        outcome.summary.valid,
+        "reasons: {:?}",
+        outcome.summary.reasons
+    );
+    let sends = config.warmup_sends_per_sender() + config.measured_sends_per_sender();
+    assert_eq!(
+        outcome.summary.totals.receipts,
+        u64::from(config.rooms) * 2 * sends,
+        "every send reaches the room's other player once"
+    );
+    let replay = artifacts::replay(output.path()).expect("replay");
+    assert_eq!(
+        serde_json::to_value(replay).expect("replay JSON"),
+        serde_json::to_value(outcome.summary).expect("summary JSON")
+    );
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+/// #2015: against a server with its own TLS, peers and the metrics scrape
+/// trust the run's CA file.
+async fn a_wss_run_trusts_the_run_ca_file_for_peers_and_scrapes() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+    let output = tempfile::tempdir().unwrap();
+    let mut config = wire_correctness_config(Encoding::V3Json);
+    let mut overlay = config.server_overlay.clone();
+    overlay["security"]["transport"] = serde_json::json!({
+        "tls": {
+            "enabled": true,
+            "certificate_path": fixtures.join("server-cert.pem"),
+            "private_key_path": fixtures.join("server-key.pem")
+        }
+    });
+    let server = websocket_test_helpers::server_process::spawn_server(overlay).await;
+    config.endpoint = Some(format!("wss://localhost:{}", server.port));
+    // The fixture CA that issued `server-cert.pem`.
+    config.tls_ca_file = Some(fixtures.join("cert.pem"));
+    config.output_dir = output.path().to_path_buf();
+    let outcome = runner::run(config.clone()).await.expect("wss run");
+    assert!(
+        outcome.summary.valid,
+        "reasons: {:?}",
+        outcome.summary.reasons
+    );
+    assert!(
+        outcome.final_counters.is_some(),
+        "the metrics scrape must succeed over HTTPS"
+    );
+
+    // A CA file that does not lead to the server's certificate fails every join.
+    let refused = tempfile::tempdir().unwrap();
+    config.tls_ca_file = Some(fixtures.join("client-101-cert.pem"));
+    config.output_dir = refused.path().to_path_buf();
+    let outcome = runner::run(config).await.expect("refused wss run");
+    assert!(!outcome.summary.valid);
+    assert!(
+        outcome
+            .summary
+            .reasons
+            .iter()
+            .any(|reason| format!("{reason:?}").contains("JoinFailed")),
+        "reasons: {:?}",
+        outcome.summary.reasons
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 /// An exact byte budget must preserve complete live delivery and replay.
@@ -6820,6 +6965,9 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         room_code_prefix: None,
         reconnect_delay: None,
         legacy_reconnect_deadline: false,
+        prepare_rooms: config::default_prepare_rooms(),
+        source_addrs: Vec::new(),
+        tls_ca_file: None,
     }
 }
 

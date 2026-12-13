@@ -1,36 +1,11 @@
 {
-  "base": "a6945ecc425bc7ef6f07b818fe57c34d28db26c8",
-  "reason": "Add the dev-only #1930 SIMD JSON parser bake-off: a json-bakeoff feature that adds sonic-rs and simd-json as optional dependencies for two benches only, the benches and their shared parser arms, and two feature-gated seams (the fast relay parse's early decline and payload check behind json-bakeoff, and a typed-message summary in the existing allocation-tracking bench module, which parse_client_text now uses with the same result). The release binary, protocol, and runtime behavior do not change, and no production build enables the feature.",
+  "base": "0b5beae7abf3324ca7b44dcf3deb5a6df0380ba4",
+  "reason": "Add test-only dev-dependency settings for the #2015 capacity runner: the rustls-tls-native-roots feature of the tokio-tungstenite dev-dependency and a rustls dev-dependency with the ring provider, so the runner can dial a wss:// endpoint with a CA file. The lockfile gains dependency edges only, no new packages. The release binary, protocol, and runtime behavior do not change.",
   "files": [
     {
       "path": "Cargo.toml",
-      "before": "94aac878696c415b622f3d5f68aa760d7166611f",
-      "after": "0e7fee35e86374c156e30f051d113b26643397dd"
-    },
-    {
-      "path": "benches/json_parser_bakeoff.rs",
-      "before": null,
-      "after": "c56e8a3f8827cd67c3944cbe5bf2385b2a749ec0"
-    },
-    {
-      "path": "benches/json_parser_bakeoff_allocations.rs",
-      "before": null,
-      "after": "c65c2b90897e4356a45bf075719b84f15d190c82"
-    },
-    {
-      "path": "benches/support/json_bakeoff.rs",
-      "before": null,
-      "after": "4d01da6d807152144afc7d6b258b8a5128dc77c6"
-    },
-    {
-      "path": "src/protocol/raw_relay.rs",
-      "before": "15284cc7359e9b9ec2a846a620a467a112bb4598",
-      "after": "dcd92dc5c6ac3fe098927531d0ecf3bbdeb88d5d"
-    },
-    {
-      "path": "src/websocket/mod.rs",
-      "before": "091b42707cc0e966c5291fb521739dd14b2bfe90",
-      "after": "a133912baa4f80d2b75d6e21cff09cff579bae64"
+      "before": "c171916b4f56e0271350c9457df49b448071d3c1",
+      "after": "011f6a3a6caf81ab87c8dcb56ce059f795fa8d44"
     }
   ]
 }
