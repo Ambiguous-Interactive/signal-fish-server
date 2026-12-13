@@ -151,7 +151,10 @@ Step 4 compares two local release builds of `f2703f7f` with `--features
 tls`: unchanged, and with the relay limiter's two checks removed
 (`check_relay_bytes` and `check_room_relay_bytes` in
 `src/server/game_data.rs`, which take write locks on two server-wide
-`tokio::sync::RwLock` maps). The second build is a diagnostic only.
+`tokio::sync::RwLock` maps). The second build is a diagnostic only. Both
+builds use the same toolchain and flags and no PGO profile (sha256
+`7ae15bd8e5485049...` and `06f3d17c5d6c62ce...`, registered on #2016), so
+PGO is not a difference between them.
 
 | Host | Cell | Unchanged rooms | Without the limiter | Change | µs per delivery (unchanged → without) |
 | --- | --- | --- | --- | --- | --- |
@@ -161,6 +164,13 @@ tls`: unchanged, and with the relay limiter's two checks removed
 | c7g.xlarge | G2 | 592 | 1,449 | +145% | 37.8 → 22.2 |
 | c7g.xlarge | G8 | 224 | 399 | +78% | 13.8 → 7.8 |
 | c7g.xlarge | GI | 711 | 1,182 | +66% | 12.1 → 6.4 |
+
+A run is valid only when every scheduled delivery arrives, and the limiter
+does not relay a frame that it rejects. So the unchanged build rejected no
+frame in any passing run, and the diagnostic build relays the same frames
+with no added error frames. The change is the combined effect of removing
+the two checks: their own CPU and the wait for their locks. The #2017 A/B
+keeps the checks and removes only the server-wide locks.
 
 The limiter's own frames are 0.1% to 1.3% of server CPU, and tokio's lock
 semaphore 0.6% to 2.5%. The cost is in the queue behind the lock: tasks
@@ -179,13 +189,19 @@ with many connections include their TLS handshakes.
 | Host | Cell | Kernel | Locks and atomics | tungstenite | tokio scheduler and timer | TLS (stack) | Outbound queue (stack) | Other |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | t4g.micro | G2 | 52.4 | 12.1 | 5.0 | 5.7 | 4.8 | 2.0 | 19.4 |
+| t4g.micro | G4 | 39.5 | 14.8 | 7.7 | 7.3 | 7.1 | 3.5 | 22.0 |
 | t4g.micro | G8 | 41.7 | 15.6 | 8.5 | 8.8 | 7.5 | 3.7 | 20.3 |
+| t4g.micro | G16 | 44.0 | 14.1 | 8.3 | 7.7 | 6.8 | 4.5 | 21.8 |
 | t4g.micro | G32 | 43.2 | 14.7 | 9.7 | 7.8 | 7.5 | 5.0 | 21.2 |
+| t4g.micro | G64 | 38.8 | 17.0 | 12.8 | 5.9 | 10.1 | 6.8 | 20.1 |
 | t4g.micro | G128 | 34.1 | 20.5 | 14.3 | 4.8 | 10.9 | 8.9 | 21.3 |
 | t4g.micro | GI | 36.4 | 10.5 | 5.9 | 9.2 | 16.5 | 2.6 | 16.2 |
 | c7g.xlarge | G2 | 49.8 | 16.1 | 4.2 | 7.5 | 4.2 | 2.0 | 16.7 |
+| c7g.xlarge | G4 | 43.3 | 19.0 | 5.9 | 9.8 | 5.6 | 3.2 | 14.4 |
 | c7g.xlarge | G8 | 42.5 | 21.0 | 6.8 | 11.6 | 6.2 | 3.8 | 13.2 |
+| c7g.xlarge | G16 | 44.9 | 20.6 | 6.6 | 12.6 | 5.6 | 4.2 | 11.8 |
 | c7g.xlarge | G32 | 38.6 | 23.6 | 7.5 | 14.0 | 6.0 | 5.6 | 12.9 |
+| c7g.xlarge | G64 | 36.8 | 23.9 | 9.3 | 11.4 | 7.1 | 6.3 | 13.9 |
 | c7g.xlarge | G128 | 28.0 | 28.6 | 12.9 | 8.6 | 9.0 | 8.3 | 16.7 |
 | c7g.xlarge | GI | 42.1 | 13.5 | 4.6 | 11.1 | 11.7 | 2.1 | 11.0 |
 
