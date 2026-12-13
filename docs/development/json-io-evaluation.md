@@ -8,9 +8,11 @@ decision of each slice. Line references are at `fa6fdd61`.
 ## Decision
 
 Pending. The signal-fish-cloud#1329 capacity rerun reopened (b) of
-signal-fish-cloud#1320, and the owner chose to profile it first. The
-campaign decision is written when #1921 closes. Each slice records its
-method and decision below. Decided so far, by server CPU per receipt:
+signal-fish-cloud#1320. Its profile found that the server's write
+coalescing collapses under load, and the owner chose to fix that first
+(#2009, in measurement). The campaign decision is written when #1921
+closes. Each slice records its method and decision below. Decided so
+far, by server CPU per receipt:
 
 | Slice | Change | Result | Decision |
 | --- | --- | --- | --- |
@@ -30,7 +32,7 @@ method and decision below. Decided so far, by server CPU per receipt:
   C16 on the c6g.large, where the generic build fell behind).
 - The server's own TLS (signal-fish-cloud#1320, server work in #1975)
   shipped in v0.16.1. Whether regional origins drop nginx for it waits for
-  the profile of the capacity rerun.
+  #2009, its release, and a rerun of the (b) check.
 - In the #1939 profiles, kernel time is the largest bucket: 34-49% of
   server CPU, with TCP transmit, softirq handling and the network driver on
   top.
@@ -1997,9 +1999,96 @@ Medians of 5 runs, for context:
   statistics and `perf` on B at 260-290 messages/s, to find why its p99
   rises before A's. (b) is decided on that evidence.
 
+signal-fish-cloud#1329 probe, 2026-12-13 (window 7, registered in
+signal-fish-cloud#1329 before the run, with four hypotheses and no decision
+rule):
+
+- Setup: the same t4g.micro and C16 cell, both topologies at 260-290
+  messages/s, 20 runs. The runs used the v0.16.1 release binary, with
+  per-thread CPU and run-queue wait, softirq, softnet and retransmit
+  counters, and the server's metrics every 250 ms. The `perf` runs used a
+  symbolized build of the same tag with a locally trained PGO profile,
+  because the release profile covers no function of a local build.
+- H1, CPU contention between threads: rejected. B's workers waited 5-10 ms
+  per second in the run queue.
+- H2, softirq work deferred to `ksoftirqd`: rejected. `ksoftirqd` used at
+  most 0.2% CPU, and no packet was dropped or squeezed.
+- H3, TCP retransmits on the origin: rejected. The origin retransmitted 0-1
+  segments per run.
+- H4, a change of mode in the server: found. Frames per flush separates all
+  80 runs of windows 6 and 7. B runs with 1.56 frames per flush or fewer all
+  tripped (14 of 14), and B runs with 2.98 or more all passed (18 of 18). A
+  runs with 1.63-2.58 tripped (9 of 9), and A runs with 2.70 or more passed
+  (31 of 31).
+- In the low mode, a delivery costs 0.72-0.75 socket writes (0.28-0.31 in
+  the good mode), about twice the TCP segments per receipt, and 13-15 us of
+  origin CPU per receipt (8-9 us). A run that enters the low mode stays
+  there.
+- `perf`, B at 280 in the good mode: kernel 44% of server CPU, server code
+  38% (AES-GCM 6.7%, outline atomics about 10%), libc 5.6%.
+- Decision, 2026-12-13: the owner chose to fix the coalescing first
+  (#2009), release the fix, then rerun the (b) check. Regional origins keep
+  nginx until then.
+
 Not measured here: CloudFront's TLS and TCP behavior on the origin leg.
 The runs, the configs and the scripts are kept locally under
 `progress/20261208-1320-nginx/`, which is gitignored.
+
+### #2009 coalesced writes under load
+
+Method, registered in #2009 before any run: A is the PR base, B the PR
+head, both built with the release command without PGO. Step 1 is a local
+aarch64 ABBA (C2, C4, C16; server on 2 CPUs). Step 2 is an AWS ABBA on the
+c6g.large and the c6i.large with the #1931 part 2 method. Step 3 is a
+t4g.micro capacity sweep with the server's own TLS, C16 at 260-400
+messages/s in steps of 20, 3 runs per arm and rate. In step 3, a run trips
+when its p99 is above 50 ms or the generator falls behind, and an arm
+trips at a rate when 2 of its 3 runs trip.
+
+Accept rule: on the c6g.large, B is at least 3% below A's median and below
+A's minimum in C4 or C16, with every run valid. In no cell on either host
+is B's median CPU above A's maximum, or B's median p99 above A's maximum
+p99. B saturates at a higher rate than A on the t4g.micro.
+
+First change, 2026-12-13 (PR #2010 head `54c2b500`, window 8): with timer
+batching off, the live writer yields once to the runtime before every
+drain, so a fan-out that became runnable with it queues its frames for the
+same flush.
+
+- Step 1, local: C2 -4.9%, C4 -9.5%, C16 -49.0%. In C16, 4 of 5 A runs
+  collapsed (1.39 frames per flush); no B run did (4.97).
+- Step 2, server CPU per receipt, B against A:
+
+| Host | C2 | C4 | C16 |
+| --- | --- | --- | --- |
+| c6g.large | +5.2% | -15.6% | A 0 of 5 runs valid |
+| c6i.large | +1.1% | -12.9% | -43.0% |
+
+- On the c6g.large in C16, all 5 A runs collapsed (1.26-1.40 frames per
+  flush, p99 2.0-2.3 s). All 5 B runs stayed coalesced (3.61-4.14), with a
+  p99 of 51-83 ms.
+- Step 3: A saturates at 280 messages/s. B does not saturate in the sweep:
+  at 400, 1 of its 3 runs trips. From 300 up, 9 A runs lost deliveries; no
+  B run did.
+- Result: rejected as registered. In C2, a recipient has one sender, so the
+  yield cannot gain a frame, and on the c6g.large it costs 2.5 us of user
+  time per receipt: B's median is above A's maximum. B's median p99 is also
+  0.07-0.26 ms above A's maximum in C2 on both hosts and in C4 on the
+  c6i.large.
+- Decision, 2026-12-13: the owner chose an adaptive variant, measured with
+  the same steps and rule.
+
+Variant, 2026-12-13 (PR #2010 head `24598e93`, window 9): each connection
+keeps a credit. A live write with more than one frame sets it to 16, and
+each write with one frame spends one unit. The writer yields before its
+drain only while the credit is above 0, so a connection whose writes carry
+one frame never yields.
+
+- Step 1, local: C2 +1.5% (inside A's range, 1.00 frames per flush in both
+  arms), C4 -9.3% (1.21 to 1.74 frames per flush), C16 -45.3% (1.32 to
+  4.90).
+- Steps 2 and 3 of the variant ran in window 9. Their result and the
+  decision are recorded here when the window is read.
 
 ### #1941 Notify wakeups
 
