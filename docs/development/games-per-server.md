@@ -104,3 +104,135 @@ sampling through host evidence, and a sweep driver. These moved:
 - The AWS harness samples server RSS, `/proc/net/sockstat`, and CPU from the
   server host, as in #1921, and drives each sweep. It lives in the session's
   `progress/` folder, and this record gives its method.
+
+### #2016 baseline and attribution
+
+Window 11 (2026-12-13, us-west-1a). Servers: a t4g.micro (2 vCPU, 1 GiB,
+unlimited) and a c7g.xlarge (4 vCPU, 8 GiB), Amazon Linux 2023. Generators:
+a c7g.2xlarge with 3 source addresses and a c7g.4xlarge with 5. Each run
+starts a fresh server process. The server is the v0.16.2 aarch64 release
+with its own TLS (ECDSA P-256). The runner is the release build of
+`f2703f7f`. The sweep rule and binaries are registered on #2016.
+
+#### Games per server (v0.16.2)
+
+Every limit is a p99 trip. Two overloaded runs above a limit (c7g.xlarge
+G16 at 99 rooms, and one profiling run) ended with deliveries still
+outstanding. No GI run reached the memory limit. Generator CPU stayed at 15% or less of its host at every
+trip, so no limit comes from a generator. Server CPU is measured over the
+10 s measurement phase only.
+
+| Cell | t4g.micro rooms (connections) | c7g.xlarge rooms (connections) | Server vCPU at the trip (t4g / c7g) | µs per delivery (t4g / c7g) | KB per connection, RSS plus TCP (t4g / c7g) |
+| --- | --- | --- | --- | --- | --- |
+| G2 | 281 (562) | 674 (1,348) | 1.64 / 2.79 | 39.3 / 31.7 | 108 / 95 |
+| G4 | 185 (740) | 506 (2,024) | 1.92 / 3.62 | 20.9 / 18.4 | 104 / 93 |
+| G8 | 82 (656) | 255 (2,040) | 1.75 / 3.80 | 12.4 / 12.5 | 109 / 95 |
+| G16 | 30 (480) | 79 (1,264) | 1.94 / 3.80 | 8.0 / 8.7 | 123 / 105 |
+| G32 | 10 (320) | 26 (832) | 1.37 / 3.80 | 4.2 / 5.6 | 137 / 113 |
+| G64 | 5 (320) | 13 (832) | 0.84 / 2.01 | 3.2 / 3.3 | 138 / 116 |
+| G128 | 1 (128) | 3 (384) | 0.92 / 1.43 | 2.6 / 2.0 | 211 / 152 |
+| GI | 313 (2,504) | 782 (6,256) | 0.27 / 0.53 | 12.1 / 10.9 | 94 / 87 |
+
+- The c7g.xlarge holds 2.4 to 3.1 times the t4g.micro's rooms.
+- G64 and G128 trip with cores idle. G2 on the c7g.xlarge trips at 2.8 of
+  4 vCPU.
+- GI trips on the tick burst: all senders send on the same tick, so at
+  344 rooms the t4g.micro gets about 19,000 deliveries at once each second.
+  Average CPU is low (0.27 vCPU), and memory is at 36% of the limit.
+- The release is built with a trained PGO profile. A local release build
+  of the same source without PGO holds 9% to 13% fewer rooms in five of the
+  six cells of the next section (the same in t4g.micro G2), and costs 10% to
+  31% more CPU per delivery. The A and B arms of a lever slice must be built
+  the same way.
+
+#### Serialization
+
+Step 4 compares two local release builds of `f2703f7f` with `--features
+tls`: unchanged, and with the relay limiter's two checks removed
+(`check_relay_bytes` and `check_room_relay_bytes` in
+`src/server/game_data.rs`, which take write locks on two server-wide
+`tokio::sync::RwLock` maps). The second build is a diagnostic only.
+
+| Host | Cell | Unchanged rooms | Without the limiter | Change | µs per delivery (unchanged → without) |
+| --- | --- | --- | --- | --- | --- |
+| t4g.micro | G2 | 281 | 440 | +57% | 51.6 → 36.9 |
+| t4g.micro | G8 | 71 | 141 | +99% | 14.6 → 11.0 |
+| t4g.micro | GI | 275 | 357 | +30% | 15.1 → 10.5 |
+| c7g.xlarge | G2 | 592 | 1,449 | +145% | 37.8 → 22.2 |
+| c7g.xlarge | G8 | 224 | 399 | +78% | 13.8 → 7.8 |
+| c7g.xlarge | GI | 711 | 1,182 | +66% | 12.1 → 6.4 |
+
+The limiter's own frames are 0.1% to 1.3% of server CPU, and tokio's lock
+semaphore 0.6% to 2.5%. The cost is in the queue behind the lock: tasks
+that wait for a fair lock hand-off, extra wakeups, and less batching. A CPU
+profile does not show it. In G2 and G8 without the limiter, the server
+reaches its CPU limit (1.9 of 2 and 3.8 of 4 vCPU) before p99 trips.
+
+#### CPU attribution
+
+One `perf record --all-user` run per cell at its games-per-server count,
+with a symbolized build of the same source (`profiling` profile with
+`tls`), bucketed by `scripts/perf_cpu_buckets.py`. Shares are of server
+CPU; the kernel share is `stime`. A profile covers the whole run, so cells
+with many connections include their TLS handshakes.
+
+| Host | Cell | Kernel | Locks and atomics | tungstenite | tokio scheduler and timer | TLS (stack) | Outbound queue (stack) | Other |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| t4g.micro | G2 | 52.4 | 12.1 | 5.0 | 5.7 | 4.8 | 2.0 | 19.4 |
+| t4g.micro | G8 | 41.7 | 15.6 | 8.5 | 8.8 | 7.5 | 3.7 | 20.3 |
+| t4g.micro | G32 | 43.2 | 14.7 | 9.7 | 7.8 | 7.5 | 5.0 | 21.2 |
+| t4g.micro | G128 | 34.1 | 20.5 | 14.3 | 4.8 | 10.9 | 8.9 | 21.3 |
+| t4g.micro | GI | 36.4 | 10.5 | 5.9 | 9.2 | 16.5 | 2.6 | 16.2 |
+| c7g.xlarge | G2 | 49.8 | 16.1 | 4.2 | 7.5 | 4.2 | 2.0 | 16.7 |
+| c7g.xlarge | G8 | 42.5 | 21.0 | 6.8 | 11.6 | 6.2 | 3.8 | 13.2 |
+| c7g.xlarge | G32 | 38.6 | 23.6 | 7.5 | 14.0 | 6.0 | 5.6 | 12.9 |
+| c7g.xlarge | G128 | 28.0 | 28.6 | 12.9 | 8.6 | 9.0 | 8.3 | 16.7 |
+| c7g.xlarge | GI | 42.1 | 13.5 | 4.6 | 11.1 | 11.7 | 2.1 | 11.0 |
+
+- serde_json is 0.7% to 4.4% in every cell.
+- Outlined aarch64 atomic helpers (`__aarch64_cas4_acq`,
+  `__aarch64_ldadd8_relax`, and others) are 9% to 32% of server CPU. In the
+  G2, G8, and G128 profiles their callers are the connection loop and
+  batching, per-message timers (`Sleep::poll`, `TimerEntry::drop`),
+  per-recipient delivery (`DeliverySender::try_send_delivery`, 9.8% of user
+  samples in G128 on the c7g.xlarge), and the `SplitSink` lock between a
+  socket's halves.
+
+#### Memory per connection
+
+A local heaptrack run (aarch64, the server's own TLS, 1,000 GI rooms, 8,000
+connections) peaks at 87 KiB of heap per connection, which is nearly all of
+RSS:
+
+| Owner | KiB per connection |
+| --- | --- |
+| The connection's state machine (`handle_socket_owned`, spawned at `src/websocket/connection.rs:1327`) | 39.4 |
+| WebSocket read buffer (`read_buffer_size(16 * 1024)`, `src/websocket/handler.rs:308`) | 16.0 |
+| The connection's other task futures | 10.3 |
+| rustls | 5.6 |
+| Outbound queue and channels | 4.7 |
+| Room maps, reconnection record, write path, and the rest | 11.0 |
+
+At 100 KB per connection, 75% of the t4g.micro's memory (699 MB) holds
+about 7,000 connections. No cell came near it.
+
+#### Decision
+
+No lever slice closes: each target is 5% or more of server CPU in at least
+one cell, and the limiter's diagnostic build raises the room count by 30% to
+145% in every measured cell. Order by measured share:
+
+1. #2017 (server-wide locks): +30% to +145% games without the limiter.
+2. #2022 (io_uring): the kernel is 28% to 52% of server CPU.
+3. #2018 (per-message bookkeeping): atomic helpers and timer resets in the
+   connection loop.
+4. #2020 (large-room fan-out): in G32 to G128, tungstenite is 7.5% to
+   14.3% and outbound-queue stacks 5.0% to 8.9%, and large rooms trip with
+   cores idle.
+5. #2023 (kernel TLS): TLS is 4.2% to 16.5%.
+6. #2019 (per-connection tasks and memory): the tokio scheduler and timer
+   are 4.8% to 14%; memory does not limit any cell.
+7. #2021 (room-per-core scheduling): after #2017.
+
+After #2017, profile the cells again at their new limits before the next
+lever starts: removing the lock changes batching and wakeups.
