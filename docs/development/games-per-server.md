@@ -189,6 +189,11 @@ with many connections include their TLS handshakes.
 | c7g.xlarge | G128 | 28.0 | 28.6 | 12.9 | 8.6 | 9.0 | 8.3 | 16.7 |
 | c7g.xlarge | GI | 42.1 | 13.5 | 4.6 | 11.1 | 11.7 | 2.1 | 11.0 |
 
+- Kernel through Other are exclusive buckets of `perf_cpu_buckets.py`.
+  With the buckets not shown (serde_json, allocation and memcpy, clock
+  reads, socket stubs, tracing), each row sums to 100%. The two (stack)
+  columns count samples whose stack contains the pattern, so they overlap
+  the buckets and are not added to them.
 - serde_json is 0.7% to 4.4% in every cell.
 - Outlined aarch64 atomic helpers (`__aarch64_cas4_acq`,
   `__aarch64_ldadd8_relax`, and others) are 9% to 32% of server CPU. In the
