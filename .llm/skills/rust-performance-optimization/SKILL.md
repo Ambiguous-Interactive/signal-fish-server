@@ -227,6 +227,7 @@ Server CPU per receipt, local aarch64 and AWS (c6g.large, c6i.large). The
 | Coalesce ready frames into one flush (#1928) | -22.9% C16 local, -8.9% C4 c6g | Kept |
 | Relay `GameData` payloads as raw JSON (#1929) | -4.5% C4 local, -13.1% C4 c6g | Kept |
 | Fewer tokio `Notify` wakeups per delivery (#1941) | -4.6% C16 local, -6.5% C16 c6g | Kept |
+| Yield before the live drain while a connection coalesces (#2009) | -15.0% C4 c6g, -43.8% C16 c6i; t4g.micro capacity 280 to 400+ msg/s | Kept; a yield on every drain cost +5.2% C2 c6g |
 | PGO release builds (#1931, `scripts/pgo-train.sh`) | -14% to -25% | Kept: each release trains its profiles |
 | `target-cpu=neoverse-n1` or `x86-64-v3` (#1931) | Inside the noise | Rejected |
 | sonic-rs on the relay path (#1930) | +2.0% C2, -0.8% C4 c6g | Rejected |
