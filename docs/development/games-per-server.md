@@ -266,10 +266,12 @@ one cell, and the limiter's diagnostic build raises the room count by 30% to
    are 4.8% to 14%; memory does not limit any cell.
 7. #2021 (room-per-core scheduling): after #2017.
 
-The shares come from a build without PGO. Each lever's target is 8.9% or
-more of server CPU in its highest cell, so PGO would have to cut a target's
-share by almost half to close a lever. After #2017, profile the cells again
-at their new limits, with a PGO build (`scripts/pgo-train.sh` and
-`scripts/pgo-build.sh`), before the next lever starts: removing the lock
-changes batching and wakeups, and the new profile checks the order against
-the shipped build.
+This result and the order are for the registered method, a build without
+PGO. They are provisional for the PGO release, because a share in a build
+without PGO does not bound the same share with PGO. After #2017, profile the
+cells again at their new limits, with a PGO build (`scripts/pgo-train.sh`
+and `scripts/pgo-build.sh`), before the next lever starts. Removing the lock
+changes batching and wakeups. The new profile sets the order of the
+remaining levers, and a lever whose target is less than 5% of server CPU in
+every cell of that profile goes through the gate rule again before its slice
+starts.
