@@ -186,30 +186,31 @@ with a symbolized build of the same source (`profiling` profile with
 CPU; the kernel share is `stime`. A profile covers the whole run, so cells
 with many connections include their TLS handshakes.
 
-| Host | Cell | Kernel | Locks and atomics | tungstenite | tokio scheduler and timer | TLS (stack) | Outbound queue (stack) | Other |
+| Host | Cell | Kernel | Locks and atomics | tungstenite | tokio scheduler and timer | Other | TLS (stack) | Outbound queue (stack) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| t4g.micro | G2 | 52.4 | 12.1 | 5.0 | 5.7 | 4.8 | 2.0 | 19.4 |
-| t4g.micro | G4 | 39.5 | 14.8 | 7.7 | 7.3 | 7.1 | 3.5 | 22.0 |
-| t4g.micro | G8 | 41.7 | 15.6 | 8.5 | 8.8 | 7.5 | 3.7 | 20.3 |
-| t4g.micro | G16 | 44.0 | 14.1 | 8.3 | 7.7 | 6.8 | 4.5 | 21.8 |
-| t4g.micro | G32 | 43.2 | 14.7 | 9.7 | 7.8 | 7.5 | 5.0 | 21.2 |
-| t4g.micro | G64 | 38.8 | 17.0 | 12.8 | 5.9 | 10.1 | 6.8 | 20.1 |
-| t4g.micro | G128 | 34.1 | 20.5 | 14.3 | 4.8 | 10.9 | 8.9 | 21.3 |
-| t4g.micro | GI | 36.4 | 10.5 | 5.9 | 9.2 | 16.5 | 2.6 | 16.2 |
-| c7g.xlarge | G2 | 49.8 | 16.1 | 4.2 | 7.5 | 4.2 | 2.0 | 16.7 |
-| c7g.xlarge | G4 | 43.3 | 19.0 | 5.9 | 9.8 | 5.6 | 3.2 | 14.4 |
-| c7g.xlarge | G8 | 42.5 | 21.0 | 6.8 | 11.6 | 6.2 | 3.8 | 13.2 |
-| c7g.xlarge | G16 | 44.9 | 20.6 | 6.6 | 12.6 | 5.6 | 4.2 | 11.8 |
-| c7g.xlarge | G32 | 38.6 | 23.6 | 7.5 | 14.0 | 6.0 | 5.6 | 12.9 |
-| c7g.xlarge | G64 | 36.8 | 23.9 | 9.3 | 11.4 | 7.1 | 6.3 | 13.9 |
-| c7g.xlarge | G128 | 28.0 | 28.6 | 12.9 | 8.6 | 9.0 | 8.3 | 16.7 |
-| c7g.xlarge | GI | 42.1 | 13.5 | 4.6 | 11.1 | 11.7 | 2.1 | 11.0 |
+| t4g.micro | G2 | 52.4 | 12.1 | 5.0 | 5.7 | 19.4 | 4.8 | 2.0 |
+| t4g.micro | G4 | 39.5 | 14.8 | 7.7 | 7.3 | 22.0 | 7.1 | 3.5 |
+| t4g.micro | G8 | 41.7 | 15.6 | 8.5 | 8.8 | 20.3 | 7.5 | 3.7 |
+| t4g.micro | G16 | 44.0 | 14.1 | 8.3 | 7.7 | 21.8 | 6.8 | 4.5 |
+| t4g.micro | G32 | 43.2 | 14.7 | 9.7 | 7.8 | 21.2 | 7.5 | 5.0 |
+| t4g.micro | G64 | 38.8 | 17.0 | 12.8 | 5.9 | 20.1 | 10.1 | 6.8 |
+| t4g.micro | G128 | 34.1 | 20.5 | 14.3 | 4.8 | 21.3 | 10.9 | 8.9 |
+| t4g.micro | GI | 36.4 | 10.5 | 5.9 | 9.2 | 16.2 | 16.5 | 2.6 |
+| c7g.xlarge | G2 | 49.8 | 16.1 | 4.2 | 7.5 | 16.7 | 4.2 | 2.0 |
+| c7g.xlarge | G4 | 43.3 | 19.0 | 5.9 | 9.8 | 14.4 | 5.6 | 3.2 |
+| c7g.xlarge | G8 | 42.5 | 21.0 | 6.8 | 11.6 | 13.2 | 6.2 | 3.8 |
+| c7g.xlarge | G16 | 44.9 | 20.6 | 6.6 | 12.6 | 11.8 | 5.6 | 4.2 |
+| c7g.xlarge | G32 | 38.6 | 23.6 | 7.5 | 14.0 | 12.9 | 6.0 | 5.6 |
+| c7g.xlarge | G64 | 36.8 | 23.9 | 9.3 | 11.4 | 13.9 | 7.1 | 6.3 |
+| c7g.xlarge | G128 | 28.0 | 28.6 | 12.9 | 8.6 | 16.7 | 9.0 | 8.3 |
+| c7g.xlarge | GI | 42.1 | 13.5 | 4.6 | 11.1 | 11.0 | 11.7 | 2.1 |
 
-- Kernel through Other are exclusive buckets of `perf_cpu_buckets.py`.
-  With the buckets not shown (serde_json, allocation and memcpy, clock
-  reads, socket stubs, tracing), each row sums to 100%. The two (stack)
-  columns count samples whose stack contains the pattern, so they overlap
-  the buckets and are not added to them.
+- Kernel, Locks and atomics, tungstenite, tokio scheduler and timer, and
+  Other are exclusive buckets of `perf_cpu_buckets.py`. With the buckets
+  not shown (serde_json, allocation and memcpy, clock reads, socket stubs,
+  tracing), each row sums to 100%. The two (stack) columns count samples
+  whose stack contains the pattern, so they overlap the buckets and are not
+  added to them.
 - serde_json is 0.7% to 4.4% in every cell.
 - Outlined aarch64 atomic helpers (`__aarch64_cas4_acq`,
   `__aarch64_ldadd8_relax`, and others) are 9% to 32% of server CPU. In the
