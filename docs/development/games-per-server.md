@@ -238,8 +238,9 @@ RSS:
 | Outbound queue and channels | 4.7 |
 | Room maps, reconnection record, write path, and the rest | 11.0 |
 
-At 100 KB per connection, 75% of the t4g.micro's memory (699 MB) holds
-about 7,000 connections. No cell came near it.
+The t4g.micro has 932 MB of memory, and the GI memory limit is 75% of it,
+699 MB. At 100 KB per connection, 699 MB holds about 7,000 connections. No
+cell came near it.
 
 #### Decision
 
