@@ -1275,14 +1275,13 @@ pub(super) async fn run_with_capture(
     // Build the sampler client and collect its process facts before arming.
     let mut sampler_builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
     if let Some(path) = &config.tls_ca_file {
-        // The scrape of a TLS endpoint trusts the same CA file as the peers.
+        // The scrape of a TLS endpoint trusts only the CA file, as the peers
+        // do: no platform or built-in roots.
         let pem = std::fs::read(path)
             .map_err(|error| format!("read TLS CA file {}: {error}", path.display()))?;
-        for certificate in reqwest::Certificate::from_pem_bundle(&pem)
-            .map_err(|error| format!("parse TLS CA file {}: {error}", path.display()))?
-        {
-            sampler_builder = sampler_builder.add_root_certificate(certificate);
-        }
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| format!("parse TLS CA file {}: {error}", path.display()))?;
+        sampler_builder = sampler_builder.tls_certs_only(certificates);
     }
     let sampler_client = sampler_builder
         .build()

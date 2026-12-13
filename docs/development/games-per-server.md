@@ -65,9 +65,10 @@ Slice #2015 extends the capacity runner for this campaign. One cell is these
   certificate must name the endpoint host.
 - `WORKERS`: generator Tokio workers (default 4). Set it to the generator
   host's vCPU count.
-- `PLANNED_RECORD_BUDGET` and `RAW_EVENT_BUDGET_BYTES`: raise them on a
-  generator host with the memory for the cell. The runner refuses a run
-  that does not fit before it connects.
+- `PLANNED_RECORD_BUDGET`, `RAW_EVENT_BUDGET_BYTES`, and
+  `SENDER_PAYLOAD_BUDGET_BYTES`: raise them on a generator host with the
+  memory for the cell. The runner refuses a run that does not fit before
+  it connects.
 
 A server that the runner spawns raises its connection, room, and
 player-count limits to the runner's own limits. An external server needs
