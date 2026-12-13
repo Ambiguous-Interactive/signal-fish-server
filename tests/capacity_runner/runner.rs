@@ -718,11 +718,36 @@ pub(super) async fn run_with_capture(
     if config.rooms == 0 {
         return Err("rooms must be at least 1".to_string());
     }
-    if config.rooms > 999 {
+    if config.rooms > RunConfig::MAX_ROOMS {
         return Err(format!(
-            "rooms must be at most 999 (room codes carry three decimal digits), got {}",
+            "rooms must be at most {} (the six-character room-code space), got {}",
+            RunConfig::MAX_ROOMS,
             config.rooms
         ));
+    }
+    if matches!(config.churn, ChurnSchedule::RoomReplacement { .. })
+        && config.rooms >= RunConfig::DECIMAL_ROOMS
+    {
+        return Err(format!(
+            "room-replacement churn supports at most {} rooms: replacement codes share the \
+             letter-first code space of rooms from {}",
+            RunConfig::DECIMAL_ROOMS - 1,
+            RunConfig::DECIMAL_ROOMS
+        ));
+    }
+    if config.prepare_rooms == 0 {
+        return Err("prepare_rooms must be at least 1".to_string());
+    }
+    let endpoint_is_tls = config
+        .endpoint
+        .as_deref()
+        .is_some_and(|endpoint| endpoint.starts_with("wss://"));
+    if endpoint_is_tls != config.tls_ca_file.is_some() {
+        return Err(
+            "tls_ca_file and a wss:// endpoint go together: a wss:// endpoint needs the CA \
+             file, and the CA file needs a wss:// endpoint"
+                .to_string(),
+        );
     }
     if config.players_per_room < 2 {
         return Err(
@@ -998,6 +1023,7 @@ pub(super) async fn run_with_capture(
         }
     };
     let ws_url = format!("{}{}", endpoint_base, config.encoding.ws_path());
+    let dialer = Dialer::for_run(ws_url, &config)?;
 
     // Manifest first (BEFORE the measurement epoch: hashing the server
     // binary and writing the manifest are setup work that must not eat into
@@ -1094,14 +1120,39 @@ pub(super) async fn run_with_capture(
     }
     let (release_joins, joined) = tokio::sync::watch::channel(false);
     let mut prepared = tokio::task::JoinSet::new();
-    for room in 0..config.rooms {
-        let preparation_deadline = Instant::now() + STEP_TIMEOUT * 6;
-        let mut joins = plans
-            .iter()
-            .filter(|plan| plan.room == room)
-            .map(|plan| {
+    // Group the plans by room once: filtering every plan per room is
+    // quadratic in the room count (#2015).
+    let mut room_plans: Vec<Vec<&SenderPlan>> = (0..config.rooms).map(|_| Vec::new()).collect();
+    for plan in &plans {
+        if let Some(room) = usize::try_from(plan.room)
+            .ok()
+            .and_then(|room| room_plans.get_mut(room))
+        {
+            room.push(plan);
+        }
+    }
+    // Up to `prepare_rooms` rooms connect and join at once; each room's
+    // peers join together, and each room's deadline starts when its own
+    // preparation starts. Every joined socket is serviced as soon as it
+    // joins, whatever its room's other peers are doing.
+    let room_limit = count_usize(config.prepare_rooms);
+    let mut unfinished_peers: Vec<usize> = room_plans.iter().map(Vec::len).collect();
+    let mut waiting_rooms = room_plans.into_iter().enumerate();
+    let mut rooms_in_flight = 0_usize;
+    let mut joins = futures_util::stream::FuturesUnordered::new();
+    loop {
+        while rooms_in_flight < room_limit {
+            let Some((room, members)) = waiting_rooms.next() else {
+                break;
+            };
+            if members.is_empty() {
+                continue;
+            }
+            rooms_in_flight += 1;
+            let preparation_deadline = Instant::now() + STEP_TIMEOUT * 6;
+            joins.extend(members.into_iter().map(|plan| {
                 let config = &config;
-                let ws_url = &ws_url;
+                let dialer = &dialer;
                 let log = &log;
                 let progress = peer_progress
                     .get(&plan.name)
@@ -1118,7 +1169,7 @@ pub(super) async fn run_with_capture(
                     let result = tokio::time::timeout_at(
                         preparation_deadline,
                         connect_and_join(
-                            ws_url,
+                            dialer,
                             config.encoding,
                             config.room_code(plan.room),
                             config.players_per_room,
@@ -1139,33 +1190,41 @@ pub(super) async fn run_with_capture(
                             log.push_join_failure(format!("{}: {failure}", plan.name));
                         }
                     }
-                    (plan, progress, result)
+                    (room, plan, progress, result)
                 }
-            })
-            .collect::<futures_util::stream::FuturesUnordered<_>>();
-        while let Some((plan, progress, result)) = joins.next().await {
-            if let Ok((sink, mut rx, player_id, tails)) = result {
-                let plan = plan.clone();
-                let progress = progress.clone();
-                let log = Arc::clone(&log);
-                let joined = joined.clone();
-                prepared.spawn(async move {
-                    if let Err(error) = service_prepared_socket(&mut rx, joined).await {
-                        progress.returned();
-                        log.push_join_failure(format!("{}: {error}", plan.name));
-                        return None;
-                    }
-                    Some(JoinedPeer {
-                        plan,
-                        sink,
-                        rx,
-                        player_id,
-                        tails,
-                    })
-                });
+            }));
+        }
+        let Some((room, plan, progress, result)) = joins.next().await else {
+            break;
+        };
+        if let Some(unfinished) = unfinished_peers.get_mut(room) {
+            *unfinished = unfinished.saturating_sub(1);
+            if *unfinished == 0 {
+                rooms_in_flight = rooms_in_flight.saturating_sub(1);
             }
         }
+        if let Ok((sink, mut rx, player_id, tails)) = result {
+            let plan = plan.clone();
+            let progress = progress.clone();
+            let log = Arc::clone(&log);
+            let joined = joined.clone();
+            prepared.spawn(async move {
+                if let Err(error) = service_prepared_socket(&mut rx, joined).await {
+                    progress.returned();
+                    log.push_join_failure(format!("{}: {error}", plan.name));
+                    return None;
+                }
+                Some(JoinedPeer {
+                    plan,
+                    sink,
+                    rx,
+                    player_id,
+                    tails,
+                })
+            });
+        }
     }
+    drop(joins);
 
     artifacts::write_json(
         config.output_dir.join("peer-progress.json"),
@@ -1214,8 +1273,17 @@ pub(super) async fn run_with_capture(
     }
 
     // Build the sampler client and collect its process facts before arming.
-    let sampler_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
+    let mut sampler_builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
+    if let Some(path) = &config.tls_ca_file {
+        // The scrape of a TLS endpoint trusts only the CA file, as the peers
+        // do: no platform or built-in roots.
+        let pem = std::fs::read(path)
+            .map_err(|error| format!("read TLS CA file {}: {error}", path.display()))?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| format!("parse TLS CA file {}: {error}", path.display()))?;
+        sampler_builder = sampler_builder.tls_certs_only(certificates);
+    }
+    let sampler_client = sampler_builder
         .build()
         .map_err(|error| format!("build capacity metrics scrape client: {error}"))?;
     let sampler_pid = server_slot.lock().await.as_ref().map(ServerProcess::pid);
@@ -1349,7 +1417,7 @@ pub(super) async fn run_with_capture(
             name,
             plan,
             PeerFacts {
-                ws_url: ws_url.clone(),
+                dialer: dialer.clone(),
                 encoding: config.encoding,
                 players_per_room: config.players_per_room,
                 payload_bytes: config.payload_bytes,
@@ -1922,7 +1990,7 @@ fn opaque_sender_format(config: &RunConfig, player: u32) -> Option<GameDataEncod
 /// `PlayerId`.
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_join(
-    ws_url: &str,
+    dialer: &Dialer,
     encoding: Encoding,
     room_code: String,
     players_per_room: u32,
@@ -1941,11 +2009,9 @@ async fn connect_and_join(
     String,
 > {
     let name = RunConfig::peer_name(plan.room, plan.player);
-    let stream = if designated {
-        connect_clamped(ws_url, SLOW_READER_RECV_BUFFER_BYTES, progress).await?
-    } else {
-        connect_plain(ws_url, progress).await?
-    };
+    let source = dialer.source_for(plan.room, plan.player, players_per_room);
+    let recv_buffer_bytes = designated.then_some(SLOW_READER_RECV_BUFFER_BYTES);
+    let stream = dial(dialer, source, recv_buffer_bytes, progress).await?;
     let (mut sink, mut rx) = stream.split();
     if encoding == Encoding::V3Json {
         authenticate_v3(&mut sink, &mut rx, game_data_format, progress).await?;
@@ -1972,7 +2038,7 @@ async fn connect_and_join(
 #[allow(clippy::too_many_arguments)]
 async fn reconnect_and_join(
     deadline: Instant,
-    ws_url: &str,
+    dialer: &Dialer,
     encoding: Encoding,
     room_code: String,
     players_per_room: u32,
@@ -1991,7 +2057,7 @@ async fn reconnect_and_join(
     match tokio::time::timeout_at(
         deadline,
         connect_and_join(
-            ws_url,
+            dialer,
             encoding,
             room_code,
             players_per_room,
@@ -2088,31 +2154,113 @@ fn peer_websocket_config() -> WebSocketConfig {
     WebSocketConfig::default().read_buffer_size(PEER_READ_BUFFER_BYTES)
 }
 
-/// Connect to a capacity-runner peer's WebSocket.
-async fn connect_plain(url: &str, progress: Option<&PeerProgress>) -> Result<WsStream, String> {
+/// How every peer reaches the endpoint (#2015): the WebSocket URL, the TLS
+/// client config for a `wss://` endpoint, and the local addresses peers bind
+/// before they connect.
+#[derive(Clone)]
+pub(crate) struct Dialer {
+    url: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    sources: Arc<[std::net::IpAddr]>,
+}
+
+impl std::fmt::Debug for Dialer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Dialer")
+            .field("url", &self.url)
+            .field("tls", &self.tls.is_some())
+            .field("sources", &self.sources)
+            .finish()
+    }
+}
+
+impl Dialer {
+    /// A dialer for a plain `ws://` URL, with kernel-chosen source addresses.
+    pub(crate) fn plain(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            tls: None,
+            sources: Arc::from(Vec::new()),
+        }
+    }
+
+    /// A dialer for `url` with the run's TLS trust and source addresses.
+    fn for_run(url: String, config: &RunConfig) -> Result<Self, String> {
+        let tls = if url.starts_with("wss://") {
+            let path = config.tls_ca_file.as_ref().ok_or_else(|| {
+                "a wss:// endpoint needs CAPACITY_RUNNER_TLS_CA_FILE (the PEM certificates \
+                 that the server's chain must lead to)"
+                    .to_string()
+            })?;
+            Some(Arc::new(tls_client_config(path)?))
+        } else {
+            None
+        };
+        Ok(Self {
+            url,
+            tls,
+            sources: Arc::from(config.source_addrs.clone()),
+        })
+    }
+
+    /// The source address of peer `player` in `room`: round-robin by peer
+    /// index, so each address carries an even share of the connections.
+    fn source_for(
+        &self,
+        room: u32,
+        player: u32,
+        players_per_room: u32,
+    ) -> Option<std::net::IpAddr> {
+        if self.sources.is_empty() {
+            return None;
+        }
+        let peer = u64::from(room) * u64::from(players_per_room) + u64::from(player);
+        let index = usize::try_from(peer % count_u64(self.sources.len())).ok()?;
+        self.sources.get(index).copied()
+    }
+}
+
+/// A rustls client config that trusts only the certificates in `path`.
+fn tls_client_config(path: &std::path::Path) -> Result<rustls::ClientConfig, String> {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in rustls::pki_types::CertificateDer::pem_file_iter(path)
+        .map_err(|error| format!("read TLS CA file {}: {error}", path.display()))?
+    {
+        let certificate = certificate
+            .map_err(|error| format!("parse TLS CA file {}: {error}", path.display()))?;
+        roots
+            .add(certificate)
+            .map_err(|error| format!("trust TLS CA in {}: {error}", path.display()))?;
+    }
+    if roots.is_empty() {
+        return Err(format!(
+            "TLS CA file {} holds no certificate",
+            path.display()
+        ));
+    }
+    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS client protocol versions: {error}"))
+        .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+/// Connect a capacity-runner peer's WebSocket. `source` binds the local
+/// address; `recv_buffer_bytes` clamps the kernel receive buffer BEFORE the
+/// handshake (the slow-reader control's wedge must not depend on autotuned
+/// loopback sysctls).
+async fn dial(
+    dialer: &Dialer,
+    source: Option<std::net::IpAddr>,
+    recv_buffer_bytes: Option<u32>,
+    progress: Option<&PeerProgress>,
+) -> Result<WsStream, String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = dialer.url.as_str();
     let request = url
         .into_client_request()
         .map_err(|error| format!("connect {url}: {error}"))?;
-    if request.uri().scheme_str() == Some("wss") {
-        if let Some(progress) = progress {
-            progress.connection_stage("socket_connect_and_upgrade");
-        }
-        return match tokio::time::timeout(
-            STEP_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(
-                request,
-                Some(peer_websocket_config()),
-                true,
-            ),
-        )
-        .await
-        {
-            Ok(Ok((stream, _))) => Ok(stream),
-            Ok(Err(error)) => Err(format!("connect {url}: {error}")),
-            Err(_) => Err(format!("connect {url}: timed out after {STEP_TIMEOUT:?}")),
-        };
-    }
     let host = request
         .uri()
         .host()
@@ -2121,16 +2269,49 @@ async fn connect_plain(url: &str, progress: Option<&PeerProgress>) -> Result<WsS
         .to_owned();
     let port = match request.uri().scheme_str() {
         Some("ws") => request.uri().port_u16().unwrap_or(80),
+        Some("wss") => request.uri().port_u16().unwrap_or(443),
         _ => return Err(format!("connect {url}: unsupported URL scheme")),
     };
-    let socket = tokio::net::TcpStream::connect((host, port));
-    connect_plain_with_socket(url, request, socket, progress).await
+    // Like `TcpStream::connect`, try each resolved address in order (a
+    // name such as `localhost` can resolve to `::1` first while the server
+    // listens on IPv4 only).
+    let socket = async move {
+        let mut last_error = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{host}:{port} has no address of the source address's family"),
+        );
+        for target in tokio::net::lookup_host((host.as_str(), port))
+            .await?
+            .filter(|address| source.is_none_or(|source| source.is_ipv4() == address.is_ipv4()))
+        {
+            let socket = if target.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            if let Some(bytes) = recv_buffer_bytes {
+                socket.set_recv_buffer_size(bytes)?;
+            }
+            if let Some(source) = source {
+                socket.bind(std::net::SocketAddr::new(source, 0))?;
+            }
+            match socket.connect(target).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    };
+    connect_with_socket(url, request, socket, dialer.tls.as_ref(), progress).await
 }
 
-async fn connect_plain_with_socket(
+/// Finish a dial on `socket`: TCP connect, TLS for `wss://`, and the
+/// WebSocket upgrade all share one `STEP_TIMEOUT`.
+async fn connect_with_socket(
     url: &str,
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
     socket: impl std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+    tls: Option<&Arc<rustls::ClientConfig>>,
     progress: Option<&PeerProgress>,
 ) -> Result<WsStream, String> {
     let connect = async {
@@ -2144,10 +2325,11 @@ async fn connect_plain_with_socket(
         if let Some(progress) = progress {
             progress.connection_stage("websocket_upgrade");
         }
-        tokio_tungstenite::client_async_with_config(
+        tokio_tungstenite::client_async_tls_with_config(
             request,
-            tokio_tungstenite::MaybeTlsStream::Plain(socket),
+            socket,
             Some(peer_websocket_config()),
+            tls.map(|config| tokio_tungstenite::Connector::Rustls(Arc::clone(config))),
         )
         .await
     };
@@ -2155,54 +2337,6 @@ async fn connect_plain_with_socket(
         Ok(Ok((stream, _response))) => Ok(stream),
         Ok(Err(error)) => Err(format!("connect {url}: {error}")),
         Err(_) => Err(format!("connect {url}: timed out after {STEP_TIMEOUT:?}")),
-    }
-}
-
-/// Connect with the kernel receive buffer clamped BEFORE the handshake (the
-/// slow-reader control's wedge must not depend on autotuned loopback sysctls).
-async fn connect_clamped(
-    url: &str,
-    recv_buffer_bytes: u32,
-    progress: Option<&PeerProgress>,
-) -> Result<WsStream, String> {
-    if let Some(progress) = progress {
-        progress.connection_stage("socket_connect");
-    }
-    let addr = url
-        .trim_start_matches("ws://")
-        .trim_end_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    let socket =
-        tokio::net::TcpSocket::new_v4().map_err(|error| format!("create TCP socket: {error}"))?;
-    socket
-        .set_recv_buffer_size(recv_buffer_bytes)
-        .map_err(|error| format!("clamp SO_RCVBUF: {error}"))?;
-    let target: std::net::SocketAddr = addr
-        .parse()
-        .map_err(|error| format!("parse endpoint address {addr}: {error}"))?;
-    let stream = match tokio::time::timeout(STEP_TIMEOUT, socket.connect(target)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => return Err(format!("clamped connect {addr}: {error}")),
-        Err(_) => return Err(format!("clamped connect {addr}: timed out")),
-    };
-    stream
-        .set_nodelay(true)
-        .map_err(|error| format!("set TCP_NODELAY: {error}"))?;
-    let handshake = tokio_tungstenite::client_async_with_config(
-        url,
-        tokio_tungstenite::MaybeTlsStream::Plain(stream),
-        Some(peer_websocket_config()),
-    );
-    if let Some(progress) = progress {
-        progress.connection_stage("websocket_upgrade");
-    }
-    match tokio::time::timeout(STEP_TIMEOUT, handshake).await {
-        Ok(Ok((stream, _response))) => Ok(stream),
-        Ok(Err(error)) => Err(format!("clamped handshake {url}: {error}")),
-        Err(_) => Err(format!("clamped handshake {url}: timed out")),
     }
 }
 
@@ -2697,7 +2831,7 @@ pub(crate) fn validate_payload_size(
 /// before the task spawns, and every rejoin carries its cycle's code.
 #[derive(Debug, Clone)]
 struct PeerFacts {
-    ws_url: String,
+    dialer: Dialer,
     encoding: Encoding,
     players_per_room: u32,
     payload_bytes: u32,
@@ -2869,7 +3003,7 @@ async fn peer_task(
                     .unwrap_or(peer_deadline);
                 match reconnect_and_join(
                     reconnect_deadline,
-                    &facts.ws_url,
+                    &facts.dialer,
                     facts.encoding,
                     cycle.rejoin_room_code.clone(),
                     facts.players_per_room,
@@ -4628,13 +4762,10 @@ mod session_poll_tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 tokio_tungstenite::accept_async(stream).await.unwrap()
             });
-            let mut stream = if clamped {
-                connect_clamped(&url, SLOW_READER_RECV_BUFFER_BYTES, None)
-                    .await
-                    .unwrap()
-            } else {
-                connect_plain(&url, None).await.unwrap()
-            };
+            let recv_buffer_bytes = clamped.then_some(SLOW_READER_RECV_BUFFER_BYTES);
+            let mut stream = dial(&Dialer::plain(url), None, recv_buffer_bytes, None)
+                .await
+                .unwrap();
             let mut peer = accepting.await.unwrap();
             let tokio_tungstenite::MaybeTlsStream::Plain(socket) = stream.get_ref() else {
                 panic!("the local fixture uses plain TCP");
@@ -4648,6 +4779,40 @@ mod session_poll_tests {
             let (sent, received) = tokio::join!(peer.send(frame.clone()), stream.next());
             sent.unwrap();
             assert_eq!(received.unwrap().unwrap(), frame);
+        }
+    }
+
+    /// #2015: peers bind their round-robin source address before they
+    /// connect, so several addresses multiply the ephemeral-port range.
+    #[tokio::test]
+    async fn dialer_binds_each_peer_to_its_round_robin_source_address() {
+        let sources: Vec<std::net::IpAddr> =
+            vec!["127.0.0.2".parse().unwrap(), "127.0.0.3".parse().unwrap()];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dialer = Dialer {
+            sources: Arc::from(sources.clone()),
+            ..Dialer::plain(format!("ws://{}/", listener.local_addr().unwrap()))
+        };
+        // Peer index = room * players_per_room + player.
+        assert_eq!(dialer.source_for(0, 0, 4), sources.first().copied());
+        assert_eq!(dialer.source_for(0, 1, 4), sources.get(1).copied());
+        assert_eq!(dialer.source_for(1, 0, 4), sources.first().copied());
+        assert_eq!(dialer.source_for(1, 3, 4), sources.get(1).copied());
+        let unbound = Dialer {
+            sources: Arc::from(Vec::new()),
+            ..dialer.clone()
+        };
+        assert_eq!(unbound.source_for(5, 1, 4), None);
+        for source in &sources {
+            let accepting = async {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                (socket, peer)
+            };
+            let (dialed, (_socket, peer)) =
+                tokio::join!(dial(&dialer, Some(*source), None, None), accepting);
+            dialed.unwrap();
+            assert_eq!(peer.ip(), *source);
         }
     }
 
@@ -4686,10 +4851,11 @@ mod session_poll_tests {
         progress.start(Instant::now());
         progress.enter("reconnecting", 3);
         let started = Instant::now();
-        let failure = connect_plain_with_socket(
+        let failure = connect_with_socket(
             &url,
             url.as_str().into_client_request().unwrap(),
             std::future::pending(),
+            None,
             Some(&progress),
         )
         .await
@@ -4713,10 +4879,11 @@ mod session_poll_tests {
             tokio::time::sleep(STEP_TIMEOUT - Duration::from_secs(1)).await;
             Ok(socket)
         };
-        let failure = connect_plain_with_socket(
+        let failure = connect_with_socket(
             &url,
             url.as_str().into_client_request().unwrap(),
             delayed_socket,
+            None,
             Some(&progress),
         )
         .await
@@ -4796,7 +4963,7 @@ mod session_poll_tests {
             let peer = tokio::spawn(async move {
                 let plan = crate::unit_context().plans.remove(0);
                 let _joined = connect_and_join(
-                    &url,
+                    &Dialer::plain(url.clone()),
                     encoding,
                     "STAGE1".into(),
                     4,
@@ -4868,9 +5035,10 @@ mod session_poll_tests {
         progress.enter("reconnecting", 2);
         let plan = crate::unit_context().plans.remove(0);
         let deadline = Instant::now() + Duration::from_millis(250);
+        let dialer = Dialer::plain(url.clone());
         let reconnect = reconnect_and_join(
             deadline,
-            &url,
+            &dialer,
             Encoding::V2Json,
             "STAGE1".into(),
             4,
@@ -4960,9 +5128,10 @@ mod session_poll_tests {
         progress.start(Instant::now());
         progress.enter("reconnecting", 2);
         let old_deadline = Instant::now() + HARD_DEADLINE_MARGIN;
+        let dialer = Dialer::plain(url.clone());
         let reconnect = reconnect_and_join(
             old_deadline,
-            &url,
+            &dialer,
             Encoding::V2Json,
             "STAGE1".into(),
             4,
@@ -4982,9 +5151,10 @@ mod session_poll_tests {
         let failure = reconnect.await.unwrap_err();
         assert!(failure.contains("websocket_upgrade"), "{failure}");
         let started = Instant::now();
+        let dialer = Dialer::plain(url.clone());
         let reconnect = reconnect_and_join(
             Instant::now() + Duration::from_micros(peer_deadline_us(0, 0, reconnect_budget_us(1))),
-            &url,
+            &dialer,
             Encoding::V2Json,
             "STAGE1".into(),
             4,
@@ -5039,9 +5209,10 @@ mod session_poll_tests {
         let progress = PeerProgress::new();
         progress.start(Instant::now());
         progress.enter("reconnecting", 2);
+        let dialer = Dialer::plain(url.clone());
         let reconnect = reconnect_and_join(
             deadline,
-            &url,
+            &dialer,
             Encoding::V2Json,
             "STAGE1".into(),
             4,
@@ -5577,7 +5748,7 @@ mod session_poll_tests {
             plan.name.clone(),
             plan,
             PeerFacts {
-                ws_url: format!("ws://{address}"),
+                dialer: Dialer::plain(format!("ws://{address}")),
                 encoding: Encoding::V2Json,
                 players_per_room: 4,
                 payload_bytes: 96,
@@ -6743,7 +6914,7 @@ mod session_poll_tests {
                 plan.name.clone(),
                 plan,
                 PeerFacts {
-                    ws_url: format!("ws://{address}"),
+                    dialer: Dialer::plain(format!("ws://{address}")),
                     encoding: Encoding::V2Json,
                     players_per_room: 4,
                     payload_bytes: if saturated { 96 } else { 0 },

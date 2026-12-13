@@ -419,6 +419,27 @@ pub struct RunConfig {
     /// instead of the full reconnect budget.
     #[serde(default, skip_serializing_if = "legacy_reconnect_deadline_disabled")]
     pub legacy_reconnect_deadline: bool,
+    /// Rooms whose peers connect and join at the same time during
+    /// preparation (#2015). `1` keeps the one-room-at-a-time order.
+    /// Preparation ends before the measurement epoch, so this changes only
+    /// how long a large run takes to start.
+    #[serde(
+        default = "default_prepare_rooms",
+        skip_serializing_if = "prepare_rooms_is_default"
+    )]
+    pub prepare_rooms: u32,
+    /// Local addresses that peers bind before they connect, assigned
+    /// round-robin by peer index (#2015). One source address gives one
+    /// ephemeral-port range toward the endpoint (about 28,000 connections
+    /// with the Linux default range); several addresses multiply it.
+    /// Empty: the kernel picks the source address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_addrs: Vec<std::net::IpAddr>,
+    /// PEM file of the certificates that a `wss://` endpoint's chain must
+    /// lead to (#2015). Peers and the metrics scrape trust only these.
+    /// Required for a `wss://` endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_file: Option<PathBuf>,
 }
 
 pub(crate) fn default_planned_record_budget() -> u64 {
@@ -451,6 +472,14 @@ fn receipt_timings_disabled(enabled: &bool) -> bool {
 
 fn legacy_reconnect_deadline_disabled(enabled: &bool) -> bool {
     !enabled
+}
+
+pub(crate) fn default_prepare_rooms() -> u32 {
+    1
+}
+
+fn prepare_rooms_is_default(value: &u32) -> bool {
+    *value == default_prepare_rooms()
 }
 
 fn parse_receipt_timings(raw: &str) -> Result<bool, String> {
@@ -537,9 +566,14 @@ impl RunConfig {
             "session": { "default_topology": "relay" },
             "rate_limit": { "max_room_creations": 1_000_000 },
             "security": {
-                "max_connections": 100_000,
-                "max_connections_per_ip": 100_000
-            }
+                "max_connections": 1_000_000,
+                "max_connections_per_ip": 1_000_000
+            },
+            "server": {
+                "max_rooms": 1_000_000,
+                "max_rooms_per_game": 1_000_000
+            },
+            "protocol": { "max_players_limit": 255 }
         })
     }
 
@@ -557,8 +591,9 @@ impl RunConfig {
     /// `room_code_length` to 6). The prefix is run-scoped, so concurrent
     /// runs against one shared external server start from distinct room
     /// namespaces (a rare prefix collision degrades to loud join refusals,
-    /// never silent cross-talk). Rooms are limited to 999 per run (three
-    /// decimal digits).
+    /// never silent cross-talk). Rooms 0-999 carry three decimal digits;
+    /// rooms from 1,000 to [`Self::MAX_ROOMS`] carry an uppercase letter and
+    /// two base-36 digits (#2015).
     pub fn room_code(&self, room: u32) -> String {
         Self::room_code_for_generation(self.room_code_prefix.as_deref(), room, 0)
     }
@@ -576,7 +611,29 @@ impl RunConfig {
     pub fn room_code_for_generation(prefix: Option<&str>, room: u32, generation: u32) -> String {
         let prefix = prefix.unwrap_or("FFF");
         if generation == 0 {
-            return format!("{prefix}{room:03}");
+            if room < Self::DECIMAL_ROOMS {
+                return format!("{prefix}{room:03}");
+            }
+            // A letter first keeps these codes disjoint from the decimal
+            // ones. They overlap the replacement codes once the server
+            // uppercases those, so room-replacement churn is limited to the
+            // decimal rooms (`run_with_capture` refuses more).
+            let index = room - Self::DECIMAL_ROOMS;
+            let block = index / Self::BASE36_PAIRS;
+            assert!(
+                block < 26,
+                "room {room} exceeds the {}-room code space",
+                Self::MAX_ROOMS,
+            );
+            let letter = char::from_u32(u32::from(b'A') + block).expect("an uppercase letter");
+            let pair = index % Self::BASE36_PAIRS;
+            let high = char::from_digit(pair / 36, 36)
+                .expect("a base-36 digit")
+                .to_ascii_uppercase();
+            let low = char::from_digit(pair % 36, 36)
+                .expect("a base-36 digit")
+                .to_ascii_uppercase();
+            return format!("{prefix}{letter}{high}{low}");
         }
         assert!(
             generation <= Self::MAX_ROOM_GENERATION,
@@ -594,6 +651,17 @@ impl RunConfig {
     /// holds: one code per lowercase letter (`a`..`z`), so a room can be
     /// replaced up to 26 times per run.
     pub(crate) const MAX_ROOM_GENERATION: u32 = 26;
+
+    /// Rooms with a three-digit decimal code (0-999). Room-replacement churn
+    /// is limited to these rooms.
+    pub(crate) const DECIMAL_ROOMS: u32 = 1_000;
+
+    /// Two base-36 digits.
+    const BASE36_PAIRS: u32 = 36 * 36;
+
+    /// Rooms one run holds: the decimal codes plus one letter and two
+    /// base-36 digits per room above them (34,696).
+    pub(crate) const MAX_ROOMS: u32 = Self::DECIMAL_ROOMS + 26 * Self::BASE36_PAIRS;
 
     /// Globally unique peer name: room-scoped sender keys are what make a
     /// cross-room delivery observable as a misroute.
@@ -710,7 +778,9 @@ impl RunConfig {
     /// `room-replacement`) with `CHURN_FRACTION_PERCENT`,
     /// `CHURN_START_MS`, `CHURN_WINDOW_MS`, `CHURN_INTERVAL_MS`,
     /// `OUTPUT_DIR`, `LAG_BOUND_MS`, `SAMPLE_INTERVAL_MS`, `PLANNED_RECORD_BUDGET`,
-    /// `SENDER_PAYLOAD_BUDGET_BYTES`, `RAW_EVENT_BUDGET_BYTES`. Absent optional
+    /// `SENDER_PAYLOAD_BUDGET_BYTES`, `RAW_EVENT_BUDGET_BYTES`, `PREPARE_ROOMS`,
+    /// `SOURCE_ADDRS` (comma-separated IPs), `TLS_CA_FILE` (PEM; required
+    /// for a `wss://` endpoint). Absent optional
     /// variables fall back to the small default scenario; required scalars
     /// fall back to the same defaults so a bare invocation just works. Each
     /// run needs a FRESH `OUTPUT_DIR` (a directory that already holds a run
@@ -876,6 +946,16 @@ impl RunConfig {
             .transpose()
             .map_err(|error| format!("CAPACITY_RUNNER_RAW_EVENT_BUDGET_BYTES: {error}"))?
             .unwrap_or_else(default_raw_event_budget_bytes);
+        let prepare_rooms = var("PREPARE_ROOMS")?
+            .map(|raw| raw.parse::<u32>())
+            .transpose()
+            .map_err(|error| format!("CAPACITY_RUNNER_PREPARE_ROOMS: {error}"))?
+            .unwrap_or_else(default_prepare_rooms);
+        let source_addrs = var("SOURCE_ADDRS")?
+            .map(|raw| parse_source_addrs(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        let tls_ca_file = var("TLS_CA_FILE")?.map(PathBuf::from);
         Ok(RunConfig {
             endpoint,
             external_host_evidence,
@@ -916,8 +996,23 @@ impl RunConfig {
             room_code_prefix: None,
             reconnect_delay: None,
             legacy_reconnect_deadline: false,
+            prepare_rooms,
+            source_addrs,
+            tls_ca_file,
         })
     }
+}
+
+/// Comma-separated IP addresses for `CAPACITY_RUNNER_SOURCE_ADDRS`.
+fn parse_source_addrs(raw: &str) -> Result<Vec<std::net::IpAddr>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse::<std::net::IpAddr>()
+                .map_err(|error| format!("CAPACITY_RUNNER_SOURCE_ADDRS: {part}: {error}"))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1175,5 +1270,92 @@ mod receipt_timing_tests {
             serde_json::to_value(config).expect("enabled config")["receipt_timings"],
             true
         );
+    }
+}
+
+#[cfg(test)]
+mod room_code_tests {
+    use super::*;
+
+    /// #2015: one run holds 34,696 rooms with distinct six-character codes,
+    /// and rooms below 1,000 keep their decimal codes.
+    #[test]
+    fn room_codes_are_distinct_across_the_whole_code_space() {
+        let mut seen = std::collections::HashSet::new();
+        for room in 0..RunConfig::MAX_ROOMS {
+            let code = RunConfig::room_code_for_generation(Some("ABC"), room, 0);
+            assert_eq!(code.len(), 6, "room {room}: {code}");
+            assert!(
+                code.bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase()),
+                "room {room}: {code} must already be in the server's uppercase form"
+            );
+            assert!(seen.insert(code.clone()), "room {room} repeats {code}");
+        }
+        assert_eq!(RunConfig::MAX_ROOMS, 34_696);
+        assert_eq!(
+            RunConfig::room_code_for_generation(Some("ABC"), 7, 0),
+            "ABC007"
+        );
+        assert_eq!(
+            RunConfig::room_code_for_generation(Some("ABC"), 999, 0),
+            "ABC999"
+        );
+        assert_eq!(
+            RunConfig::room_code_for_generation(Some("ABC"), 1_000, 0),
+            "ABCA00"
+        );
+        assert_eq!(
+            RunConfig::room_code_for_generation(Some("ABC"), 1_001, 0),
+            "ABCA01"
+        );
+        assert_eq!(
+            RunConfig::room_code_for_generation(Some("ABC"), RunConfig::MAX_ROOMS - 1, 0),
+            "ABCZZZ"
+        );
+    }
+
+    /// Why room-replacement churn stays below 1,000 rooms: the server
+    /// uppercases a replacement code into the letter-first space.
+    #[test]
+    fn replacement_codes_overlap_only_the_letter_first_rooms() {
+        let decimal: std::collections::HashSet<String> = (0..RunConfig::DECIMAL_ROOMS)
+            .map(|room| RunConfig::room_code_for_generation(Some("ABC"), room, 0))
+            .collect();
+        for room in 0..RunConfig::DECIMAL_ROOMS {
+            for generation in 1..=RunConfig::MAX_ROOM_GENERATION {
+                let code = RunConfig::room_code_for_generation(Some("ABC"), room, generation)
+                    .to_ascii_uppercase();
+                assert!(
+                    !decimal.contains(&code),
+                    "{code} collides with a decimal room"
+                );
+            }
+        }
+        assert_eq!(
+            RunConfig::room_code_for_generation(Some("ABC"), 0, 1).to_ascii_uppercase(),
+            RunConfig::room_code_for_generation(Some("ABC"), RunConfig::DECIMAL_ROOMS, 0)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the 34696-room code space")]
+    fn a_room_past_the_code_space_has_no_code() {
+        let _ = RunConfig::room_code_for_generation(None, RunConfig::MAX_ROOMS, 0);
+    }
+
+    #[test]
+    fn source_addresses_parse_as_a_comma_separated_list() {
+        assert_eq!(
+            parse_source_addrs("10.0.0.5, 10.0.0.6,,::1").unwrap(),
+            vec![
+                "10.0.0.5".parse::<std::net::IpAddr>().unwrap(),
+                "10.0.0.6".parse().unwrap(),
+                "::1".parse().unwrap(),
+            ]
+        );
+        assert!(parse_source_addrs("10.0.0.5,host")
+            .unwrap_err()
+            .contains("host"));
     }
 }

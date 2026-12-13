@@ -436,9 +436,19 @@ async fn try_spawn_server(port: u16, overlay: &Value) -> Result<ServerProcess, S
 /// Poll `/v2/health` until it answers 200 (or the deadline passes / the child
 /// exits early).
 async fn wait_until_healthy(server: &mut ServerProcess) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{}/v2/health", server.port);
+    // A server with its own TLS answers only HTTPS. This poll only checks
+    // readiness on loopback, so it does not verify the certificate: the
+    // tests that use TLS verify it on their own connections.
+    let tls = server
+        .effective_config
+        .pointer("/security/transport/tls/enabled")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let scheme = if tls { "https" } else { "http" };
+    let url = format!("{scheme}://127.0.0.1:{}/v2/health", server.port);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
+        .tls_danger_accept_invalid_certs(tls)
         .build()
         .expect("build health-poll client");
     let start = std::time::Instant::now();

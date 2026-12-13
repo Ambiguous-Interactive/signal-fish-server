@@ -637,8 +637,11 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     }
     std::time::Duration::try_from_secs_f64(1.0 / config.send_rate_per_sender)
         .map_err(|_| "send period exceeds the run clock".to_string())?;
-    if !(1..=999).contains(&config.rooms) {
-        return Err("schedule rooms must be in 1..=999".to_string());
+    if !(1..=RunConfig::MAX_ROOMS).contains(&config.rooms) {
+        return Err(format!(
+            "schedule rooms must be in 1..={}",
+            RunConfig::MAX_ROOMS
+        ));
     }
     if config.players_per_room < 2 {
         return Err("schedule needs at least two players per room".to_string());
@@ -1209,7 +1212,7 @@ mod tests {
             assert!(build_run_shape(&config).is_err());
         }
         config.send_rate_per_sender = 20.0;
-        for (rooms, players) in [(0, 2), (1000, 2), (1, 0), (1, 1)] {
+        for (rooms, players) in [(0, 2), (RunConfig::MAX_ROOMS + 1, 2), (1, 0), (1, 1)] {
             config.rooms = rooms;
             config.players_per_room = players;
             assert!(build_run_shape(&config).is_err());

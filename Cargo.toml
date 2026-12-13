@@ -221,9 +221,17 @@ tracing-core = "0.1.36"
 # read `tokio::time::Instant`, so `tokio::time::advance(..)` drives them).
 tokio = { version = "1.54.1", features = ["process", "test-util"] }
 tempfile = "3.27.0"
-tokio-tungstenite = "0.30.0"
+# The capacity runner dials `wss://` endpoints with a rustls client config
+# that trusts only the run's CA file (#2015).
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 hyper = { version = "1.12.0", features = ["client", "http2"] }
 futures-util = "0.3.34"
+# The capacity runner's TLS client config pins the ring provider (#2015).
+rustls = { version = "0.23.47", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
 regex = "1.13.1"
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 reqwest = { version = "0.13.5", default-features = false, features = [
