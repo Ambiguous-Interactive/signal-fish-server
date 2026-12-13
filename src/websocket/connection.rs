@@ -5903,6 +5903,159 @@ mod tests {
         pair.shutdown().await;
     }
 
+    /// #2009: on a connection that coalesced recently, a fan-out that
+    /// becomes runnable together with the writer joins the writer's flush.
+    /// On this current-thread runtime, the spawned task runs only when the
+    /// writer yields. A first 2-frame write (seq 1-2) sets the connection's
+    /// credit. The writer then yields once after it stages seq 3, so the task
+    /// queues seq 4-6 before the drain, and one flush carries all four.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn live_selection_lets_a_runnable_fan_out_join_the_flush() {
+        let server = test_server().await;
+        assert!(!server.config().websocket_config.enable_batching);
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        let (mut pair, transport) = counting_socket_pair().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        for seq in 1..=2 {
+            tx.try_enqueue_data(ledger_data(seq))
+                .unwrap_or_else(|_| panic!("queue seq {seq}"));
+        }
+        let selected = rx.try_recv().expect("select seq 1");
+        live_select_once(
+            &mut pair,
+            &mut batcher,
+            &mut rx,
+            selected,
+            &server,
+            &close_signal,
+        )
+        .await
+        .expect("first live write");
+        assert!(
+            batcher.yields_before_drain(),
+            "a 2-frame write sets the credit"
+        );
+
+        tx.try_enqueue_data(ledger_data(3)).expect("queue seq 3");
+        let selected = rx.try_recv().expect("select seq 3");
+        let fan_out = tokio::spawn(async move {
+            for seq in 4..=6 {
+                tx.try_enqueue_data(ledger_data(seq))
+                    .unwrap_or_else(|_| panic!("queue seq {seq}"));
+            }
+            tx
+        });
+        transport.writes.store(0, Ordering::Release);
+        live_select_once(
+            &mut pair,
+            &mut batcher,
+            &mut rx,
+            selected,
+            &server,
+            &close_signal,
+        )
+        .await
+        .expect("second live write");
+        let transport_writes = transport.writes.load(Ordering::Acquire);
+        let _tx = fan_out.await.expect("fan-out task");
+
+        let flushes = server
+            .metrics()
+            .snapshot()
+            .await
+            .connections
+            .websocket_flush_frames;
+        assert_eq!(
+            (flushes.count, flushes.frames),
+            (2, 6),
+            "two live writes: seq 1-2, then seq 3 with the fan-out's 3 frames"
+        );
+        assert_eq!(transport_writes, 1, "one flush for seq 3 and the fan-out");
+        assert_eq!(pair.read_game_data(6).await.0, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            server
+                .metrics()
+                .delivery_metrics_by_class()
+                .reliable
+                .delivered,
+            6
+        );
+        assert_eq!((rx.len(), batcher.len()), (0, 0));
+        pair.shutdown().await;
+    }
+
+    /// #2009: a connection that has not coalesced recently skips the yield,
+    /// because it cannot gain a frame (a recipient with one sender). On a
+    /// fresh connection the writer flushes seq 1 alone, and the fan-out's
+    /// frames stay queued for the next write.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn live_selection_skips_the_yield_without_recent_coalescing() {
+        let server = test_server().await;
+        assert!(!server.config().websocket_config.enable_batching);
+        let (tx, mut rx) =
+            crate::coordination::outbound_queue::channel_with_metrics(16, 4, server.metrics());
+        tx.set_protocol_version(3);
+        tx.try_enqueue_data(ledger_data(1)).expect("queue seq 1");
+        let selected = rx.try_recv().expect("select seq 1");
+        let (mut pair, transport) = counting_socket_pair().await;
+        let mut batcher = MessageBatcher::new(1, 1);
+        assert!(
+            !batcher.yields_before_drain(),
+            "a fresh connection has no credit"
+        );
+        let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
+        let fan_out = tokio::spawn(async move {
+            for seq in 2..=4 {
+                tx.try_enqueue_data(ledger_data(seq))
+                    .unwrap_or_else(|_| panic!("queue seq {seq}"));
+            }
+            tx
+        });
+        transport.writes.store(0, Ordering::Release);
+
+        live_select_once(
+            &mut pair,
+            &mut batcher,
+            &mut rx,
+            selected,
+            &server,
+            &close_signal,
+        )
+        .await
+        .expect("live write");
+        let transport_writes = transport.writes.load(Ordering::Acquire);
+        let _tx = fan_out.await.expect("fan-out task");
+
+        let flushes = server
+            .metrics()
+            .snapshot()
+            .await
+            .connections
+            .websocket_flush_frames;
+        assert_eq!(
+            (flushes.count, flushes.frames),
+            (1, 1),
+            "no yield: seq 1 flushes alone"
+        );
+        assert_eq!(transport_writes, 1);
+        assert_eq!(pair.read_game_data(1).await.0, vec![1]);
+        assert!(
+            !batcher.yields_before_drain(),
+            "a 1-frame write sets no credit"
+        );
+        assert_eq!(
+            (rx.len(), batcher.len()),
+            (3, 0),
+            "seq 2-4 wait in the queue"
+        );
+        pair.shutdown().await;
+    }
+
     /// Control keeps its priority over coalesced data: queued data, data,
     /// control reaches the wire as control, data, data in at most 2 writes.
     #[tokio::test]
