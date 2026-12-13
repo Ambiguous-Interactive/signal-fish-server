@@ -7,8 +7,33 @@ decision of each slice. Line references are at `fa6fdd61`.
 
 ## Decision
 
-Pending. Each slice records its own decision below. The campaign decision is
-written when #1921 closes.
+Pending. The signal-fish-cloud#1329 capacity rerun reopened (b) of
+signal-fish-cloud#1320, and the owner chose to profile it first. The
+campaign decision is written when #1921 closes. Each slice records its
+method and decision below. Decided so far, by server CPU per receipt:
+
+| Slice | Change | Result | Decision |
+| --- | --- | --- | --- |
+| #1928 | Coalesce ready frames into one flush | -22.9% in C16 (local); -8.9% in C4 on c6g.large | Kept |
+| #1929 | Relay `GameData` payloads as raw JSON | -4.5% in C4 (local); -13.1% in C4 on c6g.large | Kept |
+| #1941 | Fewer tokio `Notify` wakeups per delivery | -4.6% in C16 (local); -6.5% in C16 on c6g.large | Kept |
+| #1931 | PGO release builds | -14% to -25% on c6g.large and c6i.large | Kept in every release |
+| #1931 | `target-cpu` builds, and PGO with `neoverse-n1` | Inside the noise; no gain over PGO | Rejected |
+| #1927 | Timer and wakeup churn | Timer at most 4.8% of server CPU | Rejected below threshold |
+| #1930 | SIMD JSON (sonic-rs) on the relay path | +2.0% in C2, -0.8% in C4 on c6g.large | Rejected |
+
+- The WebSocket library swap did not start. Its condition is tungstenite
+  at 15% or more of server CPU after #1928; the #1939 profiles show
+  4.8-7.5%.
+- The released v0.16.0 binary, with PGO, uses 15-19% less server CPU per
+  receipt than a generic build of the same tag on both AWS hosts (56% in
+  C16 on the c6g.large, where the generic build fell behind).
+- The server's own TLS (signal-fish-cloud#1320, server work in #1975)
+  shipped in v0.16.1. Whether regional origins drop nginx for it waits for
+  the profile of the capacity rerun.
+- In the #1939 profiles, kernel time is the largest bucket: 34-49% of
+  server CPU, with TCP transmit, softirq handling and the network driver on
+  top.
 
 ## Evidence at start
 
@@ -1397,6 +1422,45 @@ and chose an end-to-end measurement. sonic-rs replaces the relay decode
 behind a cargo feature, and an AWS ABBA measures server CPU per receipt
 against the same source without the feature.
 
+End-to-end on AWS, 2026-12-12 (window 6, registered in #1930 before the
+run). PR #2007 holds the relayed payload as checked JSON text that
+serializes as `RawValue` does, because serde_json makes a `Box<RawValue>`
+only after its own scan. Its `relay-sonic` feature reads the fast
+`GameData` parse with sonic-rs, with the same rules and payload check.
+
+- Arms: A (`--features tls`) and B (`--features tls,relay-sonic`), both
+  built from PR #2007 head `08039972` with the release command minus PGO.
+  aarch64 sha256: A `c87dd0ac`, B `dbe7551f`; x86-64: A `bdeae4a8`, B
+  `d9afde2f`. Only B contains sonic-rs.
+- Method: #1931 part 2's. A c6g.2xlarge generator drives a c6g.large and a
+  c6i.large in us-west-1a. Each host runs C2 and C4 at seed 1, in the
+  order A B B A A B B A A B: 5 runs per arm and cell.
+- Rule: on the c6g.large, B passes a cell when its median CPU per receipt
+  is at least 5% below A's median and below A's minimum, with every run
+  valid. B must pass C2 or C4 there and not regress on the c6i.large
+  (median above A's maximum).
+
+Server CPU in us per receipt, median (min-max) of 5 runs. All 40 runs are
+valid:
+
+| Host | Cell | A | B | B vs A |
+| --- | --- | --- | --- | --- |
+| c6g.large | C2 | 41.33 (40.22-42.30) | 42.16 (40.50-44.38) | +2.0% |
+| c6g.large | C4 | 23.64 (22.72-24.38) | 23.45 (22.99-24.65) | -0.8% |
+| c6i.large | C2 | 25.10 (24.83-25.80) | 25.66 (25.10-25.80) | +2.2% |
+| c6i.large | C4 | 15.70 (15.42-16.07) | 15.14 (14.87-15.42) | -3.5% |
+
+- B passes neither cell on the c6g.large: no median is 5% lower, and no
+  median is below A's minimum. B does not regress on the c6i.large.
+- p99 latency is the same within each cell: 3.38-3.62 ms on the
+  c6g.large and 2.60-3.12 ms on the c6i.large.
+- The result agrees with the step 2 bound (at most 1.29% of server CPU),
+  which is smaller than the run-to-run spread.
+- Decision, 2026-12-12: #1930 is rejected under the registered rule, and
+  serde_json stays. PR #2007 closed unmerged; its branch
+  `exp/1930-sonic-relay` keeps the code. The output is kept under the
+  ignored `progress/20261212-1930-e2e/` path.
+
 ### #1931 tuned builds
 
 Part 1, 2026-12-08: local aarch64 measurement. All arms build `b3632b43`
@@ -1888,6 +1952,50 @@ deliveries, so the run does not count):
   that the runner marks invalid, and the sweep covers 250-300 messages/s in
   finer steps, with 5 runs per topology and rate. The cloud change waits
   for that result.
+
+signal-fish-cloud#1329 step 3 rerun, 2026-12-12 (window 6, registered in
+signal-fish-cloud#1329 before the run):
+
+- Setup: the same t4g.micro, v0.16.1 binary, generator and C16 cell as
+  the first check. Rates 250-300 messages/s in steps of 10, low to high,
+  with 5 runs per topology and rate in the order A B B A A B B A A B.
+- Amended rule: a run trips when its p99 is above 50 ms or the
+  generator-lag check fails, also a run that the runner marks invalid. A
+  topology trips at a rate when 3 or more of its 5 runs trip. Its
+  saturation rate is the lowest rate where it trips. (b) reopens when B
+  saturates at a lower rate than A.
+- All 60 runs completed. The t4g.micro was charged no surplus credits.
+
+Runs that trip, of 5:
+
+| Rate | A (nginx) | B (server TLS) |
+| --- | --- | --- |
+| 250 | 1 | 1 |
+| 260 | 0 | 0 |
+| 270 | 0 | 2 |
+| 280 | 1 | 4 |
+| 290 | 4 | 5 |
+| 300 | 1 | 5 |
+
+Medians of 5 runs, for context:
+
+| Rate | A origin us/receipt | B origin us/receipt | A p99 ms | B p99 ms |
+| --- | --- | --- | --- | --- |
+| 250 | 13.31 | 8.57 | 5.87 | 4.17 |
+| 260 | 13.28 | 8.61 | 6.46 | 4.28 |
+| 270 | 13.45 | 10.97 | 6.63 | 34.14 |
+| 280 | 13.51 | 12.01 | 7.13 | 67.33 |
+| 290 | 16.31 | 13.60 | 1694.72 | 223.74 |
+| 300 | 13.17 | 14.33 | 7.49 | 738.30 |
+
+- The result, as registered: A saturates at 290 and B at 280, so (b)
+  reopens. A does not trip steadily: at 300 only 1 of its 5 runs trips.
+- Up to 260 messages/s, B uses about 35% less origin CPU per receipt than
+  A, with a lower p99. From 270, B's p99 rises first, although B still
+  uses less CPU per receipt.
+- Decision, 2026-12-13: the owner chose to profile first: per-CPU
+  statistics and `perf` on B at 260-290 messages/s, to find why its p99
+  rises before A's. (b) is decided on that evidence.
 
 Not measured here: CloudFront's TLS and TCP behavior on the origin leg.
 The runs, the configs and the scripts are kept locally under

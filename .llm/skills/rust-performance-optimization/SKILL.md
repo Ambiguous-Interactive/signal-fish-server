@@ -217,6 +217,28 @@ See [Rust Idioms And Patterns](../rust-idioms-and-patterns/SKILL.md) for `clone_
 
 ---
 
+## Measured Decisions (#1921)
+
+Server CPU per receipt, local aarch64 and AWS (c6g.large, c6i.large). The
+[evaluation record](../../../docs/development/json-io-evaluation.md) has each method.
+
+| Change | Result | Status |
+|--------|--------|--------|
+| Coalesce ready frames into one flush (#1928) | -22.9% C16 local, -8.9% C4 c6g | Kept |
+| Relay `GameData` payloads as raw JSON (#1929) | -4.5% C4 local, -13.1% C4 c6g | Kept |
+| Fewer tokio `Notify` wakeups per delivery (#1941) | -4.6% C16 local, -6.5% C16 c6g | Kept |
+| PGO release builds (#1931, `scripts/pgo-train.sh`) | -14% to -25% | Kept: each release trains its profiles |
+| `target-cpu=neoverse-n1` or `x86-64-v3` (#1931) | Inside the noise | Rejected |
+| sonic-rs on the relay path (#1930) | +2.0% C2, -0.8% C4 c6g | Rejected |
+| Timer and wakeup churn (#1927) | Timer at most 4.8% of CPU | Rejected |
+
+A new dependency needs a gain of 5% or more in one aarch64 cell. A WebSocket
+library swap needs tungstenite at 15% or more of server CPU; the AWS profiles
+show 4.8-7.5%. Kernel time is the largest bucket (34-49%), with TCP transmit,
+softirq handling and the network driver on top.
+
+---
+
 ## Agent Checklist
 
 - [ ] `Vec::with_capacity()` / `HashMap::with_capacity()` used where size is known
