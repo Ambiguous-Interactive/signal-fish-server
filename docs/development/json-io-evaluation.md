@@ -10,15 +10,16 @@ decision of each slice. Line references are at `fa6fdd61`.
 Pending. The signal-fish-cloud#1329 capacity rerun reopened (b) of
 signal-fish-cloud#1320. Its profile found that the server's write
 coalescing collapses under load, and the owner chose to fix that first
-(#2009, in measurement). The campaign decision is written when #1921
-closes. Each slice records its method and decision below. Decided so
-far, by server CPU per receipt:
+(#2009, kept). The campaign decision is written when #1921 closes. Each
+slice records its method and decision below. Decided so far, by server
+CPU per receipt:
 
 | Slice | Change | Result | Decision |
 | --- | --- | --- | --- |
 | #1928 | Coalesce ready frames into one flush | -22.9% in C16 (local); -8.9% in C4 on c6g.large | Kept |
 | #1929 | Relay `GameData` payloads as raw JSON | -4.5% in C4 (local); -13.1% in C4 on c6g.large | Kept |
 | #1941 | Fewer tokio `Notify` wakeups per delivery | -4.6% in C16 (local); -6.5% in C16 on c6g.large | Kept |
+| #2009 | Yield before the live drain while a connection coalesces | -15.0% in C4 on c6g.large; -43.8% in C16 on c6i.large; t4g.micro capacity from 280 to above 400 messages/s | Kept by the owner (one p99 cell over the rule) |
 | #1931 | PGO release builds | -14% to -25% on c6g.large and c6i.large | Kept in every release |
 | #1931 | `target-cpu` builds, and PGO with `neoverse-n1` | Inside the noise; no gain over PGO | Rejected |
 | #1927 | Timer and wakeup churn | Timer at most 4.8% of server CPU | Rejected below threshold |
@@ -32,7 +33,7 @@ far, by server CPU per receipt:
   C16 on the c6g.large, where the generic build fell behind).
 - The server's own TLS (signal-fish-cloud#1320, server work in #1975)
   shipped in v0.16.1. Whether regional origins drop nginx for it waits for
-  #2009, its release, and a rerun of the (b) check.
+  the release with #2009 and a rerun of the (b) check.
 - In the #1939 profiles, kernel time is the largest bucket: 34-49% of
   server CPU, with TCP transmit, softirq handling and the network driver on
   top.
@@ -2087,8 +2088,26 @@ one frame never yields.
 - Step 1, local: C2 +1.5% (inside A's range, 1.00 frames per flush in both
   arms), C4 -9.3% (1.21 to 1.74 frames per flush), C16 -45.3% (1.32 to
   4.90).
-- Steps 2 and 3 of the variant ran in window 9. Their result and the
-  decision are recorded here when the window is read.
+- Step 2, server CPU per receipt, B against A:
+
+| Host | C2 | C4 | C16 |
+| --- | --- | --- | --- |
+| c6g.large | -2.5% | -15.0% | A 0 of 5 runs valid |
+| c6i.large | +1.6% | -12.8% | -43.8% |
+
+- In C2, both arms carry 1.00 frames per flush on both hosts, so the
+  variant never yields there. In C4 and C16, B's frames per flush match the
+  first change's (c6g.large C16 3.71-3.87, c6i.large C16 5.78-5.92).
+- Step 3: A saturates at 280 messages/s. B does not saturate in the sweep:
+  at 400, 1 of its 3 runs trips.
+- Result: rejected as registered, in one cell. On the c6i.large in C2, B's
+  median p99 (2.80 ms) is 0.01 ms above A's maximum (2.79 ms). Every other
+  check holds, also with invalid runs counted.
+- B's C16 p99 on the c6g.large is 70-241 ms, against 51-83 ms for the first
+  change in window 8, at the same frames per flush.
+- Decision, 2026-12-13: the owner accepted the variant, overriding the rule
+  for that cell, where the variant does not run. Merged as PR #2010
+  (`8f81dc12`).
 
 ### #1941 Notify wakeups
 
