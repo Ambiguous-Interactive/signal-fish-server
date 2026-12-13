@@ -7,12 +7,11 @@ decision of each slice. Line references are at `fa6fdd61`.
 
 ## Decision
 
-Pending. The signal-fish-cloud#1329 capacity rerun reopened (b) of
-signal-fish-cloud#1320. Its profile found that the server's write
-coalescing collapses under load, and the owner chose to fix that first
-(#2009, kept). The campaign decision is written when #1921 closes. Each
-slice records its method and decision below. Decided so far, by server
-CPU per receipt:
+The campaign closed on 2026-12-13. Five changes were kept and three were
+rejected, each by its registered rule or by the owner's decision on its
+measured result. The largest gains came from fewer and larger socket
+writes (#1928, #2009) and from PGO release builds (#1931). Each slice
+records its method and decision below. By server CPU per receipt:
 
 | Slice | Change | Result | Decision |
 | --- | --- | --- | --- |
@@ -32,8 +31,10 @@ CPU per receipt:
   receipt than a generic build of the same tag on both AWS hosts (56% in
   C16 on the c6g.large, where the generic build fell behind).
 - The server's own TLS (signal-fish-cloud#1320, server work in #1975)
-  shipped in v0.16.1. Whether regional origins drop nginx for it waits for
-  the release with #2009 and a rerun of the (b) check.
+  shipped in v0.16.1, and (b) stands after the rerun on v0.16.2: on a
+  t4g.micro, neither topology saturates up to 400 messages/s, and the
+  server's own TLS uses 42% less origin CPU per receipt than nginx.
+  Regional origins move to it in signal-fish-cloud#1329.
 - In the #1939 profiles, kernel time is the largest bucket: 34-49% of
   server CPU, with TCP transmit, softirq handling and the network driver on
   top.
@@ -2031,6 +2032,24 @@ rule):
 - Decision, 2026-12-13: the owner chose to fix the coalescing first
   (#2009), release the fix, then rerun the (b) check. Regional origins keep
   nginx until then.
+
+signal-fish-cloud#1329 (b) rerun on v0.16.2, 2026-12-13 (window 10,
+registered in signal-fish-cloud#1329 before the run):
+
+- Setup: the amended rerun's setup, sweep and rule, with the v0.16.2
+  release binary, which contains #2009. After the sweep, context runs at
+  320-400 messages/s (3 runs per topology and rate) are reported outside
+  the rule.
+- All 90 runs completed. No run tripped: both topologies saturate above
+  300 messages/s, so (b) stands. In the context runs, neither topology
+  tripped up to 400.
+- Origin CPU per receipt, median of the 30 sweep runs: A 11.30 us, B 6.56
+  us (42% less). On v0.16.1 at 250-260 messages/s, the medians were about
+  13.3 us and 8.6 us.
+- Latency, median of the sweep runs: p99 A 5.45 ms, B 3.60 ms; the highest
+  p99 of any sweep run is 8.54 ms (A) and 4.00 ms (B).
+- Decision: (b) stands. Regional origins move to the server's own TLS in
+  signal-fish-cloud#1329 step 4, a follow-up outside this campaign.
 
 Not measured here: CloudFront's TLS and TCP behavior on the origin leg.
 The runs, the configs and the scripts are kept locally under
