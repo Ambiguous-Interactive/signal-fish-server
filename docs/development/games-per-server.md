@@ -139,8 +139,11 @@ core or in the generators' receive path. Server CPU is measured over the
 - The c7g.xlarge holds 2.4 to 3.1 times the t4g.micro's rooms.
 - G64 and G128 trip with cores idle. G2 on the c7g.xlarge trips at 2.8 of
   4 vCPU.
-- GI trips on the tick burst: all senders send on the same tick, so at
-  344 rooms the t4g.micro gets about 19,000 deliveries at once each second.
+- GI trips on the burst at the start of each second. With tick-aligned
+  sends, each room's phase is below a tenth of the send period, so every
+  GI room sends within the first 100 ms of each second. At 344 rooms the
+  t4g.micro gets about 19,000 deliveries in those 100 ms: at 12.1 µs each,
+  about 230 ms of CPU, more than its 2 vCPU give in 100 ms.
   Average CPU is low (0.27 vCPU), and memory is at 36% of the limit.
 - The release is built with a trained PGO profile. A local release build
   of the same source without PGO holds 9% to 13% fewer rooms in five of the
@@ -151,10 +154,11 @@ core or in the generators' receive path. Server CPU is measured over the
 #### Serialization
 
 Step 4 compares two local release builds of `f2703f7f` with `--features
-tls`: unchanged, and with the relay limiter's two checks removed
-(`check_relay_bytes` and `check_room_relay_bytes` in
-`src/server/game_data.rs`, which take write locks on two server-wide
-`tokio::sync::RwLock` maps). The second build is a diagnostic only. Both
+tls`: unchanged, and with the relay limiter's two checks removed. The
+diagnostic removes the calls to `check_relay_bytes` and
+`check_room_relay_bytes` in `src/server/game_data.rs`. `src/rate_limit.rs`
+defines the two checks, which take write locks on two server-wide
+`tokio::sync::RwLock` maps. The second build is a diagnostic only. Both
 builds use the same toolchain and flags and no PGO profile (sha256
 `7ae15bd8e5485049...` and `06f3d17c5d6c62ce...`, registered on #2016), so
 PGO is not a difference between them.
@@ -185,8 +189,10 @@ reaches its CPU limit (1.9 of 2 and 3.8 of 4 vCPU) before p99 trips.
 
 One `perf record --all-user` run per cell at its games-per-server count,
 with a symbolized build of the same source (`profiling` profile with
-`tls`), bucketed by `scripts/perf_cpu_buckets.py`. Shares are of server
-CPU; the kernel share is `stime`. A profile covers the whole run, so cells
+`tls`), bucketed by `scripts/perf_cpu_buckets.py`. The profiling build has
+no PGO profile, like the step-4 builds; the PGO release uses 10% to 31%
+less CPU per delivery, so its shares can differ. Shares are of server CPU;
+the kernel share is `stime`. A profile covers the whole run, so cells
 with many connections include their TLS handshakes.
 
 | Host | Cell | Kernel | Locks and atomics | tungstenite | tokio scheduler and timer | Other | TLS (stack) | Outbound queue (stack) |
@@ -260,5 +266,10 @@ one cell, and the limiter's diagnostic build raises the room count by 30% to
    are 4.8% to 14%; memory does not limit any cell.
 7. #2021 (room-per-core scheduling): after #2017.
 
-After #2017, profile the cells again at their new limits before the next
-lever starts: removing the lock changes batching and wakeups.
+The shares come from a build without PGO. Each lever's target is 8.9% or
+more of server CPU in its highest cell, so PGO would have to cut a target's
+share by almost half to close a lever. After #2017, profile the cells again
+at their new limits, with a PGO build (`scripts/pgo-train.sh` and
+`scripts/pgo-build.sh`), before the next lever starts: removing the lock
+changes batching and wakeups, and the new profile checks the order against
+the shipped build.
