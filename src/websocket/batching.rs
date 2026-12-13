@@ -23,10 +23,17 @@ use super::sending::{
 };
 use super::{complete_before_optional_deadline, deadline_after};
 
+/// Live writes after a write with more than one frame during which the live
+/// writer yields before its drain (#2009).
+pub(super) const COALESCE_YIELD_FLUSHES: u8 = 16;
+
 /// Message batcher for WebSocket connections
 /// Batches multiple messages together to reduce syscall overhead
 pub(super) struct MessageBatcher {
     pending: VecDeque<QueuedOutbound>,
+    /// Live writes left during which the writer yields before its drain. See
+    /// [`Self::note_live_write`].
+    coalesce_credit: u8,
     #[cfg(test)]
     batch_size: usize,
     #[cfg(test)]
@@ -41,6 +48,7 @@ impl MessageBatcher {
             // Do not eagerly allocate from operator-controlled configuration.
             // The queue grows only as messages actually arrive.
             pending: VecDeque::new(),
+            coalesce_credit: 0,
             #[cfg(test)]
             batch_size: _batch_size.min(crate::config::websocket::MAX_BATCH_SIZE),
             #[cfg(test)]
@@ -70,6 +78,24 @@ impl MessageBatcher {
     pub(super) fn flush(&mut self) -> Vec<QueuedOutbound> {
         self.last_flush = Instant::now();
         std::mem::take(&mut self.pending).into_iter().collect()
+    }
+
+    /// Record how many frames a live write carried (#2009). A write with more
+    /// than one frame shows that this connection's fan-outs overlap, so the
+    /// writer yields before its next [`COALESCE_YIELD_FLUSHES`] drains. Each
+    /// write with one frame spends one of them. A connection whose writes
+    /// carry one frame, such as a recipient with one sender, never yields.
+    pub(super) fn note_live_write(&mut self, frames: usize) {
+        self.coalesce_credit = if frames > 1 {
+            COALESCE_YIELD_FLUSHES
+        } else {
+            self.coalesce_credit.saturating_sub(1)
+        };
+    }
+
+    /// Whether the live writer yields before its next drain (#2009).
+    pub(super) fn yields_before_drain(&self) -> bool {
+        self.coalesce_credit > 0
     }
 
     /// Take the oldest pending message (FIFO), if any.
@@ -224,11 +250,12 @@ pub(super) async fn send_batch(
 /// Write one item that the live writer loop received from the queue.
 ///
 /// A control item is written at once. A data item goes through the batcher.
-/// For a data item, the writer yields once to the runtime and then reads the
-/// player id, both after the item is staged, so a cancelled yield or read
+/// For a data item, the writer can yield once to the runtime, and then reads
+/// the player id, both after the item is staged, so a cancelled yield or read
 /// leaves it in the batcher, where teardown can still flush or count it. With
 /// timer batching off, the yield lets runnable fan-outs queue their frames
-/// before [`send_coalesced`] drains the queue (#2009).
+/// before [`send_coalesced`] drains the queue, while the connection has
+/// recently coalesced (#2009, see [`MessageBatcher::note_live_write`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_live_selection(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
@@ -264,14 +291,16 @@ pub(super) async fn write_live_selection(
     // one exception is an item that cannot join a coalesced write: it waits
     // here for the length of that write's flush (see `send_coalesced`).
     batcher.queue(selected);
-    // With timer batching off, yield once before the drain (#2009). A
-    // fan-out that became runnable with this writer then queues its frames
-    // for the same flush. Without the yield, under load the writers and the
-    // fan-outs interleave, each flush carries about one frame, and the extra
-    // writes keep the server in that state. The item is staged first, so a
+    // With timer batching off, yield once before the drain while this
+    // connection has recently coalesced (#2009). A fan-out that became
+    // runnable with this writer then queues its frames for the same flush.
+    // Without the yield, under load the writers and the fan-outs interleave,
+    // each flush carries about one frame, and the extra writes keep the
+    // server in that state. A connection that never coalesces skips the
+    // yield, because it cannot gain a frame. The item is staged first, so a
     // cancelled yield leaves it in the batcher, as the player-id read below
     // does.
-    if !server.config().websocket_config.enable_batching {
+    if !server.config().websocket_config.enable_batching && batcher.yields_before_drain() {
         tokio::task::yield_now().await;
     }
     let player_id = *effective_player_id.read().await;
@@ -372,7 +401,7 @@ fn coalescible_frame(
 ///
 /// The caller selected `first` and drained queued control first, as
 /// [`send_batch`] does. The writer never waits for more items: it takes only items already queued
-/// (the live writer yields once before it calls this, see [`write_live_selection`]),
+/// (the live writer can yield once before it calls this, see [`write_live_selection`]),
 /// stops at queued control, and stops at
 /// [`MAX_COALESCED_FRAMES`](super::sending::MAX_COALESCED_FRAMES) items or
 /// [`MAX_COALESCED_BYTES`]. The sink is ready before each pop, so an item
@@ -395,6 +424,9 @@ fn coalescible_frame(
 /// the caller writes it next, and teardown counts it if the flush is
 /// cancelled. Accounting is [`BatchAccounting`]: one flush resolves every
 /// item, and a cancelled write fences the queue and abandons every item.
+/// Each write records its frame count in `batcher`
+/// ([`MessageBatcher::note_live_write`]): the coalesced write after its flush,
+/// the single-item path before its write.
 ///
 /// [`send_batch`] does not use this writer for close-flush writes. On a
 /// connection with a delivery-trace recorder, the first item records
@@ -451,6 +483,7 @@ pub(super) async fn send_coalesced(
         )
     };
     let Some((first_frame, first_len)) = first_frame else {
+        batcher.note_live_write(1);
         return send_queued(
             sender,
             first,
@@ -469,6 +502,7 @@ pub(super) async fn send_coalesced(
     if !batch.push(first.class(), first_len) {
         // A new batch always has room. If it had none, the single-item path
         // still writes and accounts the item.
+        batcher.note_live_write(1);
         return send_queued(
             sender,
             first,
@@ -548,6 +582,7 @@ pub(super) async fn send_coalesced(
     };
     result.map_err(|error| classify_send_error(error, player_id, close_signal))?;
     let frames = batch.len();
+    batcher.note_live_write(frames);
     let payload_bytes = batch.complete_written();
     charge_egress_bytes(&server.metrics(), Some(payload_bytes));
     server.metrics().record_websocket_flush_frames(frames);
@@ -969,6 +1004,38 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+
+    /// #2009: a write with more than one frame sets the credit to
+    /// [`COALESCE_YIELD_FLUSHES`]; each 1-frame write spends one unit.
+    #[test]
+    fn coalesce_credit_refills_on_multi_frame_writes_and_drains_on_single_frames() {
+        let mut batcher = MessageBatcher::new(1, 1);
+        assert!(!batcher.yields_before_drain());
+        batcher.note_live_write(1);
+        assert!(
+            !batcher.yields_before_drain(),
+            "1-frame writes set no credit"
+        );
+        batcher.note_live_write(2);
+        for spent in 1..COALESCE_YIELD_FLUSHES {
+            batcher.note_live_write(1);
+            assert!(batcher.yields_before_drain(), "credit left after {spent}");
+        }
+        batcher.note_live_write(1);
+        assert!(!batcher.yields_before_drain(), "16 1-frame writes spend it");
+        batcher.note_live_write(5);
+        batcher.note_live_write(1);
+        batcher.note_live_write(3);
+        for _ in 1..COALESCE_YIELD_FLUSHES {
+            batcher.note_live_write(1);
+        }
+        assert!(
+            batcher.yields_before_drain(),
+            "a later 3-frame write refills it"
+        );
+        batcher.note_live_write(0);
+        assert!(!batcher.yields_before_drain());
+    }
 
     async fn test_server() -> Arc<EnhancedGameServer> {
         EnhancedGameServer::new(
