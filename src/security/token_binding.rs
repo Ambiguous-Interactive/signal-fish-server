@@ -14,6 +14,11 @@ pub(crate) const TOKEN_BINDING_SUBPROTOCOL_V2: &str = "signalfish.tokenbinding.v
 pub const TOKEN_BINDING_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const TOKEN_BINDING_JSON_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0json\0";
 pub const TOKEN_BINDING_BINARY_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0binary\0";
+/// Domain of the trailing tag on a token-bound compact game-data frame
+/// (#2049, draft). Not negotiated yet.
+pub const TOKEN_BINDING_COMPACT_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0compact\0";
+/// Bytes of the truncated HMAC-SHA-256 tag that ends a compact frame.
+pub const TOKEN_BINDING_COMPACT_TAG_LEN: usize = 16;
 const TOKEN_BINDING_HKDF_INFO: &[u8] = b"signalfish.tokenbinding.v2/session-key";
 
 /// RFC 6455 subprotocol names use the HTTP token grammar (RFC 9110 `tchar`).
@@ -279,6 +284,75 @@ fn verify_hmac(
         .map_err(|err| TokenBindingError::InvalidSignatureEncoding(err.to_string()))?;
     mac.verify_slice(&signature)
         .map_err(|_| TokenBindingError::InvalidSignature)
+}
+
+/// HMAC-SHA-256 over the compact tag input: the compact domain, the
+/// big-endian sequence, the frame bytes before the tag, then the fingerprint
+/// hex in fingerprint mode.
+fn compact_tag_mac(
+    secret: &[u8],
+    sequence: u64,
+    frame: &[u8],
+    fingerprint: Option<&str>,
+) -> Result<Hmac<Sha256>, TokenBindingError> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret)
+        .map_err(|_| TokenBindingError::InvalidHandshakeKey)?;
+    mac.update(TOKEN_BINDING_COMPACT_DOMAIN);
+    mac.update(&sequence.to_be_bytes());
+    mac.update(frame);
+    if let Some(fingerprint) = fingerprint {
+        mac.update(fingerprint.as_bytes());
+    }
+    Ok(mac)
+}
+
+/// Compute the 16-byte tag that a client appends to a token-bound compact
+/// frame (#2049, draft).
+///
+/// `frame` is every byte before the tag. `sequence` is the next value of the
+/// connection's shared token-binding counter; it is not sent. `fingerprint`
+/// is the client certificate fingerprint hex in fingerprint mode.
+pub fn compact_token_binding_tag(
+    secret: &[u8],
+    sequence: u64,
+    frame: &[u8],
+    fingerprint: Option<&str>,
+) -> Result<[u8; TOKEN_BINDING_COMPACT_TAG_LEN], TokenBindingError> {
+    let full = compact_tag_mac(secret, sequence, frame, fingerprint)?
+        .finalize()
+        .into_bytes();
+    let mut tag = [0_u8; TOKEN_BINDING_COMPACT_TAG_LEN];
+    for (slot, byte) in tag.iter_mut().zip(full.iter()) {
+        *slot = *byte;
+    }
+    Ok(tag)
+}
+
+/// Check the trailing tag of a token-bound compact frame in constant time
+/// and return the frame bytes before the tag (#2049, draft).
+///
+/// A frame shorter than the tag, or any changed bit, gives
+/// [`TokenBindingError::InvalidSignature`]. This function does not advance a
+/// sequence counter; the caller owns it.
+pub fn verify_compact_token_binding_tag<'a>(
+    secret: &[u8],
+    sequence: u64,
+    tagged_frame: &'a [u8],
+    fingerprint: Option<&str>,
+) -> Result<&'a [u8], TokenBindingError> {
+    let body_len = tagged_frame
+        .len()
+        .checked_sub(TOKEN_BINDING_COMPACT_TAG_LEN)
+        .ok_or(TokenBindingError::InvalidSignature)?;
+    let (frame, tag) = tagged_frame
+        .split_at_checked(body_len)
+        .ok_or(TokenBindingError::InvalidSignature)?;
+    // `verify_truncated_left` accepts any tag length from 1 to 32 bytes; the
+    // split above fixes it at 16.
+    compact_tag_mac(secret, sequence, frame, fingerprint)?
+        .verify_truncated_left(tag)
+        .map_err(|_| TokenBindingError::InvalidSignature)?;
+    Ok(frame)
 }
 
 fn decode_handshake_key(raw_key: &str) -> Result<Vec<u8>, TokenBindingError> {

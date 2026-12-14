@@ -737,6 +737,70 @@ Every addressed send passes current seat checks.
 Both lanes use the reliable gameplay queue. An addressed message cannot pass an earlier message from the same sender to the same recipient. Queue pressure follows the same timeout
 and recipient-close rules as broadcast.
 
+### Compact game data (draft, not yet negotiable)
+
+The server does not offer the `compact_game_data` capability yet. It does not send or accept compact frames. This section records the draft frame layout for the server work and
+the SDKs (#2049). The layout can change until a release offers the capability.
+
+A compact frame is one WebSocket binary message. It changes the framing of game data, not the payload encoding. Control messages stay JSON text. The header byte has the same layout
+in both directions:
+
+```text
+  7   6   5   4   3   2   1   0
++---+-----------+-------+-------+
+| X |   kind    |  enc  | class |
++---+-----------+-------+-------+
+X     = 0 (a frame with this bit set is refused)
+kind  = 000 room broadcast | 001 addressed | 010-111 reserved (refused)
+enc   = 00 json | 01 message_pack | 10 rkyv | 11 protobuf   (the payload's encoding)
+class = 00 reliable | 01 latest (a key follows) | 10 volatile | 11 refused
+```
+
+| Direction | Kind | Fields after the header byte |
+| --- | --- | --- |
+| Server to client | Broadcast | `sender_index`, `seq`, `key` (`latest` only), payload |
+| Server to client | Addressed | `sender_index`, `receipt`, payload |
+| Client to server | Broadcast | `key` (`latest` only), payload |
+| Client to server | Addressed | `target_index`, payload |
+
+- Each field is an unsigned LEB128 varint in its shortest form. A longer form, a value out of range, or a truncated varint is refused.
+- `sender_index`, `key` and `target_index` are u32. `seq` and `receipt` are u64 and must be at least 1.
+- An addressed frame must use class `00`.
+- The payload is the rest of the message. It can be empty. The frame does not read the payload bytes.
+- This draft does not specify how the server assigns and announces `sender_index`.
+
+Goldens:
+
+```text
+server, broadcast reliable JSON, index 3, seq 43, payload {"x":1}:
+  00 03 2b 7b 22 78 22 3a 31 7d
+server, broadcast latest MessagePack, index 130, seq 300, key 7, payload 81 a1 78 01:
+  05 82 01 ac 02 07 81 a1 78 01
+server, broadcast latest JSON, index 127, seq 2,097,151, key 127, 256 B payload:
+  01 7f ff ff 7f 7f <256 B>                          (262 B in total)
+server, addressed MessagePack, index 3, receipt 9, payload 81 a1 78 01:
+  14 03 09 81 a1 78 01
+client, broadcast reliable JSON, payload {"x":1}:
+  00 7b 22 78 22 3a 31 7d
+client, broadcast latest MessagePack, key 7, payload 81 a1 78 01:
+  05 07 81 a1 78 01
+client, addressed MessagePack, target index 130, payload 81 a1 78 01:
+  14 82 01 81 a1 78 01
+```
+
+A token-bound client appends a 16-byte tag to each compact frame. The sequence is not sent: it is the next value of the connection's shared token-binding counter. In
+fingerprint mode, the fingerprint hex ends the tag input. Server-to-client frames have no tag.
+
+```text
+tag = HMAC-SHA-256(K, "signalfish.tokenbinding.v2\0compact\0" || u64be(sequence)
+                     || frame bytes before the tag || fingerprint_hex in fingerprint mode)[0..16]
+
+K = 00 01 02 ... 1f, sequence 258, frame 05 07 81 a1 78 01, no fingerprint:
+  tag 13 39 c3 39 d5 46 33 df 2b 33 55 6f 92 27 19 cf
+```
+
+`tests/v3_compact_wire_golden.rs` pins these bytes. The Rust reference codec is `signal_fish_server::protocol::compact`.
+
 ### Delivery semantics
 
 The v2 contract and an unclassified v3 `GameData` are reliable: a full data queue applies backpressure for at most `websocket.slow_consumer_timeout_ms` (default 5000). If space

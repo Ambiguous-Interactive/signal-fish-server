@@ -1,6 +1,7 @@
 // Protocol module: Message types, validation, and room state management
 
 pub mod binary;
+pub mod compact;
 pub mod delivery;
 pub mod error_codes;
 pub mod messages;
@@ -39,10 +40,10 @@ pub use types::{
     IceServer, PeerConnectionInfo, PlayerId, PlayerInfo, PlayerNameRulesPayload,
     ProtocolInfoPayload, RateLimitInfo, RelayTransport, RoomId, RoomOperationId, SessionGeneration,
     SessionPeer, SessionPlanPayload, SpectatorInfo, SpectatorStateChangeReason, Topology,
-    Transport, ADDRESSED_BINARY_GAME_DATA_CAPABILITY, DEFAULT_MAX_GAME_NAME_LENGTH,
-    DEFAULT_MAX_PLAYERS_LIMIT, DEFAULT_MAX_PLAYER_NAME_LENGTH, DEFAULT_REGION_ID,
-    DEFAULT_ROOM_CODE_LENGTH, PROTOCOL_INFO_TRANSPORT_WEBSOCKET, ROOM_OPERATION_IDS_CAPABILITY,
-    SPECTATOR_RELAY_CAPABILITY,
+    Transport, ADDRESSED_BINARY_GAME_DATA_CAPABILITY, COMPACT_GAME_DATA_CAPABILITY,
+    DEFAULT_MAX_GAME_NAME_LENGTH, DEFAULT_MAX_PLAYERS_LIMIT, DEFAULT_MAX_PLAYER_NAME_LENGTH,
+    DEFAULT_REGION_ID, DEFAULT_ROOM_CODE_LENGTH, PROTOCOL_INFO_TRANSPORT_WEBSOCKET,
+    ROOM_OPERATION_IDS_CAPABILITY, SPECTATOR_RELAY_CAPABILITY,
 };
 
 // From messages

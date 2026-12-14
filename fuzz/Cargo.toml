@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode_compact"
+path = "fuzz_targets/decode_compact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "validate_inputs"
 path = "fuzz_targets/validate_inputs.rs"
 test = false

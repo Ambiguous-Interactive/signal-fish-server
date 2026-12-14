@@ -427,6 +427,9 @@ pub const ROOM_OPERATION_IDS_CAPABILITY: &str = "room_operation_ids";
 pub const SPECTATOR_RELAY_CAPABILITY: &str = "spectator_relay";
 /// Opt-in game-data framing for private deliveries to one current room seat.
 pub const ADDRESSED_BINARY_GAME_DATA_CAPABILITY: &str = "addressed_binary_game_data";
+/// Compact game-data frames (#2049, draft). The server does not offer this
+/// capability yet; `protocol::compact` holds the codec.
+pub const COMPACT_GAME_DATA_CAPABILITY: &str = "compact_game_data";
 
 /// Describes negotiated protocol capabilities for a specific SDK.
 #[derive(Debug, Clone, Serialize, Deserialize)]
