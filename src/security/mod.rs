@@ -23,9 +23,11 @@ pub use crypto::EnvelopeEncryptor;
 pub use origin::{OriginPolicy, OriginPolicyError};
 pub use origin_gate::{GateDecision, OriginGate, OriginGateError};
 pub use token_binding::{
-    derive_server_nonce_secret, derive_session_secret, ActiveTokenBinding, TokenBindingChallenge,
-    TokenBindingError, TokenBindingProof, TokenBoundBinaryFrame, TOKEN_BINDING_BINARY_DOMAIN,
-    TOKEN_BINDING_JSON_DOMAIN, TOKEN_BINDING_MAX_SAFE_INTEGER, TOKEN_BINDING_VERSION,
+    compact_token_binding_tag, derive_server_nonce_secret, derive_session_secret,
+    verify_compact_token_binding_tag, ActiveTokenBinding, TokenBindingChallenge, TokenBindingError,
+    TokenBindingProof, TokenBoundBinaryFrame, TOKEN_BINDING_BINARY_DOMAIN,
+    TOKEN_BINDING_COMPACT_DOMAIN, TOKEN_BINDING_COMPACT_TAG_LEN, TOKEN_BINDING_JSON_DOMAIN,
+    TOKEN_BINDING_MAX_SAFE_INTEGER, TOKEN_BINDING_VERSION,
 };
 pub use turn_credentials::{
     build_ice_servers, mint_turn_credentials, turn_expiry_unix, TurnCredentials,

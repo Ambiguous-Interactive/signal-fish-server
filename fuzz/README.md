@@ -18,6 +18,7 @@ independently from the root server package.
 | Target | Surface | Stable counterpart |
 | ------ | ------- | ------------------ |
 | `decode_protocol` | `ClientMessage` / `ServerMessage` decode (serde_json + rmp-serde), then re-serialize; the fast relay parse must agree with the typed parse | `assert_decoders_return`, the `raw_relay` differential proptest |
+| `decode_compact` | Compact game-data frame decode (server and client frames); a decoded frame must re-encode to the same bytes | `tests/v3_compact_wire_golden.rs` round-trip properties |
 | `validate_inputs` | `validate_{game_name,room_code,player_name}_with_config` over arbitrary UTF-8 | name/room-code validation property tests |
 | `fuzz_session_machine` | Structured room/session operation sequences against the in-process server | model-based state-machine tests |
 | `fuzz_reconnect_tokens` | Structured reconnect-token issue/claim/reuse/expiry sequences | reconnection property and integration tests |

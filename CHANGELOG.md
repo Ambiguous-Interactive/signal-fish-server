@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The library has a draft codec for compact game-data frames (`protocol::compact`) and their token-binding tag (`security::token_binding`), and
+  `docs/protocol.md` gives the frame layout and its hex goldens. The server does not offer the `compact_game_data` capability yet (#2049).
+
 ### Changed
 
 - Relayed game data takes no server-wide lock. The relay rate limiter keeps its per-player and per-room windows in sharded maps, and a check locks

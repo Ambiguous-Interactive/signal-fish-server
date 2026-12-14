@@ -52,7 +52,7 @@ jobs:
     # another 20 minutes for cold setup/prebuild and failure-artifact uploads.
     timeout-minutes: 30
     env:
-      FUZZ_TARGETS: decode_protocol validate_inputs fuzz_session_machine fuzz_reconnect_tokens
+      FUZZ_TARGETS: decode_protocol decode_compact validate_inputs fuzz_session_machine fuzz_reconnect_tokens
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -145,6 +145,17 @@ jobs:
             fuzz/artifacts/decode_protocol/
             ${{ runner.temp }}/fuzz-logs/build.log
             ${{ runner.temp }}/fuzz-logs/decode_protocol.log
+          if-no-files-found: ignore
+
+      - name: Upload decode_compact failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fuzz-artifacts-decode_compact
+          path: |
+            fuzz/artifacts/decode_compact/
+            ${{ runner.temp }}/fuzz-logs/build.log
+            ${{ runner.temp }}/fuzz-logs/decode_compact.log
           if-no-files-found: ignore
 
       - name: Upload validate_inputs failure artifacts
