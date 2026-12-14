@@ -355,8 +355,11 @@ and 2.32 of 16 vCPUs, and the largest send lag was 69 ms.
 | G128 | 1 | 2 (256 conn.) | +100% | 3 | 5 (640 conn.) | +67% |
 | GI | 313 | 431 (3,448 conn.) | +38% | 782 | 1,345 (10,760 conn.) | +72% |
 
-The v0.16.2 column has no PGO profile (#2016). So each change in this
-table includes the effect of PGO as well as #2028.
+The v0.16.2 release is also PGO-built (#2016), so both columns are PGO
+builds. Each change measures the server changes since v0.16.2, mainly those
+of #2028. The two profiles were trained differently (the release workflow
+against `scripts/pgo-train.sh` on one host), so a small part of each change
+can come from the profile.
 
 #### Attribution (t4g.micro, PGO)
 
@@ -382,8 +385,10 @@ build. Inclusive shares of server CPU:
 - The generic aarch64 build calls an outlined helper (`lse.S`) for each
   atomic operation. These helpers have 23% of samples in G2 and 27% in
   G128.
-- Kernel-sampled runs split the kernel share (as a share of all samples,
-  G2 / G32 / GI):
+- Separate kernel-sampled runs split the kernel time (as a share of all
+  samples of those runs, G2 / G32 / GI). They are other runs than the
+  table's, so they do not split its kernel row: the four items below are
+  37.2%, 37.3%, and 28.9% of their runs' samples.
   - network softirq outside a syscall: 15.6 / 18.7 / 16.5%;
   - `writev`: 12.3 / 15.5 / 9.6%;
   - `recvfrom`: 7.1 / 2.5 / 2.3%;
@@ -391,9 +396,16 @@ build. Inclusive shares of server CPU:
 - The NIC sends about 1.03 packets per delivery in G2. In G128, the server
   receives 8.1 packets per send, most of them client ACKs.
 
-The new order for #2014 follows the t4g.micro shares: #2018 (per-message
-bookkeeping, which includes most of the atomic helper calls), then #2020
-(fan-out), and then #2022.
+The new order for #2014 ranks each lever by the t4g.micro share that it
+can change, with the small-room cells first, because they are the most
+common shapes:
+
+1. #2018: the connection loop (22% to 33% inclusive), which holds most of
+   the atomic helper calls.
+2. #2020: the fan-out and the coalesced writer, which grow with the room
+   size (37% in G32 and 46% in G128).
+3. #2022: io_uring, which can change only the syscall part of the kernel
+   time (`writev` and `recvfrom`). The softirq part goes to #2040.
 
 ### #2018 per-message bookkeeping
 
