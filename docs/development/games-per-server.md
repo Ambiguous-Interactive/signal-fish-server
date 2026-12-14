@@ -275,3 +275,297 @@ changes batching and wakeups. The new profile sets the order of the
 remaining levers, and a lever whose target is less than 5% of server CPU in
 every cell of that profile goes through the gate rule again before its slice
 starts.
+
+### #2017 server-wide locks
+
+Before #2017, each relayed frame took server-wide locks:
+
+- write locks on the relay limiter's two `tokio::sync::RwLock` maps (per
+  player and per room);
+- the routing gate directory's global mutex;
+- read locks on the global room-member and client maps.
+
+PR #2028 changes these:
+
+- The limiter's windows and the gate directory are sharded maps
+  (`DashMap`). A check locks only its own shard, for a short synchronous
+  step.
+- Each room's routing gate keeps a snapshot of the room's recipients. The
+  first relay after a route change builds it, and every route change clears
+  it. Every route change holds the room's gate for writing, so a relay never
+  reads a stale snapshot.
+
+Limits, windows, and delivery order do not change.
+
+#### A/B (window 12)
+
+Window 12 (2026-12-13 to 2026-12-14, us-west-1a) used the window-11 host
+types and harness. Arm A is the step-4 unchanged build (`f2703f7f`, sha256
+`7ae15bd8e5485049...`). Arm B is `a52f791c`, the head of #2028, built the
+same way (sha256 `ce8aa69bdc626793...`). Neither build has a PGO profile.
+Each arm swept G2, G8, and G32 on its own, by the rule registered on #2017:
+
+- Both arms start at the counts registered on #2017 (in G2 and G8, the
+  step-4 unchanged games).
+- An arm steps up by at most 10% while it holds, and stops at the first
+  count it trips.
+- The two arms' runs interleave in rounds of A B B A A B.
+
+| Host | Cell | Arm A games | Arm B games | Change | p99 ms at games (A / B) | Server vCPU at games (A / B) |
+| --- | --- | --- | --- | --- | --- | --- |
+| t4g.micro | G2 | 281 | 449 | +60% | 36.8 / 46.3 | 1.75 / 1.95 |
+| t4g.micro | G8 | 71 | 135 | +90% | 38.2 / 44.3 | 1.24 / 1.70 |
+| t4g.micro | G32 | 9 | 20 | +122% | 40.2 / 43.2 | 0.98 / 1.63 |
+| c7g.xlarge | G2 | 592 | 1,391 | +135% | 45.9 / 46.3 | 2.69 / 3.88 |
+| c7g.xlarge | G8 | 224 | 393 | +75% | 44.7 / 41.2 | 3.55 / 3.24 |
+| c7g.xlarge | G32 | 23 | 68 | +196% | 42.3 / 47.7 | 2.94 / 3.71 |
+
+- All 225 runs are valid, and every trip is a p99 trip. Arm A held each
+  start count and tripped at the next step.
+- At every trip, generator CPU was 13% or less of its host, and the largest
+  send lag was 54 ms.
+- At arm A's games count, arm B uses 16% to 31% less CPU per delivery on
+  the t4g.micro, and 33% to 62% less on the c7g.xlarge.
+- The step-4 diagnostic build, without the limiter's checks, held 440, 141,
+  1,449, and 399 rooms in G2 and G8. Arm B keeps the checks and holds 449,
+  135, 1,391, and 393. So almost all of the cost that step 4 removed was
+  the server-wide locks, not the checks' own work.
+
+Arm B holds more games in every cell on both hosts and fewer in none, so
+the change is accepted (#2028, `43d173fc`).
+
+### Post-#2017 re-baseline (PGO)
+
+Releases ship with a PGO profile (#1931). So after #2028, window 12 swept
+every cell again with a release PGO build of `43d173fc` (sha256
+`4157ed09f7ea2659...`). The build used `scripts/pgo-train.sh` and
+`scripts/pgo-build.sh` on an aarch64 host, and its profile covers every
+server function. The runs used the #2016 sweep rule. All 158 runs are
+valid, and every trip is a p99 trip. Generator CPU was at most 1.33 of 8
+and 2.32 of 16 vCPUs, and the largest send lag was 69 ms.
+
+| Cell | t4g.micro v0.16.2 | t4g.micro now | Change | c7g.xlarge v0.16.2 | c7g.xlarge now | Change |
+| --- | --- | --- | --- | --- | --- | --- |
+| G2 | 281 | 493 (986 conn.) | +75% | 674 | 1,530 (3,060 conn.) | +127% |
+| G4 | 185 | 280 (1,120 conn.) | +51% | 506 | 792 (3,168 conn.) | +57% |
+| G8 | 82 | 148 (1,184 conn.) | +80% | 255 | 432 (3,456 conn.) | +69% |
+| G16 | 30 | 60 (960 conn.) | +100% | 79 | 194 (3,104 conn.) | +146% |
+| G32 | 10 | 22 (704 conn.) | +120% | 26 | 68 (2,176 conn.) | +162% |
+| G64 | 5 | 8 (512 conn.) | +60% | 13 | 24 (1,536 conn.) | +85% |
+| G128 | 1 | 2 (256 conn.) | +100% | 3 | 5 (640 conn.) | +67% |
+| GI | 313 | 431 (3,448 conn.) | +38% | 782 | 1,345 (10,760 conn.) | +72% |
+
+The v0.16.2 release is also PGO-built (#2016), so both columns are PGO
+builds. Each change measures the server changes since v0.16.2, mainly those
+of #2028. The two profiles were trained differently (the release workflow
+against `scripts/pgo-train.sh` on one host), so a small part of each change
+can come from the profile.
+
+#### Attribution (t4g.micro, PGO)
+
+A diagnostic run at each cell's games count recorded `perf` call graphs of
+a `profiling` PGO build (sha256 `3be947fe020fcbc8...`). That build has its
+own profile, because a `release` profile does not match a `profiling`
+build. Inclusive shares of server CPU:
+
+| % of server CPU | G2 | G8 | G32 | G128 | GI |
+| --- | --- | --- | --- | --- | --- |
+| Kernel | 42 | 37 | 32 | 30 | 38 |
+| Connection loop | 32.5 | 26.3 | 26.1 | 22.4 | 14.6 |
+| Coalesced writer | 6.2 | 13.0 | 22.0 | 28.0 | 5.2 |
+| Fan-out | 7.1 | 9.8 | 15.0 | 18.4 | 3.4 |
+| TLS record crypto | 3.5 | 4.9 | 8.2 | 9.9 | 2.6 |
+| TLS handshake | 1.2 | 1.7 | 1.1 | 0.8 | 12.6 |
+| Arc reference counts (leaf) | 4.2 | 5.5 | 7.9 | 10.3 | 3.7 |
+| Mutex lock and unlock (leaf) | 4.9 | 5.5 | 6.0 | 7.1 | 3.6 |
+| malloc and free | 3.7 | 3.6 | 3.1 | 2.3 | 7.5 |
+| JSON parse and encode | 2.9 | 1.8 | 1.4 | 1.3 | 3.3 |
+| tracing | 0.4 | 0.4 | 0.3 | 0.3 | 3.8 |
+
+- The generic aarch64 build calls an outlined helper (`lse.S`) for each
+  atomic operation. These helpers have 23% of samples in G2 and 27% in
+  G128.
+- Separate kernel-sampled runs split the kernel time (as a share of all
+  samples of those runs, G2 / G32 / GI). They are other runs than the
+  table's, so they do not split its kernel row: the four items below are
+  37.2%, 37.3%, and 28.9% of their runs' samples.
+  - network softirq outside a syscall: 15.6 / 18.7 / 16.5%;
+  - `writev`: 12.3 / 15.5 / 9.6%;
+  - `recvfrom`: 7.1 / 2.5 / 2.3%;
+  - `epoll_pwait`: 2.2 / 0.6 / 0.5%.
+- The NIC sends about 1.03 packets per delivery in G2. In G128, the server
+  receives 8.1 packets per send, most of them client ACKs.
+
+The new order for #2014 ranks each lever by the t4g.micro share that it
+can change, with the small-room cells first, because they are the most
+common shapes:
+
+1. #2018: the connection loop (22% to 33% inclusive), which holds most of
+   the atomic helper calls.
+2. #2020: the fan-out and the coalesced writer, which grow with the room
+   size (37% in G32 and 46% in G128).
+3. #2022: io_uring, which can change only the syscall part of the kernel
+   time (`writev` and `recvfrom`). The softirq part goes to #2040.
+
+### #2018 per-message bookkeeping
+
+PR #2044 cuts the atomic operations and timer work that each relayed
+message paid:
+
+- The receive side uses one `AtomicWaker` instead of a notifier.
+- The sojourn watcher waits on its own timer instead of waking per message.
+- A capacity notification fires only when a task waits for it.
+- The inbound idle deadline is re-armed in place, not replaced.
+- Delivery statistics are gated, and the relay stamp's epoch check is
+  fused into one read.
+
+Arm A is `pgo` (`4157ed09f7ea2659...`, the PGO build of the #2017 head).
+Arm B is `pgo2018` (`8ca3c2dbc581de7d...`, the PGO build of the #2044 head).
+Each arm swept G2, G4, and G8 on both hosts, by the rule registered on #2018
+(`ab-sweep2.py`, A B B A A B).
+
+| Host | Cell | Window | Arm A games | Arm B games | CPU per delivery, A / B (at A's games unless the row names a count) |
+| --- | --- | --- | --- | --- | --- |
+| c7g.xlarge | G2 | 12 | 1,530 | 1,683 (+10%) | 21.08 / 21.31 µs |
+| c7g.xlarge | G4 | 12 | 792 | 871 (+10%) | 13.42 / 12.64 µs |
+| c7g.xlarge | G8 | 12 | 432 | 475 (+10%) | 6.86 / 6.37 µs |
+| t4g.micro | G2 | 12 | 493 | 493 | 32.70 / 32.88 µs |
+| t4g.micro | G4 | 12 | 280 | 280 | 18.93 / 17.68 µs |
+| t4g.micro | G8 | 13 | 135 | 148 (+10%) | 10.67 / 9.75 µs (at 148 rooms, because B did not run at 135) |
+
+- In window 12, the t4g.micro's G8 sweep ran after its network allowance
+  ran out (see #2039 below), so both arms held only 24 rooms. That cell
+  measured the shaped network, not the builds. As the registration allows,
+  G8 ran again in window 13 on a new t4g.micro, before any other load on
+  it, with no allowance event.
+- Every run that decided a count is valid, and every trip is a p99 trip.
+  Generator CPU stayed at most 2.4 of 16 vCPUs (c7g.xlarge) and 1.34 of 8
+  (t4g.micro), and the largest send lag was 39 ms.
+- Arm A's window-13 G8 games (135) are below the window-12 G8 baseline
+  (148). Arms are compared only within one window.
+
+Arm B holds more games in t4g.micro G8 and in every c7g.xlarge cell, and
+fewer in none, so the change is accepted (#2044, `7cd3b950`).
+
+### #2043 inline LSE atomics (experiment)
+
+The generic aarch64 release build calls an outlined helper in `lse.S` for
+each atomic operation. On the t4g.micro, these helpers have 23-27% of
+samples. #2043 tested whether the call is the cost. Arm B (`pgolse`, sha256
+`471242b0d07affc4...`) is the same PGO release build with LSE atomics
+inline. Arm A is `pgo` (`4157ed09f7ea2659...`). Both arms swept G2, G32,
+and G128 on both hosts, by the rule registered on #2043.
+
+| Host | Cell | Arm A games | Arm B games | CPU per delivery at A's games (A / B) |
+| --- | --- | --- | --- | --- |
+| t4g.micro | G2 | 493 | 493 | 32.86 / 32.84 µs |
+| t4g.micro | G32 | 24 | 24 | 3.76 / 3.71 µs |
+| t4g.micro | G128 | 2 | 2 | 2.60 / 2.48 µs |
+| c7g.xlarge | G2 | 1,530 | 1,530 | 21.07 / 21.04 µs |
+| c7g.xlarge | G32 | 68 | 68 | 2.45 / 2.43 µs |
+| c7g.xlarge | G128 | 5 | 5 | 1.49 / 1.49 µs |
+
+- All 78 runs are valid, and every trip is a p99 trip. Each generator
+  stayed below 70% of its host, and the largest send lag was 55 ms.
+- Games are equal in every cell, and CPU per delivery differs by less than
+  5%. The experiment rule asks for 15% more games in a t4g.micro cell, so
+  the experiment is rejected. Releases stay generic aarch64.
+- Inlining the same instructions saves nothing measurable. So the helper
+  samples mark where the atomic operations are, not a cost of the call. The
+  lever is fewer atomic operations and the cache-line transfers that come
+  with them.
+
+### #2039 host choice (games per dollar)
+
+Window 12 swept G2, G8, G32, and GI with the PGO build `pgo` on five more
+Graviton hosts, by the #2016 sweep rule (12 s runs). All runs are valid.
+Prices are us-west-1 on-demand for 730 hours. In unlimited mode, a
+t4g.micro at full CPU pays $0.04 for each vCPU-hour above its 10% baseline.
+
+| Host | $/month | G2 | G8 | G32 | GI | G2 games per $10/month |
+| --- | --- | --- | --- | --- | --- | --- |
+| t4g.micro | 7.30 idle; 59.86 at full CPU | 493 | 148 | 22 | 431 | 82.4 |
+| c6g.medium | 30.95 | 344 | 103 | 16 | 269 | 111.1 |
+| c7g.medium | 32.92 | 592 | 162 | 25 | 422 | 179.8 |
+| c8g.medium | 36.21 | 539 | 148 | 25 | 422 | 148.9 |
+| c7g.large | 65.77 | 772 | 211 | 38 | 651 | 117.4 |
+| c8g.large | 72.34 | 965 | 280 | 44 | 815 | 133.4 |
+| c7g.xlarge | 131.55 | 1,530 | 432 | 68 | 1,345 | 116.3 |
+
+A sustained test ran 60 s runs back to back for 60 minutes at the 12 s
+games:
+
+- The t4g.micro held 493 G2 rooms (40 of 41 runs passed) at 214 Mbit/s
+  out, with no `bw_out_allowance_exceeded` event.
+- The c7g.medium held 592 G2 rooms (36 of 39 runs passed).
+- GI on the t4g.micro tripped three runs in a row at 431 after 36 minutes,
+  with steady CPU and traffic. The sweep that followed held 428.
+
+So the 12 s games hold for at least 60 minutes, within one sweep step.
+
+Later in the window, the t4g.micro's outbound bandwidth allowance ran out
+(05:02 UTC, after about 5 hours of mixed load, including 60 minutes at
+214 Mbit/s). `bw_out_allowance_exceeded` rose from 86 to 8.8 million in 48
+minutes, and the host then sent about 85-90 Mbit/s. At that rate, G8 holds
+24 rooms (measured), and at the measured bytes per delivery G2 holds about
+197 and G32 about 1. So a t4g.micro's 12 s games in G2-G32 are burst
+capacity. Its sustained capacity for live rooms is bound by its network.
+
+Egress at $0.09/GB costs 75 to 1,350 times as much as compute for an active
+room: G2 sends 458 bytes per delivery of a 256-byte payload, about $13 per
+room-month. Under sustained load, the c7g.medium gives the most games per
+dollar. The t4g.micro gives the most for idle and lobby rooms, which stay
+near its CPU baseline and its network allowance. The full result and the
+correction are on #2039.
+
+### #2048 sustained network games
+
+The owner decided (2026-12-14) that #2014 also counts the t4g.micro's
+sustained network limit, and that fewer bytes on the network is a goal of
+its own. Sustained games of a cell are the lower of games per server and
+network games: the sustained rate divided by the bytes per room-second, in
+whichever direction gives fewer rooms.
+
+Window 13 measured this on a new t4g.micro with `pgo`:
+
+- **Sustained rate.** iperf3 in both directions ran at 5.09 Gbit/s out and
+  about 4.1 Gbit/s in for about 5 minutes. Then both directions fell to a
+  flat 64 Mbit/s (63.84 out, 64.26 in). Above that rate, the burst
+  allowance held about 187 GB outbound and 144 GB inbound. The ENA
+  `allowance_exceeded` counters also rise at the 5 Gbit/s burst peak, so
+  they do not show when the allowance runs out.
+- **Model check.** Continuous runs on the shaped host trip at 1.25 times
+  the network games (G8 23 rooms, G2 185 rooms), with
+  `bw_out_allowance_exceeded` rising. They pass at 0.9 times (G8 16, G2
+  133), with no allowance event. Window 12's 85-90 Mbit/s estimate came
+  from short runs with idle gaps between them, which refill part of the
+  allowance.
+
+Bytes per outbound delivery of a 256-byte payload, by layer (v3 JSON):
+
+| Cell | Envelope | WebSocket + TLS | TCP/IP | Total (NIC) |
+| --- | --- | --- | --- | --- |
+| G2 | 109.3 (24%) | 16.8 | 62.2 (14%) | 446.7 |
+| G8 | 109.2 (28%) | 9.8 | 15.5 | 391.3 |
+| G32 | 109.9 (29%) | 5.9 | 3.2 | 375.3 |
+| G128 | 108.1 (29%) | 5.4 | 1.3 | 371.3 |
+
+Each flush is already one TLS record (22 bytes divided by 1.7 to 15.7
+frames per flush).
+
+| Cell | Games per server (12 s) | Sustained games |
+| --- | --- | --- |
+| G2 | 493 | 148 |
+| G4 | 280 | 54 |
+| G8 | 148 | 18 |
+| G32 | 22 | 1 |
+| G128 | 2 | 0 |
+| GI | 428 | 391 |
+
+So once the allowance is gone, live rooms on a t4g.micro are bound by its
+network at 12-30% of their 12 s games in G2-G8. The payload is the
+largest share of the bytes per delivery (57-69%), but its lever (#2051)
+needs a corpus of real payloads first. So the order of work is the
+envelope (24-29%: #2042, then #2049), the payload (#2051), the per-message
+overhead (#2050), and all relay bytes (#2052). #2048 has the full
+result.
