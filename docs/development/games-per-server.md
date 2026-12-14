@@ -395,6 +395,46 @@ The new order for #2014 follows the t4g.micro shares: #2018 (per-message
 bookkeeping, which includes most of the atomic helper calls), then #2020
 (fan-out), and then #2022.
 
+### #2018 per-message bookkeeping
+
+PR #2044 cuts the atomic operations and timer work that each relayed
+message paid:
+
+- The receive side uses one `AtomicWaker` instead of a notifier.
+- The sojourn watcher waits on its own timer instead of waking per message.
+- A capacity notification fires only when a task waits for it.
+- The inbound idle deadline is re-armed in place, not replaced.
+- Delivery statistics are gated, and the relay stamp's epoch check is
+  fused into one read.
+
+Arm A is `pgo` (`4157ed09f7ea2659...`, the PGO build of the #2017 head).
+Arm B is `pgo2018` (`8ca3c2dbc581de7d...`, the PGO build of the #2044 head).
+Each arm swept G2, G4, and G8 on both hosts, by the rule registered on #2018
+(`ab-sweep2.py`, A B B A A B).
+
+| Host | Cell | Window | Arm A games | Arm B games | CPU per delivery at A's games (A / B) |
+| --- | --- | --- | --- | --- | --- |
+| c7g.xlarge | G2 | 12 | 1,530 | 1,683 (+10%) | 21.08 / 21.31 µs |
+| c7g.xlarge | G4 | 12 | 792 | 871 (+10%) | 13.42 / 12.64 µs |
+| c7g.xlarge | G8 | 12 | 432 | 475 (+10%) | 6.86 / 6.37 µs |
+| t4g.micro | G2 | 12 | 493 | 493 | 32.70 / 32.88 µs |
+| t4g.micro | G4 | 12 | 280 | 280 | 18.93 / 17.68 µs |
+| t4g.micro | G8 | 13 | 135 | 148 (+10%) | 10.67 / 9.75 µs (at 148) |
+
+- In window 12, the t4g.micro's G8 sweep ran after its network allowance
+  ran out (see #2039 below), so both arms held only 24 rooms. That cell
+  measured the shaped network, not the builds. As the registration allows,
+  G8 ran again in window 13 on a new t4g.micro, before any other load on
+  it, with no allowance event.
+- Every run that decided a count is valid, and every trip is a p99 trip.
+  Generator CPU stayed at most 2.4 of 16 vCPUs (c7g.xlarge) and 1.34 of 8
+  (t4g.micro), and the largest send lag was 39 ms.
+- Arm A's window-13 G8 games (135) are below the window-12 G8 baseline
+  (148). Arms are compared only within one window.
+
+Arm B holds more games in t4g.micro G8 and in every c7g.xlarge cell, and
+fewer in none, so the change is accepted (#2044, `7cd3b950`).
+
 ### #2043 inline LSE atomics (experiment)
 
 The generic aarch64 release build calls an outlined helper in `lse.S` for
