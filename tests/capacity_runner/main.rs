@@ -19,6 +19,8 @@
 //! - the room-replacement cell: whole rooms cycling into fresh room-code
 //!   generations per wave while other rooms keep serving, with the same
 //!   exactly-once stream contract across the replacements' incarnations,
+//! - the `v3-msgpack` cells: binary MessagePack ledgers that arrive in the
+//!   server's v3 binary envelope and pass the same exact-delivery oracle,
 //! - the unsupported-format contract experiment: the room's opaque `rkyv`
 //!   sender reaches no cross-format recipient — every omission arrives as
 //!   an exact `unsupported_format` gap report plus the rate-limited
@@ -2462,6 +2464,82 @@ async fn exact_payload_cells_record_actual_ingress_and_egress_sizes_and_replay()
     }
 }
 
+/// #2042: a live `v3-msgpack` cell sends each game-data message as one
+/// binary MessagePack ledger of exactly `payload_bytes`. Each delivery
+/// arrives in the server's v3 binary envelope, passes the same exact-delivery
+/// oracle as the JSON cells, and the replay reproduces the summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn v3_msgpack_cells_deliver_exact_binary_frames_and_replay() {
+    use signal_fish_server::protocol::{GameDataEncoding, PlayerId, V3BinaryGameDataFrame};
+    for bytes in [96, 1024] {
+        let mut config = wire_correctness_config(Encoding::V3MessagePack);
+        config.payload_bytes = bytes;
+        let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
+        assert!(
+            outcome.summary.valid,
+            "v3-msgpack/{bytes}: {:?}",
+            outcome.summary.reasons
+        );
+        let manifest = artifacts::read_manifest(output.path()).expect("manifest");
+        assert_eq!(manifest.config.encoding, Encoding::V3MessagePack);
+        let records = artifacts::read_records(output.path()).expect("raw events");
+        let fan_out = manifest.config.players_per_room - 1;
+        assert!(!records.sent.is_empty());
+        assert_eq!(
+            records.receipts.len(),
+            records.sent.len() * config::count_usize(fan_out)
+        );
+        for sent in &records.sent {
+            // The binary message body is the MessagePack payload itself.
+            assert_eq!(sent.application_bytes, u64::from(bytes));
+            assert_eq!(sent.encoded_frame_body_bytes, u64::from(bytes));
+        }
+        for receipt in &records.receipts {
+            assert_eq!(receipt.application_bytes, u64::from(bytes));
+            let (id, _) = records
+                .registry
+                .iter()
+                .find(|(_, (name, epoch))| {
+                    name.as_str() == receipt.sender.as_str() && *epoch == receipt.epoch
+                })
+                .expect("sender identity");
+            let envelope = rmp_serde::to_vec_named(&V3BinaryGameDataFrame {
+                from_player: id.parse::<PlayerId>().expect("player ID"),
+                encoding: GameDataEncoding::MessagePack,
+                payload: vec![0; config::count_usize(bytes)],
+                seq: receipt.server_seq,
+                epoch: 1,
+            })
+            .expect("egress envelope");
+            assert_eq!(
+                receipt.encoded_frame_body_bytes,
+                config::count_u64(envelope.len()),
+                "{receipt:?}"
+            );
+        }
+        let measured = &outcome.summary.payload_bytes.measured;
+        assert_eq!(
+            measured.egress.application.total_bytes,
+            measured.egress.application.samples * u64::from(bytes)
+        );
+        assert_eq!(
+            outcome
+                .summary
+                .payload_bytes
+                .unmatched_egress
+                .application
+                .samples,
+            0
+        );
+        let replay = artifacts::replay(output.path()).expect("MessagePack replay");
+        assert_eq!(
+            serde_json::to_value(replay).expect("replay JSON"),
+            serde_json::to_value(outcome.summary).expect("summary JSON")
+        );
+    }
+}
+
 #[test]
 fn payload_size_validation_retains_wrong_warmup_duplicate_and_unknown_arrivals() {
     let context = unit_context();
@@ -2593,7 +2671,8 @@ async fn unidentified_game_data_keeps_byte_evidence_without_invented_receipts() 
                 &log,
                 runner::ExperimentContext {
                     active: false,
-                    opaque_sender: false
+                    opaque_sender: false,
+                    message_pack: false
                 }
             )
             .await
@@ -2651,7 +2730,8 @@ async fn unidentified_game_data_keeps_byte_evidence_without_invented_receipts() 
             &log,
             runner::ExperimentContext {
                 active: false,
-                opaque_sender: false
+                opaque_sender: false,
+                message_pack: false
             }
         )
         .await
@@ -4363,10 +4443,12 @@ async fn experiment_inbound_classification_is_exact() {
     let observer = runner::ExperimentContext {
         active: true,
         opaque_sender: false,
+        message_pack: false,
     };
     let opaque = runner::ExperimentContext {
         active: true,
         opaque_sender: true,
+        message_pack: false,
     };
     let advisory = |code: ErrorCode| {
         let frame = serde_json::to_string(&ServerMessage::Error {
@@ -4482,6 +4564,7 @@ async fn experiment_inbound_classification_is_exact() {
         runner::ExperimentContext {
             active: false,
             opaque_sender: false,
+            message_pack: false,
         },
     )
     .await;
@@ -4638,6 +4721,61 @@ fn the_environment_parser_shapes_a_run_and_rejects_unknown_values() {
     std::env::remove_var("CAPACITY_RUNNER_EXPERIMENT");
     let config = RunConfig::from_env().expect("cleared experiment env parses");
     assert_eq!(config.experiment, None);
+
+    // #2042: the MessagePack encoding parses and keeps the default overlay,
+    // because the server advertises MessagePack game data by default.
+    std::env::set_var("CAPACITY_RUNNER_ENCODING", "v3-msgpack");
+    let config = RunConfig::from_env().expect("MessagePack env config parses");
+    assert_eq!(config.encoding, Encoding::V3MessagePack);
+    assert_eq!(config.server_overlay, RunConfig::default_server_overlay());
+    std::env::remove_var("CAPACITY_RUNNER_ENCODING");
+}
+
+/// #2042: a `v3-msgpack` run is a reliable, padding-shaped, default-contract
+/// cell. Binary frames carry no delivery class, the binary ledger has no
+/// float-heavy layout, and an overlay that turns MessagePack off would leave
+/// nothing to measure. Each refusal comes before any spawn or write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_msgpack_mismatches_are_refused_before_any_spawn() {
+    let probe = tempfile::tempdir().expect("refusal probe");
+    let mut config = scenario_config(Encoding::V3MessagePack);
+    config.output_dir = probe.path().join("not-created");
+    for class in [DeliveryClass::Latest, DeliveryClass::Volatile] {
+        let mut mismatch = config.clone();
+        mismatch.delivery_class = class;
+        let error = runner::run(mismatch).await.expect_err("classed binary run");
+        assert!(
+            error.contains("\"v3-msgpack\"") && error.contains("\"reliable\""),
+            "{error}"
+        );
+    }
+    let mut mismatch = config.clone();
+    mismatch.payload_shape = config::PayloadShape::FloatHeavy;
+    mismatch.payload_bytes = 1_024;
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("float-heavy binary run");
+    assert!(error.contains("\"padding\""), "{error}");
+    let mut mismatch = config.clone();
+    mismatch.experiment = Some(Experiment::UnsupportedFormat);
+    mismatch.server_overlay = RunConfig::unsupported_format_overlay();
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("experiment binary run");
+    assert!(error.contains("\"v3-json\""), "{error}");
+    let mut mismatch = config.clone();
+    mismatch.server_overlay["protocol"]["enable_message_pack_game_data"] = false.into();
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("MessagePack disabled");
+    assert!(error.contains("enable_message_pack_game_data"), "{error}");
+    let mut mismatch = config.clone();
+    mismatch.payload_bytes = 41;
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("undersized binary ledger");
+    assert!(error.contains("ledger metadata size"), "{error}");
+    assert!(!config.output_dir.exists());
 }
 
 /// Hook/class mismatches are refused before anything is spawned or written:
