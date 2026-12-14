@@ -563,7 +563,9 @@ frames per flush).
 | GI | 428 | 391 |
 
 So once the allowance is gone, live rooms on a t4g.micro are bound by its
-network at 12-30% of their 12 s games in G2-G8. The bytes levers in order
-of share are the envelope (#2042, #2049), the payload (#2051), the
-per-message overhead (#2050), and all relay bytes (#2052). The full result
-is on #2048.
+network at 12-30% of their 12 s games in G2-G8. The payload is the
+largest share of the bytes per delivery (57-69%), but its lever (#2051)
+needs a corpus of real payloads first. So the order of work is the
+envelope (24-29%: #2042, then #2049), the payload (#2051), the per-message
+overhead (#2050), and all relay bytes (#2052). #2048 has the full
+result.
