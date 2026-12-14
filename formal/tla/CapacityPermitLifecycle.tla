@@ -15,7 +15,7 @@
 (*   PermitCommit*                     DeliveryPermit::send and             *)
 (*                                      OutboundPermit::send_control_inner   *)
 (*   PermitDrop                        OutboundPermit::drop                  *)
-(*   ReceiverPoll / ReceiverResume     OutboundReceiver::recv / Notify      *)
+(*   ReceiverPoll / ReceiverResume     OutboundReceiver::recv / item_waker  *)
 (*                                                                         *)
 (* The two-permit bound matches the production room transaction, which can  *)
 (* hold two phase permits per recipient. A transition permit can commit     *)

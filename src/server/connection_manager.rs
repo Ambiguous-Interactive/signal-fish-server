@@ -1603,18 +1603,41 @@ impl ConnectionManager {
         player_id: &PlayerId,
         expected_room: &RoomId,
     ) -> Option<RelayStamp> {
-        self.next_relay_stamp_in_room_from_lifecycle(player_id, expected_room, None)
+        self.advance_relay_stamp(player_id, expected_room, None, None)
     }
 
-    pub(crate) fn next_relay_stamp_in_room_from_lifecycle(
+    /// Advance the sender's relay stamp as [`Self::next_relay_stamp_in_room`]
+    /// does, for the sender's own socket lifecycle, and only while
+    /// the sender's epoch is still `expected_epoch` (`None`: never). One
+    /// write-locked map access replaces a read for the epoch check and a write
+    /// for the stamp on every relayed message (issue #2018), and the check and
+    /// the stamp see the same state.
+    pub(crate) fn next_relay_stamp_at_epoch(
         &self,
         player_id: &PlayerId,
         expected_room: &RoomId,
+        expected_epoch: Option<u32>,
+        source_lifecycle: Option<&Arc<ClientLifecycle>>,
+    ) -> Option<RelayStamp> {
+        self.advance_relay_stamp(
+            player_id,
+            expected_room,
+            Some(expected_epoch?),
+            source_lifecycle,
+        )
+    }
+
+    fn advance_relay_stamp(
+        &self,
+        player_id: &PlayerId,
+        expected_room: &RoomId,
+        expected_epoch: Option<u32>,
         source_lifecycle: Option<&Arc<ClientLifecycle>>,
     ) -> Option<RelayStamp> {
         let mut client = self.clients.get_mut(player_id)?;
         if client.room_id != Some(*expected_room)
             || client.pending_room_assignment.is_some()
+            || expected_epoch.is_some_and(|epoch| epoch != client.game_data_epoch)
             || source_lifecycle.is_some_and(|source| !Arc::ptr_eq(source, &client.lifecycle))
         {
             return None;

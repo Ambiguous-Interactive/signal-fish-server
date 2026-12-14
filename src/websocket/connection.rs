@@ -350,32 +350,81 @@ enum InboundRead<T> {
     Completed(T),
 }
 
+/// The one timer of a connection's inbound deadline (issue #2018).
+///
+/// Every frame moves the idle deadline later. Re-arming a timer per frame
+/// locks the runtime's timer wheel twice per frame (register, then cancel).
+/// This timer is re-armed only when it fires before the current deadline, or
+/// when the deadline moves earlier. So a busy connection re-arms it about once
+/// per idle window, and the deadline is never late.
+struct InboundDeadlineTimer {
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    /// The instant the timer is armed for, or `None` before the first arm.
+    armed_for: Option<Instant>,
+    /// Test-only count of re-arms.
+    #[cfg(test)]
+    arms: u64,
+}
+
+impl InboundDeadlineTimer {
+    fn new() -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep_until(Instant::now())),
+            armed_for: None,
+            #[cfg(test)]
+            arms: 0,
+        }
+    }
+
+    fn arm(&mut self, deadline: Instant) {
+        self.sleep.as_mut().reset(deadline);
+        self.armed_for = Some(deadline);
+        #[cfg(test)]
+        {
+            self.arms += 1;
+        }
+    }
+}
+
 /// Read one inbound item while preserving the connection's lifecycle
 /// precedence and the exclusive deadline contract.
 ///
 /// A close already requested when this future is polled wins over both the
 /// timer and a ready frame. With no deadline, only close or input can resolve.
+/// The timer may be armed for an earlier instant than `deadline` (an earlier
+/// frame's deadline); when it fires early, it is re-armed for `deadline`.
 async fn read_before_deadline<F>(
     close: &mut ConnectionCloseListener,
+    timer: &mut InboundDeadlineTimer,
     deadline: Option<Instant>,
     read: F,
 ) -> InboundRead<F::Output>
 where
     F: Future,
 {
-    let wait_for_deadline = async {
-        match deadline {
-            Some(deadline) => tokio::time::sleep_until(deadline).await,
-            None => std::future::pending().await,
-        }
-    };
     tokio::pin!(read);
-    tokio::pin!(wait_for_deadline);
-    tokio::select! {
-        biased;
-        reason = close.closed() => InboundRead::CloseRequested(reason),
-        () = &mut wait_for_deadline => InboundRead::DeadlineElapsed,
-        output = &mut read => InboundRead::Completed(output),
+    let Some(deadline) = deadline else {
+        return tokio::select! {
+            biased;
+            reason = close.closed() => InboundRead::CloseRequested(reason),
+            output = &mut read => InboundRead::Completed(output),
+        };
+    };
+    if timer.armed_for.is_none_or(|armed_for| deadline < armed_for) {
+        timer.arm(deadline);
+    }
+    loop {
+        tokio::select! {
+            biased;
+            reason = close.closed() => return InboundRead::CloseRequested(reason),
+            () = timer.sleep.as_mut() => {
+                if Instant::now() >= deadline {
+                    return InboundRead::DeadlineElapsed;
+                }
+                timer.arm(deadline);
+            }
+            output = &mut read => return InboundRead::Completed(output),
+        }
     }
 }
 
@@ -457,11 +506,16 @@ impl InboundDeadline {
         }
     }
 
-    async fn read<F>(self, close: &mut ConnectionCloseListener, read: F) -> InboundRead<F::Output>
+    async fn read<F>(
+        self,
+        close: &mut ConnectionCloseListener,
+        timer: &mut InboundDeadlineTimer,
+        read: F,
+    ) -> InboundRead<F::Output>
     where
         F: Future,
     {
-        read_before_deadline(close, self.at, read).await
+        read_before_deadline(close, timer, self.at, read).await
     }
 
     fn expire(
@@ -2259,6 +2313,7 @@ async fn handle_socket_supervised(
         let idle_timeout_secs = server_clone.config().websocket_config.idle_timeout_secs;
         let idle_timeout = (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
 
+        let mut inbound_timer = InboundDeadlineTimer::new();
         loop {
             let inbound_deadline = InboundDeadline::for_connection(
                 app_handshake_complete,
@@ -2268,7 +2323,7 @@ async fn handle_socket_supervised(
                 idle_timeout_secs,
             );
             let msg = match inbound_deadline
-                .read(&mut receive_task_close, receiver.next())
+                .read(&mut receive_task_close, &mut inbound_timer, receiver.next())
                 .await
             {
                 InboundRead::CloseRequested(reason) => {
@@ -3905,7 +3960,8 @@ mod tests {
                 10,
             );
             assert_eq!(policy.kind, kind, "{context}: selected policy");
-            let mut bounded = Box::pin(policy.read(&mut close, read));
+            let mut timer = InboundDeadlineTimer::new();
+            let mut bounded = Box::pin(policy.read(&mut close, &mut timer, read));
 
             assert!(
                 futures_util::poll!(&mut bounded).is_pending(),
@@ -3938,7 +3994,8 @@ mod tests {
                 10,
             );
             assert_eq!(policy.kind, kind);
-            let mut bounded = Box::pin(policy.read(&mut close, read));
+            let mut timer = InboundDeadlineTimer::new();
+            let mut bounded = Box::pin(policy.read(&mut close, &mut timer, read));
 
             assert!(
                 futures_util::poll!(&mut bounded).is_pending(),
@@ -3955,12 +4012,93 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn inbound_reads_with_a_later_deadline_arm_the_timer_once() {
+        // Issue #2018: every frame moves the idle deadline later. The timer is
+        // armed for the first deadline only; later frames re-arm nothing.
+        let (_close_signal, mut close) = ConnectionCloseSignal::channel();
+        let mut timer = InboundDeadlineTimer::new();
+        for frame in 0..100_u32 {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            assert_eq!(
+                read_before_deadline(&mut close, &mut timer, Some(deadline), async { frame }).await,
+                InboundRead::Completed(frame),
+            );
+            tokio::time::advance(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            timer.arms, 1,
+            "100 frames must not re-arm the inbound timer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inbound_deadline_expires_on_time_after_frames_moved_it() {
+        let (_close_signal, mut close) = ConnectionCloseSignal::channel();
+        let mut timer = InboundDeadlineTimer::new();
+        // 100 frames, 5 ms apart (500 ms), with a 100 ms window.
+        for frame in 0..100_u32 {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            assert_eq!(
+                read_before_deadline(&mut close, &mut timer, Some(deadline), async { frame }).await,
+                InboundRead::Completed(frame),
+            );
+            tokio::time::advance(Duration::from_millis(5)).await;
+        }
+        let arms_after_frames = timer.arms;
+        assert!(
+            arms_after_frames <= 6,
+            "the timer re-arms about once per window, not per frame: {arms_after_frames} arms"
+        );
+        // The timer is still armed for the first frame's deadline, which is
+        // past. The current deadline is 100 ms after the last read starts.
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
+        let (_release, read) = tokio::sync::oneshot::channel::<()>();
+        let outcome = read_before_deadline(&mut close, &mut timer, Some(deadline), read).await;
+        assert_eq!(outcome, InboundRead::DeadlineElapsed);
+        assert_eq!(
+            Instant::now(),
+            deadline,
+            "the deadline must elapse exactly at the current deadline, not at a stale one"
+        );
+        assert!(
+            timer.arms <= arms_after_frames + 1,
+            "at most one re-arm when a stale timer fires early: {} arms",
+            timer.arms
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_inbound_deadline_re_arms_the_timer_at_once() {
+        let (_close_signal, mut close) = ConnectionCloseSignal::channel();
+        let mut timer = InboundDeadlineTimer::new();
+        let late = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            read_before_deadline(&mut close, &mut timer, Some(late), async { 1 }).await,
+            InboundRead::Completed(1),
+        );
+        let early = Instant::now() + Duration::from_millis(10);
+        let (_release, read) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            read_before_deadline(&mut close, &mut timer, Some(early), read).await,
+            InboundRead::DeadlineElapsed,
+        );
+        assert_eq!(
+            Instant::now(),
+            early,
+            "an earlier deadline must not wait for the later timer"
+        );
+        assert_eq!(timer.arms, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn inbound_close_request_precedes_ready_deadline_and_frame() {
         let (signal, mut close) = ConnectionCloseSignal::channel();
         let (release, read) = tokio::sync::oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(10);
         let policy = InboundDeadline::for_connection(false, deadline, 10, None, 0);
-        let mut bounded = Box::pin(policy.read(&mut close, read));
+        let mut timer = InboundDeadlineTimer::new();
+        let mut bounded = Box::pin(policy.read(&mut close, &mut timer, read));
 
         assert!(
             futures_util::poll!(&mut bounded).is_pending(),
@@ -4008,7 +4146,8 @@ mod tests {
         let (release, read) = tokio::sync::oneshot::channel();
         let policy = InboundDeadline::for_connection(true, Instant::now(), 10, None, 0);
         assert_eq!(policy.at, None);
-        let mut unbounded = Box::pin(policy.read(&mut close, read));
+        let mut timer = InboundDeadlineTimer::new();
+        let mut unbounded = Box::pin(policy.read(&mut close, &mut timer, read));
 
         assert!(
             futures_util::poll!(&mut unbounded).is_pending(),
@@ -4364,8 +4503,9 @@ mod tests {
         assert_eq!(deadline.kind, InboundDeadlineKind::Idle);
 
         let (_close_signal, mut close) = ConnectionCloseSignal::channel();
+        let mut timer = InboundDeadlineTimer::new();
         assert_eq!(
-            deadline.read(&mut close, async { 7 }).await,
+            deadline.read(&mut close, &mut timer, async { 7 }).await,
             InboundRead::Completed(7),
             "the production inbound-read seam must still accept ready input"
         );
