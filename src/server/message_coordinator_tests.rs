@@ -15,7 +15,7 @@ use crate::protocol::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::{mpsc, watch, Notify, RwLock};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
@@ -2109,20 +2109,8 @@ async fn inactive_routing_gates_are_reclaimed_after_last_route() {
         .lock()
         .expect("active room-gate directory lock")
         .is_empty());
-    assert!(coordinator
-        .room_routing_gates
-        .inner
-        .gates
-        .lock()
-        .expect("weak room-gate directory lock")
-        .is_empty());
-    assert!(coordinator
-        .player_routing_gates
-        .inner
-        .gates
-        .lock()
-        .expect("weak player-gate directory lock")
-        .is_empty());
+    assert!(coordinator.room_routing_gates.inner.gates.is_empty());
+    assert!(coordinator.player_routing_gates.inner.gates.is_empty());
 }
 
 #[test]
@@ -2130,17 +2118,10 @@ fn stale_routing_gate_cleanup_cannot_delete_a_replacement() {
     let registry = RoutingGateRegistry::default();
     let key = RoomId::from_u128(0x660B_70BA_DA11_4CE1_8168_DA1A_D311_002B);
     let stale = registry.gate(key);
-    let replacement = Arc::new(RoutingGate {
-        key,
-        owner: Arc::downgrade(&registry.inner),
-        lock: Arc::new(RwLock::new(())),
-        released: Notify::new(),
-    });
+    let replacement = Arc::new(RoutingGate::new(key, Arc::downgrade(&registry.inner)));
     registry
         .inner
         .gates
-        .lock()
-        .expect("routing-gate directory lock")
         .insert(key, Arc::downgrade(&replacement));
 
     drop(stale);
@@ -2150,6 +2131,227 @@ fn stale_routing_gate_cleanup_cannot_delete_a_replacement() {
         Arc::ptr_eq(&resolved, &replacement),
         "a stale destructor must not remove the replacement gate"
     );
+}
+
+fn relay_frame(from_player: PlayerId, seq: u64) -> ServerMessage {
+    ServerMessage::GameData {
+        from_player,
+        data: serde_json::json!({"seq": seq}),
+        seq: Some(seq),
+        epoch: Some(1),
+        class: None,
+        key: None,
+    }
+}
+
+fn relay_now(
+    coordinator: &InMemoryMessageCoordinator,
+    room: RoomId,
+    from_player: PlayerId,
+    seq: u64,
+) -> &'static str {
+    let mut message = Some(relay_frame(from_player, seq));
+    let mut build = || message.take();
+    match coordinator.try_broadcast_to_room_except_with_borrowed_owned_message(
+        &room,
+        &from_player,
+        &mut build,
+    ) {
+        ImmediateGameDataBroadcast::Complete => "complete",
+        ImmediateGameDataBroadcast::Pending(_) => "pending",
+        ImmediateGameDataBroadcast::Unavailable => "unavailable",
+        ImmediateGameDataBroadcast::OrderingBlocked(_) => "ordering blocked",
+    }
+}
+
+/// Every queued relay frame as (sender, seq). The queue must then be empty
+/// while routed, or closed when no route holds its sender.
+fn drain_relay_frames(
+    receiver: &mut mpsc::Receiver<Arc<ServerMessage>>,
+    routed: bool,
+) -> Vec<(PlayerId, Option<u64>)> {
+    let mut frames = Vec::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(frame) => match frame.as_ref() {
+                ServerMessage::GameData {
+                    from_player, seq, ..
+                } => frames.push((*from_player, *seq)),
+                other => {
+                    panic!("a room member got a frame that is not relayed game data: {other:?}")
+                }
+            },
+            Err(mpsc::error::TryRecvError::Empty) => {
+                assert!(
+                    routed,
+                    "a member that left must have no route holding its queue"
+                );
+                return frames;
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                assert!(!routed, "a routed member's queue must stay open");
+                return frames;
+            }
+        }
+    }
+}
+
+async fn route_room_members(
+    coordinator: &InMemoryMessageCoordinator,
+    room: RoomId,
+    count: usize,
+) -> Vec<(PlayerId, mpsc::Receiver<Arc<ServerMessage>>)> {
+    let mut members = Vec::with_capacity(count);
+    for _ in 0..count {
+        let player = PlayerId::new_v4();
+        let (sender, receiver) = mpsc::channel(1_024);
+        coordinator
+            .register_local_client(
+                player,
+                Some(room),
+                ClientDeliveryHandle::new(sender, ConnectionCloseSignal::detached()),
+            )
+            .await
+            .expect("route a room member");
+        members.push((player, receiver));
+    }
+    members
+}
+
+/// Issue #2017: once a room has relayed, its relays take no server-wide route
+/// lock. The test holds both server-wide route maps for writing and relays
+/// from every member on a multi-thread runtime; each relay starts at once.
+/// Before #2017 each relay took `try_read` on both maps, so here it fell back
+/// to the contention path and waited for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warm_room_relays_take_no_server_wide_route_lock() {
+    const MEMBERS: usize = 8;
+    const FRAMES: u64 = 16;
+    let coordinator = Arc::new(InMemoryMessageCoordinator::new());
+    let room = RoomId::new_v4();
+    let mut members = route_room_members(&coordinator, room, MEMBERS).await;
+    let first = members[0].0;
+    assert_eq!(relay_now(&coordinator, room, first, 0), "complete");
+
+    let room_players = coordinator.room_players.write().await;
+    let clients = coordinator.local_clients.write().await;
+    let relays: Vec<_> = members
+        .iter()
+        .map(|(player, _)| {
+            let coordinator = Arc::clone(&coordinator);
+            let player = *player;
+            tokio::spawn(async move {
+                (1..=FRAMES)
+                    .map(|seq| relay_now(&coordinator, room, player, seq))
+                    .find(|outcome| *outcome != "complete")
+            })
+        })
+        .collect();
+    for relay in relays {
+        let blocked = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("a warm relay must not wait")
+            .expect("the relay task finishes");
+        assert_eq!(blocked, None, "a warm relay must start at once");
+    }
+    drop(clients);
+    drop(room_players);
+
+    for (player, receiver) in &mut members {
+        let frames = drain_relay_frames(receiver, true);
+        assert!(
+            frames.iter().all(|(from_player, _)| from_player != player),
+            "no member gets its own frames"
+        );
+        let expected = (MEMBERS - 1) * usize::try_from(FRAMES).expect("16 frames fit a usize")
+            + usize::from(*player != first);
+        assert_eq!(
+            frames.len(),
+            expected,
+            "every member gets every other member's frames"
+        );
+    }
+}
+
+/// Issue #2017: a route change clears the room's snapshot, so the next relay
+/// reaches a member that joined and skips a member that left.
+#[tokio::test]
+async fn room_route_snapshot_follows_joins_and_leaves() {
+    let coordinator = InMemoryMessageCoordinator::new();
+    let room = RoomId::new_v4();
+    let mut members = route_room_members(&coordinator, room, 2).await;
+    let (sender, _) = &members[0];
+    let sender = *sender;
+    assert_eq!(relay_now(&coordinator, room, sender, 1), "complete");
+
+    let mut joined = route_room_members(&coordinator, room, 1).await;
+    assert_eq!(relay_now(&coordinator, room, sender, 2), "complete");
+    assert_eq!(
+        drain_relay_frames(&mut joined[0].1, true),
+        vec![(sender, Some(2))],
+        "a member that joined after the snapshot gets the next relay"
+    );
+
+    let left = members[1].0;
+    coordinator
+        .unregister_local_client(&left)
+        .await
+        .expect("unroute a member");
+    assert_eq!(relay_now(&coordinator, room, sender, 3), "complete");
+    assert_eq!(
+        drain_relay_frames(&mut members[1].1, false),
+        vec![(sender, Some(1)), (sender, Some(2))],
+        "a member that left gets no relay after its leave, and no route keeps its queue open"
+    );
+    assert_eq!(
+        drain_relay_frames(&mut joined[0].1, true),
+        vec![(sender, Some(3))],
+        "the remaining member still gets relays"
+    );
+    assert_eq!(
+        drain_relay_frames(&mut members[0].1, true),
+        Vec::new(),
+        "the sender gets none of its own relays"
+    );
+}
+
+/// Issue #2017: the routing gate directory locks one shard per lookup, so a
+/// held directory entry does not stall another key's lookup. Before #2017 a
+/// lookup took one server-wide mutex, so every other relayed frame waited.
+#[test]
+fn a_held_gate_directory_entry_does_not_stall_another_keys_lookup() {
+    let registry = RoutingGateRegistry::default();
+    let held_key = uuid::Uuid::new_v4();
+    let held_gate = registry.gate(held_key);
+    let held_entry = registry
+        .inner
+        .gates
+        .get_mut(&held_key)
+        .expect("the live gate has a directory entry");
+    // A key whose shard is free: `try_get` reports a locked shard without
+    // blocking.
+    let other = loop {
+        let candidate = uuid::Uuid::new_v4();
+        if !registry.inner.gates.try_get(&candidate).is_locked() {
+            break candidate;
+        }
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    let lookup = registry.clone();
+    let worker = std::thread::spawn(move || {
+        let gate = lookup.gate(other);
+        let _ = done.send(gate.key);
+    });
+    assert_eq!(
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .ok(),
+        Some(other),
+        "another key's lookup must not wait for the held entry"
+    );
+    drop(held_entry);
+    drop(held_gate);
+    worker.join().expect("the lookup thread finishes");
 }
 
 #[tokio::test(start_paused = true)]

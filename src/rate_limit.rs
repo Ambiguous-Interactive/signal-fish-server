@@ -1,8 +1,18 @@
-use std::collections::HashMap;
+use dashmap::mapref::one::RefMut;
+use dashmap::DashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// Initial capacity of the relay path's sharded maps (issue #2017).
+///
+/// `DashMap::with_capacity` spreads it over every shard when the map is
+/// built, so each shard has room for at least 16 entries on a host with up
+/// to 16 CPUs (64 shards). Without it, the first key that lands in a shard
+/// allocates that shard's table, and which shard a random UUID lands in
+/// decides whether a request allocates. The allocation-ceiling tests
+/// (`tests/session_plan_allocations.rs`) need the same count on every run.
+pub(crate) const SHARDED_MAP_CAPACITY: usize = 1024;
 
 /// Ceiling of `duration` in whole seconds (retry-after fields and log hints).
 fn retry_after_secs(duration: &Duration) -> u64 {
@@ -400,13 +410,21 @@ pub struct AppRelayPolicy {
 /// spend up to twice the configured count across adjacent windows. The
 /// handshake limiter in `crate::auth::rate_limiter` is separately enforced
 /// as a sliding window.
+///
+/// The windows live in sharded maps (issue #2017). A check locks only its
+/// own shard, for a short synchronous step, so relayed frames of different
+/// players and rooms do not queue behind one server-wide lock.
 pub struct RoomRateLimiter {
     config: RateLimitConfig,
     /// Rate limit entries by player ID
-    entries: Arc<RwLock<HashMap<Uuid, RateLimitEntry>>>,
+    entries: DashMap<Uuid, RateLimitEntry>,
     /// Per-room aggregate relay windows by room ID (issue #530)
-    room_entries: Arc<RwLock<HashMap<Uuid, RoomRelayWindow>>>,
+    room_entries: DashMap<Uuid, RoomRelayWindow>,
     metrics: Option<Arc<crate::metrics::ServerMetrics>>,
+    /// Test seam: while a test holds it for writing, every check and the
+    /// cleanup sweep wait before they touch the maps.
+    #[cfg(test)]
+    test_gate: tokio::sync::RwLock<()>,
 }
 
 impl RoomRateLimiter {
@@ -425,9 +443,11 @@ impl RoomRateLimiter {
         }
         Self {
             config,
-            entries: Arc::new(RwLock::new(HashMap::new())),
-            room_entries: Arc::new(RwLock::new(HashMap::new())),
+            entries: DashMap::with_capacity(SHARDED_MAP_CAPACITY),
+            room_entries: DashMap::with_capacity(SHARDED_MAP_CAPACITY),
             metrics,
+            #[cfg(test)]
+            test_gate: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -480,33 +500,39 @@ impl RoomRateLimiter {
     /// Run the fixed-window rollover for `player_id`'s entry and log the
     /// elapsed window's rejection summary. Every enforcement path starts
     /// here so summaries never fire outside the limiter's own lock step.
-    async fn begin_player_check(
-        &self,
-        player_id: &Uuid,
-    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<Uuid, RateLimitEntry>> {
-        let mut entries = self.entries.write().await;
-        let entry = entries
+    ///
+    /// The returned entry holds its shard lock: callers finish their
+    /// synchronous step and drop it without awaiting.
+    async fn begin_player_check(&self, player_id: &Uuid) -> RefMut<'_, Uuid, RateLimitEntry> {
+        self.wait_for_test_gate().await;
+        let mut entry = self
+            .entries
             .entry(*player_id)
             .or_insert_with(RateLimitEntry::new);
         let elapsed = entry.maybe_reset_window(&self.config);
         self.log_window_summary(player_id, &elapsed);
-        entries
+        entry
     }
 
-    #[cfg(all(test, signal_fish_repository_tests))]
+    /// Hold every check and the cleanup sweep at their start until the
+    /// returned guard drops.
+    #[cfg(test)]
     pub(crate) async fn hold_player_entries_for_test(&self) -> impl Drop + '_ {
-        self.entries.write().await
+        self.test_gate.write().await
     }
+
+    #[cfg(test)]
+    async fn wait_for_test_gate(&self) {
+        drop(self.test_gate.read().await);
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_async)]
+    async fn wait_for_test_gate(&self) {}
 
     /// Check if a room creation request is allowed for the given player
     pub async fn check_room_creation(&self, player_id: &Uuid) -> Result<(), RateLimitError> {
-        let mut entries = self.begin_player_check(player_id).await;
-        // No-op re-entry: begin_player_check already created the entry. The
-        // limiter is a no-panic zone, so the invariant is expressed as an
-        // idempotent insert rather than a `get_mut().expect(...)`.
-        let entry = entries
-            .entry(*player_id)
-            .or_insert_with(RateLimitEntry::new);
+        let mut entry = self.begin_player_check(player_id).await;
 
         match entry.try_room_creation(&self.config) {
             Ok(()) => Ok(()),
@@ -537,13 +563,7 @@ impl RoomRateLimiter {
 
     /// Check if a seated or spectator join attempt is allowed for the player.
     pub async fn check_join_attempt(&self, player_id: &Uuid) -> Result<(), RateLimitError> {
-        let mut entries = self.begin_player_check(player_id).await;
-        // No-op re-entry: begin_player_check already created the entry. The
-        // limiter is a no-panic zone, so the invariant is expressed as an
-        // idempotent insert rather than a `get_mut().expect(...)`.
-        let entry = entries
-            .entry(*player_id)
-            .or_insert_with(RateLimitEntry::new);
+        let mut entry = self.begin_player_check(player_id).await;
 
         if entry.try_join_attempt(&self.config) {
             Ok(())
@@ -561,13 +581,7 @@ impl RoomRateLimiter {
 
     /// Check if a WebRTC signaling message is allowed for the given player
     pub async fn check_signal(&self, player_id: &Uuid) -> Result<(), RateLimitError> {
-        let mut entries = self.begin_player_check(player_id).await;
-        // No-op re-entry: begin_player_check already created the entry. The
-        // limiter is a no-panic zone, so the invariant is expressed as an
-        // idempotent insert rather than a `get_mut().expect(...)`.
-        let entry = entries
-            .entry(*player_id)
-            .or_insert_with(RateLimitEntry::new);
+        let mut entry = self.begin_player_check(player_id).await;
 
         if entry.try_signal(&self.config) {
             Ok(())
@@ -593,13 +607,7 @@ impl RoomRateLimiter {
     /// this gate owns that drop's attribution. Whichever gate fires, a dropped
     /// fan-out is counted exactly once.
     pub async fn check_signal_available(&self, player_id: &Uuid) -> Result<(), RateLimitError> {
-        let mut entries = self.begin_player_check(player_id).await;
-        // No-op re-entry: begin_player_check already created the entry. The
-        // limiter is a no-panic zone, so the invariant is expressed as an
-        // idempotent insert rather than a `get_mut().expect(...)`.
-        let entry = entries
-            .entry(*player_id)
-            .or_insert_with(RateLimitEntry::new);
+        let mut entry = self.begin_player_check(player_id).await;
 
         if entry.signal_available(&self.config) {
             Ok(())
@@ -617,13 +625,7 @@ impl RoomRateLimiter {
 
     /// Reserve a detailed rejected-signal response for the given player.
     pub async fn check_signal_error(&self, player_id: &Uuid) -> Result<(), RateLimitError> {
-        let mut entries = self.begin_player_check(player_id).await;
-        // No-op re-entry: begin_player_check already created the entry. The
-        // limiter is a no-panic zone, so the invariant is expressed as an
-        // idempotent insert rather than a `get_mut().expect(...)`.
-        let entry = entries
-            .entry(*player_id)
-            .or_insert_with(RateLimitEntry::new);
+        let mut entry = self.begin_player_check(player_id).await;
 
         if entry.try_signal_error(&self.config) {
             Ok(())
@@ -659,13 +661,7 @@ impl RoomRateLimiter {
         let budget = app
             .and_then(|policy| policy.max_relay_bytes)
             .unwrap_or(self.config.max_relay_bytes);
-        let mut entries = self.begin_player_check(player_id).await;
-        // No-op re-entry: begin_player_check already created the entry. The
-        // limiter is a no-panic zone, so the invariant is expressed as an
-        // idempotent insert rather than a `get_mut().expect(...)`.
-        let entry = entries
-            .entry(*player_id)
-            .or_insert_with(RateLimitEntry::new);
+        let mut entry = self.begin_player_check(player_id).await;
 
         if entry.try_relay_bytes(&self.config, budget, bytes) {
             Ok(())
@@ -693,8 +689,11 @@ impl RoomRateLimiter {
         room_id: &Uuid,
         bytes: u64,
     ) -> Result<(), RateLimitError> {
-        let mut entries = self.room_entries.write().await;
-        let entry = entries.entry(*room_id).or_insert_with(RoomRelayWindow::new);
+        self.wait_for_test_gate().await;
+        let mut entry = self
+            .room_entries
+            .entry(*room_id)
+            .or_insert_with(RoomRelayWindow::new);
         let elapsed_rejections = entry.maybe_reset_window(&self.config);
         if elapsed_rejections > 0 {
             tracing::info!(
@@ -730,12 +729,11 @@ impl RoomRateLimiter {
         // Remove entries that haven't been used for 2x the time window
         let cleanup_threshold = self.config.time_window.saturating_mul(2);
 
-        let mut entries = self.entries.write().await;
-        entries.retain(|_, entry| now.duration_since(entry.window_start) < cleanup_threshold);
-        drop(entries);
-
-        let mut room_entries = self.room_entries.write().await;
-        room_entries.retain(|_, entry| now.duration_since(entry.window_start) < cleanup_threshold);
+        self.wait_for_test_gate().await;
+        self.entries
+            .retain(|_, entry| now.duration_since(entry.window_start) < cleanup_threshold);
+        self.room_entries
+            .retain(|_, entry| now.duration_since(entry.window_start) < cleanup_threshold);
     }
 
     /// Period of the background cleanup sweep.
@@ -769,8 +767,7 @@ impl RoomRateLimiter {
 
     /// Get current stats for a player (for debugging/monitoring)
     pub async fn get_player_stats(&self, player_id: &Uuid) -> Option<PlayerRateStats> {
-        let entries = self.entries.read().await;
-        entries.get(player_id).map(|entry| {
+        self.entries.get(player_id).map(|entry| {
             if entry.window_start.elapsed() >= self.config.time_window {
                 PlayerRateStats {
                     room_creations: 0,
@@ -1412,7 +1409,7 @@ mod tests {
         let room_id = Uuid::new_v4();
         assert!(limiter.check_room_relay_bytes(&room_id, 1).await.is_ok());
         assert!(
-            !limiter.room_entries.read().await.is_empty(),
+            !limiter.room_entries.is_empty(),
             "the charge creates the room's window entry"
         );
 
@@ -1421,7 +1418,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(150)).await;
         limiter.cleanup_old_entries().await;
         assert!(
-            limiter.room_entries.read().await.is_empty(),
+            limiter.room_entries.is_empty(),
             "idle room windows must be swept"
         );
         assert!(
@@ -1496,7 +1493,7 @@ mod tests {
             ..create_test_config()
         });
         let player_id = Uuid::new_v4();
-        limiter.entries.write().await.insert(
+        limiter.entries.insert(
             player_id,
             RateLimitEntry {
                 room_creations: 0,
@@ -1663,7 +1660,7 @@ mod tests {
         let cleanup =
             RoomRateLimiter::cleanup_task(Arc::downgrade(&limiter), limiter.cleanup_interval());
         tokio::pin!(cleanup);
-        let entries = limiter.entries.write().await;
+        let entries = limiter.hold_player_entries_for_test().await;
         crate::deadline::tests::park_before_first_tick(cleanup.as_mut()).await;
         tokio::time::advance(Duration::from_millis(10)).await;
         std::future::poll_fn(|cx| {
@@ -1956,8 +1953,11 @@ mod tests {
         assert!(limiter.check_room_relay_bytes(&room_id, 1).await.is_err());
         assert!(limiter.check_room_relay_bytes(&room_id, 1).await.is_err());
         assert_eq!(
-            limiter.room_entries.read().await[&room_id].rejections,
-            2,
+            limiter
+                .room_entries
+                .get(&room_id)
+                .map(|window| window.rejections),
+            Some(2),
             "every ceiling rejection is tallied against the room"
         );
 
@@ -1967,10 +1967,72 @@ mod tests {
             "the restored ceiling proves the window rolled over"
         );
         assert_eq!(
-            limiter.room_entries.read().await[&room_id].rejections,
-            0,
+            limiter
+                .room_entries
+                .get(&room_id)
+                .map(|window| window.rejections),
+            Some(0),
             "the rollover must discard the elapsed window's tally"
         );
+    }
+
+    /// Issue #2017: a check locks only its own shard, so a held player
+    /// window does not stall another player's relay check. Before #2017 a
+    /// window could only be touched through the whole map's write lock, so
+    /// every other player's check waited.
+    #[tokio::test]
+    async fn a_held_player_window_does_not_stall_another_players_relay_check() {
+        let limiter = RoomRateLimiter::new(create_test_config());
+        let held = Uuid::new_v4();
+        let guard = limiter
+            .entries
+            .entry(held)
+            .or_insert_with(RateLimitEntry::new);
+        // A player whose shard is free: `try_get` reports a locked shard
+        // without blocking.
+        let other = loop {
+            let candidate = Uuid::new_v4();
+            if !limiter.entries.try_get(&candidate).is_locked() {
+                break candidate;
+            }
+        };
+        let check = limiter.check_relay_bytes(&other, 100, None);
+        tokio::pin!(check);
+        assert!(
+            matches!(
+                futures_util::poll!(&mut check),
+                std::task::Poll::Ready(Ok(()))
+            ),
+            "another player's check must not wait for the held window"
+        );
+        drop(guard);
+    }
+
+    /// Issue #2017: the same for room windows.
+    #[tokio::test]
+    async fn a_held_room_window_does_not_stall_another_rooms_relay_check() {
+        let limiter = RoomRateLimiter::new(create_test_config());
+        let held = Uuid::new_v4();
+        let guard = limiter
+            .room_entries
+            .entry(held)
+            .or_insert_with(RoomRelayWindow::new);
+        let other = loop {
+            let candidate = Uuid::new_v4();
+            if !limiter.room_entries.try_get(&candidate).is_locked() {
+                break candidate;
+            }
+        };
+        let check = limiter.check_room_relay_bytes(&other, 100);
+        tokio::pin!(check);
+        assert!(
+            matches!(
+                futures_util::poll!(&mut check),
+                std::task::Poll::Ready(Ok(()))
+            ),
+            "another room's check must not wait for the held window"
+        );
+        drop(guard);
     }
 
     /// The summary formatting keeps stable `kind=count` labels and omits

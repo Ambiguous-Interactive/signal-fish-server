@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Relayed game data takes no server-wide lock. The relay rate limiter keeps its per-player and per-room windows in sharded maps, and a check locks
+  only its own shard for a short synchronous step. The routing gate directory is a sharded map. Each room's routing gate keeps a snapshot of the
+  room's recipients, which the first relay after a route change builds and every route change clears. Limits, windows and delivery order do not
+  change (#2017).
+
 ## [0.16.2] - 2026-12-13
 
 ### Changed
