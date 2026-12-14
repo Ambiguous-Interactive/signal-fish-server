@@ -569,3 +569,48 @@ needs a corpus of real payloads first. So the order of work is the
 envelope (24-29%: #2042, then #2049), the payload (#2051), the per-message
 overhead (#2050), and all relay bytes (#2052). #2048 has the full
 result.
+
+### #2042 v3 MessagePack frames
+
+The server already relays game data as v3 MessagePack (`game_data_format:
+message_pack`), and PR #2053 taught the capacity runner to send and check
+it (`v3-msgpack`). Window 14 compared the two encodings on a new
+t4g.micro, with the same server build (`pgo2018`) in both arms: arm A
+`v3-json`, arm B `v3-msgpack`. G4 is left out because its float-heavy
+payload shape has no MessagePack ledger.
+
+Bytes per delivery (outbound) and per send (inbound), medians of 3 runs
+per arm at the #2048 sustained counts:
+
+| Cell | Frame body, out | NIC out per delivery | Below TLS, in | NIC in per send |
+| --- | --- | --- | --- | --- |
+| G2 (148 rooms) | 364.9 → 333.5 | 462.8 → 431.6 | 322.0 → 286.0 | 387.5 → 351.6 |
+| G8 (18 rooms) | 364.6 → 332.5 | 390.3 → 358.4 | 322.2 → 286.2 | 477.3 → 441.4 |
+| GI (391 rooms) | 363.3 → 332.0 | 345.2 → 317.9 | 322.2 → 286.2 | 418.6 → 387.7 |
+
+The server's envelope drops by 31-32 bytes (to about 77 bytes), and the
+client's by 36 bytes. WebSocket and TLS bytes do not change.
+
+| Cell | Games (12 s), A → B | Network games, A → B | Sustained games, A → B |
+| --- | --- | --- | --- |
+| G2 | 542 → 596 (+10%) | 143 → 154 | 143 → 154 (+7.7%) |
+| G8 | 162 → 162 | 18 → 19 | 18 → 19 (+5.6%) |
+| GI | 517 → 517 | 412 → 448 | 412 → 448 (+8.7%) |
+
+- By the #2014 rule, B's network games are higher in every cell: each B
+  run has fewer bytes than each A run, in both directions, by 6.8% to 9.3%
+  at the median.
+- Every run is valid, and every trip is a p99 trip. These games are above
+  the #2048 baseline because the host and the build differ. Arms are
+  compared only within one window.
+- The binary path has no cost that the JSON path lacks, so #2042 asks for
+  no server change. A client that can send binary game data should use
+  `message_pack` for its 6-9% more sustained games. Binary game data is
+  always `reliable`, so this applies to reliable streams.
+- The gain is far below the projection for #2049 (+27% to +39%). The
+  MessagePack map still has string keys and a 16-byte UUID, so #2049 stays
+  the next bytes lever.
+- A small `bw_in_allowance_exceeded` rise (3 to 170) at 150-260 Mbit/s
+  voided 5 G2 runs under the registered rule. G2 493 ran 3 times, and all
+  18 of its runs passed, so no decision depends on these runs. #2042 has
+  the full result.
