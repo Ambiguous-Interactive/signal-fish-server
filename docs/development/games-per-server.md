@@ -424,14 +424,14 @@ Arm B is `pgo2018` (`8ca3c2dbc581de7d...`, the PGO build of the #2044 head).
 Each arm swept G2, G4, and G8 on both hosts, by the rule registered on #2018
 (`ab-sweep2.py`, A B B A A B).
 
-| Host | Cell | Window | Arm A games | Arm B games | CPU per delivery at A's games (A / B) |
+| Host | Cell | Window | Arm A games | Arm B games | CPU per delivery, A / B (at A's games unless the row names a count) |
 | --- | --- | --- | --- | --- | --- |
 | c7g.xlarge | G2 | 12 | 1,530 | 1,683 (+10%) | 21.08 / 21.31 µs |
 | c7g.xlarge | G4 | 12 | 792 | 871 (+10%) | 13.42 / 12.64 µs |
 | c7g.xlarge | G8 | 12 | 432 | 475 (+10%) | 6.86 / 6.37 µs |
 | t4g.micro | G2 | 12 | 493 | 493 | 32.70 / 32.88 µs |
 | t4g.micro | G4 | 12 | 280 | 280 | 18.93 / 17.68 µs |
-| t4g.micro | G8 | 13 | 135 | 148 (+10%) | 10.67 / 9.75 µs (at 148) |
+| t4g.micro | G8 | 13 | 135 | 148 (+10%) | 10.67 / 9.75 µs (at 148 rooms, because B did not run at 135) |
 
 - In window 12, the t4g.micro's G8 sweep ran after its network allowance
   ran out (see #2039 below), so both arms held only 24 rooms. That cell
