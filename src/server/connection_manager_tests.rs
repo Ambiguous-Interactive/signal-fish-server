@@ -389,6 +389,52 @@ async fn assigned_room_candidates_follow_current_membership() {
     assert!(manager.has_client(&players[1]));
 }
 
+/// #2018: the relay's fused stamp checks the sender's epoch and advances the
+/// sequence under one entry lock. A changed epoch cancels the relay without
+/// consuming a sequence number.
+#[tokio::test]
+async fn relay_stamp_at_epoch_cancels_a_changed_epoch_without_consuming_a_seq() {
+    let manager = make_manager(4);
+    let player = PlayerId::from_u128(1);
+    let (sender, _receiver) = channel();
+    manager
+        .connect_test_client(player, sender, "127.0.0.1:5000".parse().unwrap())
+        .await;
+    let room = RoomId::from_u128(10);
+    manager.assign_client_to_room(&player, room).await;
+    let epoch = manager
+        .current_relay_stamp_in_room(&player, &room)
+        .expect("seated sender")
+        .epoch;
+    assert_eq!(
+        manager.next_relay_stamp_at_epoch(&player, &room, Some(epoch), None),
+        Some(RelayStamp { seq: 1, epoch })
+    );
+    assert_eq!(
+        manager.next_relay_stamp_at_epoch(&player, &room, None, None),
+        None,
+        "a relay admitted without an epoch never stamps"
+    );
+    assert_eq!(
+        manager.next_relay_stamp_at_epoch(&player, &room, Some(epoch.wrapping_add(1)), None),
+        None,
+        "a changed epoch cancels the relay"
+    );
+    assert_eq!(
+        manager.next_relay_stamp_at_epoch(&player, &room, Some(epoch), None),
+        Some(RelayStamp { seq: 2, epoch }),
+        "a canceled relay consumes no sequence number"
+    );
+    manager
+        .assign_client_to_room(&player, RoomId::from_u128(11))
+        .await;
+    assert_eq!(
+        manager.next_relay_stamp_at_epoch(&player, &room, Some(epoch), None),
+        None,
+        "a relay for the previous room cancels"
+    );
+}
+
 #[tokio::test]
 async fn pending_unregistration_candidates_follow_attempt_lifecycle() {
     let manager = make_manager(4);

@@ -476,16 +476,10 @@ impl EnhancedGameServer {
                 .map(|stamp| stamp.epoch);
             let source_ref = &source_lifecycle;
             let mut build_message = one_shot_message_builder(move || {
-                if connection_manager
-                    .current_relay_stamp_in_room(player_id, &expected_room)
-                    .map(|stamp| stamp.epoch)
-                    != expected_epoch
-                {
-                    return None;
-                }
-                let stamp = connection_manager.next_relay_stamp_in_room_from_lifecycle(
+                let stamp = connection_manager.next_relay_stamp_at_epoch(
                     player_id,
                     &expected_room,
+                    expected_epoch,
                     source_ref.as_ref(),
                 )?;
                 Some(data.into_message(*player_id, stamp.seq, stamp.epoch, class, key))
@@ -721,14 +715,14 @@ impl EnhancedGameServer {
                 .map(|stamp| stamp.epoch);
             let source_ref = &source_lifecycle;
             let mut build_message = one_shot_message_builder(move || {
-                if connection_manager
-                    .current_relay_stamp_in_room(player_id, &expected_room)
-                    .map(|stamp| stamp.epoch)
-                    != expected_epoch
-                {
-                    return None;
-                }
                 if let Some((recipient, generation)) = addressed {
+                    if connection_manager
+                        .current_relay_stamp_in_room(player_id, &expected_room)
+                        .map(|stamp| stamp.epoch)
+                        != expected_epoch
+                    {
+                        return None;
+                    }
                     if connection_manager.addressed_target_generation(
                         &recipient,
                         &expected_room,
@@ -752,9 +746,10 @@ impl EnhancedGameServer {
                         epoch: stamp.epoch,
                     });
                 }
-                let stamp = connection_manager.next_relay_stamp_in_room_from_lifecycle(
+                let stamp = connection_manager.next_relay_stamp_at_epoch(
                     player_id,
                     &expected_room,
+                    expected_epoch,
                     source_ref.as_ref(),
                 )?;
                 Some(ServerMessage::GameDataBinary {

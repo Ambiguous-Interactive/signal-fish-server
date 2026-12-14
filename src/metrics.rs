@@ -137,6 +137,11 @@ pub struct ServerMetrics {
     /// emission is enabled.
     connection_delivery_stats:
         dashmap::DashMap<crate::protocol::PlayerId, Arc<ConnectionDeliveryStats>>,
+    /// Set by the first ledger registration and never cleared (issue #2018).
+    /// While it is false, no ledger exists, so a delivery skips the map
+    /// lookup. A lookup on an empty `DashMap` still locks a shard, and every
+    /// delivery on every core would share that lock's cache line.
+    connection_delivery_stats_registered: std::sync::atomic::AtomicBool,
     /// Cumulative admitted relay payload bytes attributed to the
     /// authenticated application that sent them (issue #530). Only
     /// allowlisted applications are attributed — open-mode application IDs
@@ -745,6 +750,7 @@ impl ServerMetrics {
     pub fn new() -> Self {
         Self {
             connection_delivery_stats: dashmap::DashMap::new(),
+            connection_delivery_stats_registered: std::sync::atomic::AtomicBool::new(false),
             app_relay_bytes: dashmap::DashMap::new(),
             slow_consumer_eviction_attributions: dashmap::DashMap::new(),
             delivery_class_counters: std::array::from_fn(|_| DeliveryClassAtomicCounters::new()),
@@ -1081,6 +1087,8 @@ impl ServerMetrics {
         player_id: crate::protocol::PlayerId,
     ) -> Arc<ConnectionDeliveryStats> {
         let stats = Arc::new(ConnectionDeliveryStats::default());
+        self.connection_delivery_stats_registered
+            .store(true, Ordering::Release);
         self.connection_delivery_stats
             .insert(player_id, Arc::clone(&stats));
         stats
@@ -1092,6 +1100,12 @@ impl ServerMetrics {
         &self,
         player_id: &crate::protocol::PlayerId,
     ) -> Option<Arc<ConnectionDeliveryStats>> {
+        if !self
+            .connection_delivery_stats_registered
+            .load(Ordering::Acquire)
+        {
+            return None;
+        }
         self.connection_delivery_stats
             .get(player_id)
             .map(|entry| Arc::clone(entry.value()))

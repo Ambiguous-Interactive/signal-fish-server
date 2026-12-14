@@ -851,13 +851,34 @@ struct SharedQueue {
     #[cfg(test)]
     sample_started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     state: Mutex<QueueState>,
-    item_available: Notify,
+    /// The receiver's waker (issue #2018). The queue has one receiver, and
+    /// it registers before its second pop try, so a wake never needs a
+    /// stored permit. Unlike `Notify`, a wake and a registration take no
+    /// waiter-list lock, and a delivery to an idle writer does both.
+    item_waker: futures_util::task::AtomicWaker,
     reliable_added: Notify,
+    /// Set while the sojourn watcher waits for the next reliable admission
+    /// (issue #2018). A producer wakes `reliable_added` only then. While the
+    /// watcher waits for a deadline timer, no admission can move its deadline
+    /// earlier, so the producer skips the wake (and the `Notify` lock).
+    sojourn_awaits_admission: std::sync::atomic::AtomicBool,
     capacity_available: Notify,
+    /// Producers between registering on `capacity_available` and dropping
+    /// that registration (issue #2018). [`SharedQueue::notify_capacity`]
+    /// skips `notify_waiters`, which always takes the `Notify` lock, while
+    /// this is zero. Every pop frees capacity, so without this count every
+    /// delivery would take that lock.
+    capacity_waiters: std::sync::atomic::AtomicUsize,
     /// Test-only count of `reliable_added` notifications (#1941).
     #[cfg(test)]
     reliable_added_notifications: std::sync::atomic::AtomicU64,
-    /// Test-only count of receive waiters registered on `item_available`
+    /// Test-only count of notifications that woke `reliable_added` (#2018).
+    #[cfg(test)]
+    reliable_added_wakes: std::sync::atomic::AtomicU64,
+    /// Test-only count of `capacity_available` notifications (#2018).
+    #[cfg(test)]
+    capacity_notifications: std::sync::atomic::AtomicU64,
+    /// Test-only count of receive waiters registered on `item_waker`
     /// (#1941).
     #[cfg(test)]
     item_waiter_registrations: std::sync::atomic::AtomicU64,
@@ -932,6 +953,15 @@ impl UnsupportedNoticeLimiter {
     }
 }
 
+/// One producer counted in [`SharedQueue::capacity_waiters`] (issue #2018).
+struct CapacityWaiter<'a>(&'a SharedQueue);
+
+impl Drop for CapacityWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.capacity_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl SharedQueue {
     /// Wake the reliable sojourn watcher after the first resident reliable
     /// row was queued (#1941). A reliable row is stamped under the queue lock
@@ -952,11 +982,44 @@ impl SharedQueue {
         );
     }
 
+    /// Call after the admission's queue lock is released. The watcher sets
+    /// `sojourn_awaits_admission` before it takes the queue lock to find no
+    /// resident reliable row; this admission took the same lock after it, so
+    /// this load sees the flag, and the watcher's registered waiter wakes.
     fn notify_reliable_added(&self) {
         #[cfg(test)]
         self.reliable_added_notifications
             .fetch_add(1, Ordering::Relaxed);
-        self.reliable_added.notify_waiters();
+        if self.sojourn_awaits_admission.load(Ordering::SeqCst) {
+            #[cfg(test)]
+            self.reliable_added_wakes.fetch_add(1, Ordering::Relaxed);
+            self.reliable_added.notify_waiters();
+        }
+    }
+
+    /// Wake the receiver if it waits for an item or a state change.
+    fn wake_receiver(&self) {
+        self.item_waker.wake();
+    }
+
+    /// Wake the producers that wait for capacity, if any (issue #2018).
+    ///
+    /// Call after the change that frees capacity is visible under the queue
+    /// lock. A waiter counts itself before it registers and before it takes
+    /// the queue lock to find the queue full; this caller took the same lock
+    /// after it, so this load sees the count.
+    fn notify_capacity(&self) {
+        if self.capacity_waiters.load(Ordering::SeqCst) > 0 {
+            #[cfg(test)]
+            self.capacity_notifications.fetch_add(1, Ordering::Relaxed);
+            self.capacity_available.notify_waiters();
+        }
+    }
+
+    /// Count a producer that waits for capacity until the guard drops.
+    fn capacity_waiter(&self) -> CapacityWaiter<'_> {
+        self.capacity_waiters.fetch_add(1, Ordering::SeqCst);
+        CapacityWaiter(self)
     }
 
     fn state(&self) -> MutexGuard<'_, QueueState> {
@@ -1177,7 +1240,7 @@ impl Drop for OutboundSender {
             !state.producers_open()
         };
         if no_producers {
-            self.shared.item_available.notify_waiters();
+            self.shared.wake_receiver();
         }
     }
 }
@@ -1227,11 +1290,17 @@ fn channel_inner(
         #[cfg(test)]
         sample_started: Mutex::new(None),
         state: Mutex::new(QueueState::new(data_capacity, control_capacity)),
-        item_available: Notify::new(),
+        item_waker: futures_util::task::AtomicWaker::new(),
         reliable_added: Notify::new(),
+        sojourn_awaits_admission: std::sync::atomic::AtomicBool::new(false),
         capacity_available: Notify::new(),
+        capacity_waiters: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(test)]
         reliable_added_notifications: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(test)]
+        reliable_added_wakes: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(test)]
+        capacity_notifications: std::sync::atomic::AtomicU64::new(0),
         #[cfg(test)]
         item_waiter_registrations: std::sync::atomic::AtomicU64::new(0),
         #[cfg(test)]
@@ -1389,7 +1458,7 @@ impl OutboundSender {
         }
         push_message(&mut state, lane, message, None, None);
         drop(state);
-        self.shared.item_available.notify_one();
+        self.shared.wake_receiver();
         Ok(EnqueueOutcome::ENQUEUED)
     }
 
@@ -1400,6 +1469,7 @@ impl OutboundSender {
         generation: u64,
     ) -> Result<EnqueueOutcome, TryEnqueueError<Arc<ServerMessage>>> {
         loop {
+            let _waiter = self.shared.capacity_waiter();
             let notified = self.shared.capacity_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1468,6 +1538,7 @@ impl OutboundSender {
         generation: u64,
     ) -> Result<EnqueueOutcome, TryEnqueueError<OutboundData>> {
         loop {
+            let _waiter = self.shared.capacity_waiter();
             let notified = self.shared.capacity_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1508,7 +1579,7 @@ impl OutboundSender {
         if first_reliable {
             self.shared.notify_reliable_added();
         }
-        self.shared.item_available.notify_one();
+        self.shared.wake_receiver();
         Ok(EnqueueOutcome::ENQUEUED)
     }
 
@@ -1545,7 +1616,7 @@ impl OutboundSender {
         if first_reliable {
             self.shared.notify_reliable_added();
         }
-        self.shared.item_available.notify_one();
+        self.shared.wake_receiver();
         Ok(EnqueueOutcome::ENQUEUED)
     }
 
@@ -1602,7 +1673,7 @@ impl OutboundSender {
             );
             self.shared.record_attempted(DeliveryClass::Latest);
             drop(state);
-            self.shared.item_available.notify_waiters();
+            self.shared.wake_receiver();
             return Ok(EnqueueOutcome {
                 enqueued: true,
                 losses: 1,
@@ -1618,7 +1689,7 @@ impl OutboundSender {
             );
             self.shared.record_attempted(DeliveryClass::Latest);
             drop(state);
-            self.shared.item_available.notify_one();
+            self.shared.wake_receiver();
             return Ok(EnqueueOutcome::ENQUEUED);
         }
 
@@ -1646,7 +1717,7 @@ impl OutboundSender {
             );
             self.shared.record_attempted(DeliveryClass::Latest);
             drop(state);
-            self.shared.item_available.notify_waiters();
+            self.shared.wake_receiver();
             Ok(EnqueueOutcome {
                 enqueued: true,
                 losses: 1,
@@ -1662,7 +1733,7 @@ impl OutboundSender {
             self.shared.record_dropped_full();
             enqueue_gap_report(&mut state, gap);
             drop(state);
-            self.shared.item_available.notify_one();
+            self.shared.wake_receiver();
             Ok(EnqueueOutcome {
                 enqueued: false,
                 losses: 1,
@@ -1696,7 +1767,7 @@ impl OutboundSender {
             );
             self.shared.record_attempted(DeliveryClass::Volatile);
             drop(state);
-            self.shared.item_available.notify_one();
+            self.shared.wake_receiver();
             return Ok(EnqueueOutcome::ENQUEUED);
         }
         let volatile_position = oldest_volatile_position(&state.data, state.enqueue_generation);
@@ -1727,7 +1798,7 @@ impl OutboundSender {
                 DeliveryClass::Volatile,
             );
             drop(state);
-            self.shared.item_available.notify_waiters();
+            self.shared.wake_receiver();
             Ok(EnqueueOutcome {
                 enqueued: true,
                 losses: 1,
@@ -1735,7 +1806,7 @@ impl OutboundSender {
         } else {
             enqueue_gap_report(&mut state, gap);
             drop(state);
-            self.shared.item_available.notify_one();
+            self.shared.wake_receiver();
             Ok(EnqueueOutcome {
                 enqueued: false,
                 losses: 1,
@@ -1803,7 +1874,7 @@ impl OutboundSender {
         state.enqueue_generation = target_generation;
         state.active_room = target_room;
         drop(state);
-        self.shared.item_available.notify_waiters();
+        self.shared.wake_receiver();
         Ok(EnqueueOutcome::ENQUEUED)
     }
 
@@ -1813,6 +1884,7 @@ impl OutboundSender {
         target_generation: u64,
     ) -> Result<EnqueueOutcome, TryEnqueueError<Arc<ServerMessage>>> {
         loop {
+            let _waiter = self.shared.capacity_waiter();
             let notified = self.shared.capacity_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1935,6 +2007,7 @@ impl OutboundSender {
         expected_scope: Option<(u64, Option<RoomId>)>,
     ) -> Result<OutboundPermit, ReserveError> {
         loop {
+            let _waiter = self.shared.capacity_waiter();
             let notified = self.shared.capacity_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1957,8 +2030,8 @@ impl OutboundSender {
         self.shared.record_attempted(data.class());
         self.shared.record_abandoned(data.class(), 1);
         drop(state);
-        self.shared.capacity_available.notify_waiters();
-        self.shared.item_available.notify_waiters();
+        self.shared.notify_capacity();
+        self.shared.wake_receiver();
         Err(TryEnqueueError::AccountabilityUnavailable(data))
     }
 
@@ -1976,7 +2049,7 @@ impl OutboundSender {
         }
         enqueue_delivery_report(&mut state, Vec::new());
         drop(state);
-        self.shared.item_available.notify_one();
+        self.shared.wake_receiver();
         Ok(EnqueueOutcome::ENQUEUED)
     }
 
@@ -2030,7 +2103,7 @@ impl OutboundSender {
         }
         drop(state);
         if stats_enqueued || !report_reused {
-            self.shared.item_available.notify_waiters();
+            self.shared.wake_receiver();
         }
         Ok(stats_enqueued)
     }
@@ -2085,26 +2158,26 @@ impl OutboundPermit {
         let no_producers = !state.producers_open();
         if !state.accepting() {
             drop(state);
-            self.shared.capacity_available.notify_waiters();
+            self.shared.notify_capacity();
             if no_producers {
-                self.shared.item_available.notify_waiters();
+                self.shared.wake_receiver();
             }
             return Err(message);
         }
         if let Some(target_room) = transition_target(message.as_ref()) {
             let Some((target_generation, _)) = expected_scope else {
                 drop(state);
-                self.shared.capacity_available.notify_waiters();
+                self.shared.notify_capacity();
                 if no_producers {
-                    self.shared.item_available.notify_waiters();
+                    self.shared.wake_receiver();
                 }
                 return Err(message);
             };
             if target_generation != state.enqueue_generation.saturating_add(1) {
                 drop(state);
-                self.shared.capacity_available.notify_waiters();
+                self.shared.notify_capacity();
                 if no_producers {
-                    self.shared.item_available.notify_waiters();
+                    self.shared.wake_receiver();
                 }
                 return Ok(EnqueueOutcome::CANCELED);
             }
@@ -2129,17 +2202,17 @@ impl OutboundPermit {
                 .is_some_and(|(generation, room_id)| !scope_matches(&state, generation, room_id))
             {
                 drop(state);
-                self.shared.capacity_available.notify_waiters();
+                self.shared.notify_capacity();
                 if no_producers {
-                    self.shared.item_available.notify_waiters();
+                    self.shared.wake_receiver();
                 }
                 return Ok(EnqueueOutcome::CANCELED);
             }
             push_message(&mut state, self.lane, message, None, None);
         }
         drop(state);
-        self.shared.capacity_available.notify_waiters();
-        self.shared.item_available.notify_one();
+        self.shared.notify_capacity();
+        self.shared.wake_receiver();
         Ok(EnqueueOutcome::ENQUEUED)
     }
 }
@@ -2152,8 +2225,8 @@ impl Drop for OutboundPermit {
                 state.release_reservation(self.lane);
                 decrement_counter(&mut state.permit_count, "permit_count");
             }
-            self.shared.item_available.notify_waiters();
-            self.shared.capacity_available.notify_waiters();
+            self.shared.wake_receiver();
+            self.shared.notify_capacity();
         }
     }
 }
@@ -2215,8 +2288,8 @@ impl OutboundReceiver {
             let mut state = self.shared.state();
             state.receiver_open = false;
         }
-        self.shared.capacity_available.notify_waiters();
-        self.shared.item_available.notify_waiters();
+        self.shared.notify_capacity();
+        self.shared.wake_receiver();
     }
 
     pub(crate) fn supports_v3(&self) -> bool {
@@ -2242,27 +2315,26 @@ impl OutboundReceiver {
     /// any pre-negotiation FIFO prefix drains first and then control is strict
     /// priority over data.
     pub async fn recv(&mut self) -> Result<Option<QueuedOutbound>, TryReceiveError> {
-        loop {
+        std::future::poll_fn(|cx| {
             // A ready item needs no waiter (#1941). Only an empty queue
             // registers one, and then tries once more, so that an item queued
             // between the two tries still wakes this receive.
             if let Some(outcome) = self.pop_outcome() {
-                return outcome;
+                return std::task::Poll::Ready(outcome);
             }
             #[cfg(test)]
             self.shared.before_item_waiter();
-            let notified = self.shared.item_available.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            self.shared.item_waker.register(cx.waker());
             #[cfg(test)]
             self.shared
                 .item_waiter_registrations
                 .fetch_add(1, Ordering::Relaxed);
-            if let Some(outcome) = self.pop_outcome() {
-                return outcome;
+            match self.pop_outcome() {
+                Some(outcome) => std::task::Poll::Ready(outcome),
+                None => std::task::Poll::Pending,
             }
-            notified.as_mut().await;
-        }
+        })
+        .await
     }
 
     /// The result of one [`Self::try_pop`] for [`Self::recv`], or `None`
@@ -2285,43 +2357,50 @@ impl OutboundReceiver {
         batch_interval: std::time::Duration,
     ) -> Result<Option<QueuedOutbound>, TryReceiveError> {
         let batch_size = batch_size.max(1);
-        loop {
+        // The batch timer is armed only when a pop asks to wait for a
+        // deadline; an unpolled `Sleep` takes no timer entry.
+        let timer = tokio::time::sleep_until(Instant::now());
+        tokio::pin!(timer);
+        std::future::poll_fn(|cx| loop {
             // As in `recv`: a ready item needs no waiter (#1941). A failed
             // pop changes no queue state, so the registered retry below sees
             // the same queue plus anything queued since.
             match self.try_pop_batched(batch_size, batch_interval) {
-                Ok(item) => return Ok(Some(item)),
-                Err(BatchedPopState::Disconnected) => return Ok(None),
+                Ok(item) => return std::task::Poll::Ready(Ok(Some(item))),
+                Err(BatchedPopState::Disconnected) => return std::task::Poll::Ready(Ok(None)),
                 Err(BatchedPopState::Terminal) => {
-                    return Err(TryReceiveError::AccountabilityFailed)
+                    return std::task::Poll::Ready(Err(TryReceiveError::AccountabilityFailed))
                 }
                 Err(BatchedPopState::Empty | BatchedPopState::WaitUntil(_)) => {}
             }
             #[cfg(test)]
             self.shared.before_item_waiter();
-            let shared = Arc::clone(&self.shared);
-            let notified = shared.item_available.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            self.shared.item_waker.register(cx.waker());
             #[cfg(test)]
-            shared
+            self.shared
                 .item_waiter_registrations
                 .fetch_add(1, Ordering::Relaxed);
             match self.try_pop_batched(batch_size, batch_interval) {
-                Ok(item) => return Ok(Some(item)),
-                Err(BatchedPopState::Disconnected) => return Ok(None),
+                Ok(item) => return std::task::Poll::Ready(Ok(Some(item))),
+                Err(BatchedPopState::Disconnected) => return std::task::Poll::Ready(Ok(None)),
                 Err(BatchedPopState::Terminal) => {
-                    return Err(TryReceiveError::AccountabilityFailed)
+                    return std::task::Poll::Ready(Err(TryReceiveError::AccountabilityFailed))
                 }
-                Err(BatchedPopState::Empty) => notified.as_mut().await,
-                Err(BatchedPopState::WaitUntil(deadline)) => {
-                    tokio::select! {
-                        () = notified.as_mut() => {}
-                        _ = crate::deadline::wait_until(deadline) => {}
+                Err(BatchedPopState::Empty | BatchedPopState::WaitUntil(None)) => {
+                    return std::task::Poll::Pending
+                }
+                Err(BatchedPopState::WaitUntil(Some(deadline))) => {
+                    if timer.deadline() != deadline {
+                        timer.as_mut().reset(deadline);
                     }
+                    if std::future::Future::poll(timer.as_mut(), cx).is_pending() {
+                        return std::task::Poll::Pending;
+                    }
+                    // The batch deadline passed: pop again.
                 }
             }
-        }
+        })
+        .await
     }
 
     pub fn try_recv(&mut self) -> Result<QueuedOutbound, TryReceiveError> {
@@ -2356,7 +2435,7 @@ impl OutboundReceiver {
         }
         drop(state);
         if item.is_some() {
-            self.shared.capacity_available.notify_waiters();
+            self.shared.notify_capacity();
         }
         Ok(item)
     }
@@ -2391,7 +2470,7 @@ impl OutboundReceiver {
         let item = source.and_then(|source| state.pop_from(source));
         drop(state);
         if item.is_some() {
-            self.shared.capacity_available.notify_waiters();
+            self.shared.notify_capacity();
         }
         Ok(item)
     }
@@ -2412,7 +2491,7 @@ impl OutboundReceiver {
         };
         drop(state);
         if result.is_ok() {
-            self.shared.capacity_available.notify_waiters();
+            self.shared.notify_capacity();
         }
         result
     }
@@ -2541,7 +2620,7 @@ impl OutboundReceiver {
         }
         drop(state);
         if result.is_ok() {
-            self.shared.capacity_available.notify_waiters();
+            self.shared.notify_capacity();
         }
         result
     }
@@ -2589,24 +2668,40 @@ impl OutboundReceiver {
                 std::future::pending::<()>().await;
             }
             loop {
-                // Register before reading so admission cannot be lost between
-                // the snapshot and the wait. Use a separate notification to
-                // avoid consuming the queue receiver's wakeup.
+                let oldest = oldest_reliable_enqueued_at(&shared.state());
+                if let Some(oldest) = oldest {
+                    let Some(deadline) = crate::deadline::after(oldest, budget) else {
+                        // Beyond the process lifetime, as is every later row's.
+                        std::future::pending::<()>().await;
+                        return;
+                    };
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    // Reliable rows are stamped under the queue lock, so a row
+                    // admitted after this read has a later deadline: wait for
+                    // this timer alone (#2018). A selected or discarded row no
+                    // longer owns it, so re-read after expiry instead of
+                    // closing from a stale snapshot.
+                    crate::deadline::wait_until(Some(deadline)).await;
+                    continue;
+                }
+                // No resident reliable row. Publish the wait and register before
+                // reading again, so an admission cannot be lost between the
+                // snapshot and the wait. A separate notification keeps the
+                // queue receiver's wakeup.
+                shared
+                    .sojourn_awaits_admission
+                    .store(true, Ordering::SeqCst);
                 let added = shared.reliable_added.notified();
                 tokio::pin!(added);
                 added.as_mut().enable();
-                let deadline = oldest_reliable_enqueued_at(&shared.state())
-                    .and_then(|oldest| crate::deadline::after(oldest, budget));
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return;
+                if oldest_reliable_enqueued_at(&shared.state()).is_none() {
+                    added.await;
                 }
-                tokio::select! {
-                    biased;
-                    _ = crate::deadline::wait_until(deadline) => {},
-                    () = &mut added => {},
-                }
-                // A selected or discarded row no longer owns this timer.
-                // Re-read after expiry instead of closing from a stale snapshot.
+                shared
+                    .sojourn_awaits_admission
+                    .store(false, Ordering::SeqCst);
             }
         }
     }
@@ -6417,6 +6512,99 @@ mod tests {
                 .unwrap();
             assert_eq!(notifications(&rx), 2, "v{version}: none to some again");
         }
+    }
+
+    /// #2018: while the sojourn watcher waits on a resident row's deadline,
+    /// an admission cannot move that deadline earlier, so it takes no wake.
+    /// The watcher still closes on time for the row that stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_sojourn_watcher_on_a_deadline_takes_no_wake_per_admission() {
+        let (tx, mut rx) = channel(16, 4);
+        tx.set_protocol_version(3);
+        let wakes = |rx: &OutboundReceiver| rx.shared.reliable_added_wakes.load(Ordering::Relaxed);
+        let mut expiry = Box::pin(rx.reliable_sojourn_expired(Duration::from_millis(100)));
+        assert!(futures_util::poll!(expiry.as_mut()).is_pending());
+        tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+            .unwrap();
+        assert_eq!(
+            wakes(&rx),
+            1,
+            "the watcher waits for an admission, so the first one wakes it"
+        );
+        assert!(futures_util::poll!(expiry.as_mut()).is_pending());
+        // Each row leaves after 10 ms and the next one arrives at once: a
+        // healthy stream, far below the budget, for 4 budgets.
+        for id in 2..=40 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            assert!(futures_util::poll!(expiry.as_mut()).is_pending());
+            assert_eq!(message_id(&rx.try_recv().unwrap()), id - 1);
+            tx.try_enqueue_data(data(id, DeliveryClass::Reliable, None, id))
+                .unwrap();
+        }
+        assert_eq!(
+            wakes(&rx),
+            1,
+            "admissions behind a deadline timer must not wake the watcher"
+        );
+        // The last row stays: it expires one budget after its admission, not
+        // at a removed row's deadline.
+        let admitted = Instant::now();
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert!(futures_util::poll!(expiry.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_millis(2), expiry)
+            .await
+            .expect("the resident row must expire");
+        assert_eq!(Instant::now(), admitted + Duration::from_millis(100));
+    }
+
+    /// #2018: a pop wakes capacity waiters only while a producer waits, and a
+    /// waiting producer still wakes.
+    #[tokio::test]
+    async fn pops_notify_capacity_only_while_a_producer_waits() {
+        let (tx, mut rx) = channel(2, 2);
+        tx.set_protocol_version(3);
+        let notifications =
+            |rx: &OutboundReceiver| rx.shared.capacity_notifications.load(Ordering::Relaxed);
+        for id in 1..=20 {
+            tx.try_enqueue_data(data(id, DeliveryClass::Reliable, None, id))
+                .unwrap();
+            assert_eq!(message_id(&rx.try_recv().unwrap()), id);
+        }
+        assert_eq!(
+            notifications(&rx),
+            0,
+            "no producer waits, so no pop notifies"
+        );
+
+        rx.shared.state().active_room = Some(RoomId::from_u128(2));
+        tx.try_enqueue_data(data(21, DeliveryClass::Reliable, None, 21))
+            .unwrap();
+        tx.try_enqueue_data(data(22, DeliveryClass::Reliable, None, 22))
+            .unwrap();
+        let mut parked =
+            Box::pin(tx.enqueue_data_scoped(data(23, DeliveryClass::Reliable, None, 23), 0));
+        assert!(futures_util::poll!(parked.as_mut()).is_pending());
+        assert_eq!(rx.shared.capacity_waiters.load(Ordering::SeqCst), 1);
+        assert_eq!(message_id(&rx.try_recv().unwrap()), 21);
+        assert_eq!(notifications(&rx), 1, "the pop wakes the waiting producer");
+        let outcome = tokio::time::timeout(Duration::from_secs(1), parked)
+            .await
+            .expect("the pop wakes the parked producer")
+            .expect("the woken producer enqueues");
+        assert!(outcome.enqueued);
+        assert_eq!(
+            rx.shared.capacity_waiters.load(Ordering::SeqCst),
+            0,
+            "a finished wait is no longer counted"
+        );
+
+        // A canceled wait is no longer counted either.
+        let mut canceled =
+            Box::pin(tx.enqueue_data_scoped(data(24, DeliveryClass::Reliable, None, 24), 0));
+        assert!(futures_util::poll!(canceled.as_mut()).is_pending());
+        assert_eq!(rx.shared.capacity_waiters.load(Ordering::SeqCst), 1);
+        drop(canceled);
+        assert_eq!(rx.shared.capacity_waiters.load(Ordering::SeqCst), 0);
     }
 
     /// #1941: a receive with an item ready registers no waiter. A receive on

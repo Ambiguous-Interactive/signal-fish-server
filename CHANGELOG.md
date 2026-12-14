@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   only its own shard for a short synchronous step. The routing gate directory is a sharded map. Each room's routing gate keeps a snapshot of the
   room's recipients, which the first relay after a route change builds and every route change clears. Limits, windows and delivery order do not
   change (#2017).
+- Each relayed message takes fewer atomic operations and locks. The writer's queue wakes through one waker instead of a notification list, a
+  freed slot notifies only a producer that waits, and the reliable-age watcher stays on its deadline timer instead of waking for each admission.
+  Each connection keeps one idle-deadline timer instead of arming a new timer for each received frame. A delivery skips the per-connection
+  statistics lookup while no connection tracks statistics, and the relay checks the sender's epoch in the same map access that advances its
+  sequence. Delivery order, deadlines and counters do not change (#2018).
 
 ## [0.16.2] - 2026-12-13
 
