@@ -333,3 +333,64 @@ Each arm swept G2, G8, and G32 on its own, by the rule registered on #2017:
 
 Arm B holds more games in every cell on both hosts and fewer in none, so
 the change is accepted (#2028, `43d173fc`).
+
+### Post-#2017 re-baseline (PGO)
+
+Releases ship with a PGO profile (#1931). So after #2028, window 12 swept
+every cell again with a release PGO build of `43d173fc` (sha256
+`4157ed09f7ea2659...`). The build used `scripts/pgo-train.sh` and
+`scripts/pgo-build.sh` on an aarch64 host, and its profile covers every
+server function. The runs used the #2016 sweep rule. All 158 runs are
+valid, and every trip is a p99 trip. Generator CPU was at most 1.33 of 8
+and 2.32 of 16 vCPUs, and the largest send lag was 69 ms.
+
+| Cell | t4g.micro v0.16.2 | t4g.micro now | Change | c7g.xlarge v0.16.2 | c7g.xlarge now | Change |
+| --- | --- | --- | --- | --- | --- | --- |
+| G2 | 281 | 493 (986 conn.) | +75% | 674 | 1,530 (3,060 conn.) | +127% |
+| G4 | 185 | 280 (1,120 conn.) | +51% | 506 | 792 (3,168 conn.) | +57% |
+| G8 | 82 | 148 (1,184 conn.) | +80% | 255 | 432 (3,456 conn.) | +69% |
+| G16 | 30 | 60 (960 conn.) | +100% | 79 | 194 (3,104 conn.) | +146% |
+| G32 | 10 | 22 (704 conn.) | +120% | 26 | 68 (2,176 conn.) | +162% |
+| G64 | 5 | 8 (512 conn.) | +60% | 13 | 24 (1,536 conn.) | +85% |
+| G128 | 1 | 2 (256 conn.) | +100% | 3 | 5 (640 conn.) | +67% |
+| GI | 313 | 431 (3,448 conn.) | +38% | 782 | 1,345 (10,760 conn.) | +72% |
+
+The v0.16.2 column has no PGO profile (#2016). So each change in this
+table includes the effect of PGO as well as #2028.
+
+#### Attribution (t4g.micro, PGO)
+
+A diagnostic run at each cell's games count recorded `perf` call graphs of
+a `profiling` PGO build (sha256 `3be947fe020fcbc8...`). That build has its
+own profile, because a `release` profile does not match a `profiling`
+build. Inclusive shares of server CPU:
+
+| % of server CPU | G2 | G8 | G32 | G128 | GI |
+| --- | --- | --- | --- | --- | --- |
+| Kernel | 42 | 37 | 32 | 30 | 38 |
+| Connection loop | 32.5 | 26.3 | 26.1 | 22.4 | 14.6 |
+| Coalesced writer | 6.2 | 13.0 | 22.0 | 28.0 | 5.2 |
+| Fan-out | 7.1 | 9.8 | 15.0 | 18.4 | 3.4 |
+| TLS record crypto | 3.5 | 4.9 | 8.2 | 9.9 | 2.6 |
+| TLS handshake | 1.2 | 1.7 | 1.1 | 0.8 | 12.6 |
+| Arc reference counts (leaf) | 4.2 | 5.5 | 7.9 | 10.3 | 3.7 |
+| Mutex lock and unlock (leaf) | 4.9 | 5.5 | 6.0 | 7.1 | 3.6 |
+| malloc and free | 3.7 | 3.6 | 3.1 | 2.3 | 7.5 |
+| JSON parse and encode | 2.9 | 1.8 | 1.4 | 1.3 | 3.3 |
+| tracing | 0.4 | 0.4 | 0.3 | 0.3 | 3.8 |
+
+- The generic aarch64 build calls an outlined helper (`lse.S`) for each
+  atomic operation. These helpers have 23% of samples in G2 and 27% in
+  G128.
+- Kernel-sampled runs split the kernel share (as a share of all samples,
+  G2 / G32 / GI):
+  - network softirq outside a syscall: 15.6 / 18.7 / 16.5%;
+  - `writev`: 12.3 / 15.5 / 9.6%;
+  - `recvfrom`: 7.1 / 2.5 / 2.3%;
+  - `epoll_pwait`: 2.2 / 0.6 / 0.5%.
+- The NIC sends about 1.03 packets per delivery in G2. In G128, the server
+  receives 8.1 packets per send, most of them client ACKs.
+
+The new order for #2014 follows the t4g.micro shares: #2018 (per-message
+bookkeeping, which includes most of the atomic helper calls), then #2020
+(fan-out), and then #2022.
