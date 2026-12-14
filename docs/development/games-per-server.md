@@ -505,3 +505,53 @@ room-month. Under sustained load, the c7g.medium gives the most games per
 dollar. The t4g.micro gives the most for idle and lobby rooms, which stay
 near its CPU baseline and its network allowance. The full result and the
 correction are on #2039.
+
+### #2048 sustained network games
+
+The owner decided (2026-12-14) that #2014 also counts the t4g.micro's
+sustained network limit, and that fewer bytes on the network is a goal of
+its own. Sustained games of a cell are the lower of games per server and
+network games: the sustained rate divided by the bytes per room-second, in
+whichever direction gives fewer rooms.
+
+Window 13 measured this on a new t4g.micro with `pgo`:
+
+- **Sustained rate.** iperf3 in both directions ran at 5.09 Gbit/s out and
+  about 4.1 Gbit/s in for about 5 minutes. Then both directions fell to a
+  flat 64 Mbit/s (63.84 out, 64.26 in). Above that rate, the burst
+  allowance held about 187 GB outbound and 144 GB inbound. The ENA
+  `allowance_exceeded` counters also rise at the 5 Gbit/s burst peak, so
+  they do not show when the allowance runs out.
+- **Model check.** Continuous runs on the shaped host trip at 1.25 times
+  the network games (G8 23 rooms, G2 185 rooms), with
+  `bw_out_allowance_exceeded` rising. They pass at 0.9 times (G8 16, G2
+  133), with no allowance event. Window 12's 85-90 Mbit/s estimate came
+  from short runs with idle gaps between them, which refill part of the
+  allowance.
+
+Bytes per outbound delivery of a 256-byte payload, by layer (v3 JSON):
+
+| Cell | Envelope | WebSocket + TLS | TCP/IP | Total (NIC) |
+| --- | --- | --- | --- | --- |
+| G2 | 109.3 (24%) | 16.8 | 62.2 (14%) | 446.7 |
+| G8 | 109.2 (28%) | 9.8 | 15.5 | 391.3 |
+| G32 | 109.9 (29%) | 5.9 | 3.2 | 375.3 |
+| G128 | 108.1 (29%) | 5.4 | 1.3 | 371.3 |
+
+Each flush is already one TLS record (22 bytes divided by 1.7 to 15.7
+frames per flush).
+
+| Cell | Games per server (12 s) | Sustained games |
+| --- | --- | --- |
+| G2 | 493 | 148 |
+| G4 | 280 | 54 |
+| G8 | 148 | 18 |
+| G32 | 22 | 1 |
+| G128 | 2 | 0 |
+| GI | 428 | 391 |
+
+So once the allowance is gone, live rooms on a t4g.micro are bound by its
+network at 12-30% of their 12 s games in G2-G8. The bytes levers in order
+of share are the envelope (#2042, #2049), the payload (#2051), the
+per-message overhead (#2050), and all relay bytes (#2052). The full result
+is on #2048.
