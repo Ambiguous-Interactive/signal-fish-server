@@ -275,3 +275,61 @@ changes batching and wakeups. The new profile sets the order of the
 remaining levers, and a lever whose target is less than 5% of server CPU in
 every cell of that profile goes through the gate rule again before its slice
 starts.
+
+### #2017 server-wide locks
+
+Before #2017, each relayed frame took server-wide locks:
+
+- write locks on the relay limiter's two `tokio::sync::RwLock` maps (per
+  player and per room);
+- the routing gate directory's global mutex;
+- read locks on the global room-member and client maps.
+
+PR #2028 changes these:
+
+- The limiter's windows and the gate directory are sharded maps
+  (`DashMap`). A check locks only its own shard, for a short synchronous
+  step.
+- Each room's routing gate keeps a snapshot of the room's recipients. The
+  first relay after a route change builds it, and every route change clears
+  it. Every route change holds the room's gate for writing, so a relay never
+  reads a stale snapshot.
+
+Limits, windows, and delivery order do not change.
+
+#### A/B (window 12)
+
+Window 12 (2026-12-13 to 2026-12-14, us-west-1a) used the window-11 host
+types and harness. Arm A is the step-4 unchanged build (`f2703f7f`, sha256
+`7ae15bd8e5485049...`). Arm B is `a52f791c`, the head of #2028, built the
+same way (sha256 `ce8aa69bdc626793...`). Neither build has a PGO profile.
+Each arm swept G2, G8, and G32 on its own, by the rule registered on #2017:
+
+- Both arms start at the counts registered on #2017 (in G2 and G8, the
+  step-4 unchanged games).
+- An arm steps up by at most 10% while it holds, and stops at the first
+  count it trips.
+- The two arms' runs interleave in rounds of A B B A A B.
+
+| Host | Cell | Arm A games | Arm B games | Change | p99 ms at games (A / B) | Server vCPU at games (A / B) |
+| --- | --- | --- | --- | --- | --- | --- |
+| t4g.micro | G2 | 281 | 449 | +60% | 36.8 / 46.3 | 1.75 / 1.95 |
+| t4g.micro | G8 | 71 | 135 | +90% | 38.2 / 44.3 | 1.24 / 1.70 |
+| t4g.micro | G32 | 9 | 20 | +122% | 40.2 / 43.2 | 0.98 / 1.63 |
+| c7g.xlarge | G2 | 592 | 1,391 | +135% | 45.9 / 46.3 | 2.69 / 3.88 |
+| c7g.xlarge | G8 | 224 | 393 | +75% | 44.7 / 41.2 | 3.55 / 3.24 |
+| c7g.xlarge | G32 | 23 | 68 | +196% | 42.3 / 47.7 | 2.94 / 3.71 |
+
+- All 225 runs are valid, and every trip is a p99 trip. Arm A held each
+  start count and tripped at the next step.
+- At every trip, generator CPU was 13% or less of its host, and the largest
+  send lag was 54 ms.
+- At arm A's games count, arm B uses 16% to 31% less CPU per delivery on
+  the t4g.micro, and 33% to 62% less on the c7g.xlarge.
+- The step-4 diagnostic build, without the limiter's checks, held 440, 141,
+  1,449, and 399 rooms in G2 and G8. Arm B keeps the checks and holds 449,
+  135, 1,391, and 393. So almost all of the cost that step 4 removed was
+  the server-wide locks, not the checks' own work.
+
+Arm B holds more games in every cell on both hosts and fewer in none, so
+the change is accepted (#2028, `43d173fc`).
