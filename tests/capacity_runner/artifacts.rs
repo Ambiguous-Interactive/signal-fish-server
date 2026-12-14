@@ -1129,6 +1129,7 @@ fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<Outcome
         &plans,
         manifest.config.payload_bytes,
         manifest.config.payload_shape,
+        manifest.config.encoding,
     )?;
     let roster = plans
         .iter()

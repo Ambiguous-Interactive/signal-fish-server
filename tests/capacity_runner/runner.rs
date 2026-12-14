@@ -26,7 +26,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use signal_fish_server::protocol::{
-    ClientMessage, GameDataEncoding, PlayerId, ServerMessage, Topology, Transport,
+    decode_v3_binary_game_data, ClientMessage, GameDataEncoding, PlayerId, ServerMessage, Topology,
+    Transport,
 };
 // The runner's config delivery class and the wire enum share the token set;
 // the alias keeps the mapping at the one boundary where they meet.
@@ -808,6 +809,39 @@ pub(super) async fn run_with_capture(
                 .to_string(),
         );
     }
+    // A `v3-msgpack` run sends binary frames, which carry no delivery class:
+    // the binary lane is the reliable lane. Its ledger has the padding layout
+    // only, and the server must advertise MessagePack, or the negotiation
+    // refuses every peer and the cell measures nothing.
+    if config.encoding == Encoding::V3MessagePack {
+        if config.delivery_class != DeliveryClass::Reliable {
+            return Err(
+                "encoding \"v3-msgpack\" requires delivery class \"reliable\": binary frames \
+                 carry no class, so the binary lane is the reliable lane"
+                    .to_string(),
+            );
+        }
+        if config.payload_shape != PayloadShape::Padding {
+            return Err(
+                "encoding \"v3-msgpack\" requires payload shape \"padding\": the MessagePack \
+                 ledger has no float-heavy layout"
+                    .to_string(),
+            );
+        }
+        let message_pack_disabled = config
+            .server_overlay
+            .get("protocol")
+            .and_then(|protocol| protocol.get("enable_message_pack_game_data"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+        if message_pack_disabled {
+            return Err(
+                "encoding \"v3-msgpack\" requires the server overlay to keep \
+                 protocol.enable_message_pack_game_data enabled"
+                    .to_string(),
+            );
+        }
+    }
     // The unsupported-format experiment is a single-fault, v3, reliable cell:
     // binary frames carry no delivery class (the opaque lane is the reliable
     // lane), v2 recipients have no DeliveryReports to validate (advisories
@@ -860,8 +894,8 @@ pub(super) async fn run_with_capture(
     if config.churn != ChurnSchedule::None {
         if config.encoding == Encoding::V2Json {
             return Err(
-                "churn requires encoding \"v3-json\": only v3 receipts carry the per-epoch \
-                 stream stamps the oracle validates across a rejoin"
+                "churn requires a v3 encoding (\"v3-json\" or \"v3-msgpack\"): only v3 \
+                 receipts carry the per-epoch stream stamps the oracle validates across a rejoin"
                     .to_string(),
             );
         }
@@ -922,7 +956,12 @@ pub(super) async fn run_with_capture(
     // cross-talk).
     config.room_code_prefix = Some(room_code_prefix(&run_id));
     let (plans, churn_plan) = build_run_shape(&config)?;
-    validate_payload_size(&plans, config.payload_bytes, config.payload_shape)?;
+    validate_payload_size(
+        &plans,
+        config.payload_bytes,
+        config.payload_shape,
+        config.encoding,
+    )?;
     let roster: Vec<(String, u32)> = plans
         .iter()
         .map(|plan| (plan.name.clone(), plan.room))
@@ -1163,8 +1202,9 @@ pub(super) async fn run_with_capture(
                         == Some(RunConfig::peer_name(plan.room, plan.player).as_str());
                 // The experiment's opaque sender: peer 0 negotiates rkyv (the
                 // overlay enables it; the negotiation verifies the server
-                // advertised it).
-                let game_data_format = opaque_sender_format(config, plan.player);
+                // advertised it). A `v3-msgpack` run's peers all negotiate
+                // MessagePack.
+                let game_data_format = peer_game_data_format(config, plan.player);
                 async move {
                     let result = tokio::time::timeout_at(
                         preparation_deadline,
@@ -1405,7 +1445,8 @@ pub(super) async fn run_with_capture(
             })
             .collect();
         let is_slow_reader = slow_reader_name.as_deref() == Some(name.as_str());
-        let game_data_format = opaque_sender_format(&config, plan.player);
+        let game_data_format = peer_game_data_format(&config, plan.player);
+        let opaque_sender = opaque_sender_format(&config, plan.player).is_some();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         readiness.push(ready_rx);
         let progress = peer_progress
@@ -1429,7 +1470,8 @@ pub(super) async fn run_with_capture(
                 stall_senders: config.stall_senders,
                 experiment: ExperimentContext {
                     active: config.experiment == Some(Experiment::UnsupportedFormat),
-                    opaque_sender: game_data_format.is_some(),
+                    opaque_sender,
+                    message_pack: game_data_format == Some(GameDataEncoding::MessagePack),
                 },
                 game_data_format,
                 progress: Some(progress),
@@ -1980,6 +2022,16 @@ fn opaque_sender_format(config: &RunConfig, player: u32) -> Option<GameDataEncod
     }
 }
 
+/// The game-data format one peer negotiates: MessagePack for every peer of
+/// a `v3-msgpack` run, the experiment's opaque format for its sender, and
+/// `None` (JSON) otherwise.
+fn peer_game_data_format(config: &RunConfig, player: u32) -> Option<GameDataEncoding> {
+    match config.encoding {
+        Encoding::V3MessagePack => Some(GameDataEncoding::MessagePack),
+        Encoding::V2Json | Encoding::V3Json => opaque_sender_format(config, player),
+    }
+}
+
 /// One peer: connect (clamped for the designated reader hooks), negotiate
 /// (v3), join. Returns the sink, the receive half, the peer's own
 /// `PlayerId`, and the snapshot's per-member `(id, seq tail)` stamps for
@@ -2013,7 +2065,7 @@ async fn connect_and_join(
     let recv_buffer_bytes = designated.then_some(SLOW_READER_RECV_BUFFER_BYTES);
     let stream = dial(dialer, source, recv_buffer_bytes, progress).await?;
     let (mut sink, mut rx) = stream.split();
-    if encoding == Encoding::V3Json {
+    if encoding.is_v3() {
         authenticate_v3(&mut sink, &mut rx, game_data_format, progress).await?;
     }
     let joined = join_room(
@@ -2801,6 +2853,135 @@ impl ReliableOutgoingLedger {
     }
 }
 
+/// The MessagePack ledger's sequence slot: a `uint 64` marker and eight
+/// big-endian bytes for every sequence, so the slot never changes size.
+const MESSAGE_PACK_SEQ_BYTES: usize = 9;
+
+/// Bytes of a MessagePack ledger with an empty padding string: the map
+/// header, the three keys, the sender, the one-byte empty-string header, and
+/// the sequence slot. This is the smallest `payload_bytes` a sender holds.
+fn message_pack_metadata_bytes(sender: &str) -> Result<usize, String> {
+    let mut prefix = Vec::new();
+    write_message_pack_ledger_prefix(&mut prefix, sender)?;
+    Ok(prefix.len() + 1 + message_pack_seq_suffix_bytes())
+}
+
+/// The `seq` key and its fixed-width slot.
+fn message_pack_seq_suffix_bytes() -> usize {
+    1 + "seq".len() + MESSAGE_PACK_SEQ_BYTES
+}
+
+/// The map header, the sender entry, and the `padding` key.
+fn write_message_pack_ledger_prefix(buffer: &mut Vec<u8>, sender: &str) -> Result<(), String> {
+    let error = |error: rmp::encode::ValueWriteError| format!("encode MessagePack ledger: {error}");
+    rmp::encode::write_map_len(buffer, 3).map_err(error)?;
+    rmp::encode::write_str(buffer, "ledger_sender").map_err(error)?;
+    rmp::encode::write_str(buffer, sender).map_err(error)?;
+    rmp::encode::write_str(buffer, "padding").map_err(error)?;
+    Ok(())
+}
+
+/// One sender's MessagePack ledger payloads (#2042): the map
+/// `{"ledger_sender", "padding", "seq"}` with the JSON ledger's fields in the
+/// same key order. The sequence is always a fixed-width `uint 64` at the end,
+/// so only those eight bytes change between sends. The padding string's
+/// header and length together fill the rest: every payload is exactly
+/// `payload_bytes` long. Where the shortest header cannot reach a size (33
+/// bytes is a 32-byte fixstr or a 31-byte str8), the next wider header is
+/// used; MessagePack permits any header that holds the length.
+struct MessagePackOutgoingLedger {
+    template: Vec<u8>,
+}
+
+impl MessagePackOutgoingLedger {
+    fn new(sender: &str, payload_bytes: u32) -> Result<Self, String> {
+        let metadata_bytes = message_pack_metadata_bytes(sender)?;
+        let target = count_usize(payload_bytes);
+        if target < metadata_bytes {
+            return Err(format!(
+                "payload_bytes ({payload_bytes}) is below MessagePack ledger metadata size \
+                 ({metadata_bytes}) for {sender}"
+            ));
+        }
+        let mut template = Vec::with_capacity(target);
+        write_message_pack_ledger_prefix(&mut template, sender)?;
+        // Header plus padding characters fill the bytes left by the fixed parts.
+        let string_bytes = target - template.len() - message_pack_seq_suffix_bytes();
+        let padding = if string_bytes <= 32 {
+            template.push(0xa0 | u8::try_from(string_bytes - 1).expect("fixstr length"));
+            string_bytes - 1
+        } else if let Ok(len) = u8::try_from(string_bytes - 2) {
+            template.extend([0xd9, len]);
+            string_bytes - 2
+        } else if let Ok(len) = u16::try_from(string_bytes - 3) {
+            template.push(0xda);
+            template.extend(len.to_be_bytes());
+            string_bytes - 3
+        } else {
+            let len = u32::try_from(string_bytes - 5)
+                .map_err(|_| format!("payload_bytes ({payload_bytes}) exceeds a str32"))?;
+            template.push(0xdb);
+            template.extend(len.to_be_bytes());
+            string_bytes - 5
+        };
+        template.resize(template.len() + padding, b'x');
+        rmp::encode::write_str(&mut template, "seq")
+            .map_err(|error| format!("encode MessagePack ledger: {error}"))?;
+        rmp::encode::write_u64(&mut template, 0)
+            .map_err(|error| format!("encode MessagePack ledger: {error}"))?;
+        if template.len() != target {
+            return Err(format!(
+                "MessagePack ledger for {sender} is {} bytes, expected {target}",
+                template.len()
+            ));
+        }
+        Ok(Self { template })
+    }
+
+    /// The binary frame for one sequence and its application bytes (the
+    /// whole MessagePack payload, which is the whole message body).
+    fn encode(&self, seq: u64) -> (Message, u64) {
+        let mut payload = self.template.clone();
+        let slot = payload.len() - 8;
+        payload[slot..].copy_from_slice(&seq.to_be_bytes());
+        let application_bytes = count_u64(payload.len());
+        (Message::Binary(payload.into()), application_bytes)
+    }
+}
+
+/// Decode one MessagePack ledger payload back to its borrowed
+/// `(sender, seq)`. The payload must be exactly the three-field ledger map,
+/// in any key order and with any valid MessagePack headers, and nothing after
+/// it. Any other shape is `None`: the receipt then records an unidentified
+/// delivery, never a guessed one.
+fn decode_message_pack_ledger(payload: &[u8]) -> Option<(&str, u64)> {
+    use rmp::decode::{read_int, read_map_len, read_str_from_slice};
+
+    let mut rest = payload;
+    if read_map_len(&mut rest).ok()? != 3 {
+        return None;
+    }
+    let (mut sender, mut padding, mut seq) = (None, None, None);
+    for _ in 0..3 {
+        let (key, tail) = read_str_from_slice(rest).ok()?;
+        rest = tail;
+        match key {
+            "ledger_sender" if sender.is_none() => {
+                let (value, tail) = read_str_from_slice(rest).ok()?;
+                (sender, rest) = (Some(value), tail);
+            }
+            "padding" if padding.is_none() => {
+                let (value, tail) = read_str_from_slice(rest).ok()?;
+                (padding, rest) = (Some(value), tail);
+            }
+            "seq" if seq.is_none() => seq = Some(read_int::<u64, _>(&mut rest).ok()?),
+            _ => return None,
+        }
+    }
+    padding?;
+    rest.is_empty().then_some((sender?, seq?))
+}
+
 /// Reject an undersized target for any scheduled sequence before run effects.
 /// The check is O(1) per sender: replay runs it on manifest input before any
 /// host budget applies, so it never builds a float-heavy entity block.
@@ -2808,15 +2989,17 @@ pub(crate) fn validate_payload_size(
     plans: &[SenderPlan],
     payload_bytes: u32,
     shape: PayloadShape,
+    encoding: Encoding,
 ) -> Result<(), String> {
     for plan in plans {
         if let Some(seq) = plan.sends.last().map(|send| send.seq) {
-            let metadata_bytes = match shape {
-                PayloadShape::Padding => {
+            let metadata_bytes = match (encoding, shape) {
+                (Encoding::V3MessagePack, _) => message_pack_metadata_bytes(&plan.name)?,
+                (_, PayloadShape::Padding) => {
                     json_byte_count(&ledger_metadata(shape, &plan.name, seq, payload_bytes)?)
                         .map_err(|error| format!("serialize ledger metadata: {error}"))?
                 }
-                PayloadShape::FloatHeavy => float_heavy_minimum_bytes(&plan.name)?,
+                (_, PayloadShape::FloatHeavy) => float_heavy_minimum_bytes(&plan.name)?,
             };
             if count_usize(payload_bytes) < metadata_bytes {
                 return Err(format!("payload_bytes ({payload_bytes}) is below maximum scheduled ledger metadata size ({metadata_bytes}) for {} seq {seq}", plan.name));
@@ -2851,7 +3034,7 @@ struct PeerFacts {
 }
 
 /// The unsupported-format experiment context one peer's sends and inbound
-/// frames are classified under.
+/// frames are classified under, plus the peer's game-data format.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExperimentContext {
     /// The run executes the unsupported-format contract experiment.
@@ -2860,6 +3043,10 @@ pub(crate) struct ExperimentContext {
     /// it must never observe an unsupported-format advisory (it converts for
     /// nobody, and text reaches it format-blind).
     pub(crate) opaque_sender: bool,
+    /// This peer negotiated MessagePack game data (a `v3-msgpack` run): it
+    /// sends binary MessagePack ledgers, and each binary frame it receives
+    /// is a v3 binary envelope around one.
+    pub(crate) message_pack: bool,
 }
 
 /// One churn cycle for one peer: the peer disconnects at `disconnect_us`,
@@ -2967,9 +3154,12 @@ async fn peer_task(
     // Generator failure stops sends for every later incarnation. Keep the
     // socket and its inbound evidence alive through the normal lifecycle.
     let mut outbound_stopped = false;
+    let message_pack_ledger = (!plan.sends.is_empty() && facts.experiment.message_pack)
+        .then(|| MessagePackOutgoingLedger::new(&plan.name, facts.payload_bytes));
     let reliable_ledger = (!plan.sends.is_empty()
         && facts.delivery_class == DeliveryClass::Reliable
-        && !facts.experiment.opaque_sender)
+        && !facts.experiment.opaque_sender
+        && !facts.experiment.message_pack)
         .then(|| ReliableOutgoingLedger::new(&plan.name, facts.payload_bytes, facts.payload_shape));
     let mut outgoing_ledger = None;
     let epoch = match ready_for_epoch(ready, &mut start).await {
@@ -3151,10 +3341,12 @@ async fn peer_task(
                         }
                     };
 
-                    let encoded = match &reliable_ledger {
-                        Some(Ok(ledger)) => ledger.encode(send.seq),
-                        Some(Err(detail)) => Err(detail.clone()),
-                        None => match outgoing_ledger.get_or_insert_with(|| {
+                    let encoded = match (&message_pack_ledger, &reliable_ledger) {
+                        (Some(Ok(ledger)), _) => Ok(ledger.encode(send.seq)),
+                        (Some(Err(detail)), _) => Err(detail.clone()),
+                        (None, Some(Ok(ledger))) => ledger.encode(send.seq),
+                        (None, Some(Err(detail))) => Err(detail.clone()),
+                        (None, None) => match outgoing_ledger.get_or_insert_with(|| {
                             OutgoingLedger::new(
                                 &plan.name,
                                 facts.payload_bytes,
@@ -3552,6 +3744,51 @@ impl GameDataReceipt<'_> {
     }
 }
 
+/// Record one binary delivery of a `v3-msgpack` run (#2042): decode the
+/// server's v3 binary envelope, then the MessagePack ledger inside it. The
+/// envelope's `seq` is the server stamp, and the registry names the sender's
+/// incarnation, as for a JSON delivery. The application bytes are the
+/// MessagePack payload; the frame body is the whole binary message. A frame
+/// that is not a MessagePack envelope breaks the wire contract and ends the
+/// session, like a malformed text frame.
+fn record_message_pack_delivery(
+    recipient: &ReceiptName,
+    wire: &[u8],
+    registry: &SenderRegistry,
+    received_us: u64,
+    log: &EventLog,
+) -> bool {
+    let envelope = match decode_v3_binary_game_data(wire) {
+        Ok(envelope) if envelope.encoding == GameDataEncoding::MessagePack => envelope,
+        Ok(envelope) => {
+            log.push_fault(InvalidReason::MalformedServerFrame {
+                recipient: recipient.to_string(),
+                detail: format!(
+                    "binary GameData carries a {:?} payload; the run negotiated MessagePack",
+                    envelope.encoding
+                ),
+            });
+            return false;
+        }
+        Err(detail) => {
+            log.push_fault(InvalidReason::MalformedServerFrame {
+                recipient: recipient.to_string(),
+                detail,
+            });
+            return false;
+        }
+    };
+    GameDataReceipt {
+        from_player: envelope.from_player,
+        ledger: decode_message_pack_ledger(&envelope.payload),
+        server_seq: Some(envelope.seq),
+        received_us,
+        application_bytes: count_u64(envelope.payload.len()),
+        encoded_frame_body_bytes: count_u64(wire.len()),
+    }
+    .record(recipient, registry, log)
+}
+
 /// Handle one inbound server frame: record the delivery with its same-clock
 /// receipt time and the sending incarnation resolved through the registry,
 /// resolve gap reports the same way, and account server rejections. Under
@@ -3569,6 +3806,11 @@ pub(crate) async fn handle_inbound(
     experiment: ExperimentContext,
 ) -> bool {
     let received_us = micros(epoch.elapsed());
+    if experiment.message_pack {
+        if let Ok(Message::Binary(wire)) = &frame {
+            return record_message_pack_delivery(recipient, wire, registry, received_us, log);
+        }
+    }
     if let Ok(Message::Text(text)) = &frame {
         if let Some(frame) = borrow_ledger_frame(text) {
             return GameDataReceipt {
@@ -4943,7 +5185,7 @@ mod session_poll_tests {
                     };
                     let message: ClientMessage = serde_json::from_str(&frame).unwrap();
                     match encoding {
-                        Encoding::V3Json => {
+                        Encoding::V3Json | Encoding::V3MessagePack => {
                             assert!(matches!(message, ClientMessage::Authenticate { .. }))
                         }
                         Encoding::V2Json => {
@@ -5624,15 +5866,30 @@ mod session_poll_tests {
         config.payload_shape = PayloadShape::FloatHeavy;
         let (plans, _) = crate::schedule::build_run_shape(&config).expect("plans");
         let minimum = u32::try_from(float_heavy_minimum_bytes("r0p0").unwrap()).unwrap();
-        assert!(validate_payload_size(&plans, minimum - 1, PayloadShape::FloatHeavy).is_err());
+        assert!(validate_payload_size(
+            &plans,
+            minimum - 1,
+            PayloadShape::FloatHeavy,
+            Encoding::V3Json
+        )
+        .is_err());
         assert!(ledger_application_data(PayloadShape::FloatHeavy, "r0p0", 0, minimum - 1).is_err());
-        assert!(validate_payload_size(&plans, minimum, PayloadShape::FloatHeavy).is_ok());
+        assert!(
+            validate_payload_size(&plans, minimum, PayloadShape::FloatHeavy, Encoding::V3Json)
+                .is_ok()
+        );
         for seq in [0, u64::MAX] {
             let data =
                 ledger_application_data(PayloadShape::FloatHeavy, "r0p0", seq, minimum).unwrap();
             assert_eq!(data["entities"].as_array().map(Vec::len), Some(1));
         }
-        assert!(validate_payload_size(&plans, u32::MAX, PayloadShape::FloatHeavy).is_ok());
+        assert!(validate_payload_size(
+            &plans,
+            u32::MAX,
+            PayloadShape::FloatHeavy,
+            Encoding::V3Json
+        )
+        .is_ok());
     }
 
     #[test]
@@ -5761,6 +6018,7 @@ mod session_poll_tests {
                 experiment: ExperimentContext {
                     active: false,
                     opaque_sender: false,
+                    message_pack: false,
                 },
                 game_data_format: None,
                 progress: None,
@@ -5894,7 +6152,8 @@ mod session_poll_tests {
                     &log,
                     ExperimentContext {
                         active: false,
-                        opaque_sender: false
+                        opaque_sender: false,
+                        message_pack: false
                     }
                 )
                 .await
@@ -5965,7 +6224,8 @@ mod session_poll_tests {
                         &log,
                         ExperimentContext {
                             active: false,
-                            opaque_sender: false
+                            opaque_sender: false,
+                            message_pack: false
                         },
                     )
                     .await
@@ -6722,6 +6982,7 @@ mod session_poll_tests {
                 ExperimentContext {
                     active: false,
                     opaque_sender: false,
+                    message_pack: false,
                 },
             )
             .await;
@@ -6927,6 +7188,7 @@ mod session_poll_tests {
                     experiment: ExperimentContext {
                         active: false,
                         opaque_sender: false,
+                        message_pack: false,
                     },
                     game_data_format: None,
                     progress: Some(progress.clone()),
@@ -7332,7 +7594,8 @@ mod session_poll_tests {
                     &log,
                     ExperimentContext {
                         active: false,
-                        opaque_sender: false
+                        opaque_sender: false,
+                        message_pack: false
                     }
                 )
                 .await
@@ -7855,5 +8118,300 @@ mod session_poll_tests {
             .expect_err("missing epoch is a preparation failure");
         assert!(error.contains("epoch channel closed"), "{error}");
         ready_rx.await.expect("readiness was reported");
+    }
+}
+
+#[cfg(test)]
+mod message_pack_tests {
+    use super::*;
+    use signal_fish_server::protocol::{
+        DeliveryGap, DeliveryGapReason, DeliveryReportPayload, V3BinaryGameDataFrame,
+    };
+
+    /// The server's v3 binary envelope around one client payload, encoded
+    /// the way the server encodes it (named MessagePack fields).
+    fn server_envelope(from_player: PlayerId, payload: &[u8], seq: u64, epoch: u32) -> Vec<u8> {
+        rmp_serde::to_vec_named(&V3BinaryGameDataFrame {
+            from_player,
+            encoding: GameDataEncoding::MessagePack,
+            payload: payload.to_vec(),
+            seq,
+            epoch,
+        })
+        .expect("server envelope")
+    }
+
+    fn binary_body(frame: Message) -> Vec<u8> {
+        match frame {
+            Message::Binary(bytes) => bytes.to_vec(),
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+    }
+
+    const MESSAGE_PACK: ExperimentContext = ExperimentContext {
+        active: false,
+        opaque_sender: false,
+        message_pack: true,
+    };
+
+    /// #2042: every MessagePack ledger frame is one binary message of exactly
+    /// `payload_bytes`, holds one valid MessagePack map with the JSON
+    /// ledger's fields, and decodes back to its `(sender, seq)`. The sizes
+    /// cover every string-header boundary of the padding.
+    #[test]
+    fn message_pack_ledger_frames_are_exact_binary_maps_that_round_trip() {
+        for sender in ["r0p0", "r998p15", "r\"鱼\\"] {
+            let minimum = message_pack_metadata_bytes(sender).expect("metadata");
+            let minimum = u32::try_from(minimum).expect("small metadata");
+            let mut sizes: Vec<u32> = (minimum..minimum + 70).collect();
+            sizes.extend(250..=262);
+            sizes.extend(65_530..=65_545);
+            sizes.extend([96, 256, 1_024, 16_384]);
+            for payload_bytes in sizes {
+                let ledger = MessagePackOutgoingLedger::new(sender, payload_bytes).expect("ledger");
+                for seq in [0, 1, 127, 128, 255, 256, 65_536, u64::MAX] {
+                    let (frame, application_bytes) = ledger.encode(seq);
+                    let body = binary_body(frame);
+                    assert_eq!(body.len(), count_usize(payload_bytes), "{sender} {seq}");
+                    assert_eq!(application_bytes, u64::from(payload_bytes));
+                    // One complete MessagePack value with no trailing bytes.
+                    let mut cursor = std::io::Cursor::new(&body[..]);
+                    let value: serde_json::Value =
+                        rmp_serde::decode::from_read(&mut cursor).expect("valid MessagePack");
+                    assert_eq!(cursor.position(), count_u64(body.len()), "{sender} {seq}");
+                    let fields = value.as_object().expect("a MessagePack map");
+                    assert_eq!(
+                        fields.keys().collect::<Vec<_>>(),
+                        ["ledger_sender", "padding", "seq"]
+                    );
+                    assert_eq!(fields["ledger_sender"], sender);
+                    assert_eq!(fields["seq"], seq);
+                    let padding = fields["padding"].as_str().expect("padding text");
+                    assert!(padding.bytes().all(|byte| byte == b'x'));
+                    assert_eq!(decode_message_pack_ledger(&body), Some((sender, seq)));
+                }
+            }
+            let error = MessagePackOutgoingLedger::new(sender, minimum - 1)
+                .err()
+                .expect("undersized payload");
+            assert!(error.contains("ledger metadata size"), "{error}");
+        }
+        // A sender that needs a str8 header still sizes exactly.
+        let long = "r".repeat(40);
+        let minimum = message_pack_metadata_bytes(&long).expect("metadata");
+        let ledger = MessagePackOutgoingLedger::new(&long, u32::try_from(minimum).unwrap())
+            .expect("exact minimum");
+        let body = binary_body(ledger.encode(u64::MAX).0);
+        assert_eq!(body.len(), minimum);
+        assert_eq!(
+            decode_message_pack_ledger(&body),
+            Some((long.as_str(), u64::MAX))
+        );
+        for payload in [
+            &[][..],
+            &[0xc1],
+            &rmp_serde::to_vec_named(&json!({"ledger_sender": "r0p0", "seq": 1})).unwrap(),
+            &rmp_serde::to_vec_named(&json!({
+                "ledger_sender": "r0p0", "padding": "", "seq": 1, "extra": 0
+            }))
+            .unwrap(),
+            &rmp_serde::to_vec_named(&json!({"ledger_sender": "r0p0", "padding": "", "seq": -1}))
+                .unwrap(),
+        ] {
+            assert_eq!(decode_message_pack_ledger(payload), None, "{payload:?}");
+        }
+    }
+
+    /// The payload size check before a run uses the MessagePack layout: it
+    /// admits the exact minimum and refuses one byte less.
+    #[test]
+    fn message_pack_payload_size_validation_uses_the_binary_layout() {
+        let mut config = crate::scenario_config(Encoding::V3MessagePack);
+        config.rooms = 2;
+        let (plans, _) = crate::schedule::build_run_shape(&config).expect("plans");
+        let minimum = plans
+            .iter()
+            .map(|plan| message_pack_metadata_bytes(&plan.name).expect("metadata"))
+            .max()
+            .expect("senders");
+        let minimum = u32::try_from(minimum).unwrap();
+        let encoding = Encoding::V3MessagePack;
+        assert!(validate_payload_size(&plans, minimum, PayloadShape::Padding, encoding).is_ok());
+        let error = validate_payload_size(&plans, minimum - 1, PayloadShape::Padding, encoding)
+            .expect_err("undersized MessagePack payload");
+        assert!(error.contains("ledger metadata size"), "{error}");
+        // The JSON layout keeps its own, larger minimum.
+        assert!(
+            validate_payload_size(&plans, minimum, PayloadShape::Padding, Encoding::V3Json)
+                .is_err()
+        );
+    }
+
+    /// #2042: a server-shaped v3 binary envelope around a ledger frame
+    /// records one exact receipt: the registered sender and incarnation, the
+    /// ledger sequence, the server's stamp, the MessagePack payload as the
+    /// application bytes, and the whole binary message as the frame body.
+    #[tokio::test]
+    async fn message_pack_envelopes_record_exact_receipts_through_the_registry() {
+        let player = PlayerId::new_v4();
+        let recipient: ReceiptName = "r0p1".into();
+        let sender: ReceiptName = "r0p0".into();
+        let registry: SenderRegistry =
+            Arc::new(dashmap::DashMap::from_iter([(player, (sender.clone(), 2))]));
+        let epoch = Instant::now();
+        let log = Arc::new(EventLog::new());
+        let ledger = MessagePackOutgoingLedger::new(&sender, 96).expect("ledger");
+        let mut frame_bytes = Vec::new();
+        for seq in 0..3 {
+            let payload = binary_body(ledger.encode(seq).0);
+            let wire = server_envelope(player, &payload, seq + 1, 1);
+            let decoded = decode_v3_binary_game_data(&wire).expect("strict envelope");
+            assert_eq!((decoded.from_player, decoded.seq), (player, seq + 1));
+            assert_eq!(
+                decode_message_pack_ledger(&decoded.payload),
+                Some((sender.as_str(), seq))
+            );
+            frame_bytes.push(count_u64(wire.len()));
+            assert!(
+                handle_inbound(
+                    &recipient,
+                    Ok(Message::Binary(wire.into())),
+                    &registry,
+                    epoch,
+                    &log,
+                    MESSAGE_PACK,
+                )
+                .await
+            );
+        }
+        // Control messages stay JSON text in a MessagePack run.
+        let report = ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
+            gaps: vec![DeliveryGap {
+                from_player: player,
+                epoch: 1,
+                from_seq: 4,
+                to_seq: 5,
+                reason: DeliveryGapReason::UnsupportedFormat,
+            }],
+            ..Default::default()
+        }));
+        assert!(
+            handle_inbound(
+                &recipient,
+                Ok(Message::Text(
+                    serde_json::to_string(&report).unwrap().into()
+                )),
+                &registry,
+                epoch,
+                &log,
+                MESSAGE_PACK,
+            )
+            .await
+        );
+        let records = log.take_records();
+        assert!(records.faults.is_empty(), "{:?}", records.faults);
+        assert_eq!(records.gaps.len(), 1);
+        assert_eq!(
+            (
+                records.gaps[0].epoch,
+                records.gaps[0].from_seq,
+                records.gaps[0].to_seq
+            ),
+            (2, 4, 5)
+        );
+        assert_eq!(records.receipts.len(), 3);
+        for ((seq, receipt), frame_bytes) in (0..).zip(&records.receipts).zip(frame_bytes) {
+            assert_eq!(receipt.recipient, recipient);
+            assert_eq!(receipt.sender, sender);
+            assert_eq!(receipt.seq, seq);
+            assert_eq!(receipt.server_seq, seq + 1);
+            assert_eq!(
+                receipt.epoch, 2,
+                "the registry incarnation names the stream"
+            );
+            assert_eq!(receipt.application_bytes, 96);
+            assert_eq!(receipt.encoded_frame_body_bytes, frame_bytes);
+        }
+    }
+
+    /// A binary delivery that is not an exact MessagePack ledger envelope is a
+    /// recorded fault, never a silent receipt; outside a MessagePack run a
+    /// binary frame keeps its old handling.
+    #[tokio::test]
+    async fn message_pack_runs_refuse_malformed_binary_deliveries() {
+        let player = PlayerId::new_v4();
+        let recipient: ReceiptName = "r0p1".into();
+        let registry: SenderRegistry =
+            Arc::new(dashmap::DashMap::from_iter([(player, ("r0p0".into(), 1))]));
+        let epoch = Instant::now();
+        let ledger = binary_body(
+            MessagePackOutgoingLedger::new("r0p0", 96)
+                .expect("ledger")
+                .encode(0)
+                .0,
+        );
+        let mut json_encoded = rmp_serde::to_vec_named(&V3BinaryGameDataFrame {
+            from_player: player,
+            encoding: GameDataEncoding::Json,
+            payload: ledger.clone(),
+            seq: 1,
+            epoch: 1,
+        })
+        .unwrap();
+        let not_a_ledger = server_envelope(
+            player,
+            &rmp_serde::to_vec_named(&json!({"x": 1})).unwrap(),
+            1,
+            1,
+        );
+        let unknown_sender = server_envelope(PlayerId::new_v4(), &ledger, 1, 1);
+        for (wire, survives, expected) in [
+            (vec![0xc1], false, "malformed_server_frame"),
+            (
+                std::mem::take(&mut json_encoded),
+                false,
+                "malformed_server_frame",
+            ),
+            (not_a_ledger, true, "unidentified_game_data"),
+            (unknown_sender, true, "unidentified_game_data"),
+        ] {
+            let log = Arc::new(EventLog::new());
+            let survived = handle_inbound(
+                &recipient,
+                Ok(Message::Binary(wire.into())),
+                &registry,
+                epoch,
+                &log,
+                MESSAGE_PACK,
+            )
+            .await;
+            assert_eq!(survived, survives, "{expected}");
+            let records = log.take_records();
+            assert!(records.receipts.is_empty());
+            assert_eq!(records.faults.len(), 1, "{:?}", records.faults);
+            let fault = serde_json::to_value(&records.faults[0]).unwrap();
+            assert_eq!(fault["kind"], expected, "{fault}");
+        }
+        // A JSON run keeps ignoring a binary frame, as before #2042.
+        let log = Arc::new(EventLog::new());
+        assert!(
+            handle_inbound(
+                &recipient,
+                Ok(Message::Binary(
+                    server_envelope(player, &ledger, 1, 1).into()
+                )),
+                &registry,
+                epoch,
+                &log,
+                ExperimentContext {
+                    active: false,
+                    opaque_sender: false,
+                    message_pack: false,
+                },
+            )
+            .await
+        );
+        let records = log.take_records();
+        assert!(records.receipts.is_empty() && records.faults.is_empty());
     }
 }

@@ -28,6 +28,12 @@ pub enum Encoding {
     /// v3 clients: `Authenticate` + `ProtocolInfo` negotiation over `/v3/ws`,
     /// JSON frames.
     V3Json,
+    /// v3 clients that negotiate MessagePack game data over `/v3/ws` (#2042).
+    /// Each game-data message is a binary frame that holds a MessagePack
+    /// ledger map; each delivery arrives in the server's v3 binary envelope.
+    /// Control messages stay JSON text. Binary frames carry no delivery
+    /// class, so these runs use the reliable class only.
+    V3MessagePack,
 }
 
 impl Encoding {
@@ -35,7 +41,15 @@ impl Encoding {
     pub fn ws_path(self) -> &'static str {
         match self {
             Encoding::V2Json => "/v2/ws",
-            Encoding::V3Json => "/v3/ws",
+            Encoding::V3Json | Encoding::V3MessagePack => "/v3/ws",
+        }
+    }
+
+    /// The peers negotiate protocol v3 (`Authenticate` + `ProtocolInfo`).
+    pub fn is_v3(self) -> bool {
+        match self {
+            Encoding::V2Json => false,
+            Encoding::V3Json | Encoding::V3MessagePack => true,
         }
     }
 
@@ -43,9 +57,10 @@ impl Encoding {
         match raw {
             "v2-json" => Ok(Encoding::V2Json),
             "v3-json" => Ok(Encoding::V3Json),
+            "v3-msgpack" => Ok(Encoding::V3MessagePack),
             other => Err(format!(
-                "unsupported encoding {other:?} (expected \"v2-json\" or \"v3-json\"; \
-                 MessagePack cohorts are a later C2 slice)"
+                "unsupported encoding {other:?} (expected \"v2-json\", \"v3-json\", or \
+                 \"v3-msgpack\")"
             )),
         }
     }
@@ -313,7 +328,8 @@ pub struct RunConfig {
     pub rooms: u32,
     pub players_per_room: u32,
     pub encoding: Encoding,
-    /// Exact compact JSON bytes of GameData.data, including ledger metadata.
+    /// Exact compact JSON bytes of GameData.data, including ledger metadata
+    /// (`v3-msgpack`: exact MessagePack bytes of the binary payload).
     pub payload_bytes: u32,
     /// The JSON shape that fills `payload_bytes`.
     #[serde(default)]
@@ -769,7 +785,7 @@ impl RunConfig {
     ///
     /// `ENDPOINT` (optional), `EXTERNAL_HOST_EVIDENCE` (optional JSON file,
     /// embedded before the run; requires `ENDPOINT`), `SEED`, `ROOMS`, `PLAYERS`, `ENCODING`
-    /// (`v2-json` | `v3-json`), `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` (`padding` |
+    /// (`v2-json` | `v3-json` | `v3-msgpack`), `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` (`padding` |
     /// `float-heavy`), `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
     /// `tick-aligned`), `CLASS`
     /// (`reliable` | `latest` | `volatile`), `EXPERIMENT`
@@ -1357,5 +1373,33 @@ mod room_code_tests {
         assert!(parse_source_addrs("10.0.0.5,host")
             .unwrap_err()
             .contains("host"));
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    /// #2042: `v3-msgpack` parses into a v3 encoding on the v3 endpoint, and
+    /// an unknown value names every accepted encoding.
+    #[test]
+    fn v3_msgpack_parses_as_a_v3_encoding() {
+        for (raw, encoding, path, v3) in [
+            ("v2-json", Encoding::V2Json, "/v2/ws", false),
+            ("v3-json", Encoding::V3Json, "/v3/ws", true),
+            ("v3-msgpack", Encoding::V3MessagePack, "/v3/ws", true),
+        ] {
+            assert_eq!(Encoding::parse(raw), Ok(encoding));
+            assert_eq!(encoding.ws_path(), path);
+            assert_eq!(encoding.is_v3(), v3);
+        }
+        for raw in ["", "msgpack", "v3-messagepack", "V3MessagePack"] {
+            let error = Encoding::parse(raw).unwrap_err();
+            assert!(error.contains("\"v3-msgpack\""), "{error}");
+        }
+        assert_eq!(
+            serde_json::to_value(Encoding::V3MessagePack).unwrap(),
+            "V3MessagePack"
+        );
     }
 }
