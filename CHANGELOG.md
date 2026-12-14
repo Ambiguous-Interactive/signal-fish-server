@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Each connection keeps one idle-deadline timer instead of arming a new timer for each received frame. A delivery skips the per-connection
   statistics lookup while no connection tracks statistics, and the relay checks the sender's epoch in the same map access that advances its
   sequence. Delivery order, deadlines and counters do not change (#2018).
+- The configuration recipes recommend `message_pack` game data to clients that can send binary frames: on a network-bound t4g.micro it gives
+  6-9% more rooms than v3 JSON (#2042).
 
 ## [0.16.2] - 2026-12-13
 

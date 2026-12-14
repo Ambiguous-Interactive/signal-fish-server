@@ -436,6 +436,11 @@ High-rate game data (rollback netcode): choose the v3 JSON delivery class by mea
 a stable per-stream key; use `volatile` only when an omission is acceptable. Raw binary frames are always reliable. Reliable traffic waits when `send_queue_capacity` fills, while
 `latest` and `volatile` never pace the sender and account for every omission in a prior exact `DeliveryReport`.
 
+Fewer bytes per message: a client that can send binary game data should request `"game_data_format": "message_pack"` in `Authenticate`. Each relayed message is then a v3
+binary frame, with an envelope about 31 bytes smaller on each delivery and 36 bytes smaller on each send than v3 JSON. On a network-bound host, this gives more rooms per server
+(6-9% more on a t4g.micro at its sustained rate, see [games per server](development/games-per-server.md#2042-v3-messagepack-frames)). Recipients that negotiated JSON still get
+JSON. Binary game data is always `reliable` ([protocol](protocol.md#gamedatabinary)), so this applies to reliable streams.
+
 Size `send_queue_capacity` for burst headroom, but keep it consistent with `max_sojourn_ms`: reliable traffic closes once its oldest reliable queued or batched item cannot complete
 within 15 seconds. Control uses its own enqueue age; latest/volatile queue age is handled by the class policy and gets a 15-second write-progress budget only after selection. For a
 measured drain rate and encoded WebSocket-frame size, check `(socket_bytes_ahead + capacity * frame_bytes) / drain_bytes_per_second <= max_sojourn_seconds`. Apply the data capacity
