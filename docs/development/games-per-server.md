@@ -394,3 +394,65 @@ build. Inclusive shares of server CPU:
 The new order for #2014 follows the t4g.micro shares: #2018 (per-message
 bookkeeping, which includes most of the atomic helper calls), then #2020
 (fan-out), and then #2022.
+
+### #2043 inline LSE atomics (experiment)
+
+The generic aarch64 release build calls an outlined helper in `lse.S` for
+each atomic operation. On the t4g.micro, these helpers have 23-27% of
+samples. #2043 tested whether the call is the cost. Arm B (`pgolse`, sha256
+`471242b0d07affc4...`) is the same PGO release build with LSE atomics
+inline. Arm A is `pgo` (`4157ed09f7ea2659...`). Both arms swept G2, G32,
+and G128 on both hosts, by the rule registered on #2043.
+
+| Host | Cell | Arm A games | Arm B games | CPU per delivery at A's games (A / B) |
+| --- | --- | --- | --- | --- |
+| t4g.micro | G2 | 493 | 493 | 32.86 / 32.84 µs |
+| t4g.micro | G32 | 24 | 24 | 3.76 / 3.71 µs |
+| t4g.micro | G128 | 2 | 2 | 2.60 / 2.48 µs |
+| c7g.xlarge | G2 | 1,530 | 1,530 | 21.07 / 21.04 µs |
+| c7g.xlarge | G32 | 68 | 68 | 2.45 / 2.43 µs |
+| c7g.xlarge | G128 | 5 | 5 | 1.49 / 1.49 µs |
+
+- All 78 runs are valid, and every trip is a p99 trip. Each generator
+  stayed below 70% of its host, and the largest send lag was 55 ms.
+- Games are equal in every cell, and CPU per delivery differs by less than
+  5%. The experiment rule asks for 15% more games in a t4g.micro cell, so
+  the experiment is rejected. Releases stay generic aarch64.
+- Inlining the same instructions saves nothing measurable. So the helper
+  samples mark where the atomic operations are, not a cost of the call. The
+  lever is fewer atomic operations and the cache-line transfers that come
+  with them.
+
+### #2039 host choice (games per dollar)
+
+Window 12 swept G2, G8, G32, and GI with the PGO build `pgo` on five more
+Graviton hosts, by the #2016 sweep rule (12 s runs). All runs are valid.
+Prices are us-west-1 on-demand for 730 hours. In unlimited mode, a
+t4g.micro at full CPU pays $0.04 for each vCPU-hour above its 10% baseline.
+
+| Host | $/month | G2 | G8 | G32 | GI | G2 games per $10/month |
+| --- | --- | --- | --- | --- | --- | --- |
+| t4g.micro | 7.30 idle; 59.86 at full CPU | 493 | 148 | 22 | 431 | 82.4 |
+| c6g.medium | 30.95 | 344 | 103 | 16 | 269 | 111.1 |
+| c7g.medium | 32.92 | 592 | 162 | 25 | 422 | 179.8 |
+| c8g.medium | 36.21 | 539 | 148 | 25 | 422 | 148.9 |
+| c7g.large | 65.77 | 772 | 211 | 38 | 651 | 117.4 |
+| c8g.large | 72.34 | 965 | 280 | 44 | 815 | 133.4 |
+| c7g.xlarge | 131.55 | 1,530 | 432 | 68 | 1,345 | 116.3 |
+
+A sustained test ran 60 s runs back to back for 60 minutes at the 12 s
+games:
+
+- The t4g.micro held 493 G2 rooms (40 of 41 runs passed) at 214 Mbit/s
+  out, with no `bw_out_allowance_exceeded` event.
+- The c7g.medium held 592 G2 rooms (36 of 39 runs passed).
+- GI on the t4g.micro tripped three runs in a row at 431 after 36 minutes,
+  with steady CPU and traffic. The sweep that followed held 428.
+
+So the 12 s games hold for at least 60 minutes, within one sweep step.
+
+Egress at $0.09/GB costs 75 to 1,350 times as much as compute for an active
+room: G2 sends 458 bytes per delivery of a 256-byte payload, about $13 per
+room-month. Under sustained load, the c7g.medium gives the most games per
+dollar. The t4g.micro gives the most for idle and lobby rooms, which stay
+near its CPU baseline. The full result is on #2039.
