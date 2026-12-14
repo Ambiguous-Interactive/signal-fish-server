@@ -451,8 +451,17 @@ games:
 
 So the 12 s games hold for at least 60 minutes, within one sweep step.
 
+Later in the window, the t4g.micro's outbound bandwidth allowance ran out
+(05:02 UTC, after about 5 hours of mixed load, including 60 minutes at
+214 Mbit/s). `bw_out_allowance_exceeded` rose from 86 to 8.8 million in 48
+minutes, and the host then sent about 85-90 Mbit/s. At that rate, G8 holds
+24 rooms (measured), and at the measured bytes per delivery G2 holds about
+197 and G32 about 1. So a t4g.micro's 12 s games in G2-G32 are burst
+capacity. Its sustained capacity for live rooms is bound by its network.
+
 Egress at $0.09/GB costs 75 to 1,350 times as much as compute for an active
 room: G2 sends 458 bytes per delivery of a 256-byte payload, about $13 per
 room-month. Under sustained load, the c7g.medium gives the most games per
 dollar. The t4g.micro gives the most for idle and lobby rooms, which stay
-near its CPU baseline. The full result is on #2039.
+near its CPU baseline and its network allowance. The full result and the
+correction are on #2039.
