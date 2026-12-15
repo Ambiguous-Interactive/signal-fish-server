@@ -235,6 +235,7 @@ What it does and how to enable it:
 - `scheme` selects the per-frame signing scheme (default `server_nonce_hkdf_sha256`). The legacy `sec_websocket_key_sha256` value is still parsed to produce an actionable migration
   error, but an enabled server rejects it because it has no server freshness.
 - Every token-bound binary frame uses the signed MessagePack envelope described below. A raw legacy binary frame is unauthorized whether or not fingerprint binding is enabled.
+  A connection that negotiated `compact_game_data` uses the compact tag instead (see [compact frames](#compact-frames)).
 
 > **Token binding requires TLS to authenticate.**
 > The connection key is derived from the client key plus a
@@ -323,6 +324,16 @@ Normative binary golden using the same key/nonce, sequence 2, inner payload hex 
 - signature: `7/4RSNk/Euc4JnPJqlrMVDqp1l8oLXl+A8jAqDZIt1A=`
 - complete named-field MessagePack envelope (hex):
   `82ad746f6b656e5f62696e64696e6785a776657273696f6e02a6736368656d65b87365727665725f6e6f6e63655f686b64665f736861323536a873657175656e636502a97369676e6174757265d92c372f3452534e6b2f457563344a6e504a716c724d56447170316c386f4c586c2b41386a4171445a497431413dab66696e6765727072696e74c0a77061796c6f6164c40781a46461746101`
+
+### Compact frames
+
+A token-bound connection that negotiated `compact_game_data` ([protocol](protocol.md#compact-game-data)) sends each binary frame as a compact frame with a 16-byte tag at the
+end. It does not use the MessagePack envelope. The tag is the first 16 bytes of HMAC-SHA-256 under the derived key, with the domain `signalfish.tokenbinding.v2\0compact\0`, the
+sequence as a big-endian u64, the frame bytes before the tag, and in fingerprint mode the fingerprint hex. The frame does not carry the sequence: the tag signs the next value of
+the shared counter. So JSON sequence 1 followed by a compact frame signed with sequence 2 is valid. The server checks the tag in constant time. A wrong tag closes the connection
+and does not advance the sequence.
+
+Normative compact golden (key bytes `00 01 02 ... 1f`, sequence 258, frame `05 07 81 a1 78 01`, no fingerprint): tag `13 39 c3 39 d5 46 33 df 2b 33 55 6f 92 27 19 cf`.
 
 Client impact: when `enabled` but not `required`, none — non-participating clients are unaffected. When `required`, clients **must** implement the subprotocol, so roll that out
 fleet-wide first. Start with `enabled=true, required=false`, confirm clients negotiate it, then tighten.
@@ -433,13 +444,18 @@ same-key values; `reliable`, `volatile`, and control are still flushed immediate
 production — it reclaims zombie sockets (`0` disables it); `auth_timeout_secs` must be between 5 and 60.
 
 High-rate game data (rollback netcode): choose the v3 JSON delivery class by meaning. Keep commands and critical events `reliable`; send frequently replaced state as `latest` with
-a stable per-stream key; use `volatile` only when an omission is acceptable. Raw binary frames are always reliable. Reliable traffic waits when `send_queue_capacity` fills, while
+a stable per-stream key; use `volatile` only when an omission is acceptable. Legacy binary frames are always reliable; compact binary frames carry a class. Reliable traffic waits
+when `send_queue_capacity` fills, while
 `latest` and `volatile` never pace the sender and account for every omission in a prior exact `DeliveryReport`.
 
 Fewer bytes per message: a client that can send binary game data should request `"game_data_format": "message_pack"` in `Authenticate`. Each relayed message is then a v3
 binary frame, with an envelope about 31 bytes smaller on each delivery and 36 bytes smaller on each send than v3 JSON. On a network-bound host, this gives more rooms per server
 (6-9% more on a t4g.micro at its sustained rate, see [games per server](development/games-per-server.md#2042-v3-messagepack-frames)). Recipients that negotiated JSON still get
 JSON. Binary game data is always `reliable` ([protocol](protocol.md#gamedatabinary)), so this applies to reliable streams.
+
+Fewest bytes per message: set `protocol.enable_compact_game_data` to `true` and let v3 clients request `compact_game_data` in `Authenticate.requested_capabilities`. That client
+then sends and receives game data as compact binary frames ([protocol](protocol.md#compact-game-data)): a header byte and a few varints instead of a JSON or MessagePack envelope.
+Compact frames keep the delivery class, also for binary payloads. Other clients in the same room see no change. The switch is off by default.
 
 Size `send_queue_capacity` for burst headroom, but keep it consistent with `max_sojourn_ms`: reliable traffic closes once its oldest reliable queued or batched item cannot complete
 within 15 seconds. Control uses its own enqueue age; latest/volatile queue age is handled by the class policy and gets a 15-second write-progress budget only after selection. For a

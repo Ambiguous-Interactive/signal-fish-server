@@ -142,6 +142,7 @@ async fn pending_exchange_send_leaves_owner_available() {
                 epoch: Some(1),
                 class: None,
                 key: None,
+                sender_index: None,
             };
             let relay_handled = tokio::time::timeout(Duration::from_millis(100), async {
                 server_ws

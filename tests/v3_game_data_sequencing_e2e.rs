@@ -1790,6 +1790,7 @@ async fn spectator_receives_live_relay_after_snapshot_and_cannot_send() {
                         epoch,
                         class,
                         key,
+                        ..
                     } => Some((from_player, data, seq, epoch, class, key)),
                     _ => None,
                 },

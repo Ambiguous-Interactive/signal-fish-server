@@ -1577,6 +1577,7 @@ mod tests {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: "region-a".to_string(),
                 },
             )
@@ -2334,6 +2335,7 @@ mod tests {
             connection_info,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: "test-region".to_string(),
         }
     }

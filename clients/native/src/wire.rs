@@ -153,6 +153,7 @@ pub(crate) fn decode_message_pack_game_data(wire: &[u8], version: u16) -> Result
         epoch,
         class: None,
         key: None,
+        sender_index: None,
     })
 }
 
@@ -1172,6 +1173,7 @@ mod tests {
                 epoch,
                 class,
                 key,
+                ..
             } = decoded
             else {
                 panic!("expected GameData")

@@ -408,7 +408,11 @@ async fn relay_stamp_at_epoch_cancels_a_changed_epoch_without_consuming_a_seq() 
         .epoch;
     assert_eq!(
         manager.next_relay_stamp_at_epoch(&player, &room, Some(epoch), None),
-        Some(RelayStamp { seq: 1, epoch })
+        Some(RelayStamp {
+            seq: 1,
+            epoch,
+            sender_index: 0
+        })
     );
     assert_eq!(
         manager.next_relay_stamp_at_epoch(&player, &room, None, None),
@@ -422,7 +426,11 @@ async fn relay_stamp_at_epoch_cancels_a_changed_epoch_without_consuming_a_seq() 
     );
     assert_eq!(
         manager.next_relay_stamp_at_epoch(&player, &room, Some(epoch), None),
-        Some(RelayStamp { seq: 2, epoch }),
+        Some(RelayStamp {
+            seq: 2,
+            epoch,
+            sender_index: 0
+        }),
         "a canceled relay consumes no sequence number"
     );
     manager
@@ -1060,6 +1068,10 @@ async fn pending_room_assignment_refuses_relay_stamps() {
         None,
         "an unpublished assignment must not issue a relay stamp"
     );
+    // #2049: a stamp carries the sender index, so no compact frame can name
+    // the index before the join publication announces it. It is not an
+    // addressed target yet either.
+    assert_eq!(manager.sender_index_owner(&room_id, 0), None);
 
     caller.abort();
     assert!(caller
@@ -1081,8 +1093,13 @@ async fn pending_room_assignment_refuses_relay_stamps() {
     manager.assign_client_to_room(&player, room_id).await;
     assert_eq!(
         manager.next_relay_stamp_in_room(&player, &room_id),
-        Some(RelayStamp { seq: 1, epoch: 1 }),
-        "a later assignment reuses epoch 1 only because no stamp was issued"
+        Some(RelayStamp {
+            seq: 1,
+            epoch: 1,
+            sender_index: 1
+        }),
+        "a later assignment reuses epoch 1 only because no stamp was issued; the rolled-back \
+         assignment's sender index is never reused"
     );
 }
 
@@ -1137,7 +1154,11 @@ async fn failed_room_reassignment_restores_the_previous_room_and_stamp() {
     manager.assign_client_to_room(&player, previous_room).await;
     assert_eq!(
         manager.next_relay_stamp_in_room(&player, &previous_room),
-        Some(RelayStamp { seq: 1, epoch: 1 })
+        Some(RelayStamp {
+            seq: 1,
+            epoch: 1,
+            sender_index: 0
+        })
     );
     let previous = connection_snapshot(&manager, &player);
     assert_eq!(previous.room_id, Some(previous_room));
@@ -1172,7 +1193,11 @@ async fn canceled_room_reassignment_restores_the_previous_room_and_stamp() {
     manager.assign_client_to_room(&player, previous_room).await;
     assert_eq!(
         manager.next_relay_stamp_in_room(&player, &previous_room),
-        Some(RelayStamp { seq: 1, epoch: 1 })
+        Some(RelayStamp {
+            seq: 1,
+            epoch: 1,
+            sender_index: 0
+        })
     );
     let previous = connection_snapshot(&manager, &player);
     let registrations_before = registration_count(&coordinator).await;
@@ -1255,7 +1280,11 @@ async fn successful_room_assignment_commits_the_prepared_state() {
     );
     assert_eq!(
         manager.next_relay_stamp_in_room(&player, &room_id),
-        Some(RelayStamp { seq: 1, epoch: 1 }),
+        Some(RelayStamp {
+            seq: 1,
+            epoch: 1,
+            sender_index: 0
+        }),
         "a successful assignment allows relay stamps"
     );
 }
@@ -1513,7 +1542,11 @@ async fn generic_removal_cannot_discard_a_room_members_terminal_tail() {
     manager.assign_client_to_room(&player_id, room_id).await;
     assert_eq!(
         manager.next_relay_stamp_in_room(&player_id, &room_id),
-        Some(RelayStamp { epoch: 1, seq: 1 })
+        Some(RelayStamp {
+            epoch: 1,
+            seq: 1,
+            sender_index: 0
+        })
     );
 
     assert!(
@@ -1526,12 +1559,411 @@ async fn generic_removal_cannot_discard_a_room_members_terminal_tail() {
     let (_, terminal_tail) = manager
         .clear_room_assignment_with_tail(&player_id, &room_id)
         .expect("terminal unroute retains the connection and tail");
-    assert_eq!(terminal_tail, RelayStamp { epoch: 1, seq: 1 });
+    assert_eq!(
+        terminal_tail,
+        RelayStamp {
+            epoch: 1,
+            seq: 1,
+            sender_index: 0
+        }
+    );
     assert!(
         manager
             .remove_client_for_unregistration(&player_id, || false)
             .is_some(),
         "connection removal becomes valid after terminal capture"
+    );
+}
+
+/// #2049: each incarnation in a room takes the next sender index. A leave, a
+/// rejoin and a reconnect never reuse one. Only the current incarnation
+/// resolves as an addressed target, and a stamp from an old incarnation keeps
+/// its own index.
+#[tokio::test]
+async fn sender_indexes_are_never_reused_and_only_the_current_one_resolves() {
+    let manager = make_manager(8);
+    let room = RoomId::from_u128(20);
+    let other_room = RoomId::from_u128(21);
+    let (a, b) = (PlayerId::from_u128(1), PlayerId::from_u128(2));
+    let mut receivers = Vec::new();
+    for (player, addr) in [(a, "127.0.0.1:5101"), (b, "127.0.0.1:5102")] {
+        let (sender, receiver) = channel();
+        receivers.push(receiver);
+        manager
+            .connect_test_client(player, sender, addr.parse().unwrap())
+            .await;
+    }
+    manager.assign_client_to_room(&a, room).await;
+    manager.assign_client_to_room(&b, room).await;
+    let index = |player: &PlayerId, room: &RoomId| {
+        manager
+            .next_relay_stamp_in_room(player, room)
+            .expect("seated sender stamps")
+            .sender_index
+    };
+    assert_eq!((index(&a, &room), index(&b, &room)), (0, 1));
+    assert_eq!(manager.sender_index_owner(&room, 0), Some(a));
+    assert_eq!(manager.sender_index_owner(&room, 1), Some(b));
+    assert_eq!(manager.sender_index_owner(&room, 2), None, "unknown index");
+
+    // A leave retires the index; a rejoin takes the next one.
+    assert!(manager.clear_room_assignment(&a).is_some());
+    assert_eq!(manager.sender_index_owner(&room, 0), None);
+    manager.assign_client_to_room(&a, room).await;
+    let old_tail = manager
+        .next_relay_stamp_in_room(&a, &room)
+        .expect("rejoined sender stamps");
+    assert_eq!(old_tail.sender_index, 2);
+    assert_eq!(manager.sender_index_owner(&room, 0), None, "never again");
+    assert_eq!(manager.sender_index_owner(&room, 2), Some(a));
+
+    // Each room has its own counter. Moving away retires the old index.
+    manager.assign_client_to_room(&b, other_room).await;
+    assert_eq!(index(&b, &other_room), 0);
+    assert_eq!(manager.sender_index_owner(&room, 1), None);
+
+    // A reconnect is a new incarnation with a new index. The old tail keeps
+    // its index, which no longer resolves.
+    assert!(manager.remove_client(&a).is_some());
+    let (sender, receiver) = channel();
+    receivers.push(receiver);
+    let transient = manager
+        .register_client(
+            sender,
+            ConnectionCloseSignal::detached(),
+            "127.0.0.1:5103".parse().unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("transient registration");
+    manager.reassign_connection(&transient, &a, room, old_tail.epoch.wrapping_add(1));
+    assert_eq!(index(&a, &room), 3);
+    assert_eq!(old_tail.sender_index, 2);
+    assert_eq!(manager.sender_index_owner(&room, 2), None);
+    assert_eq!(manager.sender_index_owner(&room, 3), Some(a));
+
+    // The maintenance sweep forgets a removed room's counter.
+    let mut rooms = manager.sender_index_room_ids();
+    rooms.sort();
+    assert_eq!(rooms, vec![room, other_room]);
+    assert!(manager.forget_room_sender_indexes(&room));
+    assert!(!manager.forget_room_sender_indexes(&room));
+    assert_eq!(manager.sender_index_owner(&room, 3), None);
+}
+
+/// A reconnect cycle retires the old incarnation's index before the new one
+/// is taken: the target must be free, and only an unrouted connection can be
+/// removed. Repeated reconnects keep one owner entry per member.
+#[tokio::test]
+async fn reconnect_cycles_keep_one_owner_entry_per_member() {
+    let manager = make_manager(8);
+    let room = RoomId::from_u128(40);
+    let (a, b) = (PlayerId::from_u128(1), PlayerId::from_u128(2));
+    let mut receivers = Vec::new();
+    for (player, addr) in [(a, "127.0.0.1:5301"), (b, "127.0.0.1:5302")] {
+        let (sender, receiver) = channel();
+        receivers.push(receiver);
+        manager
+            .connect_test_client(player, sender, addr.parse().unwrap())
+            .await;
+        manager.assign_client_to_room(&player, room).await;
+    }
+    for cycle in 0..3u16 {
+        let tail = manager
+            .clear_room_assignment_with_tail(&b, &room)
+            .expect("member leaves")
+            .1;
+        assert!(manager
+            .remove_client_for_unregistration(&b, || false)
+            .is_some());
+        let (sender, receiver) = channel();
+        receivers.push(receiver);
+        let transient = manager
+            .register_client(
+                sender,
+                ConnectionCloseSignal::detached(),
+                format!("127.0.0.1:{}", 5310 + cycle).parse().unwrap(),
+                Uuid::new_v4(),
+            )
+            .await
+            .expect("transient registration");
+        manager.reassign_connection(&transient, &b, room, tail.epoch.wrapping_add(1));
+        assert_eq!(
+            manager.sender_index_owner_count(&room),
+            2,
+            "cycle {cycle}: one owner entry per member"
+        );
+    }
+}
+
+/// Every rollback path retires the index it abandons and keeps the restored
+/// incarnation's owner entry.
+#[tokio::test]
+async fn rollbacks_retire_the_abandoned_sender_index() {
+    let manager = make_manager(8);
+    let (room, other_room) = (RoomId::from_u128(50), RoomId::from_u128(51));
+    let a = PlayerId::from_u128(1);
+    let (sender, _receiver) = channel();
+    manager
+        .connect_test_client(a, sender, "127.0.0.1:5401".parse().unwrap())
+        .await;
+
+    // A fresh join whose baseline never commits.
+    let (_, stamp) = manager.prepare_client_to_room(&a, room).expect("prepared");
+    assert!(manager
+        .rollback_prepared_room_assignment(&a, room, stamp.epoch)
+        .is_some());
+    assert_eq!(
+        manager.sender_index_owner_count(&room),
+        0,
+        "rolled-back join"
+    );
+
+    // A published assignment that is undone keeps the restored owner.
+    manager.assign_client_to_room(&a, room).await;
+    let restored_index = manager
+        .current_relay_stamp_in_room(&a, &room)
+        .expect("seated")
+        .sender_index;
+    let (_, _, prepared) = manager
+        .prepare_client_to_room_with_rollback(&a, other_room)
+        .expect("prepared move");
+    assert!(manager.restore_uncommitted_room_assignment(&a, prepared));
+    assert_eq!(
+        manager.sender_index_owner_count(&other_room),
+        0,
+        "undone move"
+    );
+    assert_eq!(manager.sender_index_owner(&room, restored_index), Some(a));
+
+    // An undone reconnect swap.
+    let tail = manager
+        .clear_room_assignment_with_tail(&a, &room)
+        .expect("leaves")
+        .1;
+    assert!(manager
+        .remove_client_for_unregistration(&a, || false)
+        .is_some());
+    let (sender, _transient_receiver) = channel();
+    let transient = manager
+        .register_client(
+            sender,
+            ConnectionCloseSignal::detached(),
+            "127.0.0.1:5402".parse().unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("transient registration");
+    manager.reassign_connection(&transient, &a, room, tail.epoch.wrapping_add(1));
+    assert_eq!(manager.sender_index_owner_count(&room), 1);
+    assert!(manager
+        .restore_reassigned_connection(&transient, &a)
+        .is_some());
+    assert_eq!(
+        manager.sender_index_owner_count(&room),
+        0,
+        "undone reconnect"
+    );
+}
+
+/// A room assigns its last sender index, `u32::MAX`, once (#2049). After it,
+/// the room refuses each new incarnation before any state changes: a join, a
+/// published assignment and a reconnect. The refused reconnect keeps the
+/// transient entry, so the caller can release the record for a retry.
+#[tokio::test]
+async fn the_last_sender_index_is_assigned_once() {
+    let manager = make_manager(8);
+    let room = RoomId::from_u128(70);
+    let (a, b) = (PlayerId::from_u128(1), PlayerId::from_u128(2));
+    let mut receivers = Vec::new();
+    for (player, addr) in [(a, "127.0.0.1:5601"), (b, "127.0.0.1:5602")] {
+        let (sender, receiver) = channel();
+        receivers.push(receiver);
+        manager
+            .connect_test_client(player, sender, addr.parse().unwrap())
+            .await;
+    }
+    let state = |player: &PlayerId| {
+        let client = manager.clients.get(player).expect("connected");
+        (
+            client.room_id,
+            client.game_data_seq,
+            client.game_data_epoch,
+            client.game_data_sender_index,
+            client.membership_generation,
+            client.prior_membership_generation,
+            client.pending_room_assignment,
+        )
+    };
+    let exhausted = |manager: &ConnectionManager| {
+        manager
+            .sender_indexes
+            .get(&room)
+            .is_some_and(|indexes| indexes.next == u64::from(u32::MAX) + 1)
+    };
+
+    manager.set_next_sender_index_for_test(room, u64::from(u32::MAX));
+    manager.assign_client_to_room(&a, room).await;
+    assert_eq!(state(&a).3, u32::MAX, "the last index is assigned");
+    assert_eq!(manager.sender_index_owner(&room, u32::MAX), Some(a));
+    assert!(exhausted(&manager));
+
+    let b_before = state(&b);
+    assert_eq!(
+        manager.prepare_client_to_room(&b, room).err(),
+        Some(RoomPreparationRefusal::SenderIndexesExhausted)
+    );
+    assert!(manager
+        .prepare_client_to_room_with_rollback(&b, room)
+        .is_none());
+    manager.assign_client_to_room(&b, room).await;
+    assert_eq!(state(&b), b_before, "a refused join changes nothing");
+    assert_eq!(manager.sender_index_owner(&room, u32::MAX), Some(a));
+    assert_eq!(manager.sender_index_owner_count(&room), 1);
+    assert!(exhausted(&manager), "the counter never moves back");
+
+    let tail = manager
+        .clear_room_assignment_with_tail(&a, &room)
+        .expect("leaves")
+        .1;
+    assert!(manager
+        .remove_client_for_unregistration(&a, || false)
+        .is_some());
+    let (sender, _transient_receiver) = channel();
+    let transient = manager
+        .register_client(
+            sender,
+            ConnectionCloseSignal::detached(),
+            "127.0.0.1:5603".parse().unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("transient registration");
+    let transient_before = state(&transient);
+    assert!(matches!(
+        manager.reassign_connection(&transient, &a, room, tail.epoch.wrapping_add(1)),
+        ReassignmentOutcome::RefusedSenderIndexesExhausted
+    ));
+    assert_eq!(
+        state(&transient),
+        transient_before,
+        "the transient entry stays for a retry"
+    );
+    assert!(!manager.has_client(&a));
+    assert_eq!(manager.sender_index_owner_count(&room), 0);
+    assert!(exhausted(&manager));
+}
+
+/// A reconnect refusal after the index is taken retires the index, and the
+/// index is never assigned again (#2049).
+#[tokio::test]
+async fn refused_reconnects_retire_the_index_they_took() {
+    let manager = make_manager(8);
+    let room = RoomId::from_u128(80);
+    let a = PlayerId::from_u128(1);
+    let (sender, _transient_receiver) = channel();
+    let transient = manager
+        .register_client(
+            sender,
+            ConnectionCloseSignal::detached(),
+            "127.0.0.1:5701".parse().unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("transient registration");
+
+    assert!(matches!(
+        manager.reassign_connection(&PlayerId::from_u128(9), &a, room, 1),
+        ReassignmentOutcome::TransientConnectionMissing
+    ));
+    assert_eq!(manager.sender_index_owner_count(&room), 0, "missing socket");
+
+    assert!(manager
+        .close_signal_for(&transient)
+        .expect("live transient")
+        .request_close(crate::coordination::CloseReason::ActivityTimeout));
+    assert!(matches!(
+        manager.reassign_connection(&transient, &a, room, 1),
+        ReassignmentOutcome::RefusedTransientClose(_)
+    ));
+    assert_eq!(manager.sender_index_owner_count(&room), 0, "closing socket");
+    assert!(manager.has_client(&transient));
+
+    let (sender, _receiver) = channel();
+    let fresh = manager
+        .register_client(
+            sender,
+            ConnectionCloseSignal::detached(),
+            "127.0.0.1:5702".parse().unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("fresh registration");
+    assert!(matches!(
+        manager.reassign_connection(&fresh, &a, room, 1),
+        ReassignmentOutcome::Reassigned(_)
+    ));
+    assert_eq!(
+        manager
+            .current_relay_stamp_in_room(&a, &room)
+            .expect("seated")
+            .sender_index,
+        2,
+        "the refused attempts used indexes 0 and 1"
+    );
+}
+
+/// The addressed seat check reads the connection twice. A target whose close
+/// was requested passes the first read and must fail the second, whether the
+/// sender names it by player id or by compact sender index (#2049).
+#[tokio::test]
+async fn a_closing_target_is_not_addressable() {
+    let manager = make_manager(8);
+    let room = RoomId::from_u128(60);
+    let target = PlayerId::from_u128(1);
+    let (sender, _receiver) = channel();
+    manager
+        .connect_test_client(target, sender, "127.0.0.1:5501".parse().unwrap())
+        .await;
+    manager.assign_client_to_room(&target, room).await;
+    manager.set_protocol(
+        &target,
+        NegotiatedProtocol {
+            version: 3,
+            ..NegotiatedProtocol::default()
+        },
+    );
+    manager.set_game_data_format(&target, GameDataEncoding::MessagePack);
+    manager.set_addressed_binary(&target, true);
+    let index = manager
+        .current_relay_stamp_in_room(&target, &room)
+        .expect("seated")
+        .sender_index;
+    let pack = GameDataEncoding::MessagePack;
+    let generation = manager
+        .addressed_target_generation(&target, &room, pack)
+        .expect("an open seat is addressable");
+    assert_eq!(
+        manager.addressed_sender_index_target(&room, index, pack),
+        Some((target, generation))
+    );
+    assert_eq!(
+        manager.addressed_sender_index_target(&room, index.wrapping_add(1), pack),
+        None,
+        "an unknown index"
+    );
+
+    assert!(manager
+        .close_signal_for(&target)
+        .expect("live target")
+        .request_close(crate::coordination::CloseReason::SlowConsumer));
+    assert_eq!(
+        manager.addressed_target_generation(&target, &room, pack),
+        None
+    );
+    assert_eq!(
+        manager.addressed_sender_index_target(&room, index, pack),
+        None
     );
 }
 
@@ -1556,13 +1988,21 @@ async fn reassign_connection_applies_the_resumed_epoch_immediately() {
     // already observes the final incarnation.
     assert_eq!(
         manager.current_relay_stamp_in_room(&restored_id, &room_id),
-        Some(RelayStamp { epoch: 7, seq: 0 }),
+        Some(RelayStamp {
+            epoch: 7,
+            seq: 0,
+            sender_index: 0
+        }),
         "reassignment must publish the resumed epoch atomically"
     );
     // And the next allocated stamp continues that incarnation.
     assert_eq!(
         manager.next_relay_stamp_in_room(&restored_id, &room_id),
-        Some(RelayStamp { epoch: 7, seq: 1 }),
+        Some(RelayStamp {
+            epoch: 7,
+            seq: 1,
+            sender_index: 0
+        }),
     );
 }
 
@@ -1630,6 +2070,7 @@ async fn outbound_queue_sample_walks_live_classified_queues_only() {
                 epoch: Some(1),
                 class: Some(crate::protocol::DeliveryClass::Reliable),
                 key: None,
+                sender_index: None,
             }),
             crate::coordination::outbound_queue::DataDeliveryMetadata {
                 class: crate::protocol::DeliveryClass::Reliable,
@@ -1953,7 +2394,11 @@ async fn clear_room_assignment_with_tail_refuses_a_foreign_room() {
     manager.assign_client_to_room(&player_id, room_a).await;
     assert_eq!(
         manager.next_relay_stamp_in_room(&player_id, &room_a),
-        Some(RelayStamp { epoch: 1, seq: 1 })
+        Some(RelayStamp {
+            epoch: 1,
+            seq: 1,
+            sender_index: 0
+        })
     );
 
     // Wrong-room capture: refused, nothing consumed or cleared.
@@ -1965,7 +2410,11 @@ async fn clear_room_assignment_with_tail_refuses_a_foreign_room() {
     );
     assert_eq!(
         manager.current_relay_stamp_in_room(&player_id, &room_a),
-        Some(RelayStamp { epoch: 1, seq: 1 }),
+        Some(RelayStamp {
+            epoch: 1,
+            seq: 1,
+            sender_index: 0
+        }),
         "membership and stamp stream stay intact after the refusal"
     );
 
@@ -1973,7 +2422,14 @@ async fn clear_room_assignment_with_tail_refuses_a_foreign_room() {
     let (_, tail) = manager
         .clear_room_assignment_with_tail(&player_id, &room_a)
         .expect("matching expected_room captures the terminal tail");
-    assert_eq!(tail, RelayStamp { epoch: 1, seq: 1 });
+    assert_eq!(
+        tail,
+        RelayStamp {
+            epoch: 1,
+            seq: 1,
+            sender_index: 0
+        }
+    );
 }
 
 /// GAP-3 regression: a 16-player session behind a single NAT must be
@@ -2274,11 +2730,19 @@ async fn relay_stamp_allocation_is_bound_to_the_expected_room() {
     manager.assign_client_to_room(&player_id, room_a).await;
     assert_eq!(
         manager.next_relay_stamp_in_room(&player_id, &room_a),
-        Some(RelayStamp { epoch: 1, seq: 1 })
+        Some(RelayStamp {
+            epoch: 1,
+            seq: 1,
+            sender_index: 0
+        })
     );
     assert_eq!(
         manager.current_relay_stamp_in_room(&player_id, &room_a),
-        Some(RelayStamp { epoch: 1, seq: 1 })
+        Some(RelayStamp {
+            epoch: 1,
+            seq: 1,
+            sender_index: 0
+        })
     );
 
     manager.clear_room_assignment(&player_id);
@@ -2301,7 +2765,11 @@ async fn relay_stamp_allocation_is_bound_to_the_expected_room() {
     );
     assert_eq!(
         manager.next_relay_stamp_in_room(&player_id, &room_b),
-        Some(RelayStamp { epoch: 2, seq: 1 })
+        Some(RelayStamp {
+            epoch: 2,
+            seq: 1,
+            sender_index: 0
+        })
     );
 }
 

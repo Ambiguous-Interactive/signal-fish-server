@@ -477,6 +477,7 @@ fn player_with_stamp(player_id: PlayerId, epoch: Option<u32>, seq: Option<u64>) 
         epoch,
         seq,
         region_id: String::new(),
+        sender_index: None,
     }
 }
 
@@ -587,6 +588,7 @@ fn classified_game_data(
         epoch,
         class,
         key,
+        sender_index: None,
     }
 }
 
@@ -1893,6 +1895,7 @@ fn conformance_rejects_illegal_room_peer_and_v2_membership_transitions() {
             player_id: sender,
             epoch: Some(7),
             player: None,
+            sender_index: None,
         },
     );
     overlap.record_message("after", &game_data(sender, Some(1), Some(7)));
@@ -1906,6 +1909,7 @@ fn conformance_rejects_illegal_room_peer_and_v2_membership_transitions() {
             player_id: sender,
             epoch: None,
             player: None,
+            sender_index: None,
         },
     );
     v2_overlap.record_message("receiver", &game_data(sender, None, None));
@@ -1918,6 +1922,7 @@ fn conformance_rejects_illegal_room_peer_and_v2_membership_transitions() {
                 player_id: sender,
                 epoch: Some(7),
                 player: None,
+                sender_index: None,
             },
         ),
     ] {
@@ -1950,6 +1955,7 @@ fn conformance_rejects_illegal_room_peer_and_v2_membership_transitions() {
             player_id: sender,
             epoch: Some(2),
             player: None,
+            sender_index: None,
         },
     );
 
@@ -1966,6 +1972,7 @@ fn conformance_rejects_illegal_room_peer_and_v2_membership_transitions() {
             player_id: sender,
             epoch: Some(2),
             player: None,
+            sender_index: None,
         },
     );
 
@@ -2011,6 +2018,7 @@ fn conformance_player_left_terminal_bounds_churn_and_preserves_v2_shape() {
                     player_id: overtaken_sender,
                     epoch: Some(epoch),
                     player: None,
+                    sender_index: None,
                 },
             );
         }
@@ -2258,6 +2266,7 @@ fn conformance_text_and_binary_entrypoints_record_once() {
         epoch: Some(1),
         class: None,
         key: None,
+        sender_index: None,
     })
     .expect("serialize text fixture");
     text_auditor.record_text_frame("receiver", &text);
@@ -2322,6 +2331,9 @@ fn conformance_text_entrypoint_rejects_the_physical_binary_shadow() {
         payload: bytes::Bytes::from_static(b"opaque"),
         seq: Some(1),
         epoch: Some(1),
+        class: None,
+        key: None,
+        sender_index: None,
     })
     .expect("serialize in-memory carrier shadow");
     let auditor = ConformanceAuditor::new(ReceiverProtocolMode::V3);

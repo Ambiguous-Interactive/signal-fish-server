@@ -2617,6 +2617,7 @@ impl InMemoryDatabase {
             // is filled at snapshot-send time, so this stays `None`.
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: region_id.clone(),
         };
 
@@ -5739,6 +5740,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: "us-east-1".to_string(),
         }
     }
@@ -6572,6 +6574,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "us-east-1".to_string(),
             };
             assert!(db
@@ -7508,6 +7511,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: "us-east-1".to_string(),
         };
         assert!(db

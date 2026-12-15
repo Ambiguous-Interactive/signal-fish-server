@@ -189,6 +189,7 @@ pub(crate) fn player_events_do_not_copy_hidden_metadata() {
             }),
             epoch: Some(7),
             seq: Some(19),
+            sender_index: None,
             region_id: "region".into(),
         };
         for reconnected in [false, true] {
@@ -197,6 +198,7 @@ pub(crate) fn player_events_do_not_copy_hidden_metadata() {
                     player_id: player.id,
                     epoch: Some(7),
                     player: Some(Box::new(player.clone())),
+                    sender_index: None,
                 }
             } else {
                 ServerMessage::PlayerJoined {
@@ -217,6 +219,7 @@ pub(crate) fn player_events_do_not_copy_hidden_metadata() {
                         player_id: player.id,
                         epoch: v3.then_some(7),
                         player: Some(Box::new(projected_player)),
+                        sender_index: None,
                     }
                 } else {
                     ServerMessage::PlayerJoined {

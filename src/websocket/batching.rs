@@ -385,8 +385,7 @@ fn coalescible_frame(
         message,
         relay_cache,
         player_id,
-        receiver.supports_v3(),
-        recipient_format,
+        receiver.wire_profile(),
         preflight,
         max_outbound_message_size,
     ) else {
@@ -840,8 +839,7 @@ pub(super) async fn send_queued(
     //   frame then reports as lower.
     let flush_before = !fallback_preflight.is_unsupported() && !carries_queued_report;
     let mut accounting = SendAccounting::new(receiver, server, ping_probe_state, *player_id, class);
-    let recipient_supports_v3 = receiver.supports_v3();
-    let recipient_format = receiver.game_data_format();
+    let recipient = receiver.wire_profile();
     let write = async {
         if flush_before
             && write_pending_unsupported_report(
@@ -862,8 +860,7 @@ pub(super) async fn send_queued(
                     message,
                     None,
                     player_id,
-                    recipient_supports_v3,
-                    recipient_format,
+                    recipient,
                     fallback_preflight,
                     metadata,
                     &mut accounting,
@@ -876,8 +873,7 @@ pub(super) async fn send_queued(
                     delivery.message(),
                     delivery.relay_frame_cache(),
                     player_id,
-                    recipient_supports_v3,
-                    recipient_format,
+                    recipient,
                     fallback_preflight,
                     metadata,
                     &mut accounting,
@@ -891,8 +887,7 @@ pub(super) async fn send_queued(
                         message,
                         None,
                         player_id,
-                        recipient_supports_v3,
-                        recipient_format,
+                        recipient,
                         fallback_preflight,
                         metadata,
                         &mut accounting,
@@ -1066,6 +1061,7 @@ mod tests {
                 epoch: Some(1),
                 class: Some(class),
                 key,
+                sender_index: None,
             }),
             DataDeliveryMetadata {
                 class,
@@ -1088,6 +1084,9 @@ mod tests {
                 payload: bytes::Bytes::from_static(&[0xc1]),
                 seq: Some(seq),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             }),
             DataDeliveryMetadata {
                 class: DeliveryClass::Reliable,

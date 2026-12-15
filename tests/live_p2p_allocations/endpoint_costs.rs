@@ -76,6 +76,7 @@ pub(crate) fn disabled_direct_start_skips_endpoints() {
                         connection_info: None,
                         epoch: Some(1),
                         seq: Some(0),
+                        sender_index: None,
                         region_id: "test".into(),
                     });
                 }
@@ -262,6 +263,7 @@ pub(crate) fn webrtc_refresh_skips_direct_endpoints() {
                                 connection_info: None,
                                 epoch: Some(1),
                                 seq: Some(0),
+                                sender_index: None,
                                 region_id: "test".into(),
                             }
                         )

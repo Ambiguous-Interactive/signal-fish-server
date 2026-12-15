@@ -455,6 +455,7 @@ use connection_manager::ConnectionManager;
 pub(crate) use connection_manager::{
     ClientLifecycle, NegotiatedProtocol, OutboundQueueSample, TransportStatusUpdate,
 };
+pub(crate) use game_data::AddressedTarget;
 pub(crate) use signaling::canonical_json_len;
 
 /// Scrape-time live-state posture sampled when the metrics endpoint is hit:
@@ -1794,6 +1795,17 @@ impl EnhancedGameServer {
 
     pub(crate) fn client_supports_addressed_binary(&self, player_id: &PlayerId) -> bool {
         self.connection_manager.supports_addressed_binary(player_id)
+    }
+
+    pub(crate) fn set_client_compact_game_data(&self, player_id: &PlayerId, enabled: bool) {
+        self.connection_manager
+            .set_compact_game_data(player_id, enabled);
+    }
+
+    /// Whether this connection negotiated `compact_game_data` (#2049).
+    pub(crate) fn client_supports_compact_game_data(&self, player_id: &PlayerId) -> bool {
+        self.connection_manager
+            .supports_compact_game_data(player_id)
     }
 
     /// Fetch the negotiated protocol capabilities for a client (defaults to v2 relay-only).
@@ -3197,25 +3209,43 @@ enum RelayProjectionCohort {
     BinaryDirectV3,
     BinaryFallbackV2,
     BinaryFallbackV3,
+    /// Compact frames (#2049): one encode per message serves every compact
+    /// recipient of the same cohort.
+    CompactText,
+    CompactBinaryDirect,
+    CompactBinaryFallback,
 }
 
 impl RelayProjectionCohort {
-    const fn cache_bit(self) -> u8 {
-        1 << self as u8
+    const fn cache_bit(self) -> u16 {
+        1 << self as u16
     }
 
+    /// Binary fallback cohorts share one decoded JSON tree.
     const fn is_binary_fallback(self) -> bool {
-        matches!(self, Self::BinaryFallbackV2 | Self::BinaryFallbackV3)
+        matches!(
+            self,
+            Self::BinaryFallbackV2 | Self::BinaryFallbackV3 | Self::CompactBinaryFallback
+        )
     }
 }
 
 fn relay_projection_cohort(
     message: &ServerMessage,
-    supports_v3: bool,
-    recipient_format: GameDataEncoding,
+    recipient: crate::coordination::outbound_queue::RecipientWireProfile,
 ) -> Option<RelayProjectionCohort> {
+    let supports_v3 = recipient.v3;
+    let recipient_format = recipient.format;
     let text = message.text_game_data().is_some();
     Some(match message {
+        _ if text && recipient.compact => RelayProjectionCohort::CompactText,
+        ServerMessage::GameDataBinary { encoding, .. } if recipient.compact => {
+            if *encoding == recipient_format {
+                RelayProjectionCohort::CompactBinaryDirect
+            } else {
+                RelayProjectionCohort::CompactBinaryFallback
+            }
+        }
         _ if text && supports_v3 => RelayProjectionCohort::TextV3,
         _ if text => RelayProjectionCohort::TextV2,
         // Frozen-v2 JSON, rkyv, and protobuf binary frames already own shared
@@ -3252,7 +3282,7 @@ fn relay_projection_cohort(
 fn relay_projection_summary(
     recipients: impl IntoIterator<Item = (bool, Option<RelayProjectionCohort>)>,
 ) -> (bool, bool) {
-    let mut seen = 0u8;
+    let mut seen = 0u16;
     let mut saw_binary_fallback = false;
     let mut repeats = false;
     let mut all_recipients_are_classified = true;
@@ -3398,9 +3428,7 @@ impl InMemoryMessageCoordinator {
             recipients
                 .iter()
                 .filter_map(|(_, handle)| handle.sender.relay_projection())
-                .filter_map(|(supports_v3, format)| {
-                    relay_projection_cohort(&message, supports_v3, format)
-                }),
+                .filter_map(|recipient| relay_projection_cohort(&message, recipient)),
         )
         .then(|| {
             crate::coordination::outbound_queue::DeliveryMessage::shared_relay(Arc::clone(&message))
@@ -3562,9 +3590,7 @@ impl InMemoryMessageCoordinator {
                 .filter(|player_id| Some(*player_id) != except_player)
                 .filter_map(|player_id| clients.get(player_id))
                 .filter_map(|handle| handle.sender.relay_projection())
-                .filter_map(|(supports_v3, format)| {
-                    relay_projection_cohort(message, supports_v3, format)
-                }),
+                .filter_map(|recipient| relay_projection_cohort(message, recipient)),
         )
         .then(|| {
             crate::coordination::outbound_queue::DeliveryMessage::shared_relay(Arc::clone(message))
@@ -3614,9 +3640,7 @@ impl InMemoryMessageCoordinator {
                 .filter(|player_id| Some(*player_id) != except_player)
                 .filter_map(|player_id| clients.get(player_id))
                 .map(|handle| match handle.sender.relay_projection() {
-                    Some((supports_v3, format)) => {
-                        (true, relay_projection_cohort(&message, supports_v3, format))
-                    }
+                    Some(recipient) => (true, relay_projection_cohort(&message, recipient)),
                     None => (false, None),
                 }),
         );
@@ -6661,7 +6685,7 @@ mod relay_projection_cache_tests {
         relay_projection_cohort, relay_projection_summary, relay_projection_work_repeats,
         GameDataEncoding, InMemoryMessageCoordinator, RelayProjectionCohort::*,
     };
-    use crate::coordination::outbound_queue::DeliveryMessage;
+    use crate::coordination::outbound_queue::{DeliveryMessage, RecipientWireProfile};
     use crate::coordination::{
         finish_backpressured_delivery_in_room, start_message_delivery_in_room,
         ClientDeliveryHandle, ConnectionCloseSignal, DeliveryOutcome, DeliveryStart,
@@ -6673,6 +6697,18 @@ mod relay_projection_cache_tests {
     use std::time::Duration;
     use tokio::sync::mpsc;
     use uuid::Uuid;
+
+    fn legacy(v3: bool, format: GameDataEncoding) -> RecipientWireProfile {
+        RecipientWireProfile::legacy(v3, format)
+    }
+
+    fn compact(format: GameDataEncoding) -> RecipientWireProfile {
+        RecipientWireProfile {
+            v3: true,
+            format,
+            compact: true,
+        }
+    }
 
     #[test]
     fn cache_is_created_only_when_projection_work_repeats() {
@@ -6689,6 +6725,16 @@ mod relay_projection_cache_tests {
             BinaryFallbackV2,
             BinaryFallbackV3,
         ]));
+        assert!(relay_projection_work_repeats([CompactText, CompactText]));
+        assert!(!relay_projection_work_repeats([CompactText, TextV3]));
+        assert!(relay_projection_work_repeats([
+            CompactBinaryFallback,
+            BinaryFallbackV3,
+        ]));
+        assert!(relay_projection_work_repeats([
+            CompactBinaryDirect,
+            CompactBinaryDirect,
+        ]));
 
         let binary = ServerMessage::GameDataBinary {
             from_player: Uuid::nil(),
@@ -6696,14 +6742,25 @@ mod relay_projection_cache_tests {
             payload: vec![0xc1].into(),
             seq: Some(1),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         assert_eq!(
-            relay_projection_cohort(&binary, true, GameDataEncoding::MessagePack),
+            relay_projection_cohort(&binary, legacy(true, GameDataEncoding::MessagePack)),
             Some(BinaryDirectV3)
         );
         assert_eq!(
-            relay_projection_cohort(&binary, true, GameDataEncoding::Json),
+            relay_projection_cohort(&binary, legacy(true, GameDataEncoding::Json)),
             Some(BinaryFallbackV3)
+        );
+        assert_eq!(
+            relay_projection_cohort(&binary, compact(GameDataEncoding::MessagePack)),
+            Some(CompactBinaryDirect)
+        );
+        assert_eq!(
+            relay_projection_cohort(&binary, compact(GameDataEncoding::Json)),
+            Some(CompactBinaryFallback)
         );
 
         for encoding in [
@@ -6717,14 +6774,17 @@ mod relay_projection_cache_tests {
                 payload: vec![0x01].into(),
                 seq: Some(1),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             };
             assert_eq!(
-                relay_projection_cohort(&raw_v2, false, encoding),
+                relay_projection_cohort(&raw_v2, legacy(false, encoding)),
                 None,
                 "v2 {encoding:?} raw passthrough has no reusable projection work"
             );
             assert_eq!(
-                relay_projection_cohort(&raw_v2, true, encoding),
+                relay_projection_cohort(&raw_v2, legacy(true, encoding)),
                 Some(BinaryDirectV3),
                 "v3 {encoding:?} still needs its stamped MessagePack envelope cached"
             );

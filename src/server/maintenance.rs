@@ -498,6 +498,27 @@ impl EnhancedGameServer {
         removed
     }
 
+    /// Drop the compact sender-index counters (#2049) of rooms that storage no
+    /// longer holds. Returns the number of rooms pruned.
+    ///
+    /// A room id is never reused, so a removed room's counter is never read
+    /// again. Like [`Self::prune_ready_players`], a storage error keeps every
+    /// entry for the next tick.
+    pub(crate) async fn prune_sender_indexes(&self) -> usize {
+        let mut room_ids = self.connection_manager.sender_index_room_ids();
+        if room_ids.is_empty() {
+            return 0;
+        }
+        if let Err(error) = self.database.retain_missing_room_ids(&mut room_ids).await {
+            tracing::warn!(%error, "Failed to check rooms while pruning sender indexes");
+            return 0;
+        }
+        room_ids
+            .iter()
+            .filter(|room_id| self.connection_manager.forget_room_sender_indexes(room_id))
+            .count()
+    }
+
     /// Discard reconnect reservations whose window has closed, removing the
     /// room row each one was holding.
     ///
@@ -1168,6 +1189,15 @@ impl EnhancedGameServer {
                     count = pruned_ready_players,
                     instance_id = %self.instance_id,
                     "Pruned ready-state entries for removed rooms"
+                );
+            }
+
+            let pruned_sender_indexes = self.prune_sender_indexes().await;
+            if pruned_sender_indexes > 0 {
+                tracing::debug!(
+                    count = pruned_sender_indexes,
+                    instance_id = %self.instance_id,
+                    "Pruned compact sender indexes for removed rooms"
                 );
             }
 

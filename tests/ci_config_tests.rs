@@ -36844,8 +36844,12 @@ fn test_post_create_uses_opt_in_cargo_check_warmup() {
     match arms in `coordination/mod.rs`, which removes their three
     delete-match-arm mutants (#1929).
     With 66 shards, ceil(656/66) * 29s remains 290s.
+    659 (was 656): compact game data splits the binary match arm of
+    `DeliverySender::effective_data_class` into two arms, adds an `||` to its
+    match guard, and adds `DeliverySender::set_compact_game_data` (#2049).
+    With 66 shards, ceil(659/66) * 29s remains 290s.
 */
-const MUTATION_TOTAL_MUTANTS: u32 = 656;
+const MUTATION_TOTAL_MUTANTS: u32 = 659;
 // CI-measured per-mutant budget: shard 22, the worst 12-mutant shard, took
 // 310.12s (25.843s/mutant). Adding ~10% headroom and rounding up gives 29s for
 // the in-place + slice + lib-only oracle. Update ONLY after re-measuring.

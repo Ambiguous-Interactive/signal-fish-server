@@ -52,6 +52,13 @@ pub struct ProtocolConfig {
     /// transport (#627). Same opt-in, opaque-relay semantics as rkyv.
     #[serde(default)]
     pub enable_protobuf_game_data: bool,
+    /// Offer the `compact_game_data` capability to protocol-v3 clients that
+    /// request it (#2049).
+    ///
+    /// Opt-in: the default (off) never echoes the capability, so every
+    /// client keeps its existing game-data frames.
+    #[serde(default)]
+    pub enable_compact_game_data: bool,
     /// Lowest protocol version this deployment accepts (the v2 floor; default 2).
     #[serde(default = "default_min_protocol_version")]
     pub min_protocol_version: u16,
@@ -76,6 +83,7 @@ impl Default for ProtocolConfig {
             enable_message_pack_game_data: default_enable_message_pack_game_data(),
             enable_rkyv_game_data: false,
             enable_protobuf_game_data: false,
+            enable_compact_game_data: false,
             min_protocol_version: default_min_protocol_version(),
             max_protocol_version: default_max_protocol_version(),
             sdk_compatibility: SdkCompatibilityConfig::default(),

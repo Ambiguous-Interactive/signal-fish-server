@@ -302,7 +302,7 @@ pub(crate) fn webrtc_reconnect_skips_unused_direct_endpoints() {
             let lifecycle = host_receiver.try_recv().unwrap();
             assert!(
                 matches!(lifecycle.as_ref(), ServerMessage::PlayerReconnected {
-                player_id, player: Some(player), epoch: Some(_),
+                player_id, player: Some(player), epoch: Some(_), ..
             } if *player_id == guest && player.id == guest && player.name == "Guest")
             );
             let mut generation = None;

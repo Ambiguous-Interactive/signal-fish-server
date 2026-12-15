@@ -103,6 +103,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -115,6 +116,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -131,6 +133,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -157,6 +160,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -186,6 +190,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -259,6 +264,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: types::DEFAULT_REGION_ID.to_string(),
             },
         );
@@ -326,6 +332,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -346,6 +353,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -379,6 +387,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
         let player2 = PlayerInfo {
@@ -390,6 +399,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -438,6 +448,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
         let player2 = PlayerInfo {
@@ -449,6 +460,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -488,6 +500,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -517,6 +530,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
 
@@ -555,6 +569,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
         room.add_player(player1);
@@ -584,6 +599,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         };
         room.add_player(player2);
@@ -629,6 +645,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: types::DEFAULT_REGION_ID.to_string(),
             });
         }
@@ -675,6 +692,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         });
 
@@ -687,6 +705,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
         });
 
@@ -728,6 +747,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: types::DEFAULT_REGION_ID.to_string(),
             });
         }
@@ -948,6 +968,7 @@ mod tests {
             epoch: Some(2),
             class: Some(DeliveryClass::Latest),
             key: Some(9),
+            sender_index: None,
         };
         assert_eq!(
             text.text_game_data(),
@@ -957,6 +978,7 @@ mod tests {
                 epoch: Some(2),
                 class: Some(DeliveryClass::Latest),
                 key: Some(9),
+                sender_index: None,
             })
         );
         let unstamped = ServerMessage::GameData {
@@ -966,6 +988,7 @@ mod tests {
             epoch: None,
             class: None,
             key: None,
+            sender_index: None,
         };
         assert_eq!(
             unstamped.text_game_data(),
@@ -975,6 +998,7 @@ mod tests {
                 epoch: None,
                 class: None,
                 key: None,
+                sender_index: None,
             })
         );
         let binary = ServerMessage::GameDataBinary {
@@ -983,6 +1007,9 @@ mod tests {
             payload: bytes::Bytes::from_static(b"{}"),
             seq: Some(3),
             epoch: Some(2),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         let raw = ServerMessage::GameDataRaw {
             from_player,
@@ -992,6 +1019,7 @@ mod tests {
             epoch: Some(2),
             class: Some(DeliveryClass::Latest),
             key: Some(9),
+            sender_index: None,
         };
         assert_eq!(raw.text_game_data(), text.text_game_data());
         assert_eq!(binary.text_game_data(), None);

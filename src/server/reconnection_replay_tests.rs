@@ -12,6 +12,7 @@ fn replay_event(index: u128, v3: bool, name: String) -> ServerMessage {
             connection_info: None,
             epoch: v3.then_some(1),
             seq: v3.then_some(7),
+            sender_index: None,
             region_id: "test".into(),
         },
     }

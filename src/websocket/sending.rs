@@ -1,6 +1,7 @@
 use crate::coordination::outbound_queue::{
-    DataDeliveryMetadata, OutboundReceiver, WRITTEN_CLASS_ORDER,
+    DataDeliveryMetadata, OutboundReceiver, RecipientWireProfile, WRITTEN_CLASS_ORDER,
 };
+use crate::protocol::compact::{encode_compact_server_frame, CompactDelivery, CompactServerFrame};
 use crate::protocol::{
     msgpack_depth_within, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
     ServerMessage, SpectatorInfo, MSGPACK_MAX_NESTING_DEPTH,
@@ -120,7 +121,9 @@ pub(super) struct SerializationWork {
 pub(super) struct MaterializedFrame {
     pub(super) frame: Message,
     pub(super) work: SerializationWork,
-    binary_encode_error: Option<String>,
+    /// A rare error, boxed to keep each cached frame slot small: the relay
+    /// cache holds several slots inline.
+    binary_encode_error: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +142,12 @@ enum RelayFrameCohort {
     BinaryDirectV3,
     BinaryFallbackV2,
     BinaryFallbackV3,
+    /// Compact frame of a text source: `enc=json` (#2049).
+    CompactText,
+    /// Compact frame of a binary source in the recipient's own format.
+    CompactBinaryDirect,
+    /// Compact `enc=json` frame of a binary source decoded to JSON.
+    CompactBinaryFallback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,12 +159,23 @@ enum RelayFrameKind {
 impl RelayFrameCohort {
     const fn kind(self) -> RelayFrameKind {
         match self {
-            Self::TextV2 | Self::TextV3 => RelayFrameKind::Text,
+            Self::TextV2 | Self::TextV3 | Self::CompactText => RelayFrameKind::Text,
             Self::BinaryDirectV2
             | Self::BinaryDirectV3
             | Self::BinaryFallbackV2
-            | Self::BinaryFallbackV3 => RelayFrameKind::Binary,
+            | Self::BinaryFallbackV3
+            | Self::CompactBinaryDirect
+            | Self::CompactBinaryFallback => RelayFrameKind::Binary,
         }
+    }
+
+    /// Whether this cohort reads the shared decoded JSON tree of a binary
+    /// source.
+    const fn is_binary_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::BinaryFallbackV2 | Self::BinaryFallbackV3 | Self::CompactBinaryFallback
+        )
     }
 
     /// The opposite protocol cohort of the same relay frame kind, whose frame
@@ -167,10 +187,16 @@ impl RelayFrameCohort {
             Self::TextV3 => Some(Self::TextV2),
             Self::BinaryFallbackV2 => Some(Self::BinaryFallbackV3),
             Self::BinaryFallbackV3 => Some(Self::BinaryFallbackV2),
-            Self::BinaryDirectV2 | Self::BinaryDirectV3 => None,
+            Self::BinaryDirectV2
+            | Self::BinaryDirectV3
+            | Self::CompactText
+            | Self::CompactBinaryDirect
+            | Self::CompactBinaryFallback => None,
         }
     }
 }
+
+type CachedFrameSlot = OnceLock<Result<MaterializedFrame, GameDataMaterializationError>>;
 
 #[derive(Debug)]
 pub(crate) struct RelayFrameCache {
@@ -178,10 +204,16 @@ pub(crate) struct RelayFrameCache {
     // Text and binary relays are mutually exclusive for one logical message,
     // so their v2/v3 slots can share storage instead of reserving six full
     // MaterializedFrame results for every shared relay.
-    primary_v2: OnceLock<Result<MaterializedFrame, GameDataMaterializationError>>,
-    primary_v3: OnceLock<Result<MaterializedFrame, GameDataMaterializationError>>,
-    fallback_v2: OnceLock<Result<MaterializedFrame, GameDataMaterializationError>>,
-    fallback_v3: OnceLock<Result<MaterializedFrame, GameDataMaterializationError>>,
+    primary_v2: CachedFrameSlot,
+    primary_v3: CachedFrameSlot,
+    /// The binary fallback of a v2 recipient, or the compact frame of a
+    /// text source: a text relay has no fallback (#2049).
+    fallback_v2: CachedFrameSlot,
+    fallback_v3: CachedFrameSlot,
+    /// The two compact frames of a binary source (#2049): direct, then
+    /// fallback. Boxed on first use, so a relay with no compact binary
+    /// recipient keeps its size.
+    compact_binary: OnceLock<Box<[CachedFrameSlot; 2]>>,
     decoded_fallback: OnceLock<Result<Arc<serde_json::Value>, String>>,
     message_pack_decode_unreported: AtomicBool,
 }
@@ -201,6 +233,7 @@ impl RelayFrameCache {
             primary_v3: OnceLock::new(),
             fallback_v2: OnceLock::new(),
             fallback_v3: OnceLock::new(),
+            compact_binary: OnceLock::new(),
             decoded_fallback: OnceLock::new(),
             message_pack_decode_unreported: AtomicBool::new(false),
         })
@@ -210,16 +243,20 @@ impl RelayFrameCache {
         self.kind == cohort.kind()
     }
 
-    fn slot(
-        &self,
-        cohort: RelayFrameCohort,
-    ) -> &OnceLock<Result<MaterializedFrame, GameDataMaterializationError>> {
+    fn slot(&self, cohort: RelayFrameCohort) -> &CachedFrameSlot {
         match cohort {
             RelayFrameCohort::TextV2 | RelayFrameCohort::BinaryDirectV2 => &self.primary_v2,
             RelayFrameCohort::TextV3 | RelayFrameCohort::BinaryDirectV3 => &self.primary_v3,
-            RelayFrameCohort::BinaryFallbackV2 => &self.fallback_v2,
+            RelayFrameCohort::BinaryFallbackV2 | RelayFrameCohort::CompactText => &self.fallback_v2,
             RelayFrameCohort::BinaryFallbackV3 => &self.fallback_v3,
+            RelayFrameCohort::CompactBinaryDirect => &self.compact_binary_slots()[0],
+            RelayFrameCohort::CompactBinaryFallback => &self.compact_binary_slots()[1],
         }
+    }
+
+    fn compact_binary_slots(&self) -> &[CachedFrameSlot; 2] {
+        self.compact_binary
+            .get_or_init(|| Box::new([OnceLock::new(), OnceLock::new()]))
     }
 
     fn materialize(
@@ -234,12 +271,10 @@ impl RelayFrameCache {
         });
         let mut materialized = cached.clone()?;
         if initialized {
-            if matches!(
-                cohort,
-                RelayFrameCohort::BinaryFallbackV2 | RelayFrameCohort::BinaryFallbackV3
-            ) && self
-                .message_pack_decode_unreported
-                .swap(false, Ordering::AcqRel)
+            if cohort.is_binary_fallback()
+                && self
+                    .message_pack_decode_unreported
+                    .swap(false, Ordering::AcqRel)
             {
                 materialized.work.message_pack_decodes =
                     materialized.work.message_pack_decodes.saturating_add(1);
@@ -268,8 +303,29 @@ pub(super) fn materialize_game_data_frame(
 ) -> Result<MaterializedFrame, GameDataMaterializationError> {
     materialize_game_data_frame_limited(
         message,
-        recipient_supports_v3,
-        recipient_format,
+        RecipientWireProfile::legacy(recipient_supports_v3, recipient_format),
+        fallback_preflight,
+        relay_cache,
+        crate::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE,
+    )
+}
+
+/// [`materialize_game_data_frame`] for a recipient that negotiated
+/// `compact_game_data` (#2049).
+#[cfg(test)]
+pub(super) fn materialize_compact_game_data_frame(
+    message: &ServerMessage,
+    recipient_format: GameDataEncoding,
+    fallback_preflight: BinaryFallbackPreflight,
+    relay_cache: Option<&RelayFrameCache>,
+) -> Result<MaterializedFrame, GameDataMaterializationError> {
+    materialize_game_data_frame_limited(
+        message,
+        RecipientWireProfile {
+            v3: true,
+            format: recipient_format,
+            compact: true,
+        },
         fallback_preflight,
         relay_cache,
         crate::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE,
@@ -278,14 +334,23 @@ pub(super) fn materialize_game_data_frame(
 
 fn materialize_game_data_frame_limited(
     message: &ServerMessage,
-    recipient_supports_v3: bool,
-    recipient_format: GameDataEncoding,
+    recipient: RecipientWireProfile,
     fallback_preflight: BinaryFallbackPreflight,
     relay_cache: Option<&RelayFrameCache>,
     max_outbound_message_size: usize,
 ) -> Result<MaterializedFrame, GameDataMaterializationError> {
+    let recipient_supports_v3 = recipient.v3;
+    let recipient_format = recipient.format;
     let text = message.text_game_data().is_some();
     let cohort = match message {
+        _ if text && recipient.compact => RelayFrameCohort::CompactText,
+        ServerMessage::GameDataBinary { encoding, .. } if recipient.compact => {
+            if *encoding == recipient_format {
+                RelayFrameCohort::CompactBinaryDirect
+            } else {
+                RelayFrameCohort::CompactBinaryFallback
+            }
+        }
         _ if text && recipient_supports_v3 => RelayFrameCohort::TextV3,
         _ if text => RelayFrameCohort::TextV2,
         ServerMessage::GameDataBinary { encoding, .. }
@@ -306,6 +371,24 @@ fn materialize_game_data_frame_limited(
             ));
         }
     };
+    if recipient.compact {
+        if let Some(cache) = relay_cache.filter(|cache| cache.supports(cohort)) {
+            return cache.materialize(cohort, || {
+                materialize_compact_frame(
+                    message,
+                    cohort,
+                    fallback_preflight,
+                    max_outbound_message_size,
+                )
+            });
+        }
+        return materialize_compact_frame(
+            message,
+            cohort,
+            fallback_preflight,
+            max_outbound_message_size,
+        );
+    }
     if let Some(cache) = relay_cache.filter(|cache| cache.supports(cohort)) {
         return cache.materialize(cohort, || {
             materialize_game_data_frame_shared_body(
@@ -343,6 +426,7 @@ fn materialize_game_data_frame_uncached(
             epoch,
             class,
             key,
+            ..
         } => {
             // Same fail-closed stamp contract as the binary carrier below: a
             // v3 recipient must never observe a partially-stamped relay frame,
@@ -407,6 +491,9 @@ fn materialize_game_data_frame_uncached(
             payload,
             seq,
             epoch,
+            class,
+            key,
+            ..
         } => {
             let (seq, epoch) = if recipient_supports_v3 {
                 // Gate before the carrier split: the text fallback projection
@@ -439,7 +526,9 @@ fn materialize_game_data_frame_uncached(
                             binary_encode_error: None,
                         });
                     }
-                    Err(GameDataMaterializationError::Serialization(error)) => Some(error),
+                    Err(GameDataMaterializationError::Serialization(error)) => {
+                        Some(error.into_boxed_str())
+                    }
                     Err(error @ GameDataMaterializationError::MessageTooLarge { .. }) => {
                         return Err(error);
                     }
@@ -471,7 +560,23 @@ fn materialize_game_data_frame_uncached(
                     return Err(GameDataMaterializationError::Undeliverable(reason));
                 }
             };
-            let fallback = BorrowedGameDataEnvelope::new(*from_player, data.as_ref(), seq, epoch);
+            // A v3 JSON fallback echoes the payload's class and key (#2049),
+            // as a text relay does; the frozen v2 form has neither.
+            let (class, key) = if recipient_supports_v3 {
+                (*class, *key)
+            } else {
+                (None, None)
+            };
+            let fallback = BorrowedGameDataEnvelope::new(
+                *from_player,
+                data.as_ref(),
+                RelayStampEcho {
+                    seq,
+                    epoch,
+                    class,
+                    key,
+                },
+            );
             let frame = serialize_json_fallback_frame_limited(
                 &fallback,
                 payload.len(),
@@ -491,6 +596,173 @@ fn materialize_game_data_frame_uncached(
             "game-data materializer received a non-game-data message".to_string(),
         )),
     }
+}
+
+/// Build the compact frame (#2049) of one relayed game-data message for a
+/// recipient that negotiated `compact_game_data`.
+///
+/// The frame carries the sender index, `seq`, the class and its key, and the
+/// payload. Every field belongs to the message, so one frame serves every
+/// compact recipient of the same cohort. A text source and a binary source
+/// decoded to JSON go out as `enc=json`; a binary source in the recipient's
+/// format goes out with its own encoding and its bytes as received. The same
+/// stamp contract as the v3 JSON and MessagePack frames applies: a missing
+/// stamp or sender index fails closed.
+fn materialize_compact_frame(
+    message: &ServerMessage,
+    cohort: RelayFrameCohort,
+    fallback_preflight: BinaryFallbackPreflight,
+    max_outbound_message_size: usize,
+) -> Result<MaterializedFrame, GameDataMaterializationError> {
+    let (seq, epoch, class, key, sender_index) = if let Some(text) = message.text_game_data() {
+        (
+            text.seq,
+            text.epoch,
+            text.class,
+            text.key,
+            text.sender_index,
+        )
+    } else if let ServerMessage::GameDataBinary {
+        seq,
+        epoch,
+        class,
+        key,
+        sender_index,
+        ..
+    } = message
+    {
+        (*seq, *epoch, *class, *key, *sender_index)
+    } else {
+        return Err(GameDataMaterializationError::Serialization(
+            "compact materializer received a non-game-data message".to_string(),
+        ));
+    };
+    let (seq, _epoch) = gated_relay_stamps(seq, epoch)?;
+    let sender_index = sender_index.ok_or(GameDataMaterializationError::InvalidV3Stamp)?;
+    let delivery = CompactDelivery::from_class_and_key(class, key).ok_or_else(|| {
+        GameDataMaterializationError::Serialization(
+            "compact frame has an invalid delivery class and key".to_string(),
+        )
+    })?;
+    let mut work = SerializationWork::default();
+    // Every byte before the payload. A JSON payload is serialized within the
+    // rest of the cap, so an oversized one stops at the limit.
+    let envelope_len = CompactServerFrame::Broadcast {
+        encoding: GameDataEncoding::Json,
+        delivery,
+        sender_index,
+        seq,
+        payload: &[],
+    }
+    .encoded_len();
+    // The JSON text of a decoded payload, kept alive while the frame borrows it.
+    let encoded_json: Vec<u8>;
+    let (encoding, payload): (GameDataEncoding, &[u8]) = match (cohort, message) {
+        (RelayFrameCohort::CompactText, ServerMessage::GameDataRaw { data, .. }) => {
+            (GameDataEncoding::Json, data.get().as_bytes())
+        }
+        (RelayFrameCohort::CompactText, ServerMessage::GameData { data, .. }) => {
+            encoded_json = compact_json_payload_limited(
+                data,
+                envelope_len,
+                estimated_json_value_len(data).unwrap_or(JSON_RELAY_HEADROOM),
+                max_outbound_message_size,
+            )?;
+            work.json_encodes = 1;
+            (GameDataEncoding::Json, encoded_json.as_slice())
+        }
+        (
+            RelayFrameCohort::CompactBinaryDirect,
+            ServerMessage::GameDataBinary {
+                encoding, payload, ..
+            },
+        ) => (*encoding, payload.as_ref()),
+        (
+            RelayFrameCohort::CompactBinaryFallback,
+            ServerMessage::GameDataBinary {
+                encoding, payload, ..
+            },
+        ) => {
+            let (data, message_pack_decodes) = match fallback_preflight {
+                BinaryFallbackPreflight::NotNeeded => (
+                    decode_binary_to_json(*encoding, payload)
+                        .map(Arc::new)
+                        .map_err(GameDataMaterializationError::Undeliverable)?,
+                    u64::from(*encoding == GameDataEncoding::MessagePack),
+                ),
+                BinaryFallbackPreflight::Decoded {
+                    data,
+                    message_pack_decodes,
+                } => (data, message_pack_decodes),
+                BinaryFallbackPreflight::Undeliverable(reason) => {
+                    return Err(GameDataMaterializationError::Undeliverable(reason));
+                }
+            };
+            encoded_json = compact_json_payload_limited(
+                data.as_ref(),
+                envelope_len,
+                payload.len().saturating_add(JSON_RELAY_HEADROOM),
+                max_outbound_message_size,
+            )?;
+            work.json_encodes = 1;
+            work.message_pack_decodes = message_pack_decodes;
+            (GameDataEncoding::Json, encoded_json.as_slice())
+        }
+        _ => {
+            return Err(GameDataMaterializationError::Serialization(
+                "compact cohort does not match the game-data carrier".to_string(),
+            ));
+        }
+    };
+    let frame = CompactServerFrame::Broadcast {
+        encoding,
+        delivery,
+        sender_index,
+        seq,
+        payload,
+    };
+    let len = frame.encoded_len();
+    if len > max_outbound_message_size {
+        return Err(GameDataMaterializationError::MessageTooLarge {
+            size: len,
+            max: max_outbound_message_size,
+        });
+    }
+    let mut wire = Vec::new();
+    encode_compact_server_frame(&frame, &mut wire)
+        .map_err(|error| GameDataMaterializationError::Serialization(error.to_string()))?;
+    Ok(MaterializedFrame {
+        frame: Message::Binary(wire.into()),
+        work,
+        binary_encode_error: None,
+    })
+}
+
+/// Serialize the JSON payload of a compact frame (#2049) within what the
+/// frame cap leaves after the frame's `envelope_len` bytes.
+fn compact_json_payload_limited(
+    value: &serde_json::Value,
+    envelope_len: usize,
+    initial_capacity: usize,
+    max_outbound_message_size: usize,
+) -> Result<Vec<u8>, GameDataMaterializationError> {
+    let too_large = |size: usize| GameDataMaterializationError::MessageTooLarge {
+        size,
+        max: max_outbound_message_size,
+    };
+    let budget = max_outbound_message_size
+        .checked_sub(envelope_len)
+        .ok_or_else(|| too_large(envelope_len))?;
+    serialize_json_bytes_limited(value, budget, initial_capacity, "compact JSON").map_err(|error| {
+        match error {
+            BoundedSerializationError::MessageTooLarge { size, .. } => {
+                too_large(size.saturating_add(envelope_len))
+            }
+            BoundedSerializationError::Serialization(error) => {
+                GameDataMaterializationError::Serialization(error)
+            }
+        }
+    })
 }
 
 /// The relay stamp contract shared by every v3 projection (cached and
@@ -716,8 +988,8 @@ fn raw_game_data_frame(
 }
 
 /// `(seq, epoch, class, key)` for the v3 stamp suffix of one relay message.
-/// Both stamps are gated non-`None` before the suffix is written; binary
-/// carriers never echo `class`/`key`.
+/// Both stamps are gated non-`None` before the suffix is written. A binary
+/// carrier echoes the class and key of a compact sender (#2049).
 fn relay_stamp_fields(
     message: &ServerMessage,
 ) -> (
@@ -735,11 +1007,17 @@ fn relay_stamp_fields(
         );
     }
     match message {
-        ServerMessage::GameDataBinary { seq, epoch, .. } => (
+        ServerMessage::GameDataBinary {
+            seq,
+            epoch,
+            class,
+            key,
+            ..
+        } => (
             seq.unwrap_or_default(),
             epoch.unwrap_or_default(),
-            None,
-            None,
+            *class,
+            *key,
         ),
         _ => (0, 0, None, None),
     }
@@ -858,8 +1136,7 @@ pub(super) async fn send_single_message(
     message: Arc<ServerMessage>,
     relay_cache: Option<&RelayFrameCache>,
     player_id: &PlayerId,
-    recipient_supports_v3: bool,
-    recipient_format: GameDataEncoding,
+    recipient: RecipientWireProfile,
     fallback_preflight: BinaryFallbackPreflight,
     metadata: Option<DataDeliveryMetadata>,
     accounting: &mut SendAccounting<'_>,
@@ -869,8 +1146,7 @@ pub(super) async fn send_single_message(
         message.as_ref(),
         relay_cache,
         player_id,
-        recipient_supports_v3,
-        recipient_format,
+        recipient,
         fallback_preflight,
         metadata,
         accounting,
@@ -883,19 +1159,18 @@ pub(super) async fn send_single_message_ref(
     message: &ServerMessage,
     relay_cache: Option<&RelayFrameCache>,
     player_id: &PlayerId,
-    recipient_supports_v3: bool,
-    recipient_format: GameDataEncoding,
+    recipient: RecipientWireProfile,
     fallback_preflight: BinaryFallbackPreflight,
     metadata: Option<DataDeliveryMetadata>,
     accounting: &mut SendAccounting<'_>,
 ) -> Result<SendDisposition, SendMessageError> {
     let max_outbound_message_size = accounting.server.config().max_outbound_message_size;
+    let recipient_supports_v3 = recipient.v3;
     match project_outbound_frame(
         message,
         relay_cache,
         player_id,
-        recipient_supports_v3,
-        recipient_format,
+        recipient,
         fallback_preflight,
         max_outbound_message_size,
     )? {
@@ -965,23 +1240,38 @@ pub(super) fn project_outbound_frame(
     message: &ServerMessage,
     relay_cache: Option<&RelayFrameCache>,
     player_id: &PlayerId,
-    recipient_supports_v3: bool,
-    recipient_format: GameDataEncoding,
+    recipient: RecipientWireProfile,
     fallback_preflight: BinaryFallbackPreflight,
     max_outbound_message_size: usize,
 ) -> Result<OutboundProjection, SendMessageError> {
+    let recipient_supports_v3 = recipient.v3;
+    let recipient_format = recipient.format;
     let frame = match message {
         ServerMessage::AddressedGameDataBinary {
             from_player,
-            recipient,
+            recipient: addressed_recipient,
             encoding,
             payload,
             receipt,
             epoch,
+            sender_index,
             ..
         } => {
-            if player_id != recipient || !recipient_supports_v3 || recipient_format != *encoding {
+            if player_id != addressed_recipient
+                || !recipient_supports_v3
+                || recipient_format != *encoding
+            {
                 return Err(SendMessageError::Materialization);
+            }
+            if recipient.compact {
+                return compact_addressed_frame(
+                    *encoding,
+                    *sender_index,
+                    *receipt,
+                    payload,
+                    max_outbound_message_size,
+                )
+                .map(OutboundProjection::Frame);
             }
             let frame = V3BinaryGameDataFrame {
                 from_player: *from_player,
@@ -1013,8 +1303,7 @@ pub(super) fn project_outbound_frame(
         } => {
             match materialize_game_data_frame_limited(
                 message,
-                recipient_supports_v3,
-                recipient_format,
+                recipient,
                 fallback_preflight,
                 relay_cache,
                 max_outbound_message_size,
@@ -1077,8 +1366,7 @@ pub(super) fn project_outbound_frame(
         } => {
             let materialized = materialize_game_data_frame_limited(
                 message,
-                recipient_supports_v3,
-                recipient_format,
+                recipient,
                 fallback_preflight,
                 relay_cache,
                 max_outbound_message_size,
@@ -1122,8 +1410,9 @@ pub(super) fn project_outbound_frame(
             materialized.frame
         }
         ServerMessage::PlayerJoined { .. } | ServerMessage::PlayerReconnected { .. } => {
-            let projected = borrowed_player_event(message, recipient_supports_v3)
-                .ok_or(SendMessageError::Materialization)?;
+            let projected =
+                borrowed_player_event(message, recipient_supports_v3, recipient.compact)
+                    .ok_or(SendMessageError::Materialization)?;
             serialize_text_frame(&projected, player_id, max_outbound_message_size)?
         }
         ServerMessage::RoomJoined(payload)
@@ -1431,6 +1720,33 @@ pub(super) fn project_outbound_frame(
     Ok(OutboundProjection::Frame(frame))
 }
 
+/// The compact addressed frame (#2049) of one private delivery.
+fn compact_addressed_frame(
+    encoding: GameDataEncoding,
+    sender_index: u32,
+    receipt: u64,
+    payload: &[u8],
+    max_outbound_message_size: usize,
+) -> Result<Message, SendMessageError> {
+    let frame = CompactServerFrame::Addressed {
+        encoding,
+        sender_index,
+        receipt,
+        payload,
+    };
+    let size = frame.encoded_len();
+    if size > max_outbound_message_size {
+        return Err(SendMessageError::MessageTooLarge {
+            size,
+            max: max_outbound_message_size,
+        });
+    }
+    let mut wire = Vec::new();
+    encode_compact_server_frame(&frame, &mut wire)
+        .map_err(|_| SendMessageError::Materialization)?;
+    Ok(Message::Binary(wire.into()))
+}
+
 #[derive(Serialize)]
 struct BorrowedPlayerSnapshot<'a> {
     id: PlayerId,
@@ -1448,10 +1764,12 @@ struct BorrowedPlayerSnapshot<'a> {
     epoch: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_index: Option<u32>,
 }
 
 impl<'a> BorrowedPlayerSnapshot<'a> {
-    fn for_recipient(player: &'a PlayerInfo, supports_v3: bool) -> Self {
+    fn for_recipient(player: &'a PlayerInfo, supports_v3: bool, compact: bool) -> Self {
         let PlayerInfo {
             id,
             name,
@@ -1461,6 +1779,7 @@ impl<'a> BorrowedPlayerSnapshot<'a> {
             connection_info,
             epoch,
             seq,
+            sender_index,
             region_id: _,
         } = player;
         Self {
@@ -1472,6 +1791,8 @@ impl<'a> BorrowedPlayerSnapshot<'a> {
             connection_info: (!supports_v3).then_some(connection_info.as_ref()).flatten(),
             epoch: supports_v3.then_some(*epoch).flatten(),
             seq: supports_v3.then_some(*seq).flatten(),
+            // Only a compact recipient reads sender indexes (#2049).
+            sender_index: (supports_v3 && compact).then_some(*sender_index).flatten(),
         }
     }
 }
@@ -1487,6 +1808,8 @@ enum BorrowedPlayerEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         epoch: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        sender_index: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         player: Option<BorrowedPlayerSnapshot<'a>>,
     },
 }
@@ -1494,21 +1817,25 @@ enum BorrowedPlayerEvent<'a> {
 fn borrowed_player_event(
     message: &ServerMessage,
     recipient_supports_v3: bool,
+    recipient_compact: bool,
 ) -> Option<BorrowedPlayerEvent<'_>> {
+    let compact = recipient_supports_v3 && recipient_compact;
     Some(match message {
         ServerMessage::PlayerJoined { player } => BorrowedPlayerEvent::PlayerJoined {
-            player: BorrowedPlayerSnapshot::for_recipient(player, recipient_supports_v3),
+            player: BorrowedPlayerSnapshot::for_recipient(player, recipient_supports_v3, compact),
         },
         ServerMessage::PlayerReconnected {
             player_id,
             epoch,
+            sender_index,
             player,
         } => BorrowedPlayerEvent::PlayerReconnected {
             player_id: *player_id,
             epoch: recipient_supports_v3.then_some(*epoch).flatten(),
-            player: player
-                .as_ref()
-                .map(|player| BorrowedPlayerSnapshot::for_recipient(player, recipient_supports_v3)),
+            sender_index: compact.then_some(*sender_index).flatten(),
+            player: player.as_ref().map(|player| {
+                BorrowedPlayerSnapshot::for_recipient(player, recipient_supports_v3, compact)
+            }),
         },
         _ => return None,
     })
@@ -1520,7 +1847,7 @@ pub(super) fn materialize_player_event_frame(
     recipient_supports_v3: bool,
     max_outbound_message_size: usize,
 ) -> Result<Message, SendMessageError> {
-    let projected = borrowed_player_event(message, recipient_supports_v3)
+    let projected = borrowed_player_event(message, recipient_supports_v3, false)
         .ok_or(SendMessageError::Materialization)?;
     serialize_json_text_limited(&projected, max_outbound_message_size, 256, "JSON")
         .map(|text| Message::Text(text.into()))
@@ -2411,6 +2738,22 @@ fn serialize_json_text_limited<T: Serialize>(
     initial_capacity: usize,
     frame_kind: &'static str,
 ) -> Result<String, BoundedSerializationError> {
+    let bytes = serialize_json_bytes_limited(message, max, initial_capacity, frame_kind)?;
+    String::from_utf8(bytes).map_err(|error| {
+        BoundedSerializationError::Serialization(format!(
+            "JSON serializer emitted invalid UTF-8: {error}"
+        ))
+    })
+}
+
+/// Serialize JSON into at most `max` bytes. The writer stops at the first
+/// write past the limit, so an oversized value never allocates its full text.
+fn serialize_json_bytes_limited<T: Serialize>(
+    message: &T,
+    max: usize,
+    initial_capacity: usize,
+    frame_kind: &'static str,
+) -> Result<Vec<u8>, BoundedSerializationError> {
     let mut bytes = Vec::new();
     let capacity = initial_capacity.min(max);
     bytes.try_reserve_exact(capacity).map_err(|error| {
@@ -2427,11 +2770,7 @@ fn serialize_json_text_limited<T: Serialize>(
         return Err(BoundedSerializationError::MessageTooLarge { size, max });
     }
     result.map_err(|error| BoundedSerializationError::Serialization(error.to_string()))?;
-    String::from_utf8(bytes).map_err(|error| {
-        BoundedSerializationError::Serialization(format!(
-            "JSON serializer emitted invalid UTF-8: {error}"
-        ))
-    })
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -2680,22 +3019,32 @@ struct BorrowedGameDataBody<'a> {
     seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     epoch: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    class: Option<crate::protocol::DeliveryClass>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<u32>,
+}
+
+/// The v3 fields that a JSON fallback echoes, already gated per recipient.
+#[derive(Debug, Clone, Copy)]
+struct RelayStampEcho {
+    seq: Option<u64>,
+    epoch: Option<u32>,
+    class: Option<crate::protocol::DeliveryClass>,
+    key: Option<u32>,
 }
 
 impl<'a> BorrowedGameDataEnvelope<'a> {
-    fn new(
-        from_player: PlayerId,
-        data: &'a serde_json::Value,
-        seq: Option<u64>,
-        epoch: Option<u32>,
-    ) -> Self {
+    fn new(from_player: PlayerId, data: &'a serde_json::Value, echo: RelayStampEcho) -> Self {
         Self {
             r#type: "GameData",
             data: BorrowedGameDataBody {
                 from_player,
                 data,
-                seq,
-                epoch,
+                seq: echo.seq,
+                epoch: echo.epoch,
+                class: echo.class,
+                key: echo.key,
             },
         }
     }
@@ -3055,6 +3404,7 @@ mod tests {
                         epoch,
                         seq,
                         region_id: "internal".into(),
+                        sender_index: None,
                     };
                     let mut expected_player = player.clone();
                     if supports_v3 {
@@ -3077,11 +3427,13 @@ mod tests {
                                 player_id: player.id,
                                 epoch,
                                 player: has_player.then(|| Box::new(player.clone())),
+                                sender_index: None,
                             },
                             ServerMessage::PlayerReconnected {
                                 player_id: player.id,
                                 epoch: supports_v3.then_some(epoch).flatten(),
                                 player: has_player.then(|| Box::new(expected_player.clone())),
+                                sender_index: None,
                             },
                         ));
                     }
@@ -3233,12 +3585,14 @@ mod tests {
             payload: Bytes::from(vec![7_u8; 512]),
             seq: Some(1),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         let binary_size = application_payload_len(
             &materialize_game_data_frame_limited(
                 &binary_message,
-                true,
-                GameDataEncoding::MessagePack,
+                RecipientWireProfile::legacy(true, GameDataEncoding::MessagePack),
                 BinaryFallbackPreflight::NotNeeded,
                 None,
                 crate::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE,
@@ -3249,8 +3603,7 @@ mod tests {
         .expect("binary fixture has application payload");
         let exact_binary = materialize_game_data_frame_limited(
             &binary_message,
-            true,
-            GameDataEncoding::MessagePack,
+            RecipientWireProfile::legacy(true, GameDataEncoding::MessagePack),
             BinaryFallbackPreflight::NotNeeded,
             None,
             binary_size,
@@ -3263,12 +3616,10 @@ mod tests {
         assert!(matches!(
             materialize_game_data_frame_limited(
                 &binary_message,
-                true,
-                GameDataEncoding::MessagePack,
+                RecipientWireProfile::legacy(true, GameDataEncoding::MessagePack),
                 BinaryFallbackPreflight::NotNeeded,
                 None,
-                binary_size - 1,
-            ),
+                binary_size - 1),
             Err(GameDataMaterializationError::MessageTooLarge { size, max })
                 if size > max && max == binary_size - 1
         ));
@@ -3293,6 +3644,7 @@ mod tests {
             }),
             epoch: Some(1),
             seq: Some(7),
+            sender_index: None,
             region_id: "test".to_string(),
         };
         let replay_event = ServerMessage::PlayerJoined {
@@ -3875,6 +4227,9 @@ mod tests {
             payload: bytes::Bytes::from_static(payload),
             seq: Some(1),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         };
 
         assert!(preflight_binary_fallback(
@@ -3939,6 +4294,9 @@ mod tests {
             payload: Bytes::from(payload),
             seq: Some(1),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         let cache = RelayFrameCache::for_message(&message).expect("binary message has cache");
 
@@ -3972,6 +4330,7 @@ mod tests {
             epoch: Some(2),
             class: Some(crate::protocol::DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         };
         let unstamped_game_data = ServerMessage::GameData {
             from_player: player_a(),
@@ -3980,6 +4339,7 @@ mod tests {
             epoch: None,
             class: None,
             key: None,
+            sender_index: None,
         };
         let going_away = ServerMessage::GoingAway {
             deadline_ms: 1,
@@ -3991,6 +4351,9 @@ mod tests {
             payload: bytes::Bytes::from_static(&[0x01]),
             seq: Some(1),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         let addressed_elsewhere = ServerMessage::AddressedGameDataBinary {
             from_player: player_a(),
@@ -4000,6 +4363,7 @@ mod tests {
             payload: bytes::Bytes::from_static(&[0x01]),
             receipt: 1,
             epoch: 1,
+            sender_index: 0,
         };
         let long_error = ServerMessage::Error {
             message: "x".repeat(64),
@@ -4073,8 +4437,7 @@ mod tests {
                 message,
                 None,
                 &recipient,
-                supports_v3,
-                format,
+                RecipientWireProfile::legacy(supports_v3, format),
                 preflight,
                 max,
             );
@@ -4112,6 +4475,7 @@ mod tests {
             epoch: Some(3),
             class: Some(crate::protocol::DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         };
 
         for text in text_carriers(&text) {
@@ -4132,6 +4496,7 @@ mod tests {
                     epoch: None,
                     class: None,
                     key: None,
+                    sender_index: None,
                 })
                 .expect("expected v2 text")
             );
@@ -4173,6 +4538,9 @@ mod tests {
             payload: payload.clone(),
             seq: Some(42),
             epoch: Some(3),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         for supports_v3 in [false, true] {
             let direct = materialize_game_data_frame(
@@ -4220,6 +4588,7 @@ mod tests {
                 epoch: stamp.map(|value| value.1),
                 class: None,
                 key: None,
+                sender_index: None,
             };
             assert_eq!(
                 fallback.frame,
@@ -4243,6 +4612,9 @@ mod tests {
                     payload,
                     seq: Some(42),
                     epoch: None,
+                    class: None,
+                    key: None,
+                    sender_index: None,
                 },
                 true,
                 GameDataEncoding::MessagePack,
@@ -4277,6 +4649,7 @@ mod tests {
                 epoch,
                 class: None,
                 key: None,
+                sender_index: None,
             };
             for message in text_carriers(&message) {
                 assert!(
@@ -4324,6 +4697,9 @@ mod tests {
                 payload: payload.clone(),
                 seq,
                 epoch,
+                class: None,
+                key: None,
+                sender_index: None,
             };
             assert!(
                 matches!(
@@ -4351,6 +4727,7 @@ mod tests {
             epoch: Some(3),
             class: Some(crate::protocol::DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         };
         for text in text_carriers(&text) {
             let text_cache = RelayFrameCache::for_message(&text).expect("text relay cache");
@@ -4393,6 +4770,9 @@ mod tests {
             payload: payload.into(),
             seq: Some(42),
             epoch: Some(3),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         let binary_cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
         assert!(binary_cache.supports(RelayFrameCohort::BinaryDirectV2));
@@ -4453,6 +4833,396 @@ mod tests {
         }
     }
 
+    fn compact_wire(frame: &MaterializedFrame) -> Vec<u8> {
+        match &frame.frame {
+            Message::Binary(bytes) => bytes.to_vec(),
+            other => panic!("a compact frame is binary, got {other:?}"),
+        }
+    }
+
+    fn compact_text_message(sender_index: Option<u32>) -> ServerMessage {
+        ServerMessage::GameDataRaw {
+            from_player: player_a(),
+            data: serde_json::value::RawValue::from_string(r#"{"x":1}"#.to_string())
+                .expect("raw fixture"),
+            seq: Some(43),
+            epoch: Some(2),
+            class: None,
+            key: None,
+            sender_index,
+        }
+    }
+
+    fn compact_binary_message(
+        encoding: GameDataEncoding,
+        payload: Vec<u8>,
+        class: Option<crate::protocol::DeliveryClass>,
+        key: Option<u32>,
+    ) -> ServerMessage {
+        ServerMessage::GameDataBinary {
+            from_player: player_a(),
+            encoding,
+            payload: payload.into(),
+            seq: Some(300),
+            epoch: Some(2),
+            class,
+            key,
+            sender_index: Some(130),
+        }
+    }
+
+    /// #2049: a compact recipient gets the frame layout that
+    /// `tests/v3_compact_wire_golden.rs` pins, for each source carrier.
+    #[test]
+    fn compact_recipient_gets_golden_frames_for_every_source() {
+        let text = compact_text_message(Some(3));
+        let frame = materialize_compact_game_data_frame(
+            &text,
+            GameDataEncoding::Json,
+            BinaryFallbackPreflight::NotNeeded,
+            None,
+        )
+        .expect("compact text frame");
+        assert_eq!(
+            compact_wire(&frame),
+            [0x00, 0x03, 0x2b, b'{', b'"', b'x', b'"', b':', b'1', b'}']
+        );
+
+        let direct = compact_binary_message(
+            GameDataEncoding::MessagePack,
+            vec![0x81, 0xa1, 0x78, 0x01],
+            Some(crate::protocol::DeliveryClass::Latest),
+            Some(7),
+        );
+        let frame = materialize_compact_game_data_frame(
+            &direct,
+            GameDataEncoding::MessagePack,
+            BinaryFallbackPreflight::NotNeeded,
+            None,
+        )
+        .expect("compact direct frame");
+        assert_eq!(
+            compact_wire(&frame),
+            [0x05, 0x82, 0x01, 0xac, 0x02, 0x07, 0x81, 0xa1, 0x78, 0x01]
+        );
+
+        // A MessagePack payload for a JSON-format compact recipient is
+        // decoded to JSON and keeps its class and key.
+        let frame = materialize_compact_game_data_frame(
+            &direct,
+            GameDataEncoding::Json,
+            preflight_binary_fallback(&direct, GameDataEncoding::Json, None),
+            None,
+        )
+        .expect("compact fallback frame");
+        assert_eq!(
+            compact_wire(&frame),
+            [0x01, 0x82, 0x01, 0xac, 0x02, 0x07, b'{', b'"', b'x', b'"', b':', b'1', b'}']
+        );
+
+        // rkyv cannot be decoded without its schema: no frame.
+        let opaque = compact_binary_message(GameDataEncoding::Rkyv, vec![1, 2], None, None);
+        assert!(matches!(
+            materialize_compact_game_data_frame(
+                &opaque,
+                GameDataEncoding::MessagePack,
+                preflight_binary_fallback(&opaque, GameDataEncoding::MessagePack, None),
+                None,
+            ),
+            Err(GameDataMaterializationError::Undeliverable(_))
+        ));
+
+        // A message without a sender index or stamp fails closed.
+        let mut unseq = compact_text_message(Some(3));
+        if let ServerMessage::GameDataRaw { seq, .. } = &mut unseq {
+            *seq = None;
+        }
+        for unstamped in [compact_text_message(None), unseq] {
+            assert!(materialize_compact_game_data_frame(
+                &unstamped,
+                GameDataEncoding::Json,
+                BinaryFallbackPreflight::NotNeeded,
+                None,
+            )
+            .is_err());
+        }
+    }
+
+    /// #2049: one relay message is encoded once for each compact cohort,
+    /// however many compact recipients share it.
+    /// The JSON payload of a compact frame is serialized within what the
+    /// frame cap leaves after the compact envelope, as the legacy fallback
+    /// is: an oversized payload stops at the cap, and an exact fit is valid.
+    #[test]
+    fn compact_json_payload_stops_at_the_frame_cap() {
+        let carriers = |data: &serde_json::Value| {
+            let payload = rmp_serde::to_vec(data).expect("MessagePack fixture");
+            [
+                (
+                    ServerMessage::GameData {
+                        from_player: player_a(),
+                        data: data.clone(),
+                        seq: Some(1),
+                        epoch: Some(1),
+                        class: None,
+                        key: None,
+                        sender_index: Some(0),
+                    },
+                    RelayFrameCohort::CompactText,
+                ),
+                (
+                    ServerMessage::GameDataBinary {
+                        from_player: player_a(),
+                        encoding: GameDataEncoding::MessagePack,
+                        payload: payload.into(),
+                        seq: Some(1),
+                        epoch: Some(1),
+                        class: None,
+                        key: None,
+                        sender_index: Some(0),
+                    },
+                    RelayFrameCohort::CompactBinaryFallback,
+                ),
+            ]
+        };
+        // 20,000 nulls: a 20,003-byte MessagePack array, 100,001 JSON bytes.
+        let max = 65_536;
+        let nulls = serde_json::Value::Array(vec![serde_json::Value::Null; 20_000]);
+        for (message, cohort) in carriers(&nulls) {
+            match materialize_compact_frame(
+                &message,
+                cohort,
+                BinaryFallbackPreflight::NotNeeded,
+                max,
+            ) {
+                Err(GameDataMaterializationError::MessageTooLarge { size, max: limit }) => {
+                    assert_eq!(limit, max);
+                    assert!(
+                        size > max && size <= max + 8,
+                        "{cohort:?}: serialization must stop at the cap, reported {size}"
+                    );
+                }
+                other => panic!("{cohort:?}: expected MessageTooLarge, got {other:?}"),
+            }
+        }
+
+        let small = serde_json::json!({"k": "v"});
+        let exact = r#"{"k":"v"}"#.len() + 3;
+        for (message, cohort) in carriers(&small) {
+            let frame = materialize_compact_frame(
+                &message,
+                cohort,
+                BinaryFallbackPreflight::NotNeeded,
+                exact,
+            )
+            .unwrap_or_else(|error| panic!("{cohort:?}: exact fit refused: {error:?}"));
+            // One JSON encode; the binary source also counts its decode.
+            assert_eq!(frame.work.json_encodes, 1, "{cohort:?}");
+            assert_eq!(
+                frame.work.message_pack_decodes,
+                u64::from(matches!(cohort, RelayFrameCohort::CompactBinaryFallback)),
+                "{cohort:?}"
+            );
+            let Message::Binary(wire) = frame.frame else {
+                panic!("{cohort:?}: expected a binary frame");
+            };
+            assert_eq!(wire.len(), exact, "{cohort:?}");
+            assert!(matches!(
+                materialize_compact_frame(
+                    &message,
+                    cohort,
+                    BinaryFallbackPreflight::NotNeeded,
+                    exact - 1,
+                ),
+                Err(GameDataMaterializationError::MessageTooLarge { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn relay_cache_encodes_each_compact_cohort_once() {
+        let text = compact_text_message(Some(3));
+        let cache = RelayFrameCache::for_message(&text).expect("text relay cache");
+        assert!(cache.compact_binary.get().is_none());
+        let first = materialize_compact_game_data_frame(
+            &text,
+            GameDataEncoding::Json,
+            BinaryFallbackPreflight::NotNeeded,
+            Some(&cache),
+        )
+        .expect("first compact text frame");
+        for format in [GameDataEncoding::Json, GameDataEncoding::MessagePack] {
+            let reused = materialize_compact_game_data_frame(
+                &text,
+                format,
+                BinaryFallbackPreflight::NotNeeded,
+                Some(&cache),
+            )
+            .expect("reused compact text frame");
+            assert_eq!(reused.frame, first.frame);
+        }
+        // A text relay keeps the compact frame in a slot it already has.
+        assert!(cache.compact_binary.get().is_none());
+        // The v3 text cohort still gets its own JSON frame.
+        let v3 = materialize_game_data_frame(
+            &text,
+            true,
+            GameDataEncoding::Json,
+            BinaryFallbackPreflight::NotNeeded,
+            Some(&cache),
+        )
+        .expect("v3 text frame");
+        assert!(matches!(v3.frame, Message::Text(_)));
+
+        let binary = compact_binary_message(
+            GameDataEncoding::MessagePack,
+            vec![0x81, 0xa1, 0x78, 0x01],
+            Some(crate::protocol::DeliveryClass::Volatile),
+            None,
+        );
+        let cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
+        assert!(cache.compact_binary.get().is_none());
+        for format in [GameDataEncoding::MessagePack, GameDataEncoding::Json] {
+            let preflight = preflight_binary_fallback(&binary, format, Some(&cache));
+            let first =
+                materialize_compact_game_data_frame(&binary, format, preflight, Some(&cache))
+                    .expect("first compact binary frame");
+            let preflight = preflight_binary_fallback(&binary, format, Some(&cache));
+            let reused =
+                materialize_compact_game_data_frame(&binary, format, preflight, Some(&cache))
+                    .expect("reused compact binary frame");
+            assert_eq!(reused.frame, first.frame);
+            assert_eq!(reused.work, SerializationWork::default());
+        }
+        assert!(cache.compact_binary.get().is_some());
+    }
+
+    /// #2049: a v3 JSON fallback of a classified binary payload echoes the
+    /// class and key on the cached and uncached paths alike; v2 gets neither.
+    #[test]
+    fn binary_json_fallback_echoes_class_and_key_for_v3_only() {
+        let binary = compact_binary_message(
+            GameDataEncoding::MessagePack,
+            vec![0x81, 0xa1, 0x78, 0x01],
+            Some(crate::protocol::DeliveryClass::Latest),
+            Some(7),
+        );
+        let expected_v3 = format!(
+            r#"{{"type":"GameData","data":{{"from_player":"{PLAYER_A_STR}","data":{{"x":1}},"seq":300,"epoch":2,"class":"latest","key":7}}}}"#
+        );
+        let expected_v2 = format!(
+            r#"{{"type":"GameData","data":{{"from_player":"{PLAYER_A_STR}","data":{{"x":1}}}}}}"#
+        );
+        for (supports_v3, expected) in [(true, &expected_v3), (false, &expected_v2)] {
+            let cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
+            for relay_cache in [None, Some(&cache)] {
+                let preflight =
+                    preflight_binary_fallback(&binary, GameDataEncoding::Json, relay_cache);
+                let frame = materialize_game_data_frame(
+                    &binary,
+                    supports_v3,
+                    GameDataEncoding::Json,
+                    preflight,
+                    relay_cache,
+                )
+                .expect("JSON fallback frame");
+                assert_eq!(frame.frame, Message::Text(expected.clone().into()));
+            }
+        }
+    }
+
+    /// #2049: an addressed delivery to a compact recipient is a compact
+    /// addressed frame; the legacy recipient keeps its prefixed map.
+    #[test]
+    fn addressed_delivery_to_compact_recipient_is_a_compact_frame() {
+        let recipient = Uuid::from_u128(9);
+        let message = ServerMessage::AddressedGameDataBinary {
+            room_id: Uuid::from_u128(1),
+            from_player: player_a(),
+            recipient,
+            encoding: GameDataEncoding::MessagePack,
+            payload: Bytes::from_static(&[0x81, 0xa1, 0x78, 0x01]),
+            receipt: 9,
+            epoch: 1,
+            sender_index: 3,
+        };
+        let compact = RecipientWireProfile {
+            v3: true,
+            format: GameDataEncoding::MessagePack,
+            compact: true,
+        };
+        let projected = project_outbound_frame(
+            &message,
+            None,
+            &recipient,
+            compact,
+            BinaryFallbackPreflight::NotNeeded,
+            crate::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE,
+        );
+        let Ok(OutboundProjection::Frame(Message::Binary(wire))) = projected else {
+            panic!("compact addressed frame, got {projected:?}");
+        };
+        assert_eq!(wire.as_ref(), [0x14, 0x03, 0x09, 0x81, 0xa1, 0x78, 0x01]);
+
+        let legacy = project_outbound_frame(
+            &message,
+            None,
+            &recipient,
+            RecipientWireProfile::legacy(true, GameDataEncoding::MessagePack),
+            BinaryFallbackPreflight::NotNeeded,
+            crate::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE,
+        );
+        let Ok(OutboundProjection::Frame(Message::Binary(wire))) = legacy else {
+            panic!("legacy addressed frame, got {legacy:?}");
+        };
+        assert_eq!(wire.first(), Some(&1));
+    }
+
+    /// #2049: lifecycle events carry `sender_index` only to a compact v3
+    /// recipient.
+    #[test]
+    fn sender_index_reaches_only_compact_recipients() {
+        let mut player = PlayerInfo {
+            id: player_a(),
+            name: "Ada".into(),
+            is_authority: false,
+            is_ready: false,
+            connected_at: None,
+            connection_info: None,
+            epoch: Some(2),
+            seq: Some(0),
+            sender_index: Some(5),
+            region_id: "test".into(),
+        };
+        let joined = ServerMessage::PlayerJoined {
+            player: player.clone(),
+        };
+        player.sender_index = Some(6);
+        let reconnected = ServerMessage::PlayerReconnected {
+            player_id: player_a(),
+            epoch: Some(3),
+            sender_index: Some(6),
+            player: Some(Box::new(player)),
+        };
+        for message in [&joined, &reconnected] {
+            for (supports_v3, compact, expected) in [
+                (false, false, false),
+                (false, true, false),
+                (true, false, false),
+                (true, true, true),
+            ] {
+                let event = borrowed_player_event(message, supports_v3, compact)
+                    .expect("player event projects");
+                let text = serde_json::to_string(&event).expect("player event serializes");
+                assert_eq!(
+                    text.contains("sender_index"),
+                    expected,
+                    "v3={supports_v3} compact={compact}: {text}"
+                );
+            }
+        }
+    }
+
     /// The shared-body derive must be byte-identical to the direct struct
     /// serialization for every cohort, payload shape, stamp, class echo, and
     /// cohort initialization order: the sibling cohort copies the exact
@@ -4500,6 +5270,7 @@ mod tests {
                         epoch: None,
                         class: None,
                         key: None,
+                        sender_index: None,
                     };
                     let expected_v2_text = serialize_json_frame(&legacy).expect("expected v2 text");
 
@@ -4510,6 +5281,7 @@ mod tests {
                         epoch: Some(epoch),
                         class,
                         key,
+                        sender_index: None,
                     };
                     let expected_v3_text =
                         serialize_json_frame(&message).expect("expected v3 text");
@@ -4546,20 +5318,26 @@ mod tests {
                         }
                     }
 
+                    // A classified binary relay echoes its class and key in
+                    // the v3 fallback, whichever cohort fills the cache first.
                     let binary = ServerMessage::GameDataBinary {
                         from_player: player_a(),
                         encoding: GameDataEncoding::MessagePack,
                         payload: payload.clone().into(),
                         seq: Some(seq),
                         epoch: Some(epoch),
+                        class,
+                        key,
+                        sender_index: None,
                     };
                     let expected_v3_fallback = serialize_json_frame(&ServerMessage::GameData {
                         from_player: player_a(),
                         data: data.clone(),
                         seq: Some(seq),
                         epoch: Some(epoch),
-                        class: None,
-                        key: None,
+                        class,
+                        key,
+                        sender_index: None,
                     })
                     .expect("expected v3 fallback");
 
@@ -4623,6 +5401,7 @@ mod tests {
                 epoch,
                 class: None,
                 key: None,
+                sender_index: None,
             };
             for text in text_carriers(&text) {
                 let text_cache = RelayFrameCache::for_message(&text).expect("text relay cache");
@@ -4655,6 +5434,9 @@ mod tests {
                 payload: payload.clone().into(),
                 seq,
                 epoch,
+                class: None,
+                key: None,
+                sender_index: None,
             };
             let binary_cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
             let preflight =
@@ -4699,6 +5481,9 @@ mod tests {
             payload: payload.into(),
             seq: Some(7),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         let cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
 
@@ -4742,8 +5527,7 @@ mod tests {
             );
             materialize_game_data_frame_limited(
                 &binary,
-                false,
-                GameDataEncoding::Json,
+                RecipientWireProfile::legacy(false, GameDataEncoding::Json),
                 preflight,
                 Some(&cache),
                 max,
@@ -4757,8 +5541,7 @@ mod tests {
             );
             let derived = materialize_game_data_frame_limited(
                 &binary,
-                true,
-                GameDataEncoding::Json,
+                RecipientWireProfile::legacy(true, GameDataEncoding::Json),
                 preflight,
                 Some(&cache),
                 max,
@@ -4793,6 +5576,7 @@ mod tests {
             epoch: Some(1),
             class: None,
             key: None,
+            sender_index: None,
         };
         let text_cache = RelayFrameCache::for_message(&text).expect("text relay cache");
 
@@ -4810,6 +5594,9 @@ mod tests {
                 payload: payload.into(),
                 seq: Some(index as u64 + 1),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             };
             let expected_preflight =
                 preflight_binary_fallback(&binary, GameDataEncoding::Json, None);
@@ -4848,6 +5635,9 @@ mod tests {
             payload: payload.into(),
             seq: Some(42),
             epoch: Some(3),
+            class: None,
+            key: None,
+            sender_index: None,
         });
         let cache = Arc::new(RelayFrameCache::for_message(&binary).expect("binary relay cache"));
         let (preflight_ready_tx, preflight_ready_rx) = std::sync::mpsc::channel();
@@ -4923,6 +5713,9 @@ mod tests {
             payload: payload.into(),
             seq: Some(42),
             epoch: Some(3),
+            class: None,
+            key: None,
+            sender_index: None,
         });
         let cache = Arc::new(RelayFrameCache::for_message(&binary).expect("binary relay cache"));
         let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -5195,7 +5988,16 @@ mod tests {
             "escaped": "\"\\\n".repeat(300),
             "values": [0, 1, 127, 128, 255, 256, u32::MAX],
         });
-        let fallback = BorrowedGameDataEnvelope::new(player_a(), &data, Some(7), Some(3));
+        let fallback = BorrowedGameDataEnvelope::new(
+            player_a(),
+            &data,
+            RelayStampEcho {
+                seq: Some(7),
+                epoch: Some(3),
+                class: None,
+                key: None,
+            },
+        );
         let expected = serialize_json_frame(&fallback).expect("reference JSON fallback encode");
 
         for estimated_payload_len in [0, 1, 127, 128, 255, 256, 1_024, 4_096] {
@@ -5237,6 +6039,7 @@ mod tests {
                 epoch: Some(u32::MAX),
                 class: Some(crate::protocol::DeliveryClass::Reliable),
                 key: None,
+                sender_index: None,
             };
             assert_eq!(
                 serialize_json_relay_frame(&message, &data)
@@ -5297,6 +6100,7 @@ mod tests {
             epoch: Some(u32::MAX),
             class: Some(crate::protocol::DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         };
         let expected = serialize_json_frame(&message).expect("reference JSON relay encode");
         let actual =
@@ -5334,6 +6138,7 @@ mod tests {
             epoch: Some(u32::MAX),
             class: Some(crate::protocol::DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         };
         let expected = serialize_json_frame(&message).expect("reference JSON relay encode");
         let actual =
@@ -5450,6 +6255,7 @@ mod tests {
             epoch: None,
             class: None,
             key: None,
+            sender_index: None,
         };
 
         let legacy_json = serde_json::to_string(&legacy).expect("legacy json");
@@ -5475,6 +6281,7 @@ mod tests {
             epoch: Some(3),
             class: None,
             key: None,
+            sender_index: None,
         };
         let stamped_json = serde_json::to_string(&stamped).expect("stamped json");
         assert_eq!(
@@ -5497,6 +6304,7 @@ mod tests {
                 epoch,
                 class,
                 key,
+                sender_index,
             } => ServerMessage::GameDataRaw {
                 from_player: *from_player,
                 data: serde_json::value::to_raw_value(data).expect("raw twin payload"),
@@ -5504,6 +6312,7 @@ mod tests {
                 epoch: *epoch,
                 class: *class,
                 key: *key,
+                sender_index: *sender_index,
             },
             other => panic!("a raw twin needs text GameData, got {other:?}"),
         }
@@ -5535,8 +6344,7 @@ mod tests {
             // derivation; the caller checks which case it gets.
             drop(materialize_game_data_frame_limited(
                 message,
-                !supports_v3,
-                GameDataEncoding::Json,
+                RecipientWireProfile::legacy(!supports_v3, GameDataEncoding::Json),
                 BinaryFallbackPreflight::NotNeeded,
                 Some(&cache),
                 max,
@@ -5547,8 +6355,7 @@ mod tests {
         };
         materialize_game_data_frame_limited(
             message,
-            supports_v3,
-            GameDataEncoding::Json,
+            RecipientWireProfile::legacy(supports_v3, GameDataEncoding::Json),
             BinaryFallbackPreflight::NotNeeded,
             relay_cache,
             max,
@@ -5672,6 +6479,7 @@ mod tests {
                     epoch,
                     class,
                     key,
+                    sender_index: None,
                 };
                 let message = raw(seq, epoch, class, key);
                 let v2 = serde_json::to_string(&raw(None, None, None, None)).expect("v2 form");
@@ -5721,6 +6529,7 @@ mod tests {
             epoch,
             class,
             key,
+            sender_index: None,
         }
     }
 
@@ -5758,6 +6567,7 @@ mod tests {
                 epoch,
                 class,
                 key,
+                sender_index: None,
             };
             let raw = raw_game_data(&canonical, seq, epoch, class, key);
             assert_eq!(
@@ -5851,8 +6661,7 @@ mod tests {
                 &message,
                 None,
                 &PlayerId::from_u128(99),
-                supports_v3,
-                GameDataEncoding::Json,
+                RecipientWireProfile::legacy(supports_v3, GameDataEncoding::Json),
                 BinaryFallbackPreflight::NotNeeded,
                 1 << 20,
             ) {
@@ -5878,6 +6687,7 @@ mod tests {
                 epoch,
                 class,
                 key,
+                ..
             } => {
                 assert_eq!(from_player, player_a());
                 assert_eq!(data, serde_json::json!({"a": 1, "b": 2}));

@@ -654,6 +654,7 @@ fn reserved_room_joined_envelope(
     relay_type: &str,
     enable_reconnection: bool,
     max_players: u8,
+    compact_game_data: bool,
 ) -> crate::protocol::ServerMessage {
     use crate::protocol::{
         LobbyState, PlayerId, PlayerInfo, RoomId, RoomJoinedPayload, ServerMessage,
@@ -691,6 +692,11 @@ fn reserved_room_joined_envelope(
             */
             epoch: (version >= 3).then_some(u32::MAX),
             seq: (version >= 3).then_some(u64::MAX),
+            /*
+               A compact v3 recipient also reads each member's sender index
+               (#2049). Reserve its widest value when the switch is on.
+            */
+            sender_index: (version >= 3 && compact_game_data).then_some(u32::MAX),
             region_id: String::new(),
         }],
         is_authority: false,
@@ -731,6 +737,7 @@ fn validate_room_code_frame_limits(
                     label,
                     enable_reconnection,
                     protocol.max_players_limit,
+                    protocol.enable_compact_game_data,
                 ))?
                 .len(),
             );
@@ -2317,6 +2324,7 @@ mod tests {
             &relay_types.default_relay_type,
             true,
             super::super::ProtocolConfig::default().max_players_limit,
+            false,
         ))
         .unwrap()
         .len();
@@ -2407,6 +2415,7 @@ mod tests {
                 &relay.default_relay_type,
                 reconnect,
                 protocol.max_players_limit,
+                false,
             ))
             .unwrap();
             let data = &message["data"];
@@ -2457,6 +2466,48 @@ mod tests {
         };
         assert!(validate_room_code_frame_limits(&protocol, 1000, 491, &relay, false).is_err());
         assert!(validate_room_code_frame_limits(&protocol, 1000, 496, &relay, false).is_ok());
+    }
+
+    #[test]
+    fn compact_room_joined_reservation_counts_the_widest_sender_index() {
+        /*
+           A compact v3 recipient's roster carries `sender_index` (#2049).
+           The reservation must count its widest value when the switch is on,
+           and keep the old size when it is off.
+        */
+        let relay = RelayTypeConfig::default();
+        let base = super::super::ProtocolConfig {
+            room_code_length: 6,
+            min_protocol_version: 3,
+            ..Default::default()
+        };
+        let envelope = serde_json::to_vec(&reserved_room_joined_envelope(
+            3,
+            &relay.default_relay_type,
+            true,
+            base.max_players_limit,
+            false,
+        ))
+        .unwrap()
+        .len();
+        let index_width = r#","sender_index":4294967295"#.len();
+        for (compact, cap, accepted) in [
+            (false, envelope + 6, true),
+            (false, envelope + 5, false),
+            (true, envelope + 6, false),
+            (true, envelope + index_width + 5, false),
+            (true, envelope + index_width + 6, true),
+        ] {
+            let protocol = super::super::ProtocolConfig {
+                enable_compact_game_data: compact,
+                ..base.clone()
+            };
+            assert_eq!(
+                validate_room_code_frame_limits(&protocol, 1000, cap, &relay, true).is_ok(),
+                accepted,
+                "compact={compact} cap={cap}"
+            );
+        }
     }
 
     #[test]

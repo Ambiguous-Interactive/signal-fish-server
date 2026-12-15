@@ -84,6 +84,7 @@ pub(crate) fn relay_start_skips_player_names() {
                         }),
                         epoch: Some(1),
                         seq: Some(0),
+                        sender_index: None,
                         region_id: "test".into(),
                     });
                 }

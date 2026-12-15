@@ -53,6 +53,7 @@ async fn room_player_projection_preserves_metadata_without_copying_other_members
                         }),
                         epoch: Some(7),
                         seq: Some(23),
+                        sender_index: None,
                         region_id: "another region".into(),
                     },
                 )

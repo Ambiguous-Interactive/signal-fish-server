@@ -100,6 +100,7 @@ pub(crate) fn session_selection_keeps_capabilities_inline() {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: String::new(),
                 });
             }

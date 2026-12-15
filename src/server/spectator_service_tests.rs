@@ -1227,83 +1227,96 @@ async fn recovered_detach_keeps_fifo_order_after_caller_cancellation() {
 
 /// A v3 spectator needs the same sender `(epoch, seq)` baseline as a seated player.
 /// The snapshot is populated from live connection state; the socket send
-/// layer strips it again for v2 recipients.
+/// layer strips it again for v2 recipients. A compact spectator also gets each
+/// member's sender index (#2049); any other spectator gets none.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn spectator_snapshot_carries_live_player_epoch() {
-    let (service, room, creator_id, coordinator, _database) = setup_service().await;
-    let spectator_id = PlayerId::new_v4();
-    let (creator_tx, _creator_rx) = tokio::sync::mpsc::channel(1);
-    service
-        .connection_manager
-        .connect_test_client(
-            creator_id,
-            creator_tx,
-            "127.0.0.1:35001".parse().expect("test socket address"),
-        )
-        .await;
-    service
-        .connection_manager
-        .assign_client_to_room(&creator_id, room.id)
-        .await;
-    for expected_seq in 1..=3 {
-        assert_eq!(
-            service
-                .connection_manager
-                .next_relay_stamp_in_room(&creator_id, &room.id),
-            Some(crate::server::connection_manager::RelayStamp {
-                epoch: 1,
-                seq: expected_seq,
+    // Run once per framing: only a compact spectator reads sender indexes.
+    for compact in [false, true] {
+        let (service, room, creator_id, coordinator, _database) = setup_service().await;
+        let spectator_id = PlayerId::new_v4();
+        let (creator_tx, _creator_rx) = tokio::sync::mpsc::channel(1);
+        service
+            .connection_manager
+            .connect_test_client(
+                creator_id,
+                creator_tx,
+                "127.0.0.1:35001".parse().expect("test socket address"),
+            )
+            .await;
+        service
+            .connection_manager
+            .assign_client_to_room(&creator_id, room.id)
+            .await;
+        for expected_seq in 1..=3 {
+            assert_eq!(
+                service
+                    .connection_manager
+                    .next_relay_stamp_in_room(&creator_id, &room.id),
+                Some(crate::server::connection_manager::RelayStamp {
+                    epoch: 1,
+                    seq: expected_seq,
+                    sender_index: 0,
+                })
+            );
+        }
+        let (spectator_tx, _spectator_rx) = tokio::sync::mpsc::channel(1);
+        service
+            .connection_manager
+            .connect_test_client(
+                spectator_id,
+                spectator_tx,
+                "127.0.0.1:35003".parse().expect("test socket address"),
+            )
+            .await;
+        let protocol = crate::server::connection_manager::NegotiatedProtocol {
+            version: 3,
+            ..Default::default()
+        };
+        service
+            .connection_manager
+            .set_protocol(&spectator_id, protocol);
+        service
+            .connection_manager
+            .set_compact_game_data(&spectator_id, compact);
+
+        service
+            .join(
+                &spectator_id,
+                room.game_name.clone(),
+                room.code.clone(),
+                "Snapshot Watcher".to_string(),
+            )
+            .await
+            .expect("spectator join succeeds");
+
+        let payload = coordinator
+            .messages_for(&spectator_id)
+            .await
+            .into_iter()
+            .find_map(|message| match message {
+                ServerMessage::SpectatorJoined(payload) => Some(payload),
+                _ => None,
             })
+            .expect("spectator receives a SpectatorJoined snapshot");
+
+        assert!(
+            !payload.current_players.is_empty(),
+            "the snapshot lists the room's existing members"
+        );
+        let creator = payload
+            .current_players
+            .iter()
+            .find(|player| player.id == creator_id)
+            .expect("snapshot includes creator");
+        assert_eq!((creator.epoch, creator.seq), (Some(1), Some(3)));
+        assert_eq!(
+            creator.sender_index,
+            compact.then_some(0),
+            "compact={compact}: the snapshot's sender index"
         );
     }
-    let (spectator_tx, _spectator_rx) = tokio::sync::mpsc::channel(1);
-    service
-        .connection_manager
-        .connect_test_client(
-            spectator_id,
-            spectator_tx,
-            "127.0.0.1:35003".parse().expect("test socket address"),
-        )
-        .await;
-    let protocol = crate::server::connection_manager::NegotiatedProtocol {
-        version: 3,
-        ..Default::default()
-    };
-    service
-        .connection_manager
-        .set_protocol(&spectator_id, protocol);
-
-    service
-        .join(
-            &spectator_id,
-            room.game_name.clone(),
-            room.code.clone(),
-            "Snapshot Watcher".to_string(),
-        )
-        .await
-        .expect("spectator join succeeds");
-
-    let payload = coordinator
-        .messages_for(&spectator_id)
-        .await
-        .into_iter()
-        .find_map(|message| match message {
-            ServerMessage::SpectatorJoined(payload) => Some(payload),
-            _ => None,
-        })
-        .expect("spectator receives a SpectatorJoined snapshot");
-
-    assert!(
-        !payload.current_players.is_empty(),
-        "the snapshot lists the room's existing members"
-    );
-    let creator = payload
-        .current_players
-        .iter()
-        .find(|player| player.id == creator_id)
-        .expect("snapshot includes creator");
-    assert_eq!((creator.epoch, creator.seq), (Some(1), Some(3)));
 }
 
 #[tokio::test]

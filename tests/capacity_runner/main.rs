@@ -2336,6 +2336,7 @@ fn assert_canonical_frame_bytes(
             epoch: v3.then_some(1),
             class,
             key,
+            sender_index: None,
         })
         .expect("egress body");
         assert_eq!(
@@ -2658,6 +2659,7 @@ async fn unidentified_game_data_keeps_byte_evidence_without_invented_receipts() 
             epoch: Some(1),
             class: None,
             key: None,
+            sender_index: None,
         })
         .expect("frame");
         let encoded = config::count_u64(frame.len());
@@ -2718,6 +2720,7 @@ async fn unidentified_game_data_keeps_byte_evidence_without_invented_receipts() 
         epoch: Some(1),
         class: None,
         key: None,
+        sender_index: None,
     })
     .expect("v3 frame");
     let log = Arc::new(EventLog::new());

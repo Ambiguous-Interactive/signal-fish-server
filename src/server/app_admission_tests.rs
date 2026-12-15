@@ -338,6 +338,7 @@ async fn successful_reconnect_but_not_spectator_adopts_pending_ownership_claim()
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "test".to_string(),
             },
         )

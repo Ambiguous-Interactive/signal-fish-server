@@ -687,6 +687,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: DEFAULT_REGION_ID.into(),
         }));
         let stale = room.created_at - jiff::SignedDuration::from_hours(2);
@@ -739,6 +740,7 @@ mod tests {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: DEFAULT_REGION_ID.into(),
                 },
             );
@@ -776,6 +778,7 @@ mod tests {
                             connection_info: None,
                             epoch: None,
                             seq: None,
+                            sender_index: None,
                             region_id: DEFAULT_REGION_ID.into(),
                         },
                     );
@@ -830,6 +833,7 @@ mod tests {
                             connection_info: None,
                             epoch: None,
                             seq: None,
+                            sender_index: None,
                             region_id: DEFAULT_REGION_ID.into(),
                         },
                     );
@@ -889,6 +893,7 @@ mod tests {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: DEFAULT_REGION_ID.into(),
                 };
                 if spectator_first {
@@ -952,6 +957,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: DEFAULT_REGION_ID.into(),
             };
             room.last_activity = stale;
@@ -1021,6 +1027,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: DEFAULT_REGION_ID.to_string(),
         };
         assert!(room.add_player(player.clone()));
@@ -1054,6 +1061,7 @@ mod tests {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: DEFAULT_REGION_ID.to_string(),
                 };
                 assert!(room.add_player(member(id, false)));
@@ -1093,6 +1101,7 @@ mod tests {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: DEFAULT_REGION_ID.to_string(),
                 }));
             }
@@ -1133,6 +1142,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: DEFAULT_REGION_ID.to_string(),
             }));
         }
@@ -1197,6 +1207,7 @@ mod tests {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: "us-east-1".to_string(),
                 },
             );

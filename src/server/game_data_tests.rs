@@ -232,6 +232,7 @@ mod handler_honesty {
                     epoch: Some(0),
                     class: None,
                     key: None,
+                    sender_index: None,
                 }),
                 Some(room),
             )
@@ -515,7 +516,7 @@ mod handler_honesty {
                 GameDataEncoding::MessagePack,
                 Bytes::from(vec![payload]),
                 Arc::clone(&lifecycle),
-                target,
+                crate::server::AddressedTarget::Player(target),
             )
         };
         let room = server.get_client_room(&source).await.unwrap();
@@ -611,6 +612,113 @@ mod handler_honesty {
         ));
         let pending = bystander_rx.try_recv();
         assert!(matches!(pending, Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    /// A compact frame addressed to a sender index (#2049) goes to the
+    /// incarnation that held the index when it was resolved. If the target
+    /// leaves and rejoins before delivery, its new incarnation has a new index
+    /// and never receives the frame.
+    #[tokio::test(start_paused = true)]
+    async fn sender_index_target_never_follows_a_rejoin() {
+        use crate::server::game_data::{arm_relay_admission_pause, RelayAdmissionStage};
+
+        let coordinator = Arc::new(InMemoryMessageCoordinator::new());
+        let server =
+            crate::server::room_service_tests::create_test_server_with_message_coordinator_and_lock(
+                ServerConfig::default(),
+                coordinator.clone(),
+                Arc::new(InMemoryDistributedLock::new()),
+                Arc::new(InMemoryDatabase::new()),
+            )
+            .await;
+        let (source, mut source_rx) = register_client(&server).await;
+        let (target, mut target_rx) = register_client(&server).await;
+        let join = |player, name: &'static str| {
+            let server = &server;
+            async move {
+                server
+                    .handle_join_room(
+                        &player,
+                        "addressed-index".into(),
+                        Some("INDEX1".into()),
+                        name.into(),
+                        Some(2),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+        };
+        for (player, name) in [(source, "source"), (target, "target")] {
+            join(player, name).await;
+            server.set_client_protocol(
+                &player,
+                crate::server::NegotiatedProtocol {
+                    version: 3,
+                    ..crate::server::NegotiatedProtocol::default()
+                },
+            );
+            server.set_client_game_data_format(&player, GameDataEncoding::MessagePack);
+            server.set_client_addressed_binary(&player, true);
+        }
+        for receiver in [&mut source_rx, &mut target_rx] {
+            drain_setup_messages(receiver);
+        }
+        let room = server.get_client_room(&source).await.unwrap();
+        let index_of = |player: &PlayerId| {
+            server
+                .connection_manager
+                .current_relay_stamp_in_room(player, &room)
+                .expect("seated")
+                .sender_index
+        };
+        let old_index = index_of(&target);
+        assert!(
+            matches!(
+                server.connection_manager.addressed_sender_index_target(
+                    &room,
+                    old_index,
+                    GameDataEncoding::MessagePack
+                ),
+                Some((resolved, _)) if resolved == target
+            ),
+            "before the rejoin, the old index resolves to the target"
+        );
+        let lifecycle = server.connection_manager.client_lifecycle(&source).unwrap();
+        let pause = arm_relay_admission_pause(source, RelayAdmissionStage::AddressedTargetResolved);
+        let send = server.handle_addressed_game_data_binary_from_lifecycle(
+            &source,
+            GameDataEncoding::MessagePack,
+            Bytes::from_static(b"stale"),
+            lifecycle,
+            crate::server::AddressedTarget::SenderIndex(old_index),
+        );
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        // The pause fires only after a successful resolution.
+        timeout(Duration::from_millis(10), pause.reached.notified())
+            .await
+            .expect("the target index resolved");
+        server.leave_room(&target).await;
+        join(target, "target").await;
+        assert_ne!(index_of(&target), old_index, "the rejoin takes a new index");
+        pause.release.notify_one();
+        timeout(Duration::from_millis(10), send).await.unwrap();
+        loop {
+            match target_rx.try_recv() {
+                Ok(message) => assert!(
+                    !matches!(
+                        message.as_ref(),
+                        ServerMessage::AddressedGameDataBinary { .. }
+                    ),
+                    "a retired index reached the new incarnation: {message:?}"
+                ),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(error) => panic!("the target's queue must stay open: {error:?}"),
+            }
+        }
     }
 
     /// #826: The router has already refreshed activity when JSON relay
@@ -1752,6 +1860,7 @@ mod handler_honesty {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: "region-a".to_string(),
                 },
             )

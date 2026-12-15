@@ -22,6 +22,7 @@ pub(crate) fn readiness_sort_avoids_heap_storage() {
                 connection_info: None,
                 epoch: Some(7),
                 seq: Some(9),
+                sender_index: None,
                 region_id: "test".into(),
             })
             .collect();

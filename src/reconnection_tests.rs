@@ -1721,6 +1721,7 @@ async fn same_room_reregistration_preserves_disconnect_snapshot() {
         }),
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: "test".to_string(),
     };
 
@@ -2011,6 +2012,7 @@ async fn only_room_uniform_control_events_are_replayable() {
         connection_info: None,
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: "test".to_string(),
     };
     let spectator = SpectatorInfo {
@@ -2033,6 +2035,7 @@ async fn only_room_uniform_control_events_are_replayable() {
             player_id,
             epoch: None,
             player: None,
+            sender_index: None,
         },
         ServerMessage::NewSpectatorJoined {
             spectator: spectator.clone(),
@@ -2074,6 +2077,7 @@ async fn only_room_uniform_control_events_are_replayable() {
             epoch: None,
             class: None,
             key: None,
+            sender_index: None,
         },
         ServerMessage::GameStarting {
             peer_connections: Vec::new(),

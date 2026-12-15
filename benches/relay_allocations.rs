@@ -431,6 +431,7 @@ fn game_data_message(
             epoch: Some(1),
             class: Some(DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         }),
         IngressKind::Binary => Arc::new(ServerMessage::GameDataBinary {
             from_player,
@@ -438,6 +439,9 @@ fn game_data_message(
             payload: Bytes::from_static(b"\x83\xa4tick\x07\xa1x\x01\xa1y\xff"),
             seq: Some(seq),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         }),
     }
 }
@@ -468,6 +472,7 @@ fn game_data_from_payload(
             epoch: Some(1),
             class: Some(DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         },
         (IngressKind::Binary, IngressPayload::Binary(payload)) => ServerMessage::GameDataBinary {
             from_player,
@@ -475,6 +480,9 @@ fn game_data_from_payload(
             payload,
             seq: Some(seq),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         },
         _ => panic!("ingress kind and payload must match"),
     }
@@ -818,6 +826,7 @@ fn assert_idle_replay_capture_does_not_clone_payloads() {
                 }),
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "test".into(),
             },
         };
@@ -974,6 +983,9 @@ fn assert_healthy_relay_fallback_completion_cost() {
                 payload: Bytes::from_static(br#"{"exact":"fallback"}"#),
                 seq: Some(1),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             };
             let expected_wire = serde_json::to_value(&expected).unwrap();
             let mut measured = None;
@@ -1136,6 +1148,7 @@ fn assert_readiness_snapshots_reuse_their_id_storage() {
                                 connection_info: None,
                                 epoch: None,
                                 seq: None,
+                                sender_index: None,
                                 region_id: "region".into(),
                             }
                         )

@@ -259,6 +259,7 @@ impl EnhancedGameServer {
         let notification = Arc::new(ServerMessage::PlayerReconnected {
             player_id: reconnect_player_id,
             epoch: Some(stamp.epoch),
+            sender_index: Some(stamp.sender_index),
             player: None,
         });
         if let Err(error) = self
@@ -1794,6 +1795,21 @@ impl EnhancedGameServer {
                     )
                     .await;
             }
+            crate::server::connection_manager::ReassignmentOutcome::RefusedSenderIndexesExhausted => {
+                // The room used every compact sender index (#2049), so it
+                // takes no new incarnation while it lives. The swap refused
+                // before any mutation and the record is released unspent.
+                return self
+                    .reject_claimed_reconnect(
+                        current_player_id,
+                        claim_guard,
+                        &restore,
+                        "Room cannot admit a new incarnation: it used every sender index",
+                        ErrorCode::ReconnectionFailed,
+                        operation_id,
+                    )
+                    .await;
+            }
         };
         if let Some(effective_player_id) = &effective_player_id {
             *effective_player_id.write().await = *reconnect_player_id;
@@ -1825,6 +1841,10 @@ impl EnhancedGameServer {
         // whether a concurrent join is already routed or is still waiting to
         // publish PlayerJoined after this baseline.
         let recipient_is_v3 = self.connection_manager.supports_v3(reconnect_player_id);
+        let recipient_is_compact = recipient_is_v3
+            && self
+                .connection_manager
+                .supports_compact_game_data(reconnect_player_id);
         let response_room_id = *room_id;
         let response_player_id = *reconnect_player_id;
         let reconnection_manager_for_baseline = Arc::clone(reconnection_manager);
@@ -1899,6 +1919,7 @@ impl EnhancedGameServer {
                         for player in &mut response_players {
                             player.epoch = None;
                             player.seq = None;
+                            player.sender_index = None;
                         }
 
                         recovery_for_baseline
@@ -1959,6 +1980,8 @@ impl EnhancedGameServer {
                                 };
                                 player.epoch = Some(stamp.epoch);
                                 player.seq = Some(stamp.seq);
+                                player.sender_index =
+                                    recipient_is_compact.then_some(stamp.sender_index);
                                 watermarks.push(SenderWatermark {
                                     player_id: player.id,
                                     epoch: stamp.epoch,
@@ -2229,6 +2252,7 @@ impl EnhancedGameServer {
         let notification = Arc::new(ServerMessage::PlayerReconnected {
             player_id: *reconnect_player_id,
             epoch: Some(stamp.epoch),
+            sender_index: Some(stamp.sender_index),
             player: None,
         });
         let Some(ReconnectPublicationSnapshot {
@@ -2317,11 +2341,14 @@ impl EnhancedGameServer {
             player.is_authority = authority_player == Some(*reconnect_player_id);
             player.epoch = Some(stamp.epoch);
             player.seq = Some(0);
+            player.sender_index = Some(stamp.sender_index);
             player
         });
+        // The writer sends the sender index to compact recipients only.
         let notification = Arc::new(ServerMessage::PlayerReconnected {
             player_id: *reconnect_player_id,
             epoch: Some(stamp.epoch),
+            sender_index: Some(stamp.sender_index),
             player: reconnect_player_snapshot.map(Box::new),
         });
         let reconnect_was_authority = authority_player == Some(*reconnect_player_id);

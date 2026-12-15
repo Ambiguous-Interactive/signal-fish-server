@@ -3213,6 +3213,7 @@ impl Orchestrator<'_> {
                 epoch,
                 class,
                 key,
+                ..
             } => {
                 let disposition = self
                     .accountability
@@ -3273,6 +3274,7 @@ impl Orchestrator<'_> {
                 player_id,
                 epoch,
                 player,
+                ..
             } => {
                 let fresh_incarnation = self
                     .accountability
@@ -6290,6 +6292,7 @@ mod tests {
                         player_id: returning,
                         epoch: Some(1),
                         player: None,
+                        sender_index: None,
                     })
                     .await
                     .unwrap();
@@ -6360,6 +6363,7 @@ mod tests {
                         player_id: returning,
                         epoch: Some(2),
                         player: None,
+                        sender_index: None,
                     })
                     .await
                     .unwrap();
@@ -6393,6 +6397,7 @@ mod tests {
                         player_id: returning,
                         epoch: Some(3),
                         player: None,
+                        sender_index: None,
                     })
                     .await
                     .unwrap();
@@ -6411,6 +6416,7 @@ mod tests {
                         player_id: returning,
                         epoch: Some(4),
                         player: None,
+                        sender_index: None,
                     })
                     .await
                     .unwrap();
@@ -6455,6 +6461,7 @@ mod tests {
                     player_id: returning,
                     epoch,
                     player: Some(Box::new(player)),
+                    sender_index: None,
                 };
                 state
                     .handle_server_message(notification.clone())
@@ -7350,6 +7357,7 @@ mod tests {
             epoch: None,
             class: None,
             key: None,
+            sender_index: None,
         };
         assert!(negotiated_version_from(application_frame, 3, GameDataEncoding::Json).is_err());
     }
@@ -7544,6 +7552,9 @@ mod tests {
             payload: Bytes::new(),
             seq: Some(1),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         };
         let error = validate_json_negotiated_server_message(&message).unwrap_err();
         assert_eq!(error.code, EXIT_PROTOCOL_ERROR);

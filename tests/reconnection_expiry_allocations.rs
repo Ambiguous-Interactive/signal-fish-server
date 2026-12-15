@@ -137,6 +137,7 @@ async fn claimed_disconnect_skips_retained_metadata_copies() {
             connection_info: None,
             epoch: Some(7),
             seq: Some(9),
+            sender_index: None,
             region_id: "test".into(),
         };
         let token = manager

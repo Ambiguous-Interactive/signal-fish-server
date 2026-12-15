@@ -315,6 +315,11 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("false"),
     },
     ConfigReferenceRow {
+        env: "SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA",
+        path: "protocol.enable_compact_game_data",
+        default: Some("false"),
+    },
+    ConfigReferenceRow {
         env: "SIGNAL_FISH__PROTOCOL__MIN_PROTOCOL_VERSION",
         path: "protocol.min_protocol_version",
         default: Some("2"),

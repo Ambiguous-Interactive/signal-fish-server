@@ -118,6 +118,22 @@ pub fn parse_raw_game_data(text: &str) -> Option<RawRelayMessage<'_>> {
     parse_envelope(text).filter(|message| matches!(message, RawRelayMessage::GameData { .. }))
 }
 
+/// Check the payload of a compact `enc=json` frame (#2049) and keep it as
+/// raw JSON text.
+///
+/// The payload must be one UTF-8 JSON value that passes the fast relay
+/// payload check: the number range, lone surrogates, the nesting depth, no
+/// serde_json private key, and no repeated object key. The server splices
+/// the payload into JSON frames as received, so a payload that the typed
+/// parse would normalize is refused instead. Whitespace around the value is
+/// not kept.
+pub(crate) fn compact_json_payload(payload: &[u8]) -> Option<&RawValue> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let raw: &RawValue = serde_json::from_str(text).ok()?;
+    check_payload(raw).ok()?;
+    Some(raw)
+}
+
 /// The plain tags of the frames that [`parse_raw_relay`] takes.
 const RELAY_TAGS: &[&[u8]] = &[b"GameData", b"Signal"];
 /// The plain tag of the frames that [`parse_raw_game_data`] takes.

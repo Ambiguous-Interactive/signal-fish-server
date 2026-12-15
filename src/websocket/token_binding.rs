@@ -268,6 +268,26 @@ pub(super) fn parse_binary_message(
     Ok(frame.payload)
 }
 
+/// Verify the trailing tag of a token-bound compact frame (#2049) and return
+/// the length of the frame before the tag. The tag shares the connection's
+/// JSON and binary proof sequence.
+pub(super) fn parse_compact_binary_message(
+    raw: &[u8],
+    binding: &TokenBindingHandshake,
+) -> Result<usize, TokenBindingViolation> {
+    binding
+        .verifier
+        .verify_compact(
+            raw,
+            binding
+                .fingerprint
+                .as_ref()
+                .map(|fp| fp.fingerprint.as_ref()),
+        )
+        .map(<[u8]>::len)
+        .map_err(TokenBindingViolation::Verification)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TokenBindingProtocolOffer {
     None,
@@ -1332,5 +1352,58 @@ mod tests {
                 assert_eq!(rejection.status(), StatusCode::INTERNAL_SERVER_ERROR);
             }
         }
+    }
+
+    /// #2049: a compact frame's tag signs the next value of the sequence that
+    /// JSON and binary proofs share. A wrong or replayed tag is refused and
+    /// does not advance the sequence; fingerprint mode adds the fingerprint.
+    #[test]
+    fn compact_tag_shares_the_proof_sequence_and_refuses_bad_tags() {
+        let secret: Arc<[u8]> = Arc::from([9_u8; 32]);
+        let binding = handshake_with_secret(Arc::clone(&secret), false, None);
+        let ping = signed_client_message(&secret, &ClientMessage::Ping, 1, None);
+        parse_client_message(&ping, Some(&binding)).expect("JSON sequence 1");
+
+        let frame = [0x05, 0x07, 0x81, 0xa1, 0x78, 0x01];
+        let tagged = |sequence: u64, fingerprint: Option<&str>| {
+            let mut wire = frame.to_vec();
+            wire.extend_from_slice(
+                &crate::security::token_binding::compact_token_binding_tag(
+                    &secret,
+                    sequence,
+                    &frame,
+                    fingerprint,
+                )
+                .expect("compact tag"),
+            );
+            wire
+        };
+        // Sequence 1 is spent by the JSON proof: replay is refused.
+        assert!(parse_compact_binary_message(&tagged(1, None), &binding).is_err());
+        let mut flipped = tagged(2, None);
+        if let Some(last) = flipped.last_mut() {
+            *last ^= 1;
+        }
+        assert!(parse_compact_binary_message(&flipped, &binding).is_err());
+        assert!(
+            parse_compact_binary_message(&frame, &binding).is_err(),
+            "untagged"
+        );
+        // A refused frame did not advance the sequence: 2 is still next.
+        assert_eq!(
+            parse_compact_binary_message(&tagged(2, None), &binding).expect("sequence 2"),
+            frame.len()
+        );
+        let pong = signed_client_message(&secret, &ClientMessage::Ping, 3, None);
+        parse_client_message(&pong, Some(&binding)).expect("JSON sequence 3 follows");
+
+        let fingerprint = "ab".repeat(32);
+        let bound = handshake_with_secret(Arc::clone(&secret), true, Some(&fingerprint));
+        assert!(parse_compact_binary_message(&tagged(1, None), &bound).is_err());
+        assert_eq!(
+            parse_compact_binary_message(&tagged(1, Some(&fingerprint)), &bound)
+                .expect("fingerprint tag"),
+            frame.len()
+        );
     }
 }
