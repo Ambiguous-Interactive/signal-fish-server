@@ -48,6 +48,8 @@ async fn finalized_readiness_projection_copies_only_ready_identities() {
                         seq: Some(7),
                         sender_index: None,
                         region_id: "region".into(),
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }
                 )
                 .await
@@ -61,6 +63,9 @@ async fn finalized_readiness_projection_copies_only_ready_identities() {
                         id: Uuid::from_u128(index + 100),
                         name: "spectator".repeat(1024),
                         connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }
                 )
                 .await

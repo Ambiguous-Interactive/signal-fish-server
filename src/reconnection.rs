@@ -480,8 +480,14 @@ pub struct MissedEvents {
 /// snapshot, so replay never carries one, and the replay bytes of every other
 /// recipient stay the same.
 fn strip_compact_sender_indexes(message: &mut ServerMessage) {
+    // The codec profiles (#2057) go the same way as the sender indexes.
+    let strip_player = |player: &mut crate::protocol::PlayerInfo| {
+        player.sender_index = None;
+        player.game_data_codecs = None;
+        player.game_data_format = None;
+    };
     match message {
-        ServerMessage::PlayerJoined { player } => player.sender_index = None,
+        ServerMessage::PlayerJoined { player } => strip_player(player),
         ServerMessage::PlayerReconnected {
             sender_index,
             player,
@@ -489,8 +495,11 @@ fn strip_compact_sender_indexes(message: &mut ServerMessage) {
         } => {
             *sender_index = None;
             if let Some(player) = player {
-                player.sender_index = None;
+                strip_player(player);
             }
+        }
+        ServerMessage::NewSpectatorJoined { spectator, .. } => {
+            crate::websocket::strip_spectator_codec_profile(spectator);
         }
         _ => {}
     }

@@ -313,6 +313,7 @@ mod reconnect_partial_write {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         }
     }
 

@@ -91,6 +91,8 @@ fn claimed_registration(c: &mut Criterion) {
                         seq: Some(9),
                         sender_index: None,
                         region_id: "test".into(),
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }),
                     7,
                 )

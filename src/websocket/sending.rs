@@ -1,7 +1,11 @@
 use crate::coordination::outbound_queue::{
     DataDeliveryMetadata, OutboundReceiver, RecipientWireProfile, WRITTEN_CLASS_ORDER,
 };
-use crate::protocol::compact::{encode_compact_server_frame, CompactDelivery, CompactServerFrame};
+use crate::metrics::CodecWithholdReason;
+use crate::protocol::compact::{
+    encode_compact_server_frame, CompactCodecRelay, CompactCodecSection, CompactDelivery,
+    CompactServerFrame,
+};
 use crate::protocol::{
     msgpack_depth_within, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
     ServerMessage, SpectatorInfo, MSGPACK_MAX_NESTING_DEPTH,
@@ -54,6 +58,77 @@ pub(super) fn preflight_binary_fallback(
         recipient_format,
         relay_cache,
         crate::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE,
+    )
+}
+
+/// Why `recipient` must not get a codec frame (#2057), or `None` when it
+/// may. A codec frame goes only to a compact recipient that negotiated its
+/// codec and reads its `enc`. A stateful frame also needs the recipient's
+/// room index for this delivery at or below the sender's stream basis.
+pub(crate) fn codec_withhold_reason(
+    relay: CompactCodecRelay,
+    encoding: GameDataEncoding,
+    recipient: RecipientWireProfile,
+    member_index: Option<u32>,
+) -> Option<CodecWithholdReason> {
+    if !(recipient.v3 && recipient.compact && recipient.codecs.contains(relay.section.codec)) {
+        return Some(CodecWithholdReason::Codec);
+    }
+    if recipient.format != encoding {
+        return Some(CodecWithholdReason::Format);
+    }
+    if !relay.barrier_admits(member_index) {
+        return Some(CodecWithholdReason::Barrier);
+    }
+    None
+}
+
+/// The text of a withheld codec frame's `unsupported_format` notice (#2057).
+fn codec_withhold_text(reason: CodecWithholdReason, relay: CompactCodecRelay) -> String {
+    let codec = relay.section.codec.as_str();
+    match reason {
+        CodecWithholdReason::Codec => format!("this connection did not negotiate codec {codec}"),
+        CodecWithholdReason::Format => {
+            format!("the {codec} frame encoding is not this connection's game data format")
+        }
+        CodecWithholdReason::Barrier => format!(
+            "this connection joined after the sender's last {codec} stream reset; wait for the next reset"
+        ),
+    }
+}
+
+/// [`preflight_binary_fallback_limited`] with the codec rules (#2057). A
+/// codec frame is never converted: it is direct or withheld. The second
+/// value names why the writer withheld a codec frame.
+pub(super) fn preflight_relay_limited(
+    message: &ServerMessage,
+    recipient: RecipientWireProfile,
+    member_index: Option<u32>,
+    relay_cache: Option<&RelayFrameCache>,
+    max_outbound_message_size: usize,
+) -> (BinaryFallbackPreflight, Option<CodecWithholdReason>) {
+    if let ServerMessage::GameDataBinary {
+        encoding,
+        codec: Some(relay),
+        ..
+    } = message
+    {
+        return match codec_withhold_reason(*relay, *encoding, recipient, member_index) {
+            None => (BinaryFallbackPreflight::NotNeeded, None),
+            Some(reason) => (
+                BinaryFallbackPreflight::Undeliverable(codec_withhold_text(reason, *relay)),
+                Some(reason),
+            ),
+        };
+    }
+    (
+        preflight_binary_fallback_limited(
+            message,
+            recipient.format,
+            relay_cache,
+            max_outbound_message_size,
+        ),
+        None,
     )
 }
 
@@ -321,11 +396,7 @@ pub(super) fn materialize_compact_game_data_frame(
 ) -> Result<MaterializedFrame, GameDataMaterializationError> {
     materialize_game_data_frame_limited(
         message,
-        RecipientWireProfile {
-            v3: true,
-            format: recipient_format,
-            compact: true,
-        },
+        RecipientWireProfile::compact(recipient_format),
         fallback_preflight,
         relay_cache,
         crate::config::defaults::MAX_OUTBOUND_MESSAGE_SIZE,
@@ -341,6 +412,30 @@ fn materialize_game_data_frame_limited(
 ) -> Result<MaterializedFrame, GameDataMaterializationError> {
     let recipient_supports_v3 = recipient.v3;
     let recipient_format = recipient.format;
+    // A codec frame is never converted (#2057). The writer's preflight
+    // withholds it from every other recipient; this check fails closed if a
+    // path skips that preflight.
+    if let ServerMessage::GameDataBinary {
+        encoding,
+        codec: Some(relay),
+        ..
+    } = message
+    {
+        // The writer's preflight withheld it: the direct cohort never reads
+        // the preflight, so stop here.
+        if let BinaryFallbackPreflight::Undeliverable(reason) = &fallback_preflight {
+            return Err(GameDataMaterializationError::Undeliverable(reason.clone()));
+        }
+        if !(recipient.v3
+            && recipient.compact
+            && recipient.codecs.contains(relay.section.codec)
+            && recipient_format == *encoding)
+        {
+            return Err(GameDataMaterializationError::Undeliverable(
+                codec_withhold_text(CodecWithholdReason::Codec, *relay),
+            ));
+        }
+    }
     let text = message.text_game_data().is_some();
     let cohort = match message {
         _ if text && recipient.compact => RelayFrameCohort::CompactText,
@@ -614,13 +709,15 @@ fn materialize_compact_frame(
     fallback_preflight: BinaryFallbackPreflight,
     max_outbound_message_size: usize,
 ) -> Result<MaterializedFrame, GameDataMaterializationError> {
-    let (seq, epoch, class, key, sender_index) = if let Some(text) = message.text_game_data() {
+    let (seq, epoch, class, key, sender_index, codec) = if let Some(text) = message.text_game_data()
+    {
         (
             text.seq,
             text.epoch,
             text.class,
             text.key,
             text.sender_index,
+            None,
         )
     } else if let ServerMessage::GameDataBinary {
         seq,
@@ -628,10 +725,18 @@ fn materialize_compact_frame(
         class,
         key,
         sender_index,
+        codec,
         ..
     } = message
     {
-        (*seq, *epoch, *class, *key, *sender_index)
+        (
+            *seq,
+            *epoch,
+            *class,
+            *key,
+            *sender_index,
+            codec.map(|relay| relay.section),
+        )
     } else {
         return Err(GameDataMaterializationError::Serialization(
             "compact materializer received a non-game-data message".to_string(),
@@ -652,6 +757,7 @@ fn materialize_compact_frame(
         delivery,
         sender_index,
         seq,
+        codec,
         payload: &[],
     }
     .encoded_len();
@@ -714,11 +820,18 @@ fn materialize_compact_frame(
             ));
         }
     };
+    // A codec body is relayed as received, never converted (#2057).
+    if codec.is_some() && !matches!(cohort, RelayFrameCohort::CompactBinaryDirect) {
+        return Err(GameDataMaterializationError::Serialization(
+            "a codec frame can only take the direct compact cohort".to_string(),
+        ));
+    }
     let frame = CompactServerFrame::Broadcast {
         encoding,
         delivery,
         sender_index,
         seq,
+        codec,
         payload,
     };
     let len = frame.encoded_len();
@@ -1244,6 +1357,24 @@ pub(super) fn project_outbound_frame(
     fallback_preflight: BinaryFallbackPreflight,
     max_outbound_message_size: usize,
 ) -> Result<OutboundProjection, SendMessageError> {
+    // A spectator's room index and codec profile go to codec recipients
+    // only (#2057). Strip them, then project the rest as before.
+    if let ServerMessage::NewSpectatorJoined { spectator, .. } = message {
+        if !recipient.reads_codecs() && spectator_has_codec_profile(spectator) {
+            let mut stripped = message.clone();
+            if let ServerMessage::NewSpectatorJoined { spectator, .. } = &mut stripped {
+                strip_spectator_codec_profile(spectator);
+            }
+            return project_outbound_frame(
+                &stripped,
+                relay_cache,
+                player_id,
+                recipient,
+                fallback_preflight,
+                max_outbound_message_size,
+            );
+        }
+    }
     let recipient_supports_v3 = recipient.v3;
     let recipient_format = recipient.format;
     let frame = match message {
@@ -1255,11 +1386,17 @@ pub(super) fn project_outbound_frame(
             receipt,
             epoch,
             sender_index,
+            codec,
             ..
         } => {
+            // Admission checks the target's codecs (#2057); a codec frame
+            // to any other recipient fails closed.
             if player_id != addressed_recipient
                 || !recipient_supports_v3
                 || recipient_format != *encoding
+                || codec.is_some_and(|section| {
+                    !(recipient.compact && recipient.codecs.contains(section.codec))
+                })
             {
                 return Err(SendMessageError::Materialization);
             }
@@ -1268,6 +1405,7 @@ pub(super) fn project_outbound_frame(
                     *encoding,
                     *sender_index,
                     *receipt,
+                    *codec,
                     payload,
                     max_outbound_message_size,
                 )
@@ -1410,9 +1548,8 @@ pub(super) fn project_outbound_frame(
             materialized.frame
         }
         ServerMessage::PlayerJoined { .. } | ServerMessage::PlayerReconnected { .. } => {
-            let projected =
-                borrowed_player_event(message, recipient_supports_v3, recipient.compact)
-                    .ok_or(SendMessageError::Materialization)?;
+            let projected = borrowed_player_event(message, recipient)
+                .ok_or(SendMessageError::Materialization)?;
             serialize_text_frame(&projected, player_id, max_outbound_message_size)?
         }
         ServerMessage::RoomJoined(payload)
@@ -1705,6 +1842,7 @@ pub(super) fn project_outbound_frame(
         | ServerMessage::GoingAway { .. }
         | ServerMessage::DeliveryReport { .. }
         | ServerMessage::RoomOperationResult { .. }
+        | ServerMessage::GameDataCodecResyncRequested { .. }
             if !recipient_supports_v3 =>
         {
             tracing::debug!(
@@ -1725,6 +1863,7 @@ fn compact_addressed_frame(
     encoding: GameDataEncoding,
     sender_index: u32,
     receipt: u64,
+    codec: Option<CompactCodecSection>,
     payload: &[u8],
     max_outbound_message_size: usize,
 ) -> Result<Message, SendMessageError> {
@@ -1732,6 +1871,7 @@ fn compact_addressed_frame(
         encoding,
         sender_index,
         receipt,
+        codec,
         payload,
     };
     let size = frame.encoded_len();
@@ -1745,6 +1885,20 @@ fn compact_addressed_frame(
     encode_compact_server_frame(&frame, &mut wire)
         .map_err(|_| SendMessageError::Materialization)?;
     Ok(Message::Binary(wire.into()))
+}
+
+/// Whether a spectator carries a room index or codec profile (#2057).
+pub(crate) const fn spectator_has_codec_profile(spectator: &SpectatorInfo) -> bool {
+    spectator.sender_index.is_some()
+        || spectator.game_data_codecs.is_some()
+        || spectator.game_data_format.is_some()
+}
+
+/// Remove a spectator's room index and codec profile (#2057).
+pub(crate) fn strip_spectator_codec_profile(spectator: &mut SpectatorInfo) {
+    spectator.sender_index = None;
+    spectator.game_data_codecs = None;
+    spectator.game_data_format = None;
 }
 
 #[derive(Serialize)]
@@ -1766,10 +1920,14 @@ struct BorrowedPlayerSnapshot<'a> {
     seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sender_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_data_codecs: Option<crate::protocol::compact::GameDataCodecSet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_data_format: Option<GameDataEncoding>,
 }
 
 impl<'a> BorrowedPlayerSnapshot<'a> {
-    fn for_recipient(player: &'a PlayerInfo, supports_v3: bool, compact: bool) -> Self {
+    fn for_recipient(player: &'a PlayerInfo, recipient: RecipientWireProfile) -> Self {
         let PlayerInfo {
             id,
             name,
@@ -1780,8 +1938,13 @@ impl<'a> BorrowedPlayerSnapshot<'a> {
             epoch,
             seq,
             sender_index,
+            game_data_codecs,
+            game_data_format,
             region_id: _,
         } = player;
+        let supports_v3 = recipient.v3;
+        // Only a codec recipient reads each member's codecs and format (#2057).
+        let codecs = supports_v3 && recipient.reads_codecs();
         Self {
             id: *id,
             name,
@@ -1792,7 +1955,11 @@ impl<'a> BorrowedPlayerSnapshot<'a> {
             epoch: supports_v3.then_some(*epoch).flatten(),
             seq: supports_v3.then_some(*seq).flatten(),
             // Only a compact recipient reads sender indexes (#2049).
-            sender_index: (supports_v3 && compact).then_some(*sender_index).flatten(),
+            sender_index: (supports_v3 && recipient.compact)
+                .then_some(*sender_index)
+                .flatten(),
+            game_data_codecs: codecs.then_some(*game_data_codecs).flatten(),
+            game_data_format: codecs.then_some(*game_data_format).flatten(),
         }
     }
 }
@@ -1816,13 +1983,13 @@ enum BorrowedPlayerEvent<'a> {
 
 fn borrowed_player_event(
     message: &ServerMessage,
-    recipient_supports_v3: bool,
-    recipient_compact: bool,
+    recipient: RecipientWireProfile,
 ) -> Option<BorrowedPlayerEvent<'_>> {
-    let compact = recipient_supports_v3 && recipient_compact;
+    let recipient_supports_v3 = recipient.v3;
+    let compact = recipient_supports_v3 && recipient.compact;
     Some(match message {
         ServerMessage::PlayerJoined { player } => BorrowedPlayerEvent::PlayerJoined {
-            player: BorrowedPlayerSnapshot::for_recipient(player, recipient_supports_v3, compact),
+            player: BorrowedPlayerSnapshot::for_recipient(player, recipient),
         },
         ServerMessage::PlayerReconnected {
             player_id,
@@ -1833,9 +2000,9 @@ fn borrowed_player_event(
             player_id: *player_id,
             epoch: recipient_supports_v3.then_some(*epoch).flatten(),
             sender_index: compact.then_some(*sender_index).flatten(),
-            player: player.as_ref().map(|player| {
-                BorrowedPlayerSnapshot::for_recipient(player, recipient_supports_v3, compact)
-            }),
+            player: player
+                .as_ref()
+                .map(|player| BorrowedPlayerSnapshot::for_recipient(player, recipient)),
         },
         _ => return None,
     })
@@ -1847,8 +2014,11 @@ pub(super) fn materialize_player_event_frame(
     recipient_supports_v3: bool,
     max_outbound_message_size: usize,
 ) -> Result<Message, SendMessageError> {
-    let projected = borrowed_player_event(message, recipient_supports_v3, false)
-        .ok_or(SendMessageError::Materialization)?;
+    let projected = borrowed_player_event(
+        message,
+        RecipientWireProfile::legacy(recipient_supports_v3, GameDataEncoding::Json),
+    )
+    .ok_or(SendMessageError::Materialization)?;
     serialize_json_text_limited(&projected, max_outbound_message_size, 256, "JSON")
         .map(|text| Message::Text(text.into()))
         .map_err(|error| match error {
@@ -1873,6 +2043,7 @@ fn v3_only_message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::RelayStats { .. } => "RelayStats",
         ServerMessage::GoingAway { .. } => "GoingAway",
         ServerMessage::DeliveryReport { .. } => "DeliveryReport",
+        ServerMessage::GameDataCodecResyncRequested { .. } => "GameDataCodecResyncRequested",
         ServerMessage::RoomOperationResult { .. } => "RoomOperationResult",
         _ => "",
     }
@@ -3375,6 +3546,112 @@ mod tests {
     use serde::{Deserialize, Serializer};
     use uuid::Uuid;
 
+    /// #2057: the writer withholds a codec frame for a recipient without the
+    /// codec first, then for a format mismatch, then at the stream barrier.
+    #[test]
+    fn codec_withhold_reason_applies_codec_format_then_barrier() {
+        use crate::protocol::compact::{
+            CompactCodecRelay, CompactCodecSection, GameDataCodec, GameDataCodecSet,
+        };
+
+        let stream = CompactCodecRelay {
+            section: CompactCodecSection::new(GameDataCodec::ZstdStream),
+            stream_basis: Some(4),
+        };
+        let codec_recipient = RecipientWireProfile {
+            v3: true,
+            format: GameDataEncoding::MessagePack,
+            compact: true,
+            codecs: GameDataCodecSet::all(),
+        };
+        let mp = GameDataEncoding::MessagePack;
+        assert_eq!(
+            codec_withhold_reason(stream, mp, codec_recipient, Some(4)),
+            None
+        );
+        assert_eq!(
+            codec_withhold_reason(stream, mp, codec_recipient, Some(5)),
+            Some(CodecWithholdReason::Barrier)
+        );
+        assert_eq!(
+            codec_withhold_reason(stream, GameDataEncoding::Json, codec_recipient, Some(5)),
+            Some(CodecWithholdReason::Format)
+        );
+        for recipient in [
+            RecipientWireProfile {
+                v3: false,
+                ..codec_recipient
+            },
+            RecipientWireProfile {
+                compact: false,
+                ..codec_recipient
+            },
+            RecipientWireProfile {
+                codecs: GameDataCodecSet::EMPTY.with(GameDataCodec::Zstd),
+                ..codec_recipient
+            },
+        ] {
+            assert_eq!(
+                codec_withhold_reason(stream, GameDataEncoding::Json, recipient, Some(5)),
+                Some(CodecWithholdReason::Codec),
+                "{recipient:?}"
+            );
+        }
+
+        let zstd = CompactCodecRelay {
+            section: CompactCodecSection::new(GameDataCodec::Zstd),
+            stream_basis: None,
+        };
+        let zstd_only = RecipientWireProfile {
+            codecs: GameDataCodecSet::EMPTY.with(GameDataCodec::Zstd),
+            ..codec_recipient
+        };
+        assert_eq!(codec_withhold_reason(zstd, mp, zstd_only, None), None);
+
+        assert_eq!(
+            codec_withhold_text(CodecWithholdReason::Codec, stream),
+            "this connection did not negotiate codec zstd_stream"
+        );
+        assert_eq!(
+            codec_withhold_text(CodecWithholdReason::Format, zstd),
+            "the zstd frame encoding is not this connection's game data format"
+        );
+        assert_eq!(
+            codec_withhold_text(CodecWithholdReason::Barrier, stream),
+            "this connection joined after the sender's last zstd_stream stream reset; wait for the next reset"
+        );
+    }
+
+    #[test]
+    fn spectator_codec_profile_is_found_and_stripped() {
+        let mut spectator = SpectatorInfo {
+            id: Uuid::from_u128(5),
+            name: "watcher".into(),
+            connected_at: Some(Timestamp::UNIX_EPOCH),
+            sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
+        };
+        assert!(!spectator_has_codec_profile(&spectator));
+        for field in 0..3 {
+            let mut with_one = spectator.clone();
+            match field {
+                0 => with_one.sender_index = Some(0),
+                1 => {
+                    with_one.game_data_codecs =
+                        Some(crate::protocol::compact::GameDataCodecSet::EMPTY);
+                }
+                _ => with_one.game_data_format = Some(GameDataEncoding::Json),
+            }
+            assert!(spectator_has_codec_profile(&with_one), "field {field}");
+        }
+        spectator.sender_index = Some(7);
+        spectator.game_data_codecs = Some(crate::protocol::compact::GameDataCodecSet::all());
+        spectator.game_data_format = Some(GameDataEncoding::MessagePack);
+        strip_spectator_codec_profile(&mut spectator);
+        assert!(!spectator_has_codec_profile(&spectator));
+    }
+
     #[test]
     fn player_event_projection_preserves_exact_wire_and_optional_fields() {
         for supports_v3 in [false, true] {
@@ -3405,6 +3682,8 @@ mod tests {
                         seq,
                         region_id: "internal".into(),
                         sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     };
                     let mut expected_player = player.clone();
                     if supports_v3 {
@@ -3588,6 +3867,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         let binary_size = application_payload_len(
             &materialize_game_data_frame_limited(
@@ -3646,6 +3926,8 @@ mod tests {
             seq: Some(7),
             sender_index: None,
             region_id: "test".to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let replay_event = ServerMessage::PlayerJoined {
             player: player.clone(),
@@ -3699,6 +3981,9 @@ mod tests {
             id: player_a(),
             name: "spectator".repeat(8),
             connected_at: Some(Timestamp::now()),
+            sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let message = ServerMessage::SpectatorJoined(Box::new(SpectatorJoinedPayload {
             room_id: RoomId::from_u128(3),
@@ -3736,6 +4021,9 @@ mod tests {
             id: player_a(),
             name: "Watcher".to_string(),
             connected_at: Some(Timestamp::now()),
+            sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let countless = ServerMessage::NewSpectatorJoined {
             spectator: spectator.clone(),
@@ -3783,11 +4071,17 @@ mod tests {
                     id: player_a(),
                     name: "Keeper".to_string(),
                     connected_at,
+                    sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
                 SpectatorInfo {
                     id: Uuid::from_u128(2),
                     name: "Watcher".to_string(),
                     connected_at,
+                    sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             ]
         };
@@ -4230,6 +4524,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
 
         assert!(preflight_binary_fallback(
@@ -4297,6 +4592,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         let cache = RelayFrameCache::for_message(&message).expect("binary message has cache");
 
@@ -4354,6 +4650,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         let addressed_elsewhere = ServerMessage::AddressedGameDataBinary {
             from_player: player_a(),
@@ -4364,6 +4661,7 @@ mod tests {
             receipt: 1,
             epoch: 1,
             sender_index: 0,
+            codec: None,
         };
         let long_error = ServerMessage::Error {
             message: "x".repeat(64),
@@ -4541,6 +4839,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         for supports_v3 in [false, true] {
             let direct = materialize_game_data_frame(
@@ -4615,6 +4914,7 @@ mod tests {
                     class: None,
                     key: None,
                     sender_index: None,
+                    codec: None,
                 },
                 true,
                 GameDataEncoding::MessagePack,
@@ -4700,6 +5000,7 @@ mod tests {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             };
             assert!(
                 matches!(
@@ -4773,6 +5074,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         let binary_cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
         assert!(binary_cache.supports(RelayFrameCohort::BinaryDirectV2));
@@ -4868,6 +5170,7 @@ mod tests {
             class,
             key,
             sender_index: Some(130),
+            codec: None,
         }
     }
 
@@ -4980,6 +5283,7 @@ mod tests {
                         class: None,
                         key: None,
                         sender_index: Some(0),
+                        codec: None,
                     },
                     RelayFrameCohort::CompactBinaryFallback,
                 ),
@@ -5145,12 +5449,9 @@ mod tests {
             receipt: 9,
             epoch: 1,
             sender_index: 3,
+            codec: None,
         };
-        let compact = RecipientWireProfile {
-            v3: true,
-            format: GameDataEncoding::MessagePack,
-            compact: true,
-        };
+        let compact = RecipientWireProfile::compact(GameDataEncoding::MessagePack);
         let projected = project_outbound_frame(
             &message,
             None,
@@ -5193,6 +5494,8 @@ mod tests {
             seq: Some(0),
             sender_index: Some(5),
             region_id: "test".into(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let joined = ServerMessage::PlayerJoined {
             player: player.clone(),
@@ -5211,8 +5514,14 @@ mod tests {
                 (true, false, false),
                 (true, true, true),
             ] {
-                let event = borrowed_player_event(message, supports_v3, compact)
-                    .expect("player event projects");
+                let recipient = RecipientWireProfile {
+                    v3: supports_v3,
+                    format: GameDataEncoding::Json,
+                    compact,
+                    codecs: crate::protocol::compact::GameDataCodecSet::EMPTY,
+                };
+                let event =
+                    borrowed_player_event(message, recipient).expect("player event projects");
                 let text = serde_json::to_string(&event).expect("player event serializes");
                 assert_eq!(
                     text.contains("sender_index"),
@@ -5329,6 +5638,7 @@ mod tests {
                         class,
                         key,
                         sender_index: None,
+                        codec: None,
                     };
                     let expected_v3_fallback = serialize_json_frame(&ServerMessage::GameData {
                         from_player: player_a(),
@@ -5437,6 +5747,7 @@ mod tests {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             };
             let binary_cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
             let preflight =
@@ -5484,6 +5795,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         let cache = RelayFrameCache::for_message(&binary).expect("binary relay cache");
 
@@ -5597,6 +5909,7 @@ mod tests {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             };
             let expected_preflight =
                 preflight_binary_fallback(&binary, GameDataEncoding::Json, None);
@@ -5638,6 +5951,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         });
         let cache = Arc::new(RelayFrameCache::for_message(&binary).expect("binary relay cache"));
         let (preflight_ready_tx, preflight_ready_rx) = std::sync::mpsc::channel();
@@ -5716,6 +6030,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         });
         let cache = Arc::new(RelayFrameCache::for_message(&binary).expect("binary relay cache"));
         let barrier = Arc::new(std::sync::Barrier::new(3));

@@ -1802,6 +1802,16 @@ impl EnhancedGameServer {
             .set_compact_game_data(player_id, enabled);
     }
 
+    /// Record the codecs that this connection negotiated (#2057).
+    pub(crate) fn set_client_game_data_codecs(
+        &self,
+        player_id: &PlayerId,
+        codecs: crate::protocol::compact::GameDataCodecSet,
+    ) {
+        self.connection_manager
+            .set_game_data_codecs(player_id, codecs);
+    }
+
     /// Whether this connection negotiated `compact_game_data` (#2049).
     pub(crate) fn client_supports_compact_game_data(&self, player_id: &PlayerId) -> bool {
         self.connection_manager
@@ -6703,11 +6713,7 @@ mod relay_projection_cache_tests {
     }
 
     fn compact(format: GameDataEncoding) -> RecipientWireProfile {
-        RecipientWireProfile {
-            v3: true,
-            format,
-            compact: true,
-        }
+        RecipientWireProfile::compact(format)
     }
 
     #[test]
@@ -6745,6 +6751,7 @@ mod relay_projection_cache_tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         assert_eq!(
             relay_projection_cohort(&binary, legacy(true, GameDataEncoding::MessagePack)),
@@ -6777,6 +6784,7 @@ mod relay_projection_cache_tests {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             };
             assert_eq!(
                 relay_projection_cohort(&raw_v2, legacy(false, encoding)),

@@ -42,6 +42,9 @@ async fn lobby_state_projection_allocates_only_its_async_result() {
                         id: Uuid::from_u128(index + 2),
                         name: format!("Spectator{index}"),
                         connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }
                 )
                 .await
@@ -178,6 +181,9 @@ async fn ready_toggle_allocations_do_not_grow_with_spectator_rosters() {
                         id: Uuid::from_u128(index + 2),
                         name: format!("Spectator{index}"),
                         connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }
                 )
                 .await
@@ -275,6 +281,9 @@ async fn lobby_promotion_allocations_do_not_grow_with_spectator_rosters() {
                         id: Uuid::from_u128(index + 2),
                         name: format!("Spectator{index}"),
                         connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 )
                 .await
@@ -357,7 +366,10 @@ async fn untouched_ready_snapshot_allocations_do_not_grow_with_spectator_rosters
                     SpectatorInfo {
                         id: Uuid::from_u128(index + 2),
                         name: format!("Spectator{index}"),
-                        connected_at: None
+                        connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }
                 )
                 .await

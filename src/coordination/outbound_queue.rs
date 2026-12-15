@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 
+use crate::protocol::compact::GameDataCodecSet;
 use crate::protocol::{
     DeliveryClass, DeliveryCountersByClass, DeliveryGap, DeliveryGapReason, DeliveryReportPayload,
     GameDataEncoding, PlayerId, RoomId, ServerMessage, DELIVERY_REPORT_MAX_GAPS,
@@ -27,6 +28,9 @@ pub(crate) struct RecipientWireProfile {
     pub(crate) v3: bool,
     pub(crate) format: GameDataEncoding,
     pub(crate) compact: bool,
+    /// The codecs that the recipient negotiated in `game_data_codecs`
+    /// (#2057). Empty unless `compact`.
+    pub(crate) codecs: GameDataCodecSet,
 }
 
 impl RecipientWireProfile {
@@ -37,7 +41,25 @@ impl RecipientWireProfile {
             v3,
             format,
             compact: false,
+            codecs: GameDataCodecSet::EMPTY,
         }
+    }
+
+    /// A compact profile with no codec.
+    #[cfg(test)]
+    pub(crate) const fn compact(format: GameDataEncoding) -> Self {
+        Self {
+            v3: true,
+            format,
+            compact: true,
+            codecs: GameDataCodecSet::EMPTY,
+        }
+    }
+
+    /// Whether the recipient negotiated `game_data_codecs` (#2057): it then
+    /// reads each member's codecs, format and room index.
+    pub(crate) const fn reads_codecs(self) -> bool {
+        self.compact && !self.codecs.is_empty()
     }
 }
 
@@ -386,6 +408,11 @@ pub struct QueuedOutbound {
 }
 
 impl QueuedOutbound {
+    /// The queue generation that this item was enqueued in.
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn is_control(&self) -> bool {
         self.delivery_class.is_none()
     }
@@ -916,6 +943,39 @@ impl QueueState {
     }
 }
 
+/// How many queue generations keep a member index (#2057). The writer drains
+/// at most the current generation and the next one's barrier, so four leave
+/// room for quick membership changes.
+const MEMBER_INDEX_GENERATIONS: usize = 4;
+
+/// The member indexes of a connection's recent queue generations (#2057),
+/// ordered by generation. The writer can still drain an older generation's
+/// items after a newer generation records its index, and a rolled-back
+/// assignment returns to an older generation, so each generation keeps its
+/// own index.
+#[derive(Debug, Default)]
+struct MemberIndexes {
+    entries: Vec<(u64, u32)>,
+}
+
+impl MemberIndexes {
+    fn record(&mut self, generation: u64, index: u32) {
+        // A record for this or an older generation forgets the newer ones:
+        // they were rolled back.
+        self.entries.retain(|(recorded, _)| *recorded < generation);
+        self.entries.push((generation, index));
+        let excess = self.entries.len().saturating_sub(MEMBER_INDEX_GENERATIONS);
+        self.entries.drain(..excess);
+    }
+
+    fn get(&self, generation: u64) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|(recorded, _)| *recorded == generation)
+            .map(|(_, index)| *index)
+    }
+}
+
 #[derive(Debug)]
 struct SharedQueue {
     #[cfg(test)]
@@ -960,6 +1020,14 @@ struct SharedQueue {
     game_data_format: AtomicU8,
     /// Whether the connection negotiated `compact_game_data` (#2049).
     compact_game_data: AtomicBool,
+    /// The codecs that the connection negotiated (#2057), as
+    /// [`GameDataCodecSet`] bits.
+    game_data_codecs: AtomicU8,
+    /// The member index of each recent room or spectator incarnation, with
+    /// the queue generation that it belongs to (#2057). The writer applies
+    /// the codec stream barrier with the index of the item's own generation;
+    /// an item of a generation without an index gets no stateful codec frame.
+    member_indexes: Mutex<MemberIndexes>,
     /// Set once a queued payload was abandoned while a socket write owned it.
     /// See [`OutboundReceiver::record_abandoned_in_flight_write`].
     abandoned_in_flight_write: AtomicBool,
@@ -1156,6 +1224,7 @@ impl SharedQueue {
             format: encoding_from_tag(self.game_data_format.load(Ordering::Acquire)),
             // Compact framing is a v3 capability; a lower version never uses it.
             compact: v3 && self.compact_game_data.load(Ordering::Acquire),
+            codecs: GameDataCodecSet::from_bits(self.game_data_codecs.load(Ordering::Acquire)),
         }
     }
 
@@ -1410,6 +1479,8 @@ fn channel_inner(
         protocol_version: AtomicU16::new(crate::config::SERVER_MIN_PROTOCOL_VERSION),
         game_data_format: AtomicU8::new(encoding_tag(GameDataEncoding::Json)),
         compact_game_data: AtomicBool::new(false),
+        game_data_codecs: AtomicU8::new(0),
+        member_indexes: Mutex::new(MemberIndexes::default()),
         abandoned_in_flight_write: AtomicBool::new(false),
         ambiguous_report_write: AtomicBool::new(false),
         unsupported_notices: Mutex::new(UnsupportedNoticeLimiter::default()),
@@ -1493,6 +1564,25 @@ impl OutboundSender {
         self.shared
             .compact_game_data
             .store(enabled, Ordering::Release);
+    }
+
+    /// Record the codecs that this recipient negotiated (#2057).
+    pub fn set_game_data_codecs(&self, codecs: GameDataCodecSet) {
+        self.shared
+            .game_data_codecs
+            .store(codecs.bits(), Ordering::Release);
+    }
+
+    /// Record the member index of the incarnation that queue generation
+    /// `generation` serves (#2057). Older generations keep their indexes, so
+    /// their queued items still pass the barrier. A record for an older
+    /// generation is a rollback: it forgets the newer generations.
+    pub(crate) fn record_member_index(&self, generation: u64, index: u32) {
+        self.shared
+            .member_indexes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(generation, index);
     }
 
     pub fn same_channel(&self, other: &Self) -> bool {
@@ -2427,6 +2517,16 @@ impl OutboundReceiver {
     /// format, and compact framing (#2049).
     pub(crate) fn wire_profile(&self) -> RecipientWireProfile {
         self.shared.wire_profile()
+    }
+
+    /// The member index that queue generation `generation` serves, if one
+    /// is recorded (#2057).
+    pub(crate) fn member_index(&self, generation: u64) -> Option<u32> {
+        self.shared
+            .member_indexes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(generation)
     }
 
     /// Decide whether this recipient should receive the supplemental
@@ -3537,6 +3637,24 @@ mod tests {
 
     use super::*;
 
+    /// #2057: only a compact recipient with at least one codec reads codec
+    /// profiles.
+    #[test]
+    fn only_a_compact_recipient_with_a_codec_reads_codecs() {
+        let compact = RecipientWireProfile::compact(GameDataEncoding::MessagePack);
+        assert!(!compact.reads_codecs());
+        let codecs = RecipientWireProfile {
+            codecs: GameDataCodecSet::all(),
+            ..compact
+        };
+        assert!(codecs.reads_codecs());
+        assert!(!RecipientWireProfile {
+            compact: false,
+            ..codecs
+        }
+        .reads_codecs());
+    }
+
     fn message(id: u64) -> Arc<ServerMessage> {
         Arc::new(ServerMessage::Error {
             message: id.to_string(),
@@ -3704,6 +3822,7 @@ mod tests {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             }),
             DataDeliveryMetadata {
                 class: DeliveryClass::Reliable,
@@ -4919,6 +5038,7 @@ mod tests {
                 class: Some(DeliveryClass::Latest),
                 key: Some(key),
                 sender_index: Some(0),
+                codec: None,
             }),
             DataDeliveryMetadata {
                 class: DeliveryClass::Latest,

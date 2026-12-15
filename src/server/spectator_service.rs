@@ -651,6 +651,9 @@ impl SpectatorService {
             // Wall clock (durable record): membership stamp on a durable
             // room-state row.
             connected_at: Some(jiff::Timestamp::now()),
+            sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         // From here until the local role is published, a panic must be
@@ -699,6 +702,37 @@ impl SpectatorService {
                     && self
                         .connection_manager
                         .supports_compact_game_data(player_id);
+                // A codec spectator takes the next room index (#2057). It
+                // orders this join against each sender's stream reset: the
+                // writer withholds stateful frames whose basis is below it.
+                let recipient_reads_codecs = recipient_is_compact
+                    && !self
+                        .connection_manager
+                        .game_data_codecs(player_id)
+                        .is_empty();
+                let mut spectator = spectator;
+                if recipient_reads_codecs {
+                    // A room that used every index (#2049) admits no new
+                    // incarnation, as a seat join is refused.
+                    let Some(index) = self
+                        .connection_manager
+                        .assign_spectator_index(player_id, room.id)
+                    else {
+                        self.rollback_unpublished_spectator_join(player_id, &room.id, true)
+                            .await;
+                        return Err(SpectatorError::new(
+                            "Room cannot admit a new member: it used every sender index",
+                            Some(ErrorCode::RoomFull),
+                        ));
+                    };
+                    spectator.sender_index = Some(index);
+                    self.connection_manager
+                        .fill_spectator_codec_profile(&mut spectator, &room.id);
+                } else if self.protocol_config.enable_game_data_codecs {
+                    // Codec members read every member's profile.
+                    self.connection_manager
+                        .fill_spectator_codec_profile(&mut spectator, &room.id);
+                }
                 #[cfg(feature = "allocation-tracking")]
                 super::allocation_benchmark::record_spectator_allocation_stage("baseline_read");
                 let current_room = match self.database.get_room_by_id(&room.id).await {
@@ -790,6 +824,14 @@ impl SpectatorService {
                                     &mut current_players,
                                     &ready_players,
                                 );
+                                let mut snapshot_spectators = snapshot_spectators;
+                                if recipient_reads_codecs {
+                                    connection_manager.fill_snapshot_codec_profiles(
+                                        &mut current_players,
+                                        &mut snapshot_spectators,
+                                        &room.id,
+                                    );
+                                }
                                 Ok(Arc::new(
                                     (ServerMessage::SpectatorJoined(Box::new(
                                         SpectatorJoinedPayload {

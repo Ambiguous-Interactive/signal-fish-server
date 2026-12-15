@@ -150,6 +150,7 @@ async fn authenticate(addr: std::net::SocketAddr, profile: Profile) -> (WsStream
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: (!requested.is_empty()).then_some(requested),
+            game_data_codecs: None,
         },
     )
     .await;
@@ -355,6 +356,7 @@ fn compact(client: &Client, frame: &Frame, context: &str) -> Compact {
             delivery,
             sender_index,
             seq,
+            codec: None,
             payload,
         } => Compact {
             from: *client
@@ -441,6 +443,7 @@ async fn mixed_room_relays_every_source_to_every_cohort() {
             encoding: json,
             delivery: CompactDelivery::Latest { key: 7 },
             payload: br#"{"x":1}"#,
+            codec: None,
         },
     )
     .await;
@@ -483,6 +486,7 @@ async fn mixed_room_relays_every_source_to_every_cohort() {
             encoding: pack,
             delivery: CompactDelivery::Latest { key: 3 },
             payload: &MESSAGE_PACK_X1,
+            codec: None,
         },
     )
     .await;
@@ -666,6 +670,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
                 encoding: json,
                 delivery: CompactDelivery::Reliable,
                 payload: b"{}",
+                codec: None,
             }),
         ),
         (
@@ -674,6 +679,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
                 encoding: pack,
                 target_index: 999,
                 payload: &MESSAGE_PACK_X1,
+                codec: None,
             }),
         ),
         (
@@ -682,6 +688,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
                 encoding: pack,
                 target_index: own_index,
                 payload: &MESSAGE_PACK_X1,
+                codec: None,
             }),
         ),
         (
@@ -690,6 +697,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
                 encoding: pack,
                 target_index: json_index,
                 payload: &MESSAGE_PACK_X1,
+                codec: None,
             }),
         ),
         (
@@ -698,6 +706,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
                 encoding: pack,
                 target_index: observer_index,
                 payload: &MESSAGE_PACK_X1,
+                codec: None,
             }),
         ),
     ];
@@ -723,6 +732,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
                 encoding: json,
                 delivery: CompactDelivery::Volatile,
                 payload,
+                codec: None,
             },
         )
         .await;
@@ -735,6 +745,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
             encoding: pack,
             delivery: CompactDelivery::Reliable,
             payload: &MESSAGE_PACK_X1,
+            codec: None,
         },
     )
     .await;
@@ -751,6 +762,7 @@ async fn bad_compact_frames_are_refused_with_invalid_input() {
             encoding: pack,
             delivery: CompactDelivery::Reliable,
             payload: &MESSAGE_PACK_X1,
+            codec: None,
         },
     )
     .await;
@@ -860,6 +872,7 @@ async fn reconnect_announces_a_new_index_and_retires_the_old_one() {
             encoding: pack,
             target_index: old_b,
             payload: &MESSAGE_PACK_X1,
+            codec: None,
         },
     )
     .await;
@@ -873,6 +886,7 @@ async fn reconnect_announces_a_new_index_and_retires_the_old_one() {
             encoding: pack,
             target_index: new_b,
             payload: &MESSAGE_PACK_X1,
+            codec: None,
         },
     )
     .await;
@@ -901,6 +915,7 @@ async fn reconnect_announces_a_new_index_and_retires_the_old_one() {
             encoding: pack,
             delivery: CompactDelivery::Volatile,
             payload: &MESSAGE_PACK_Y2,
+            codec: None,
         },
     )
     .await;

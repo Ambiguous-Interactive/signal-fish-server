@@ -3867,6 +3867,7 @@ async fn assert_real_socket_close_releases_reconnect(
                 supported_transports: None,
                 supported_topologies: None,
                 requested_capabilities: Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]),
+                game_data_codecs: None,
             };
             socket
                 .send(Message::text(serde_json::to_string(&authenticate).unwrap()))
@@ -6324,6 +6325,8 @@ async fn disconnect_queued_during_leave_does_not_arm_a_reconnect() {
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -9256,6 +9259,8 @@ async fn aborting_leave_while_ack_is_backpressured_still_publishes_terminal_even
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -9353,6 +9358,8 @@ async fn aborting_reconnect_while_baseline_is_backpressured_still_restores_ident
         seq: None,
         sender_index: None,
         region_id: "region-a".to_string(),
+        game_data_codecs: None,
+        game_data_format: None,
     };
     server
         .database
@@ -9820,6 +9827,8 @@ async fn delayed_leave_terminal_event_commits_before_a_concurrent_join() {
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -11054,6 +11063,8 @@ async fn draining_unregister_removes_membership_without_roomleft_noise() {
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -13491,6 +13502,8 @@ async fn draining_unregister_discards_reconnect_when_drain_starts_during_leave()
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -13624,6 +13637,8 @@ async fn draining_leave_room_skips_roomleft_when_drain_starts_inside_send() {
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -13708,6 +13723,8 @@ async fn missing_terminal_tail_suppresses_incomplete_player_left() {
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -13848,6 +13865,8 @@ async fn draining_leave_room_skips_playerleft_when_drain_starts_inside_broadcast
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -13957,6 +13976,8 @@ async fn draining_leave_room_cancels_backpressured_playerleft_and_replay() {
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -17829,6 +17850,9 @@ async fn default_spectator_snapshot_retains_custom_backend_read_semantics() {
                         id: PlayerId::from_u128(2),
                         name: name.into(),
                         connected_at: Some(jiff::Timestamp::from_second(1234).unwrap()),
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 )
                 .await

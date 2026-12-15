@@ -1278,6 +1278,7 @@ async fn healthy_contention_fallback_finishes_without_a_completion_task() {
                         class: None,
                         key: None,
                         sender_index: None,
+                        codec: None,
                     }
                 } else {
                     contended_game_data(source)

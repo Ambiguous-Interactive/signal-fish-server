@@ -1009,6 +1009,21 @@ impl DeliverySender {
         }
     }
 
+    /// Record the codecs that the connection negotiated (#2057).
+    pub(crate) fn set_game_data_codecs(&self, codecs: crate::protocol::compact::GameDataCodecSet) {
+        if let DeliverySenderKind::Classified { sender, .. } = &self.0 {
+            sender.set_game_data_codecs(codecs);
+        }
+    }
+
+    /// Record the member index that this queue generation serves (#2057),
+    /// for the writer's codec stream barrier.
+    pub(crate) fn record_member_index(&self, index: u32) {
+        if let DeliverySenderKind::Classified { sender, generation } = &self.0 {
+            sender.record_member_index(*generation, index);
+        }
+    }
+
     pub(crate) fn relay_projection(&self) -> Option<outbound_queue::RecipientWireProfile> {
         let DeliverySenderKind::Classified { sender, .. } = &self.0 else {
             return None;
@@ -2950,6 +2965,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         })
     }
 
@@ -4243,6 +4259,63 @@ mod tests {
             .is_some_and(|profile| !profile.compact));
     }
 
+    /// #2057: a classified sender forwards the negotiated codecs to the wire
+    /// profile, and records the member index for its own queue generation
+    /// only. A legacy sender ignores both.
+    #[test]
+    fn classified_sender_forwards_codecs_and_member_index() {
+        use crate::protocol::compact::{GameDataCodec, GameDataCodecSet};
+
+        let (sender, receiver) = outbound_queue::channel(1, 1);
+        let generation_zero = DeliverySender::classified(sender);
+        generation_zero.set_protocol_version(3);
+        generation_zero.set_compact_game_data(true);
+        generation_zero.set_game_data_codecs(GameDataCodecSet::EMPTY.with(GameDataCodec::Zstd));
+        assert_eq!(
+            generation_zero
+                .relay_projection()
+                .map(|profile| profile.codecs),
+            Some(GameDataCodecSet::EMPTY.with(GameDataCodec::Zstd))
+        );
+
+        assert_eq!(receiver.member_index(0), None);
+        generation_zero.record_member_index(7);
+        assert_eq!(receiver.member_index(0), Some(7));
+        assert_eq!(receiver.member_index(1), None);
+
+        // Generation 0's queued items still drain after generation 1
+        // records its index: both keep their own index.
+        let generation_one = generation_zero.next_generation();
+        generation_one.record_member_index(9);
+        assert_eq!(receiver.member_index(1), Some(9));
+        assert_eq!(receiver.member_index(0), Some(7));
+
+        // A rollback records generation 0 again and forgets generation 1.
+        generation_zero.record_member_index(7);
+        assert_eq!(receiver.member_index(0), Some(7));
+        assert_eq!(receiver.member_index(1), None);
+
+        // Only the latest four generations keep an index.
+        let mut latest = generation_zero.clone();
+        for index in 11..=14 {
+            latest = latest.next_generation();
+            latest.record_member_index(index);
+        }
+        assert_eq!(receiver.member_index(0), None);
+        assert_eq!(
+            (1..=4)
+                .map(|generation| receiver.member_index(generation))
+                .collect::<Vec<_>>(),
+            vec![Some(11), Some(12), Some(13), Some(14)]
+        );
+
+        let (legacy_tx, _legacy_rx) = tokio::sync::mpsc::channel(1);
+        let legacy = DeliverySender::from(legacy_tx);
+        legacy.set_game_data_codecs(GameDataCodecSet::all());
+        legacy.record_member_index(3);
+        assert!(legacy.relay_projection().is_none());
+    }
+
     #[test]
     fn outbound_classification_effective_class_respects_sender_mode() {
         for (context, protocol_version, message, expected) in [
@@ -4282,6 +4355,7 @@ mod tests {
                     receipt: 1,
                     epoch: 1,
                     sender_index: 0,
+                    codec: None,
                 }),
                 Some(DeliveryClass::Reliable),
             ),
@@ -5672,6 +5746,7 @@ mod tests {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             }),
             Some(sender),
             "binary frames are always reliable-class"

@@ -24,6 +24,8 @@ pub(crate) fn readiness_sort_avoids_heap_storage() {
                 seq: Some(9),
                 sender_index: None,
                 region_id: "test".into(),
+                game_data_codecs: None,
+                game_data_format: None,
             })
             .collect();
         players.reverse();

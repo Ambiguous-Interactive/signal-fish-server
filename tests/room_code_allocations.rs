@@ -45,6 +45,9 @@ fn room_code_read_cost_does_not_grow_with_spectator_rosters() {
                             id: Uuid::from_u128(index + 2),
                             name: format!("Viewer-{index}-{}", "x".repeat(64)),
                             connected_at: None,
+                            sender_index: None,
+                            game_data_codecs: None,
+                            game_data_format: None,
                         }
                     )
                     .await
@@ -120,6 +123,9 @@ fn player_leave_does_not_copy_stored_spectator_names() {
                     id: Uuid::from_u128(index + 3),
                     name: format!("Viewer-{index}-{}", "x".repeat(64)),
                     connected_at: None,
+                    sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 }).await.unwrap());
             }
             let region = stats_alloc::Region::new(ALLOCATOR);

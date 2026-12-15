@@ -599,6 +599,7 @@ async fn join_room_raw(
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     let handshake = serde_json::to_string(&authenticate).expect("serialize Authenticate");
     sink.send(Message::Text(handshake.into()))

@@ -164,6 +164,7 @@ async fn authenticate(ws: &mut WsStream, protocol_version: Option<u16>) {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;
@@ -419,6 +420,7 @@ async fn assert_accumulated_replay_fits_outbound_limit(correlated: bool, protoco
                 supported_topologies: None,
                 requested_capabilities: correlated
                     .then(|| vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]),
+                game_data_codecs: None,
             },
         )
         .await;
@@ -787,6 +789,8 @@ async fn replayed_player_joined_trims_connection_info_for_v3_and_keeps_it_verbat
                         seq: Some(1),
                         sender_index: None,
                         region_id: "test".to_string(),
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 },
             )

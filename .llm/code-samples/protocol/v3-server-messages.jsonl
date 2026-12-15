@@ -17,3 +17,6 @@
 {"type": "ProtocolInfo", "data": {"capabilities": ["reconnection", "spectators", "authority", "room_operation_ids"], "game_data_formats": ["json", "message_pack", "rkyv", "protobuf"], "protocol_version": 3, "min_protocol_version": 2, "max_protocol_version": 3, "transports": ["websocket"], "max_outbound_message_size": 8388608, "implementation_version": "0.16.2"}}
 {"type": "PlayerReconnected", "data": {"player_id": "00000000-0000-0000-0000-00000000000b", "player": {"id": "00000000-0000-0000-0000-00000000000b", "name": "Bob", "is_authority": false, "is_ready": true, "epoch": 2, "seq": 0}, "epoch": 2}}
 {"type": "RelayStats", "data": {"interval_ms": 1000, "sent_to_you": 8, "dropped_for_you": 0, "backpressure_events": 0}}
+{"type": "GameDataCodecResyncRequested", "data": {"by": 4}}
+{"type": "PlayerJoined", "data": {"player": {"id": "00000000-0000-0000-0000-00000000000b", "name": "Player 2", "is_authority": false, "is_ready": false, "epoch": 1, "seq": 0, "sender_index": 1, "game_data_codecs": [0, 1], "game_data_format": "message_pack"}}}
+{"type": "NewSpectatorJoined", "data": {"spectator": {"id": "00000000-0000-0000-0000-00000000000c", "name": "Observer2", "sender_index": 2, "game_data_codecs": [], "game_data_format": "json"}, "current_spectators": [], "reason": "joined"}}

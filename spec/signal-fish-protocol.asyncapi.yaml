@@ -113,6 +113,7 @@ channels:
       LeaveSpectator: { $ref: '#/components/messages/LeaveSpectator' }
       RoomOperation: { $ref: '#/components/messages/RoomOperation' }
       TransportStatus: { $ref: '#/components/messages/TransportStatus' }
+      GameDataCodecResync: { $ref: '#/components/messages/GameDataCodecResync' }
       ClientTokenBoundJson: { $ref: '#/components/messages/ClientTokenBoundJson' }
       ClientTokenBoundBinary: { $ref: '#/components/messages/ClientTokenBoundBinary' }
       # ----- receive: server -> client -----
@@ -151,6 +152,7 @@ channels:
       RelayStats: { $ref: '#/components/messages/RelayStats' }
       GoingAway: { $ref: '#/components/messages/GoingAway' }
       DeliveryReport: { $ref: '#/components/messages/DeliveryReport' }
+      GameDataCodecResyncRequested: { $ref: '#/components/messages/GameDataCodecResyncRequested' }
 
 operations:
   sendToServer:
@@ -173,6 +175,7 @@ operations:
       - { $ref: '#/channels/signaling/messages/LeaveSpectator' }
       - { $ref: '#/channels/signaling/messages/RoomOperation' }
       - { $ref: '#/channels/signaling/messages/TransportStatus' }
+      - { $ref: '#/channels/signaling/messages/GameDataCodecResync' }
       - { $ref: '#/channels/signaling/messages/ClientTokenBoundJson' }
       - { $ref: '#/channels/signaling/messages/ClientTokenBoundBinary' }
   receiveFromServer:
@@ -215,6 +218,7 @@ operations:
       - { $ref: '#/channels/signaling/messages/RelayStats' }
       - { $ref: '#/channels/signaling/messages/GoingAway' }
       - { $ref: '#/channels/signaling/messages/DeliveryReport' }
+      - { $ref: '#/channels/signaling/messages/GameDataCodecResyncRequested' }
 
 components:
   messages:
@@ -312,6 +316,10 @@ components:
       title: TransportStatus
       summary: 'v3: report this client''s data-path transport state (informational).'
       payload: { $ref: '#/components/schemas/TransportStatus' }
+    GameDataCodecResync:
+      title: GameDataCodecResync
+      summary: 'game_data_codecs: ask one sender for a new codec stream reset (#2057).'
+      payload: { $ref: '#/components/schemas/GameDataCodecResync' }
     ClientTokenBoundJson:
       title: Token-bound JSON client message
       summary: >-
@@ -483,6 +491,10 @@ components:
       title: PeerTransportStatus
       summary: 'v3: a same-room peer''s reported data-path transport state changed.'
       payload: { $ref: '#/components/schemas/PeerTransportStatus' }
+    GameDataCodecResyncRequested:
+      title: GameDataCodecResyncRequested
+      summary: 'game_data_codecs: a member asks this sender for a new codec stream reset (#2057).'
+      payload: { $ref: '#/components/schemas/GameDataCodecResyncRequested' }
     RelayStats:
       title: RelayStats
       summary: >-
@@ -804,6 +816,18 @@ components:
           description: >-
             Compact recipients only (#2049): the compact sender index of this
             member's current incarnation. Absent for every other recipient.
+        game_data_codecs:
+          type: array
+          description: >-
+            Codec recipients only (#2057): the codec ids that this member
+            negotiated, in id order. An empty list means none. Absent for
+            every other recipient.
+          items: { type: integer, minimum: 0, maximum: 1 }
+        game_data_format:
+          $ref: '#/components/schemas/GameDataEncoding'
+          description: >-
+            Codec recipients only (#2057): this member's negotiated game-data
+            format. Absent for every other recipient.
     SenderWatermark:
       type: object
       additionalProperties: false
@@ -854,6 +878,25 @@ components:
       properties:
         id: { $ref: '#/components/schemas/PlayerId' }
         name: { type: string }
+        sender_index:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: >-
+            Codec recipients only (#2057): the room index of this codec
+            spectator's incarnation. The spectator sends no game data; the
+            index orders its join against each sender's codec stream reset.
+        game_data_codecs:
+          type: array
+          description: >-
+            Codec recipients only (#2057): the codec ids that this spectator
+            negotiated. An empty list means none.
+          items: { type: integer, minimum: 0, maximum: 1 }
+        game_data_format:
+          $ref: '#/components/schemas/GameDataEncoding'
+          description: >-
+            Codec recipients only (#2057): this spectator's negotiated
+            game-data format.
     SessionPeer:
       type: object
       required: [player_id, player_name, is_authority, initiate]
@@ -1030,6 +1073,14 @@ components:
                 to appear in ProtocolInfo.capabilities before using its wire
                 extension.
               items: { type: string }
+            game_data_codecs:
+              type: array
+              description: >-
+                v3 compact clients (#2057): the game-data codec ids that the
+                client decodes, 0 zstd and 1 zstd_stream. Read only with the
+                game_data_codecs token in requested_capabilities. The server
+                ignores unknown and reserved ids (2-255).
+              items: { type: integer, minimum: 0, maximum: 255 }
       required: [type, data]
     JoinRoom:
       type: object
@@ -1404,6 +1455,27 @@ components:
             transport: { $ref: '#/components/schemas/Transport' }
             connected: { type: boolean }
       required: [type, data]
+    GameDataCodecResync:
+      type: object
+      description: >-
+        game_data_codecs only (#2057). Ask the sender with this room index
+        for a new codec stream reset. The server relays at most one request
+        per requester and sender index each second and drops the rest without a
+        reply. A request for an index that names no seated member with
+        zstd_stream is dropped. A connection without the capability gets INVALID_INPUT; a
+        connection with no room index gets NOT_IN_ROOM.
+      properties:
+        type: { const: GameDataCodecResync }
+        data:
+          type: object
+          additionalProperties: false
+          required: [sender_index]
+          properties:
+            sender_index:
+              type: integer
+              minimum: 0
+              maximum: 4294967295
+      required: [type, data]
 
     TokenBindingProof:
       type: object
@@ -1442,6 +1514,7 @@ components:
         - { $ref: '#/components/schemas/LeaveSpectator' }
         - { $ref: '#/components/schemas/RoomOperation' }
         - { $ref: '#/components/schemas/TransportStatus' }
+        - { $ref: '#/components/schemas/GameDataCodecResync' }
     ClientTokenBoundJson:
       allOf:
         - { $ref: '#/components/schemas/ClientMessageEnvelope' }
@@ -1575,6 +1648,13 @@ components:
                       encoding: raw bytes for binary encodings, canonical JSON
                       bytes for the json text lane. A payload over the cap is
                       refused at admission with MESSAGE_TOO_LARGE.
+            game_data_codecs:
+              type: array
+              description: >-
+                Present only when the server echoes the game_data_codecs
+                capability (#2057): the codec ids that both sides support, in
+                id order. Codec frames may use only these ids.
+              items: { type: integer, minimum: 0, maximum: 1 }
       required: [type, data]
     AuthenticationError:
       type: object
@@ -2670,6 +2750,26 @@ components:
             peer_id: { $ref: '#/components/schemas/PlayerId' }
             transport: { $ref: '#/components/schemas/Transport' }
             connected: { type: boolean }
+      required: [type, data]
+    GameDataCodecResyncRequested:
+      type: object
+      additionalProperties: false
+      x-protocol-version: 3
+      description: >-
+        game_data_codecs only (#2057). The member with room index `by` asked
+        for a new codec stream reset. The sender resets with a basis at or
+        above `by`.
+      properties:
+        type: { const: GameDataCodecResyncRequested }
+        data:
+          type: object
+          additionalProperties: false
+          required: [by]
+          properties:
+            by:
+              type: integer
+              minimum: 0
+              maximum: 4294967295
       required: [type, data]
     RelayStats:
       type: object

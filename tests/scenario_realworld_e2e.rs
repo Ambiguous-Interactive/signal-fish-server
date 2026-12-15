@@ -793,6 +793,7 @@ async fn authenticate_v3(ws: &mut WsStream) {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;

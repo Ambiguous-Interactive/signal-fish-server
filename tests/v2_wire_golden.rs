@@ -69,6 +69,8 @@ fn player_info_a() -> PlayerInfo {
         seq: None,
         sender_index: None,
         region_id: String::new(),
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -87,6 +89,8 @@ fn player_info_b() -> PlayerInfo {
         seq: None,
         sender_index: None,
         region_id: String::new(),
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -95,6 +99,9 @@ fn spectator() -> SpectatorInfo {
         id: player_b(),
         name: "Watcher".to_string(),
         connected_at: Some(fixed_time()),
+        sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -160,6 +167,7 @@ fn golden_client_authenticate() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     assert_json(
         &msg,
@@ -190,6 +198,7 @@ fn golden_client_authenticate_minimal() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     assert_json(
         &msg,
@@ -515,6 +524,7 @@ fn golden_server_protocol_info() {
         max_outbound_message_size: None,
         implementation_version: None,
         game_data_limits: None,
+        game_data_codecs: None,
     }));
     assert_json(
         &msg,
@@ -754,6 +764,7 @@ fn golden_server_game_data_binary_in_memory_repr_not_wire() {
         class: None,
         key: None,
         sender_index: None,
+        codec: None,
     };
     assert_json(
         &msg,

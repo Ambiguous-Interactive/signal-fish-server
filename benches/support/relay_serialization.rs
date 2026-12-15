@@ -648,6 +648,7 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             })
         }
         Scenario::V3JsonText => Arc::new(ServerMessage::GameData {
@@ -681,6 +682,7 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             })
         }
         Scenario::MixedRkyvSource => Arc::new(ServerMessage::GameDataBinary {
@@ -692,6 +694,7 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         }),
     }
 }

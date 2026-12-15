@@ -1734,6 +1734,8 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
         seq: accountable.then_some(7),
         sender_index: None,
         region_id: String::new(),
+        game_data_codecs: None,
+        game_data_format: None,
     };
     let room_joined = |accountable: bool| {
         ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
@@ -2528,6 +2530,9 @@ fn populated_spectator_rosters_match_schema_boundaries() {
             id: uuid::Uuid::from_u128(3),
             name: "観客".to_string(),
             connected_at: (version == 2).then_some(timestamp),
+            sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         })
         .expect("serialize spectator")
     };

@@ -36848,8 +36848,12 @@ fn test_post_create_uses_opt_in_cargo_check_warmup() {
     `DeliverySender::effective_data_class` into two arms, adds an `||` to its
     match guard, and adds `DeliverySender::set_compact_game_data` (#2049).
     With 66 shards, ceil(659/66) * 29s remains 290s.
+    661 (was 659): game-data codecs add `DeliverySender::set_game_data_codecs`
+    and `DeliverySender::record_member_index`, one mutant each (#2057).
+    With 67 shards, ceil(661/67) * 29s remains 290s (66 shards would give
+    ceil(661/66) = 11 mutants, 319s).
 */
-const MUTATION_TOTAL_MUTANTS: u32 = 659;
+const MUTATION_TOTAL_MUTANTS: u32 = 661;
 // CI-measured per-mutant budget: shard 22, the worst 12-mutant shard, took
 // 310.12s (25.843s/mutant). Adding ~10% headroom and rounding up gives 29s for
 // the in-place + slice + lib-only oracle. Update ONLY after re-measuring.
@@ -37117,12 +37121,12 @@ fn test_mutation_workflow_uses_fast_linker_and_in_place() {
         .into_iter()
         .flat_map(str::lines)
         .any(|line| {
-            line.trim() == "run: bash scripts/run-mutants.sh --shard ${{ matrix.shard }}/66"
+            line.trim() == "run: bash scripts/run-mutants.sh --shard ${{ matrix.shard }}/67"
         })
     {
         violations.push(
             "mutation.yml mutants job must run mutation via the exact `bash \
-             scripts/run-mutants.sh --shard ${{ matrix.shard }}/66` command, not an inline or \
+             scripts/run-mutants.sh --shard ${{ matrix.shard }}/67` command, not an inline or \
              differently scoped invocation (which would bypass the single source of truth)."
                 .to_string(),
         );
@@ -37273,7 +37277,7 @@ fn test_mutation_workflow_uses_fast_linker_and_in_place() {
          slice sharding are the measured levers (see .llm/skills/mutation-testing-performance/SKILL.md), \
          and routing through scripts/run-mutants.sh keeps CI and local runs identical.\n\
          Fix: restore the listed levers in scripts/run-mutants.sh / .github/workflows/mutation.yml.\n\
-         Verify: bash scripts/run-mutants.sh --shard 0/66 --print-cmd",
+         Verify: bash scripts/run-mutants.sh --shard 0/67 --print-cmd",
         violations.join("\n")
     );
 }

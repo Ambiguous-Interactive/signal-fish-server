@@ -126,6 +126,131 @@ pub struct FlushFramesMetrics {
     pub frames: u64,
 }
 
+/// Why the writer withholds a codec frame from one recipient (#2057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecWithholdReason {
+    /// The recipient did not negotiate the frame's codec.
+    Codec,
+    /// The recipient's game-data format is not the frame's `enc`.
+    Format,
+    /// The recipient's room index is above the sender's stream basis, or it
+    /// has no index for this delivery.
+    Barrier,
+}
+
+impl CodecWithholdReason {
+    /// Every reason, in label order.
+    pub const ALL: [Self; 3] = [Self::Codec, Self::Format, Self::Barrier];
+
+    /// The Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codec => "codec",
+            Self::Format => "format",
+            Self::Barrier => "barrier",
+        }
+    }
+}
+
+/// The outcome of one `GameDataCodecResync` request (#2057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecResyncOutcome {
+    /// Relayed to the sender as `GameDataCodecResyncRequested`.
+    Relayed,
+    /// Dropped by the limit of one per recipient, sender and second.
+    RateLimited,
+    /// Dropped because the index names no current codec sender.
+    Dropped,
+}
+
+impl CodecResyncOutcome {
+    /// Every outcome, in label order.
+    pub const ALL: [Self; 3] = [Self::Relayed, Self::RateLimited, Self::Dropped];
+
+    /// The Prometheus label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Relayed => "relayed",
+            Self::RateLimited => "rate_limited",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+/// Game-data codec counters (#2057).
+#[derive(Debug, Default)]
+pub struct GameDataCodecCounters {
+    /// Admitted codec frames by codec id: one per frame, not per recipient.
+    relayed: [AtomicU64; 2],
+    /// Codec frame deliveries withheld, one per recipient, by
+    /// [`CodecWithholdReason`].
+    withheld: [AtomicU64; 3],
+    /// Resync requests by [`CodecResyncOutcome`].
+    resync: [AtomicU64; 3],
+}
+
+impl GameDataCodecCounters {
+    fn snapshot(&self) -> GameDataCodecMetrics {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        GameDataCodecMetrics {
+            frames_relayed_zstd: load(&self.relayed[0]),
+            frames_relayed_zstd_stream: load(&self.relayed[1]),
+            frames_withheld_codec: load(&self.withheld[0]),
+            frames_withheld_format: load(&self.withheld[1]),
+            frames_withheld_barrier: load(&self.withheld[2]),
+            resync_relayed: load(&self.resync[0]),
+            resync_rate_limited: load(&self.resync[1]),
+            resync_dropped: load(&self.resync[2]),
+        }
+    }
+}
+
+/// Snapshot of [`GameDataCodecCounters`] (#2057).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameDataCodecMetrics {
+    pub frames_relayed_zstd: u64,
+    pub frames_relayed_zstd_stream: u64,
+    pub frames_withheld_codec: u64,
+    pub frames_withheld_format: u64,
+    pub frames_withheld_barrier: u64,
+    pub resync_relayed: u64,
+    pub resync_rate_limited: u64,
+    pub resync_dropped: u64,
+}
+
+impl GameDataCodecMetrics {
+    /// Relayed frames of one codec.
+    #[must_use]
+    pub const fn relayed(&self, codec: crate::protocol::compact::GameDataCodec) -> u64 {
+        match codec {
+            crate::protocol::compact::GameDataCodec::Zstd => self.frames_relayed_zstd,
+            crate::protocol::compact::GameDataCodec::ZstdStream => self.frames_relayed_zstd_stream,
+        }
+    }
+
+    /// Withheld deliveries for one reason.
+    #[must_use]
+    pub const fn withheld(&self, reason: CodecWithholdReason) -> u64 {
+        match reason {
+            CodecWithholdReason::Codec => self.frames_withheld_codec,
+            CodecWithholdReason::Format => self.frames_withheld_format,
+            CodecWithholdReason::Barrier => self.frames_withheld_barrier,
+        }
+    }
+
+    /// Resync requests with one outcome.
+    #[must_use]
+    pub const fn resync(&self, outcome: CodecResyncOutcome) -> u64 {
+        match outcome {
+            CodecResyncOutcome::Relayed => self.resync_relayed,
+            CodecResyncOutcome::RateLimited => self.resync_rate_limited,
+            CodecResyncOutcome::Dropped => self.resync_dropped,
+        }
+    }
+}
+
 /// Comprehensive metrics collection for in-memory signaling server
 #[derive(Debug)]
 pub struct ServerMetrics {
@@ -211,6 +336,8 @@ pub struct ServerMetrics {
     pub websocket_ping_probes_cancelled_activity: AtomicU64,
     /// Live writes of queued items by the frames each one flushed (#1928).
     pub websocket_flush_frames: FlushFramesHistogram,
+    /// Game-data codec counters (#2057).
+    pub game_data_codecs: GameDataCodecCounters,
     /// Delivery attempts routed through the reliable server delivery and
     /// reservation paths: one per message per recipient, counted before the
     /// outcome is known. Together with
@@ -511,6 +638,9 @@ pub struct ConnectionMetrics {
     /// Live writes of queued items by the frames each one flushed (#1928).
     #[serde(default)]
     pub websocket_flush_frames: FlushFramesMetrics,
+    /// Game-data codec frames and resync requests (#2057).
+    #[serde(default)]
+    pub game_data_codecs: GameDataCodecMetrics,
     pub websocket_ping_rtt: OperationLatencyMetrics,
     pub websocket_delivery_attempts: u64,
     pub websocket_deliveries_enqueued: u64,
@@ -774,6 +904,7 @@ impl ServerMetrics {
             websocket_ping_probes_skipped_activity: AtomicU64::new(0),
             websocket_ping_probes_cancelled_activity: AtomicU64::new(0),
             websocket_flush_frames: FlushFramesHistogram::default(),
+            game_data_codecs: GameDataCodecCounters::default(),
             websocket_delivery_attempts: AtomicU64::new(0),
             websocket_deliveries_enqueued: AtomicU64::new(0),
             websocket_deliveries_channel_closed: AtomicU64::new(0),
@@ -964,6 +1095,27 @@ impl ServerMetrics {
     /// (#1928).
     pub fn record_websocket_flush_frames(&self, frames: usize) {
         self.websocket_flush_frames.record(frames);
+    }
+
+    /// Count one admitted codec frame (#2057).
+    pub fn increment_codec_frames_relayed(&self, codec: crate::protocol::compact::GameDataCodec) {
+        if let Some(counter) = self.game_data_codecs.relayed.get(usize::from(codec.id())) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one codec frame delivery that the writer withheld (#2057).
+    pub fn increment_codec_frames_withheld(&self, reason: CodecWithholdReason) {
+        if let Some(counter) = self.game_data_codecs.withheld.get(reason as usize) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one resync request by its outcome (#2057).
+    pub fn increment_codec_resync_requests(&self, outcome: CodecResyncOutcome) {
+        if let Some(counter) = self.game_data_codecs.resync.get(outcome as usize) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub async fn record_websocket_ping_rtt(&self, duration: Duration) {
@@ -1738,6 +1890,7 @@ impl ServerMetrics {
                     .websocket_ping_probes_cancelled_activity
                     .load(Ordering::Relaxed),
                 websocket_flush_frames: self.websocket_flush_frames.snapshot(),
+                game_data_codecs: self.game_data_codecs.snapshot(),
                 websocket_ping_rtt,
                 websocket_delivery_attempts: self
                     .websocket_delivery_attempts

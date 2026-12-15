@@ -119,6 +119,8 @@ pub(crate) fn direct_start_matches_borrowed_election_oracle() {
                                     seq: Some(0),
                                     sender_index: None,
                                     region_id: "test".into(),
+                                    game_data_codecs: None,
+                                    game_data_format: None,
                                 }
                             })
                             .collect();

@@ -55,6 +55,8 @@ async fn room_player_projection_preserves_metadata_without_copying_other_members
                         seq: Some(23),
                         sender_index: None,
                         region_id: "another region".into(),
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 )
                 .await
@@ -68,6 +70,9 @@ async fn room_player_projection_preserves_metadata_without_copying_other_members
                         id: Uuid::from_u128(index + 100),
                         name: "spectator".repeat(1024),
                         connected_at: Some(jiff::Timestamp::now()),
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 )
                 .await

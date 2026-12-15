@@ -62,6 +62,9 @@ fn spectator_departure_copies_only_the_two_published_rosters() {
                             id: Uuid::from_u128(index + 3),
                             name: format!("Viewer-{index:023}"),
                             connected_at: Some(jiff::Timestamp::new(1234, 0).unwrap()),
+                            sender_index: None,
+                            game_data_codecs: None,
+                            game_data_format: None,
                         }
                     )
                     .await
@@ -207,6 +210,9 @@ fn spectator_snapshot_cost_is_independent_of_seated_player_metadata() {
                 for index in 0..spectators {
                     assert!(database.add_spectator_to_room(&room.id, SpectatorInfo {
                         id: Uuid::from_u128(index + 17), name: format!("Viewer-{index:023}"), connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }).await.unwrap());
                 }
                 let region = stats_alloc::Region::new(ALLOCATOR);

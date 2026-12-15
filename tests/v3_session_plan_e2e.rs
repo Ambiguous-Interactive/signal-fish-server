@@ -159,6 +159,7 @@ async fn authenticate(
             supported_transports: transports,
             supported_topologies: topologies,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;
@@ -351,6 +352,7 @@ async fn authenticate_addressed_plan(ws: &mut WsStream, format: GameDataEncoding
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: addressed.then(|| vec![ADDRESSED_BINARY.into()]),
+            game_data_codecs: None,
         },
     )
     .await;

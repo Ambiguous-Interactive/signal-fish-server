@@ -141,6 +141,7 @@ Complete reference of all configuration options with environment variable overri
 | `SIGNAL_FISH__PROTOCOL__ENABLE_RKYV_GAME_DATA` | `protocol.enable_rkyv_game_data` | `false` | Negotiate opaque rkyv game-data frames (issue #627) |
 | `SIGNAL_FISH__PROTOCOL__ENABLE_PROTOBUF_GAME_DATA` | `protocol.enable_protobuf_game_data` | `false` | Negotiate opaque protobuf game-data frames (issue #627) |
 | `SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA` | `protocol.enable_compact_game_data` | `false` | Offer the v3 `compact_game_data` capability: compact binary frames for game data (issue #2049) |
+| `SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS` | `protocol.enable_game_data_codecs` | `false` | Offer the `game_data_codecs` capability: compact frames with a `zstd` or `zstd_stream` body (issue #2057). Needs `protocol.enable_compact_game_data`; startup fails without it |
 | `SIGNAL_FISH__PROTOCOL__MIN_PROTOCOL_VERSION` | `protocol.min_protocol_version` | `2` | Lowest accepted protocol version |
 | `SIGNAL_FISH__PROTOCOL__MAX_PROTOCOL_VERSION` | `protocol.max_protocol_version` | `3` | Highest negotiated protocol version (clamp back to `2` to disable v3 features) |
 | `SIGNAL_FISH__PROTOCOL__SDK_COMPATIBILITY__ENFORCE` | `protocol.sdk_compatibility.enforce` | `false` | Enforce SDK platform/version checks (opt-in: the default platform list would otherwise reject unregistered/custom clients) |
@@ -329,7 +330,8 @@ count across a boundary). This is distinct from the per-application handshake li
     "enable_message_pack_game_data": true,
     "enable_rkyv_game_data": false,
     "enable_protobuf_game_data": false,
-    "enable_compact_game_data": false
+    "enable_compact_game_data": false,
+    "enable_game_data_codecs": false
   }
 }
 

@@ -32,6 +32,8 @@ fn make_player(player_id: Uuid) -> PlayerInfo {
         seq: None,
         sender_index: None,
         region_id: "us-east-1".to_string(),
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 

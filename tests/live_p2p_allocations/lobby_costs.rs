@@ -193,6 +193,8 @@ pub(crate) fn ready_snapshot_scales_with_ready_members() {
                             seq: None,
                             sender_index: None,
                             region_id: "test".into(),
+                            game_data_codecs: None,
+                            game_data_format: None,
                         }
                     )
                     .await

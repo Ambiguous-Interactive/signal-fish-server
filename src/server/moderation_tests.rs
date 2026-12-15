@@ -4946,6 +4946,7 @@ async fn qualify_real_socket_close_cancels_room_operation(
                 supported_transports: None,
                 supported_topologies: None,
                 requested_capabilities: Some(vec![ROOM_OPERATION_IDS_CAPABILITY.into()]),
+                game_data_codecs: None,
             },
         )
         .await;

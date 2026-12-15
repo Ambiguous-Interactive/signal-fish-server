@@ -689,6 +689,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: DEFAULT_REGION_ID.into(),
+            game_data_codecs: None,
+            game_data_format: None,
         }));
         let stale = room.created_at - jiff::SignedDuration::from_hours(2);
         for operation in ["lobby", "ready", "authority", "release", "finalize"] {
@@ -742,6 +744,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: DEFAULT_REGION_ID.into(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             );
         }
@@ -780,6 +784,8 @@ mod tests {
                             seq: None,
                             sender_index: None,
                             region_id: DEFAULT_REGION_ID.into(),
+                            game_data_codecs: None,
+                            game_data_format: None,
                         },
                     );
                     room.ready_players = vec![member; copies];
@@ -835,6 +841,8 @@ mod tests {
                             seq: None,
                             sender_index: None,
                             region_id: DEFAULT_REGION_ID.into(),
+                            game_data_codecs: None,
+                            game_data_format: None,
                         },
                     );
                 }
@@ -895,6 +903,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: DEFAULT_REGION_ID.into(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 };
                 if spectator_first {
                     assert!(room.add_spectator(watcher(id)));
@@ -959,6 +969,8 @@ mod tests {
                 seq: None,
                 sender_index: None,
                 region_id: DEFAULT_REGION_ID.into(),
+                game_data_codecs: None,
+                game_data_format: None,
             };
             room.last_activity = stale;
             assert!(room.add_player(player.clone()));
@@ -1029,6 +1041,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         assert!(room.add_player(player.clone()));
         assert!(room.set_player_ready(&id, true));
@@ -1063,6 +1077,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: DEFAULT_REGION_ID.to_string(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 };
                 assert!(room.add_player(member(id, false)));
                 assert!(room.set_authority(Some(id)));
@@ -1103,6 +1119,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: DEFAULT_REGION_ID.to_string(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 }));
             }
             for id in members.iter().take(ready_count) {
@@ -1144,6 +1162,8 @@ mod tests {
                 seq: None,
                 sender_index: None,
                 region_id: DEFAULT_REGION_ID.to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             }));
         }
         assert!(room.enter_lobby());
@@ -1209,6 +1229,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: "us-east-1".to_string(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             );
             room
@@ -1224,6 +1246,9 @@ mod tests {
                     id: spectator_id,
                     name: "Watcher".to_string(),
                     connected_at: Some(last_activity),
+                    sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             );
             room
@@ -1302,6 +1327,9 @@ mod tests {
             id,
             name: "Watcher".to_string(),
             connected_at: Some(jiff::Timestamp::now()),
+            sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 

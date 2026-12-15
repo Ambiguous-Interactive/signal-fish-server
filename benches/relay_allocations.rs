@@ -442,6 +442,7 @@ fn game_data_message(
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         }),
     }
 }
@@ -483,6 +484,7 @@ fn game_data_from_payload(
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         },
         _ => panic!("ingress kind and payload must match"),
     }
@@ -828,6 +830,8 @@ fn assert_idle_replay_capture_does_not_clone_payloads() {
                 seq: None,
                 sender_index: None,
                 region_id: "test".into(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         };
         for completed in [false, true] {
@@ -986,6 +990,7 @@ fn assert_healthy_relay_fallback_completion_cost() {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             };
             let expected_wire = serde_json::to_value(&expected).unwrap();
             let mut measured = None;
@@ -1150,6 +1155,8 @@ fn assert_readiness_snapshots_reuse_their_id_storage() {
                                 seq: None,
                                 sender_index: None,
                                 region_id: "region".into(),
+                                game_data_codecs: None,
+                                game_data_format: None,
                             }
                         )
                         .await

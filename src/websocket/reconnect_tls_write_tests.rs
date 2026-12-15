@@ -139,6 +139,7 @@ mod tls_write_history {
                     supported_transports: None,
                     supported_topologies: None,
                     requested_capabilities: None,
+                    game_data_codecs: None,
                 }
             };
             bound.send(&authentication).await;

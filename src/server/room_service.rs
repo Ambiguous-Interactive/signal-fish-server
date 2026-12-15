@@ -254,6 +254,10 @@ impl EnhancedGameServer {
         };
         player.epoch = Some(epoch);
         player.sender_index = Some(stamp.sender_index);
+        if self.protocol_config().enable_game_data_codecs {
+            self.connection_manager
+                .fill_player_codec_profile(&mut player);
+        }
         let opening = Arc::new(ServerMessage::PlayerJoined {
             player: player.clone(),
         });
@@ -922,6 +926,12 @@ impl EnhancedGameServer {
                     && self
                         .connection_manager
                         .supports_compact_game_data(player_id);
+                // A codec recipient reads each member's codec profile (#2057).
+                let recipient_reads_codecs = recipient_is_compact
+                    && !self
+                        .connection_manager
+                        .game_data_codecs(player_id)
+                        .is_empty();
                 let server = Arc::clone(&self);
                 let response_player_id = *player_id;
                 let response_room_id = room.id;
@@ -1017,6 +1027,14 @@ impl EnhancedGameServer {
                                         .iter()
                                         .any(|player| player.id == *ready_player_id)
                                 });
+                                let mut current_spectators = current_room.get_spectators();
+                                if recipient_reads_codecs {
+                                    server.connection_manager.fill_snapshot_codec_profiles(
+                                        &mut current_players,
+                                        &mut current_spectators,
+                                        &response_room_id,
+                                    );
+                                }
                                 panic_recovery_in_builder
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1046,7 +1064,7 @@ impl EnhancedGameServer {
                                         lobby_state: current_room.lobby_state.clone(),
                                         ready_players,
                                         relay_type: current_room.relay_type.clone(),
-                                        current_spectators: current_room.get_spectators(),
+                                        current_spectators,
                                         ice_servers: server.pregather_ice_servers(
                                             &current_room,
                                             &response_player_id,
@@ -1135,10 +1153,16 @@ impl EnhancedGameServer {
                                 seq: None,
                                 sender_index: None,
                                 region_id: room.region_id.clone(),
+                                game_data_codecs: None,
+                                game_data_format: None,
                             });
                     player_snapshot.epoch = Some(membership_stamp.epoch);
                     player_snapshot.seq = Some(membership_stamp.seq);
                     player_snapshot.sender_index = Some(membership_stamp.sender_index);
+                    if self.protocol_config().enable_game_data_codecs {
+                        self.connection_manager
+                            .fill_player_codec_profile(&mut player_snapshot);
+                    }
                     let opening = Arc::new(ServerMessage::PlayerJoined {
                         player: player_snapshot.clone(),
                     });
@@ -1195,13 +1219,20 @@ impl EnhancedGameServer {
                             seq: None,
                             sender_index: None,
                             region_id: self.region_id().to_string(),
+                            game_data_codecs: None,
+                            game_data_format: None,
                         });
                 player_info.is_authority = is_authority;
                 player_info.is_ready = false;
                 player_info.epoch = Some(membership_stamp.epoch);
                 player_info.seq = Some(membership_stamp.seq);
-                // The writer sends the index to compact recipients only.
+                // The writer sends the index to compact recipients only, and
+                // the codec profile to codec recipients only (#2057).
                 player_info.sender_index = Some(membership_stamp.sender_index);
+                if self.protocol_config().enable_game_data_codecs {
+                    self.connection_manager
+                        .fill_player_codec_profile(&mut player_info);
+                }
                 let (committed, repair_uncommitted) = if current_room.lobby_state
                     == LobbyState::Finalized
                 {
@@ -2599,6 +2630,8 @@ impl EnhancedGameServer {
                             seq: None,
                             sender_index: None,
                             region_id: room.region_id.clone(),
+                            game_data_codecs: None,
+                            game_data_format: None,
                         };
 
                         match self

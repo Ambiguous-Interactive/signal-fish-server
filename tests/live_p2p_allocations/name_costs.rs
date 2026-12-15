@@ -86,6 +86,8 @@ pub(crate) fn relay_start_skips_player_names() {
                         seq: Some(0),
                         sender_index: None,
                         region_id: "test".into(),
+                        game_data_codecs: None,
+                        game_data_format: None,
                     });
                 }
                 players.rotate_left(1);

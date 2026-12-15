@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::compact::{CompactCodecRelay, CompactCodecSection};
 use super::delivery::{DeliveryClass, DeliveryReportPayload};
 use super::error_codes::ErrorCode;
 use super::room_state::LobbyState;
@@ -110,6 +111,11 @@ pub enum ClientMessage {
         /// request tokens are ignored for forward compatibility.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_capabilities: Option<Vec<String>>,
+        /// Codec ids that the client can encode and decode (#2057): 0 `zstd`,
+        /// 1 `zstd_stream`. Read only when `requested_capabilities` has
+        /// `game_data_codecs`. Unknown ids are ignored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        game_data_codecs: Option<Vec<u8>>,
     },
     /// Join or create a room for a specific game
     JoinRoom {
@@ -265,6 +271,14 @@ pub enum ClientMessage {
         transport: Transport,
         connected: bool,
     },
+    /// Ask the sender with this index to reset its codec stream (#2057).
+    ///
+    /// A recipient that cannot decode a stateful codec frame drops that
+    /// sender's stateful frames until the next reset frame and sends this
+    /// message. The server relays it to the sender as
+    /// [`ServerMessage::GameDataCodecResyncRequested`], at most once per
+    /// requester, sender and second. Needs `game_data_codecs`.
+    GameDataCodecResync { sender_index: u32 },
 }
 
 impl ClientMessage {
@@ -286,6 +300,7 @@ impl ClientMessage {
             Self::LeaveSpectator => "LeaveSpectator",
             Self::RoomOperation { .. } => "RoomOperation",
             Self::TransportStatus { .. } => "TransportStatus",
+            Self::GameDataCodecResync { .. } => "GameDataCodecResync",
         }
     }
 }
@@ -964,6 +979,12 @@ pub enum ServerMessage {
         /// The compact sender index, as on [`ServerMessage::GameData`].
         #[serde(skip)]
         sender_index: Option<u32>,
+        /// The codec section of a codec frame (#2057). `payload` is then the
+        /// codec body, which only a compact recipient that negotiated the
+        /// codec and `encoding` can read; every other recipient gets an
+        /// `unsupported_format` gap.
+        #[serde(skip)]
+        codec: Option<CompactCodecRelay>,
     },
     /// Socket-only addressed game data, independent of broadcast sequence accounting.
     #[serde(skip)]
@@ -977,6 +998,9 @@ pub enum ServerMessage {
         epoch: u32,
         /// Compact sender index of the sender's incarnation (#2049).
         sender_index: u32,
+        /// The codec section of a stateless codec frame (#2057). The target
+        /// negotiated the codec at admission.
+        codec: Option<CompactCodecSection>,
     },
     /// Authority status changed
     AuthorityChanged {
@@ -1128,6 +1152,10 @@ pub enum ServerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         error_code: Option<ErrorCode>,
     },
+    /// A member asks this sender to reset its codec stream (#2057). `by` is
+    /// the requester's room index. Sent only to a connection that
+    /// negotiated `game_data_codecs`.
+    GameDataCodecResyncRequested { by: u32 },
     /// A same-room peer's reported data-path transport state changed (v3 only).
     ///
     /// Fan-out of an accepted [`ClientMessage::TransportStatus`]: when a v3

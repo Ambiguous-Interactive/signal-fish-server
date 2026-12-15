@@ -14,6 +14,8 @@ fn replay_event(index: u128, v3: bool, name: String) -> ServerMessage {
             seq: v3.then_some(7),
             sender_index: None,
             region_id: "test".into(),
+            game_data_codecs: None,
+            game_data_format: None,
         },
     }
 }

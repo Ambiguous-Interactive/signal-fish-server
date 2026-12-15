@@ -373,6 +373,56 @@ pub(crate) fn render_prometheus_metrics(
         }
     }
 
+    let codecs = &snapshot.connections.game_data_codecs;
+    let _ = writeln!(
+        buf,
+        "# HELP signal_fish_game_data_codec_frames_relayed_total Admitted game-data codec frames by codec, one per frame (#2057)"
+    );
+    let _ = writeln!(
+        buf,
+        "# TYPE signal_fish_game_data_codec_frames_relayed_total counter"
+    );
+    for codec in crate::protocol::compact::GameDataCodec::ALL {
+        let _ = writeln!(
+            buf,
+            "signal_fish_game_data_codec_frames_relayed_total{{codec=\"{}\"}} {}",
+            codec.as_str(),
+            codecs.relayed(codec)
+        );
+    }
+    let _ = writeln!(
+        buf,
+        "# HELP signal_fish_game_data_codec_frames_withheld_total Codec frame deliveries withheld from one recipient, by reason: codec not negotiated, format differs, or stream barrier (#2057)"
+    );
+    let _ = writeln!(
+        buf,
+        "# TYPE signal_fish_game_data_codec_frames_withheld_total counter"
+    );
+    for reason in crate::metrics::CodecWithholdReason::ALL {
+        let _ = writeln!(
+            buf,
+            "signal_fish_game_data_codec_frames_withheld_total{{reason=\"{}\"}} {}",
+            reason.as_str(),
+            codecs.withheld(reason)
+        );
+    }
+    let _ = writeln!(
+        buf,
+        "# HELP signal_fish_game_data_codec_resync_requests_total GameDataCodecResync requests by outcome: relayed, rate_limited, or dropped (#2057)"
+    );
+    let _ = writeln!(
+        buf,
+        "# TYPE signal_fish_game_data_codec_resync_requests_total counter"
+    );
+    for outcome in crate::metrics::CodecResyncOutcome::ALL {
+        let _ = writeln!(
+            buf,
+            "signal_fish_game_data_codec_resync_requests_total{{outcome=\"{}\"}} {}",
+            outcome.as_str(),
+            codecs.resync(outcome)
+        );
+    }
+
     counter(
         &mut buf,
         "signal_fish_rooms_created_total",
@@ -1365,6 +1415,69 @@ mod tests {
             == format!("signal_fish_websocket_slow_consumer_eviction_attributions_total{{sender=\"{sender_a}\"}} 2")));
         assert!(eviction_lines.iter().any(|line| *line
             == format!("signal_fish_websocket_slow_consumer_eviction_attributions_total{{sender=\"{sender_b}\"}} 1")));
+    }
+
+    /// #2057: each codec counter renders one labeled series per label value,
+    /// and each increment lands on its own series.
+    #[tokio::test]
+    async fn test_render_prometheus_metrics_includes_game_data_codec_counters() {
+        use crate::metrics::{CodecResyncOutcome, CodecWithholdReason};
+        use crate::protocol::compact::GameDataCodec;
+
+        let metrics = ServerMetrics::new();
+        metrics.increment_codec_frames_relayed(GameDataCodec::Zstd);
+        for _ in 0..2 {
+            metrics.increment_codec_frames_relayed(GameDataCodec::ZstdStream);
+        }
+        metrics.increment_codec_frames_withheld(CodecWithholdReason::Codec);
+        for _ in 0..2 {
+            metrics.increment_codec_frames_withheld(CodecWithholdReason::Format);
+        }
+        for _ in 0..3 {
+            metrics.increment_codec_frames_withheld(CodecWithholdReason::Barrier);
+        }
+        metrics.increment_codec_resync_requests(CodecResyncOutcome::Relayed);
+        for _ in 0..2 {
+            metrics.increment_codec_resync_requests(CodecResyncOutcome::RateLimited);
+        }
+        for _ in 0..3 {
+            metrics.increment_codec_resync_requests(CodecResyncOutcome::Dropped);
+        }
+
+        let snapshot = metrics.snapshot().await;
+        let codecs = snapshot.connections.game_data_codecs;
+        assert_eq!(
+            codecs,
+            crate::metrics::GameDataCodecMetrics {
+                frames_relayed_zstd: 1,
+                frames_relayed_zstd_stream: 2,
+                frames_withheld_codec: 1,
+                frames_withheld_format: 2,
+                frames_withheld_barrier: 3,
+                resync_relayed: 1,
+                resync_rate_limited: 2,
+                resync_dropped: 3,
+            }
+        );
+        let rendered = render(&snapshot);
+        for line in [
+            "signal_fish_game_data_codec_frames_relayed_total{codec=\"zstd\"} 1",
+            "signal_fish_game_data_codec_frames_relayed_total{codec=\"zstd_stream\"} 2",
+            "signal_fish_game_data_codec_frames_withheld_total{reason=\"codec\"} 1",
+            "signal_fish_game_data_codec_frames_withheld_total{reason=\"format\"} 2",
+            "signal_fish_game_data_codec_frames_withheld_total{reason=\"barrier\"} 3",
+            "signal_fish_game_data_codec_resync_requests_total{outcome=\"relayed\"} 1",
+            "signal_fish_game_data_codec_resync_requests_total{outcome=\"rate_limited\"} 2",
+            "signal_fish_game_data_codec_resync_requests_total{outcome=\"dropped\"} 3",
+            "# TYPE signal_fish_game_data_codec_frames_relayed_total counter",
+            "# TYPE signal_fish_game_data_codec_frames_withheld_total counter",
+            "# TYPE signal_fish_game_data_codec_resync_requests_total counter",
+        ] {
+            assert!(
+                rendered.lines().any(|rendered_line| rendered_line == line),
+                "missing {line}"
+            );
+        }
     }
 
     #[tokio::test]

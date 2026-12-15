@@ -225,6 +225,7 @@ async fn authenticate_for_message_pack(
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: addressed.then(|| vec!["addressed_binary_game_data".into()]),
+        game_data_codecs: None,
     };
 
     let json = serde_json::to_string(&auth).expect("auth serializes");
@@ -272,6 +273,7 @@ async fn test_rkyv_game_data_format_request_falls_back_to_json_and_is_not_advert
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     sender
@@ -362,6 +364,7 @@ async fn test_opt_in_rkyv_and_protobuf_negotiate_and_advertise() {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         };
         sender
             .send(Message::Text(

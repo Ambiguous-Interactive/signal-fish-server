@@ -12,6 +12,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `docs/protocol.md` gives the frame layout and its hex goldens (#2049).
 - The new `protocol.enable_compact_game_data` switch (off by default) lets a v3 client request `compact_game_data` and then send and receive
   game data as compact binary frames, as `docs/protocol.md` and the AsyncAPI spec describe; other clients in the room see no change (#2049).
+- The new `protocol.enable_game_data_codecs` switch (off by default, needs `protocol.enable_compact_game_data`) lets a compact client request
+  `game_data_codecs` and send `zstd` and `zstd_stream` codec frames. The server reads only the codec byte and the reset basis, and relays the
+  codec body unchanged. The codec byte's batch bit marks a body that holds several messages; the server relays it unchanged. A codec frame goes
+  only to recipients that negotiated its codec and read its format, and a `zstd_stream` frame goes only to members that joined before the
+  sender's last reset; the server reports each withheld frame as an `unsupported_format` gap. `GameDataCodecResync` asks a sender for a new
+  reset, at most once a second for each requester and sender. `PlayerInfo` and `SpectatorInfo` carry each member's codec ids and format to codec
+  recipients, and a codec spectator takes a room index (a room that used every index refuses it with `ROOM_FULL`). New Prometheus counters count
+  relayed, withheld and resync traffic. With the switch off, no wire byte changes (#2057).
 
 ### Changed
 
@@ -28,6 +36,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   6-9% more rooms than v3 JSON (#2042).
 - Library code that builds `PlayerInfo`, `ServerMessage::PlayerReconnected` or a game-data `ServerMessage` with a struct literal must set the
   new `sender_index` field (and `class` and `key` on `GameDataBinary`); this is a 0.x minor-version break (#2049).
+- Library code that builds `PlayerInfo`, `SpectatorInfo`, `ProtocolInfoPayload`, `ClientMessage::Authenticate`, a game-data `ServerMessage` or a
+  compact frame with a struct literal must set the new codec fields (`game_data_codecs`, `game_data_format`, `sender_index` on `SpectatorInfo`,
+  `codec`). `CompactFrameError::ReservedBit` is gone: the decoders read header bit 7 as a codec section and refuse a bad one with the new codec
+  errors. The server still refuses bit 7 from a connection without `game_data_codecs`, with the same text. This is a 0.x minor-version break
+  (#2057).
 
 ## [0.16.2] - 2026-12-13
 

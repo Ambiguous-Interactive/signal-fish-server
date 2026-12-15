@@ -3831,6 +3831,7 @@ async fn unsupported_format_advisory_wave(url: &str, workdir: &std::path::Path) 
             supported_transports: Some(vec![Transport::Relay]),
             supported_topologies: Some(vec![Topology::Relay]),
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await
@@ -4126,6 +4127,7 @@ async fn repeated_room_restore_rebaselines_missed_game_data_and_rotates_tokens()
             supported_transports: Some(vec![Transport::Relay]),
             supported_topologies: Some(vec![Topology::Relay]),
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await

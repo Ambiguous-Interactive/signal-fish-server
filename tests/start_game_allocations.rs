@@ -50,6 +50,9 @@ async fn start_game_does_not_copy_spectator_metadata() {
                         id: Uuid::from_u128(index + 2),
                         name,
                         connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }
                 )
                 .await

@@ -314,6 +314,9 @@ async fn refused_authority_transfer_preserves_storage_and_emits_nothing() {
                     id: spectator,
                     name: "observer".into(),
                     connected_at: None,
+                    sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             )
             .await

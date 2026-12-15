@@ -34,6 +34,7 @@
     "enable_rkyv_game_data": false,
     "enable_protobuf_game_data": false,
     "enable_compact_game_data": false,
+    "enable_game_data_codecs": false,
     "min_protocol_version": 2,
     "max_protocol_version": 3
   },

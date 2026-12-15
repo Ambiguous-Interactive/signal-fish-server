@@ -533,6 +533,7 @@ fn arb_authenticate() -> impl Strategy<Value = ClientMessage> {
                 supported_transports,
                 supported_topologies,
                 requested_capabilities,
+                game_data_codecs: None,
             },
         )
 }

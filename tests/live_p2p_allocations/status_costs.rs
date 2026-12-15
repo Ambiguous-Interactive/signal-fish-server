@@ -68,6 +68,8 @@ pub(crate) fn transport_status_fallback_skips_player_metadata() {
                                     seq: None,
                                     sender_index: None,
                                     region_id: "test".into(),
+                                    game_data_codecs: None,
+                                    game_data_format: None,
                                 }
                             )
                             .await

@@ -190,6 +190,7 @@ async fn authenticate(
             supported_transports: transports,
             supported_topologies: topologies,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;
@@ -2145,6 +2146,7 @@ async fn room_snapshots_trim_peer_metadata_for_v3_and_keep_the_frozen_v2_shape()
                     supported_transports: Some(vec![Transport::Relay]),
                     supported_topologies: Some(vec![Topology::Relay]),
                     requested_capabilities: Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]),
+                    game_data_codecs: None,
                 },
             )
             .await;

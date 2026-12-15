@@ -139,6 +139,8 @@ async fn claimed_disconnect_skips_retained_metadata_copies() {
             seq: Some(9),
             sender_index: None,
             region_id: "test".into(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let token = manager
             .register_disconnection(player, room, true, Some(info.clone()), 7)

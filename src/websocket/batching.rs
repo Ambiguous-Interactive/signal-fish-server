@@ -16,10 +16,9 @@ use crate::server::EnhancedGameServer;
 use super::connection::{record_outbound_probe_activity, PingProbeState};
 use super::sending::{
     charge_egress_bytes, feedable_payload_len, flush_outbound_frames, outbound_sink_ready,
-    preflight_binary_fallback_limited, project_outbound_frame, send_single_message,
-    send_single_message_ref, start_send_outbound_frame, write_pending_unsupported_report,
-    BatchAccounting, BinaryFallbackPreflight, OutboundProjection, SendAccounting, SendDisposition,
-    SendMessageError,
+    preflight_relay_limited, project_outbound_frame, send_single_message, send_single_message_ref,
+    start_send_outbound_frame, write_pending_unsupported_report, BatchAccounting,
+    BinaryFallbackPreflight, OutboundProjection, SendAccounting, SendDisposition, SendMessageError,
 };
 use super::{complete_before_optional_deadline, deadline_after};
 
@@ -372,9 +371,10 @@ fn coalescible_frame(
         OutboundPayload::Data(delivery) => (delivery.message(), delivery.relay_frame_cache()),
         OutboundPayload::DeliveryReport(_) => return None,
     };
-    let preflight = preflight_binary_fallback_limited(
+    let (preflight, _) = preflight_relay_limited(
         message,
-        recipient_format,
+        receiver.wire_profile(),
+        receiver.member_index(queued.generation()),
         relay_cache,
         max_outbound_message_size,
     );
@@ -799,23 +799,31 @@ pub(super) async fn send_queued(
     let class = queued.class();
     let metadata = queued.metadata;
     let write_started_at = Instant::now();
-    let recipient_format = receiver.game_data_format();
     let max_outbound_message_size = server.config().max_outbound_message_size;
-    let fallback_preflight = match &queued.payload {
-        OutboundPayload::Message(message) => preflight_binary_fallback_limited(
+    let recipient = receiver.wire_profile();
+    let member_index = receiver.member_index(queued.generation());
+    let (fallback_preflight, codec_withheld) = match &queued.payload {
+        OutboundPayload::Message(message) => preflight_relay_limited(
             message,
-            recipient_format,
+            recipient,
+            member_index,
             None,
             max_outbound_message_size,
         ),
-        OutboundPayload::Data(delivery) => preflight_binary_fallback_limited(
+        OutboundPayload::Data(delivery) => preflight_relay_limited(
             delivery.message(),
-            recipient_format,
+            recipient,
+            member_index,
             delivery.relay_frame_cache(),
             max_outbound_message_size,
         ),
-        OutboundPayload::DeliveryReport(_) => BinaryFallbackPreflight::NotNeeded,
+        OutboundPayload::DeliveryReport(_) => (BinaryFallbackPreflight::NotNeeded, None),
     };
+    // Every queued item reaches this path once, so each withheld codec
+    // delivery counts once (#2057).
+    if let Some(reason) = codec_withheld {
+        server.metrics().increment_codec_frames_withheld(reason);
+    }
     let deadline = queued_write_deadline(
         &queued,
         oldest_reliable_batched,
@@ -839,7 +847,6 @@ pub(super) async fn send_queued(
     //   frame then reports as lower.
     let flush_before = !fallback_preflight.is_unsupported() && !carries_queued_report;
     let mut accounting = SendAccounting::new(receiver, server, ping_probe_state, *player_id, class);
-    let recipient = receiver.wire_profile();
     let write = async {
         if flush_before
             && write_pending_unsupported_report(
@@ -1087,6 +1094,7 @@ mod tests {
                 class: None,
                 key: None,
                 sender_index: None,
+                codec: None,
             }),
             DataDeliveryMetadata {
                 class: DeliveryClass::Reliable,

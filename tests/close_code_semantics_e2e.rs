@@ -105,6 +105,7 @@ async fn authenticate(ws: &mut WsStream) {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     let json = serde_json::to_string(&auth).expect("serialize Authenticate");
     ws.send(Message::Text(json.into()))
@@ -123,6 +124,7 @@ async fn authenticate_v3(ws: &mut WsStream) {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     let json = serde_json::to_string(&auth).expect("serialize Authenticate");
     ws.send(Message::Text(json.into()))
@@ -743,6 +745,7 @@ async fn oversized_binary_flood_exhausting_the_reply_budget_closes_with_4006() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     ws.send(Message::Text(
         serde_json::to_string(&auth)
@@ -797,6 +800,7 @@ async fn sdk_refusal_loop_exhausting_the_reply_budget_closes_with_4006() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     let auth_frame = Message::Text(
         serde_json::to_string(&auth)
@@ -880,6 +884,7 @@ async fn connect_token_refusal_loop_exhausting_the_reply_budget_closes_with_4006
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     let auth_frame = Message::Text(
         serde_json::to_string(&auth)
@@ -1243,6 +1248,7 @@ async fn authority_kick_closes_target_with_4007() {
             supported_topologies: None,
             requested_capabilities: request_operation_ids
                 .then(|| vec!["room_operation_ids".to_string()]),
+            game_data_codecs: None,
         };
         let json = serde_json::to_string(&auth).expect("serialize Authenticate");
         ws.send(Message::Text(json.into()))
@@ -1409,6 +1415,7 @@ async fn connect_token_required_refusal_loop_exhausting_the_reply_budget_closes_
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     let auth_frame = Message::Text(
         serde_json::to_string(&auth)

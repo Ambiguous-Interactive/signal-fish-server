@@ -1,5 +1,8 @@
 use crate::coordination::ConnectionCloseSignal;
-use crate::protocol::compact::{decode_compact_client_frame, CompactClientFrame, CompactDelivery};
+use crate::protocol::compact::{
+    compact_header_has_codec, decode_compact_client_frame, CompactClientFrame, CompactCodecSection,
+    CompactDelivery,
+};
 use crate::protocol::raw_relay::compact_json_payload;
 use crate::protocol::{
     ClientMessage, DeliveryClass, ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage,
@@ -532,6 +535,7 @@ impl EnhancedGameServer {
             None,
             None,
             CompactDelivery::Reliable,
+            None,
         )
         .await;
     }
@@ -550,6 +554,7 @@ impl EnhancedGameServer {
             Some(source_lifecycle),
             None,
             CompactDelivery::Reliable,
+            None,
         )
         .await;
     }
@@ -564,14 +569,56 @@ impl EnhancedGameServer {
     /// lane with its class. An addressed frame names its target by sender
     /// index. Each refusal is an `INVALID_INPUT` error; the socket stays
     /// open.
+    ///
+    /// A frame with a codec section (#2057) takes the binary lane with its
+    /// section, also for `enc=json`: the body is not JSON. The server reads
+    /// only the codec byte and the reset basis. A connection without the
+    /// `game_data_codecs` capability gets the refusal of the base protocol.
+    /// Every refused codec frame ends the sender's codec stream.
     pub(crate) async fn handle_compact_game_data_frame_from_lifecycle(
         self: &Arc<Self>,
         player_id: &PlayerId,
         frame: Bytes,
         source_lifecycle: Arc<ClientLifecycle>,
     ) {
+        let has_codec = compact_header_has_codec(&frame);
+        let refusal = if has_codec
+            && self
+                .connection_manager
+                .game_data_codecs(player_id)
+                .is_empty()
+        {
+            Some(COMPACT_RESERVED_BIT_REFUSAL.to_string())
+        } else {
+            self.relay_compact_game_data_frame(player_id, &frame, &source_lifecycle)
+                .await
+        };
+        if let Some(message) = refusal {
+            if has_codec {
+                self.connection_manager.end_codec_stream(player_id);
+            }
+            tracing::debug!(%player_id, %message, "Refused compact game data frame");
+            let _ = self
+                .send_error_to_player_from_lifecycle(
+                    player_id,
+                    message,
+                    Some(ErrorCode::InvalidInput),
+                    source_lifecycle,
+                )
+                .await;
+        }
+    }
+
+    /// Decode and relay one compact frame. The result is the text of an
+    /// `INVALID_INPUT` refusal, if any.
+    async fn relay_compact_game_data_frame(
+        self: &Arc<Self>,
+        player_id: &PlayerId,
+        frame: &Bytes,
+        source_lifecycle: &Arc<ClientLifecycle>,
+    ) -> Option<String> {
         let format = self.client_game_data_format(player_id);
-        let refusal = match decode_compact_client_frame(&frame) {
+        match decode_compact_client_frame(frame) {
             Err(error) => Some(format!("Invalid compact game data frame: {error}")),
             Ok(decoded) if decoded.encoding() != format => Some(format!(
                 "Compact frame encoding {} does not match the negotiated game data format {}",
@@ -579,8 +626,28 @@ impl EnhancedGameServer {
                 format.as_wire_str()
             )),
             Ok(CompactClientFrame::Broadcast {
+                encoding,
+                delivery,
+                codec: Some(codec),
+                payload,
+            }) => {
+                let payload = frame_payload(frame, payload);
+                self.handle_game_data_binary_with_lifecycle(
+                    player_id,
+                    encoding,
+                    payload,
+                    Some(Arc::clone(source_lifecycle)),
+                    None,
+                    delivery,
+                    Some(codec),
+                )
+                .await;
+                None
+            }
+            Ok(CompactClientFrame::Broadcast {
                 encoding: GameDataEncoding::Json,
                 delivery,
+                codec: None,
                 payload,
             }) => match compact_json_payload(payload).map(ToOwned::to_owned) {
                 Some(data) => {
@@ -588,7 +655,7 @@ impl EnhancedGameServer {
                     self.handle_client_message_from_lifecycle(
                         player_id,
                         ClientMessage::GameDataRaw { data, class, key },
-                        Arc::clone(&source_lifecycle),
+                        Arc::clone(source_lifecycle),
                     )
                     .await;
                     None
@@ -598,14 +665,15 @@ impl EnhancedGameServer {
             Ok(CompactClientFrame::Broadcast {
                 encoding,
                 delivery,
+                codec: None,
                 payload,
             }) => {
-                let payload = frame_payload(&frame, payload);
+                let payload = frame_payload(frame, payload);
                 self.handle_compact_game_data_binary_from_lifecycle(
                     player_id,
                     encoding,
                     payload,
-                    Arc::clone(&source_lifecycle),
+                    Arc::clone(source_lifecycle),
                     delivery,
                 )
                 .await;
@@ -622,23 +690,27 @@ impl EnhancedGameServer {
             Ok(CompactClientFrame::Addressed {
                 encoding,
                 target_index,
+                codec,
                 payload,
             }) => {
                 // An addressed JSON payload passes the same check. The relay
                 // sends the one JSON value without the whitespace around it.
-                let payload = match encoding {
-                    GameDataEncoding::Json => compact_json_payload(payload)
+                // A codec body is opaque (#2057).
+                let payload = match (encoding, codec) {
+                    (GameDataEncoding::Json, None) => compact_json_payload(payload)
                         .map(|raw| Bytes::copy_from_slice(raw.get().as_bytes())),
-                    _ => Some(frame_payload(&frame, payload)),
+                    _ => Some(frame_payload(frame, payload)),
                 };
                 match payload {
                     Some(payload) => {
-                        self.handle_addressed_game_data_binary_from_lifecycle(
+                        self.handle_game_data_binary_with_lifecycle(
                             player_id,
                             encoding,
                             payload,
-                            Arc::clone(&source_lifecycle),
-                            AddressedTarget::SenderIndex(target_index),
+                            Some(Arc::clone(source_lifecycle)),
+                            Some(AddressedTarget::SenderIndex(target_index)),
+                            CompactDelivery::Reliable,
+                            codec,
                         )
                         .await;
                         None
@@ -646,17 +718,6 @@ impl EnhancedGameServer {
                     None => Some(COMPACT_JSON_REFUSAL.to_string()),
                 }
             }
-        };
-        if let Some(message) = refusal {
-            tracing::debug!(%player_id, %message, "Refused compact game data frame");
-            let _ = self
-                .send_error_to_player_from_lifecycle(
-                    player_id,
-                    message,
-                    Some(ErrorCode::InvalidInput),
-                    source_lifecycle,
-                )
-                .await;
         }
     }
 
@@ -677,6 +738,7 @@ impl EnhancedGameServer {
             Some(source_lifecycle),
             None,
             delivery,
+            None,
         )
         .await;
     }
@@ -696,10 +758,12 @@ impl EnhancedGameServer {
             Some(source_lifecycle),
             Some(recipient),
             CompactDelivery::Reliable,
+            None,
         )
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_game_data_binary_with_lifecycle(
         &self,
         player_id: &PlayerId,
@@ -708,7 +772,14 @@ impl EnhancedGameServer {
         source_lifecycle: Option<Arc<ClientLifecycle>>,
         recipient: Option<AddressedTarget>,
         delivery: CompactDelivery,
+        codec: Option<CompactCodecSection>,
     ) {
+        // Every refused codec frame ends the sender's codec stream (#2057).
+        let end_codec_stream = || {
+            if codec.is_some() {
+                self.connection_manager.end_codec_stream(player_id);
+            }
+        };
         let source_lifecycle =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id));
         let source_close = source_lifecycle.as_ref().and_then(|lifecycle| {
@@ -756,6 +827,7 @@ impl EnhancedGameServer {
                 max = cap,
                 log_message
             );
+            end_codec_stream();
             let _ = self
                 .send_error_to_player_for_source(
                     player_id,
@@ -784,6 +856,24 @@ impl EnhancedGameServer {
             return;
         }
         if let Some(room_id) = self.get_client_room(player_id).await {
+            if let Some(section) = codec {
+                if let Err(refusal) = self
+                    .connection_manager
+                    .check_codec_frame(player_id, &room_id, section)
+                {
+                    drop(source_gate);
+                    end_codec_stream();
+                    let _ = self
+                        .send_error_to_player_for_source(
+                            player_id,
+                            refusal.to_string(),
+                            Some(ErrorCode::InvalidInput),
+                            source_lifecycle.as_ref(),
+                        )
+                        .await;
+                    return;
+                }
+            }
             let addressed = match recipient {
                 None => None,
                 Some(target) => {
@@ -803,8 +893,18 @@ impl EnhancedGameServer {
                             .addressed_sender_index_target(&room_id, index, encoding)
                             .filter(|(recipient, _)| recipient != player_id),
                     };
+                    // A codec frame needs a target that negotiated its
+                    // codec (#2057).
+                    let resolved = resolved.filter(|(recipient, _)| {
+                        codec.is_none_or(|section| {
+                            self.connection_manager
+                                .game_data_codecs(recipient)
+                                .contains(section.codec)
+                        })
+                    });
                     let Some((recipient, generation)) = resolved else {
                         drop(source_gate);
+                        end_codec_stream();
                         let _ = self
                             .send_error_to_player_for_source(
                                 player_id,
@@ -843,6 +943,7 @@ impl EnhancedGameServer {
                 // The refusal reply locks the source gate itself; it is sent
                 // only after this frame's admission released it.
                 drop(source_gate);
+                end_codec_stream();
                 let _ = self
                     .send_error_to_player_for_source(
                         player_id,
@@ -870,6 +971,7 @@ impl EnhancedGameServer {
                 .current_relay_stamp_in_room(player_id, &room_id)
                 .map(|stamp| stamp.epoch);
             let source_ref = &source_lifecycle;
+            let metrics = &self.metrics;
             let mut build_message = one_shot_message_builder(move || {
                 if let Some((recipient, generation)) = addressed {
                     if connection_manager
@@ -892,6 +994,9 @@ impl EnhancedGameServer {
                         &expected_room,
                         source_ref.as_ref()?,
                     )?;
+                    if let Some(section) = codec {
+                        metrics.increment_codec_frames_relayed(section.codec);
+                    }
                     return Some(ServerMessage::AddressedGameDataBinary {
                         from_player: *player_id,
                         recipient,
@@ -901,14 +1006,31 @@ impl EnhancedGameServer {
                         receipt: stamp.seq,
                         epoch: stamp.epoch,
                         sender_index: stamp.sender_index,
+                        codec,
                     });
                 }
-                let stamp = connection_manager.next_relay_stamp_at_epoch(
-                    player_id,
-                    &expected_room,
-                    expected_epoch,
-                    source_ref.as_ref(),
-                )?;
+                let (stamp, codec) = match codec {
+                    None => (
+                        connection_manager.next_relay_stamp_at_epoch(
+                            player_id,
+                            &expected_room,
+                            expected_epoch,
+                            source_ref.as_ref(),
+                        )?,
+                        None,
+                    ),
+                    Some(section) => {
+                        let (stamp, relay) = connection_manager.next_codec_relay_stamp_at_epoch(
+                            player_id,
+                            &expected_room,
+                            expected_epoch,
+                            source_ref.as_ref(),
+                            section,
+                        )?;
+                        metrics.increment_codec_frames_relayed(section.codec);
+                        (stamp, Some(relay))
+                    }
+                };
                 let (class, key) = delivery_fields(delivery);
                 Some(ServerMessage::GameDataBinary {
                     from_player: *player_id,
@@ -919,6 +1041,7 @@ impl EnhancedGameServer {
                     class,
                     key,
                     sender_index: Some(stamp.sender_index),
+                    codec,
                 })
             });
             #[cfg(all(test, signal_fish_repository_tests))]
@@ -1207,6 +1330,11 @@ fn frame_payload(frame: &Bytes, payload: &[u8]) -> Bytes {
 
 /// The refusal text for a compact `enc=json` payload that fails the relay
 /// payload check (#2049).
+/// The refusal of a codec frame (#2057) from a connection without the
+/// `game_data_codecs` capability: the base protocol's text for header bit 7.
+const COMPACT_RESERVED_BIT_REFUSAL: &str =
+    "Invalid compact game data frame: compact frame header has the reserved bit set";
+
 const COMPACT_JSON_REFUSAL: &str =
     "Compact JSON payload must be one JSON value with no repeated object key";
 

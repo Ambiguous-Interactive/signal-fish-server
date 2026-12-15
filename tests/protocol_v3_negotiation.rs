@@ -87,6 +87,7 @@ fn authenticate_without_new_fields_is_pure_v2() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     // Absent fields must not appear on the wire (skip_serializing_if).
     let value = serde_json::to_value(&msg).unwrap();
@@ -125,6 +126,7 @@ fn authenticate_with_new_fields_round_trips() {
         supported_transports: Some(vec![Transport::Relay, Transport::Direct, Transport::WebRtc]),
         supported_topologies: Some(vec![Topology::Relay, Topology::Host, Topology::Mesh]),
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     let value = serde_json::to_value(&msg).unwrap();
@@ -200,6 +202,7 @@ fn protocol_info_version_fields_skipped_when_none() {
         max_outbound_message_size: None,
         implementation_version: None,
         game_data_limits: None,
+        game_data_codecs: None,
     };
     let value = serde_json::to_value(&payload).unwrap();
     let obj = value.as_object().unwrap();
@@ -233,6 +236,7 @@ fn protocol_info_v3_fields_present_when_some() {
             encoding: GameDataEncoding::Rkyv,
             max_bytes: 4096,
         }]),
+        game_data_codecs: None,
     };
     let value = serde_json::to_value(&payload).unwrap();
     assert_eq!(value["protocol_version"], json!(3));
