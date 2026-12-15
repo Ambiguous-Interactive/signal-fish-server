@@ -813,6 +813,53 @@ pub(super) async fn run_with_capture(
                 .to_string(),
         );
     }
+    // The unsupported-format experiment is a single-fault, v3, reliable cell:
+    // binary frames carry no delivery class (the opaque lane is the reliable
+    // lane), v2 recipients have no DeliveryReports to validate (advisories
+    // only, by contract), and the churn storms compose with their own stream
+    // contract in a later cell rather than half-measured here. These checks
+    // come before the encoding checks: a `v3-msgpack` or `v3-compact` run
+    // with the experiment then names the real problem, not a missing switch
+    // of the experiment's overlay.
+    if config.experiment == Some(Experiment::UnsupportedFormat) {
+        if config.encoding != Encoding::V3Json {
+            return Err(
+                "the unsupported-format experiment requires encoding \"v3-json\": only v3 \
+                 recipients receive the exact unsupported_format DeliveryReports the oracle \
+                 validates"
+                    .to_string(),
+            );
+        }
+        if config.delivery_class != DeliveryClass::Reliable {
+            return Err(
+                "the unsupported-format experiment requires delivery class \"reliable\": \
+                 binary frames carry no class, so the opaque lane is the reliable lane"
+                    .to_string(),
+            );
+        }
+        if config.churn != ChurnSchedule::None {
+            return Err(
+                "the unsupported-format experiment does not compose with churn; run them as \
+                 separate cells"
+                    .to_string(),
+            );
+        }
+        let rkyv_enabled = config
+            .server_overlay
+            .get("protocol")
+            .and_then(|protocol| protocol.get("enable_rkyv_game_data"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if !rkyv_enabled {
+            return Err(
+                "the unsupported-format experiment requires the server overlay to enable \
+                 protocol.enable_rkyv_game_data (RunConfig::unsupported_format_overlay); \
+                 otherwise the opaque negotiation silently downgrades to JSON and the cell \
+                 measures nothing"
+                    .to_string(),
+            );
+        }
+    }
     // A `v3-msgpack` run sends binary frames, which carry no delivery class:
     // the binary lane is the reliable lane. Its ledger has the padding layout
     // only, and the server must advertise MessagePack, or the negotiation
@@ -849,15 +896,18 @@ pub(super) async fn run_with_capture(
     // A `v3-compact` run (#2049) wraps the same MessagePack ledger in compact
     // frames, which carry the delivery class: every class runs. It needs the
     // padding layout, MessagePack, and the server's compact switch, or every
-    // peer's negotiation fails and the cell measures nothing.
-    if config.encoding == Encoding::V3Compact {
-        if config.payload_shape != PayloadShape::Padding {
-            return Err(
-                "encoding \"v3-compact\" requires payload shape \"padding\": the MessagePack \
-                 ledger has no float-heavy layout"
-                    .to_string(),
-            );
-        }
+    // peer's negotiation fails and the cell measures nothing. The runner
+    // applies the overlay only to a spawned server, so only a spawned server
+    // gets the switch checks. The handshake refuses an external server that
+    // does not echo the capability.
+    if config.encoding == Encoding::V3Compact && config.payload_shape != PayloadShape::Padding {
+        return Err(
+            "encoding \"v3-compact\" requires payload shape \"padding\": the MessagePack ledger \
+             has no float-heavy layout"
+                .to_string(),
+        );
+    }
+    if config.encoding == Encoding::V3Compact && config.endpoint.is_none() {
         let protocol_switch = |name: &str| {
             config
                 .server_overlay
@@ -877,50 +927,6 @@ pub(super) async fn run_with_capture(
                 "encoding \"v3-compact\" requires the server overlay to enable \
                  protocol.enable_compact_game_data (RunConfig::compact_overlay; an external \
                  server needs SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true)"
-                    .to_string(),
-            );
-        }
-    }
-    // The unsupported-format experiment is a single-fault, v3, reliable cell:
-    // binary frames carry no delivery class (the opaque lane is the reliable
-    // lane), v2 recipients have no DeliveryReports to validate (advisories
-    // only, by contract), and the churn storms compose with their own stream
-    // contract in a later cell rather than half-measured here.
-    if config.experiment == Some(Experiment::UnsupportedFormat) {
-        if config.encoding != Encoding::V3Json {
-            return Err(
-                "the unsupported-format experiment requires encoding \"v3-json\": only v3 \
-                 recipients receive the exact unsupported_format DeliveryReports the oracle \
-                 validates"
-                    .to_string(),
-            );
-        }
-        if config.delivery_class != DeliveryClass::Reliable {
-            return Err(
-                "the unsupported-format experiment requires delivery class \"reliable\": \
-                 binary frames carry no class, so the opaque lane is the reliable lane"
-                    .to_string(),
-            );
-        }
-        if config.churn != ChurnSchedule::None {
-            return Err(
-                "the unsupported-format experiment does not compose with churn; run them as \
-                 separate cells"
-                    .to_string(),
-            );
-        }
-        let rkyv_enabled = config
-            .server_overlay
-            .get("protocol")
-            .and_then(|protocol| protocol.get("enable_rkyv_game_data"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        if !rkyv_enabled {
-            return Err(
-                "the unsupported-format experiment requires the server overlay to enable \
-                 protocol.enable_rkyv_game_data (RunConfig::unsupported_format_overlay); \
-                 otherwise the opaque negotiation silently downgrades to JSON and the cell \
-                 measures nothing"
                     .to_string(),
             );
         }
@@ -3926,8 +3932,13 @@ struct CompactSender {
     /// The incarnation's server epoch, when the announcement carried it:
     /// `DeliveryReport` gaps and `PlayerLeft` name the stream by epoch.
     epoch: Option<u32>,
-    /// Highest relay sequence that a delivered frame or a gap covered.
+    /// Contiguous coverage: the snapshot tail, delivered frames and gaps
+    /// cover every relay sequence at or below it.
     covered: u64,
+    /// Covered ranges (`start -> end`, inclusive) above a hole in the
+    /// coverage. They join `covered` when the hole closes. The ranges are
+    /// disjoint and do not touch.
+    held: std::collections::BTreeMap<u64, u64>,
     /// `PlayerLeft.final_seq`: the index retires once `covered` reaches it.
     final_seq: Option<u64>,
     /// Older indexes of the same player (a reconnect): they retire at the
@@ -3936,12 +3947,62 @@ struct CompactSender {
 }
 
 impl CompactSender {
+    fn new(player: PlayerId, epoch: Option<u32>, covered: u64, predecessors: Vec<u32>) -> Self {
+        Self {
+            player,
+            epoch,
+            covered,
+            held: std::collections::BTreeMap::new(),
+            final_seq: None,
+            predecessors,
+        }
+    }
+
     fn names(&self, player: PlayerId, epoch: Option<u32>) -> bool {
         self.player == player
             && match (self.epoch, epoch) {
                 (Some(own), Some(named)) => own == named,
                 _ => true,
             }
+    }
+
+    /// Cover the sequences `from..=to`. Priority control can overtake
+    /// queued data, so a gap can arrive before a lower frame: a range above
+    /// a hole waits in `held` until the hole closes.
+    fn cover(&mut self, from: u64, to: u64) {
+        if to < from || to <= self.covered {
+            return;
+        }
+        if from > self.covered.saturating_add(1) {
+            let (mut start, mut end) = (from, to);
+            // Merge each held range that overlaps or touches `start..=end`.
+            while let Some((&held_start, &held_end)) =
+                self.held.range(..=end.saturating_add(1)).next_back()
+            {
+                if held_end.saturating_add(1) < start {
+                    break;
+                }
+                self.held.remove(&held_start);
+                start = start.min(held_start);
+                end = end.max(held_end);
+            }
+            self.held.insert(start, end);
+            return;
+        }
+        self.covered = to;
+        // The held ranges that now touch the coverage join it.
+        while let Some(entry) = self.held.first_entry() {
+            if *entry.key() > self.covered.saturating_add(1) {
+                break;
+            }
+            let end = entry.remove();
+            self.covered = self.covered.max(end);
+        }
+    }
+
+    /// The departed sender's terminal, when `seq` passes it.
+    fn passes_final_seq(&self, seq: u64) -> Option<u64> {
+        self.final_seq.filter(|final_seq| seq > *final_seq)
     }
 
     fn finished(&self) -> bool {
@@ -3957,10 +4018,12 @@ impl CompactSender {
 /// table follows the client rules of `docs/protocol.md` ("Compact game
 /// data"):
 ///
-/// - a snapshot (`RoomJoined`, `Reconnected`) replaces the whole table, and
-///   `PlayerJoined` and `PlayerReconnected` add to it;
-/// - on `PlayerLeft`, an index retires once its frames and gaps cover
-///   `final_seq` (priority control can overtake queued data);
+/// - a snapshot (`RoomJoined`, `Reconnected`) replaces the whole table (the
+///   run's expected delivery stays), and `PlayerJoined` and
+///   `PlayerReconnected` add to it;
+/// - on `PlayerLeft`, an index retires once its frames and gaps cover every
+///   sequence through `final_seq` with no hole (priority control can
+///   overtake queued data); a frame or gap past `final_seq` is a violation;
 /// - after a reconnect, the old index retires at the first frame with the
 ///   new one;
 /// - a room change (`RoomLeft`) clears the table;
@@ -4077,25 +4140,26 @@ impl CompactSenderTable {
             None => {
                 self.senders.insert(
                     index,
-                    CompactSender {
-                        player,
-                        epoch,
-                        covered,
-                        final_seq: None,
-                        predecessors,
-                    },
+                    CompactSender::new(player, epoch, covered, predecessors),
                 );
                 Ok(())
             }
         }
     }
 
-    /// Raise the covered sequence of every index of `player`'s `epoch` and
-    /// retire the indexes whose `final_seq` is now covered.
-    fn cover(&mut self, player: PlayerId, epoch: Option<u32>, seq: u64) {
+    /// Replace the senders with a snapshot's. The run's expected delivery
+    /// stays: it belongs to the session, not to the room.
+    fn replace(&mut self, players: &[PlayerInfo]) -> Result<(), String> {
+        self.senders = Self::from_snapshot(players)?.senders;
+        Ok(())
+    }
+
+    /// Cover `from..=to` for every index of `player`'s `epoch` and retire the
+    /// indexes whose coverage now reaches `final_seq`.
+    fn cover(&mut self, player: PlayerId, epoch: Option<u32>, from: u64, to: u64) {
         self.senders.retain(|_, sender| {
             if sender.names(player, epoch) {
-                sender.covered = sender.covered.max(seq);
+                sender.cover(from, to);
             }
             !sender.finished()
         });
@@ -4106,12 +4170,8 @@ impl CompactSenderTable {
     /// to a compact connection as a compact frame.
     pub(crate) fn observe(&mut self, message: &ServerMessage) -> Result<(), String> {
         match message {
-            ServerMessage::RoomJoined(payload) => {
-                *self = Self::from_snapshot(&payload.current_players)?;
-            }
-            ServerMessage::Reconnected(payload) => {
-                *self = Self::from_snapshot(&payload.current_players)?;
-            }
+            ServerMessage::RoomJoined(payload) => self.replace(&payload.current_players)?,
+            ServerMessage::Reconnected(payload) => self.replace(&payload.current_players)?,
             ServerMessage::RoomLeft => self.senders.clear(),
             ServerMessage::PlayerJoined { player } => {
                 let index = player.sender_index.ok_or_else(|| {
@@ -4161,8 +4221,24 @@ impl CompactSenderTable {
                 self.senders.retain(|_, sender| !sender.finished());
             }
             ServerMessage::DeliveryReport(report) => {
+                // A gap past a departed sender's terminal is a violation.
+                // Check every gap before any gap changes the table.
                 for gap in &report.gaps {
-                    self.cover(gap.from_player, Some(gap.epoch), gap.to_seq);
+                    let passed = self
+                        .senders
+                        .values()
+                        .filter(|sender| sender.names(gap.from_player, Some(gap.epoch)))
+                        .find_map(|sender| sender.passes_final_seq(gap.to_seq));
+                    if let Some(final_seq) = passed {
+                        return Err(format!(
+                            "a DeliveryReport gap ({}..={}) from player {} passes its final_seq \
+                             {final_seq}",
+                            gap.from_seq, gap.to_seq, gap.from_player
+                        ));
+                    }
+                }
+                for gap in &report.gaps {
+                    self.cover(gap.from_player, Some(gap.epoch), gap.from_seq, gap.to_seq);
                 }
             }
             ServerMessage::GameData { from_player, .. }
@@ -4178,8 +4254,8 @@ impl CompactSenderTable {
     }
 
     /// The `PlayerId` behind a frame's `sender_index`, and the frame's
-    /// effect on retirement. An unknown (or retired) index is a protocol
-    /// violation.
+    /// effect on retirement. An unknown (or retired) index, and a frame past
+    /// its departed sender's `final_seq`, are protocol violations.
     pub(crate) fn resolve(&mut self, index: u32, seq: u64) -> Result<PlayerId, String> {
         let Some(sender) = self.senders.get_mut(&index) else {
             return Err(format!(
@@ -4187,7 +4263,13 @@ impl CompactSenderTable {
                  in this session named or which has retired"
             ));
         };
-        sender.covered = sender.covered.max(seq);
+        if let Some(final_seq) = sender.passes_final_seq(seq) {
+            return Err(format!(
+                "compact frame (seq {seq}) from sender_index {index} passes its final_seq \
+                 {final_seq}"
+            ));
+        }
+        sender.cover(seq, seq);
         let player = sender.player;
         let predecessors = std::mem::take(&mut sender.predecessors);
         if sender.finished() {
@@ -4201,13 +4283,14 @@ impl CompactSenderTable {
 }
 
 /// Record one compact delivery of a `v3-compact` run (#2049): decode the
-/// compact server frame with the reference codec, resolve its
-/// `sender_index` through the session's table, then decode the MessagePack
-/// ledger. The frame's `seq` is the server stamp, and the registry names the
+/// compact server frame with the reference codec, check its delivery against
+/// the run's, then resolve its `sender_index` through the session's table.
+/// The frame's `seq` is the server stamp, and the registry names the
 /// sender's incarnation, as for the other encodings. The application bytes
 /// are the MessagePack payload; the frame body is the whole binary message.
-/// A malformed frame, an addressed or non-MessagePack frame, and an unknown
-/// index break the wire contract and end the session.
+/// A malformed frame, an addressed or non-MessagePack frame, a wrong
+/// delivery, and an unknown index break the wire contract and end the
+/// session.
 fn record_compact_delivery(
     recipient: &ReceiptName,
     wire: &[u8],
@@ -4245,8 +4328,23 @@ fn record_compact_delivery(
     let Some(expected) = senders.expected else {
         return fault("the compact session has no expected delivery".to_string());
     };
+    // The class needs no ledger: check it first, so a frame of the wrong
+    // class is a fault even when its payload is no ledger.
+    let class_matches = matches!(
+        (expected.class, delivery),
+        (DeliveryClass::Reliable, CompactDelivery::Reliable)
+            | (DeliveryClass::Latest, CompactDelivery::Latest { .. })
+            | (DeliveryClass::Volatile, CompactDelivery::Volatile)
+    );
+    if !class_matches {
+        return fault(format!(
+            "compact frame carries delivery {delivery:?}; the run sends class {:?}",
+            expected.class
+        ));
+    }
     let ledger = decode_message_pack_ledger(payload);
-    // A payload without a ledger is a fault of the receipt below.
+    // A `latest` key follows from the ledger seq. A payload without a
+    // ledger keeps its byte evidence as unidentified game data below.
     if let Some((_, ledger_seq)) = ledger {
         match expected.for_ledger_seq(ledger_seq) {
             Ok(wanted) if wanted == delivery => {}
@@ -8973,7 +9071,10 @@ mod compact_tests {
     use signal_fish_server::protocol::compact::{
         decode_compact_client_frame, encode_compact_server_frame,
     };
-    use signal_fish_server::protocol::{DeliveryGap, DeliveryGapReason, DeliveryReportPayload};
+    use signal_fish_server::protocol::{
+        DeliveryGap, DeliveryGapReason, DeliveryReportPayload, LobbyState, ReconnectedPayload,
+        RoomJoinedPayload,
+    };
 
     const NO_EXPERIMENT: ExperimentContext = ExperimentContext {
         active: false,
@@ -9047,6 +9148,65 @@ mod compact_tests {
             Message::Binary(bytes) => bytes.to_vec(),
             other => panic!("expected a binary frame, got {other:?}"),
         }
+    }
+
+    fn text(message: &ServerMessage) -> Result<Message, tokio_tungstenite::tungstenite::Error> {
+        Ok(Message::Text(
+            serde_json::to_string(message)
+                .expect("server message")
+                .into(),
+        ))
+    }
+
+    /// The MessagePack ledger of `sender`'s ledger seq `seq`.
+    fn ledger(sender: &str, seq: u64) -> Vec<u8> {
+        binary_body(
+            MessagePackOutgoingLedger::new(sender, 96)
+                .expect("ledger")
+                .encode(seq)
+                .0,
+        )
+    }
+
+    fn room_joined(current_players: Vec<PlayerInfo>) -> ServerMessage {
+        ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
+            room_id: PlayerId::from_u128(100),
+            room_code: "AAA000".to_string(),
+            player_id: PlayerId::from_u128(101),
+            game_name: "capacity".to_string(),
+            max_players: 4,
+            supports_authority: false,
+            current_players,
+            is_authority: false,
+            lobby_state: LobbyState::Lobby,
+            ready_players: Vec::new(),
+            relay_type: "websocket".to_string(),
+            current_spectators: Vec::new(),
+            ice_servers: Vec::new(),
+            reconnection_token: None,
+        }))
+    }
+
+    fn reconnected(current_players: Vec<PlayerInfo>) -> ServerMessage {
+        ServerMessage::Reconnected(Box::new(ReconnectedPayload {
+            room_id: PlayerId::from_u128(100),
+            room_code: "AAA000".to_string(),
+            player_id: PlayerId::from_u128(101),
+            game_name: "capacity".to_string(),
+            max_players: 4,
+            supports_authority: false,
+            current_players,
+            is_authority: false,
+            lobby_state: LobbyState::Lobby,
+            ready_players: Vec::new(),
+            relay_type: "websocket".to_string(),
+            current_spectators: Vec::new(),
+            ice_servers: Vec::new(),
+            missed_events: Vec::new(),
+            replay: None,
+            sender_watermarks: Vec::new(),
+            reconnection_token: None,
+        }))
     }
 
     /// #2049: every compact ledger frame is one compact client frame: the
@@ -9159,8 +9319,8 @@ mod compact_tests {
 
         // A gap can cover the rest; final_seq 0 retires at once.
         table.observe(&left(c, 9)).expect("PlayerLeft c");
-        assert_eq!(table.resolve(2, 4), Ok(c));
-        table.observe(&gap(c, 5, 9)).expect("gap report");
+        assert_eq!(table.resolve(2, 2), Ok(c));
+        table.observe(&gap(c, 3, 9)).expect("gap report");
         assert!(
             table.resolve(2, 9).is_err(),
             "the gap covered c's final_seq"
@@ -9215,6 +9375,236 @@ mod compact_tests {
             })
             .expect_err("text game data");
         assert!(text.contains("compact recipient"), "{text}");
+    }
+
+    /// #2049: priority control can overtake queued data, so the gap for a
+    /// departed sender's `final_seq` and its `PlayerLeft` can arrive before
+    /// a lower queued frame. The index stays until frames and gaps cover
+    /// every sequence through `final_seq` with no hole; then it retires.
+    #[test]
+    fn departed_senders_retire_only_after_contiguous_coverage() {
+        let [a, b] = [1, 2].map(PlayerId::from_u128);
+        let mut table = CompactSenderTable::from_snapshot(&[
+            player(a, Some(0), None),
+            player(b, Some(1), None),
+        ])
+        .expect("snapshot");
+
+        // a: frame 1, then the gap for seq 3 and PlayerLeft overtake the
+        // queued frame 2.
+        assert_eq!(table.resolve(0, 1), Ok(a));
+        table.observe(&gap(a, 3, 3)).expect("gap for final_seq");
+        table.observe(&left(a, 3)).expect("PlayerLeft a");
+        assert_eq!(table.indexes().get(&0), Some(&a), "seq 2 is still owed");
+        assert_eq!(table.resolve(0, 2), Ok(a), "the queued frame drains");
+        assert_eq!(table.indexes().get(&0), None, "seq 1..=3 are covered");
+
+        // b: held ranges above several holes join the coverage as each
+        // hole closes.
+        table.observe(&gap(b, 5, 6)).expect("gap 5..=6");
+        table.observe(&gap(b, 3, 3)).expect("gap 3");
+        table.observe(&left(b, 6)).expect("PlayerLeft b");
+        for seq in [1, 2] {
+            assert_eq!(table.resolve(1, seq), Ok(b), "seq {seq}");
+            assert_eq!(table.indexes().get(&1), Some(&b), "seq 4 is still owed");
+        }
+        assert_eq!(table.resolve(1, 4), Ok(b));
+        assert!(table.indexes().is_empty(), "{:?}", table.indexes());
+    }
+
+    /// #2049: a departed sender's `final_seq` bounds its stream. A frame or
+    /// a gap past it is a fault before it changes the table or records
+    /// evidence. Frames and gaps at or below it stay valid while the index
+    /// drains.
+    #[tokio::test]
+    async fn departed_senders_refuse_frames_and_gaps_past_final_seq() {
+        let a = PlayerId::from_u128(1);
+        let mut table =
+            CompactSenderTable::from_snapshot(&[player(a, Some(0), None)]).expect("snapshot");
+        assert_eq!(table.resolve(0, 1), Ok(a));
+        table.observe(&left(a, 3)).expect("PlayerLeft a");
+        let frame = table.resolve(0, 4).expect_err("a frame past final_seq");
+        assert!(frame.contains("final_seq 3"), "{frame}");
+        let report = table
+            .observe(&gap(a, 2, 4))
+            .expect_err("a gap past final_seq");
+        assert!(report.contains("final_seq 3"), "{report}");
+        // Neither refusal covered seq 2 or 3: the index still drains.
+        assert_eq!(table.resolve(0, 2), Ok(a));
+        table.observe(&gap(a, 3, 3)).expect("a gap at final_seq");
+        assert!(table.indexes().is_empty(), "{:?}", table.indexes());
+
+        // In a session, each refusal is a fault that ends it, with no
+        // receipt and no gap evidence.
+        let recipient: ReceiptName = "r0p1".into();
+        let registry: SenderRegistry =
+            Arc::new(dashmap::DashMap::from_iter([(a, ("r0p0".into(), 1))]));
+        let past_frame = Message::Binary(
+            server_frame(CompactDelivery::Reliable, 0, 4, &ledger("r0p0", 3)).into(),
+        );
+        for (frame, detail) in [
+            (Ok(past_frame), "compact frame (seq 4)"),
+            (text(&gap(a, 2, 4)), "DeliveryReport gap (2..=4)"),
+        ] {
+            let mut table = CompactSenderTable::from_snapshot(&[player(a, Some(0), None)])
+                .expect("snapshot")
+                .expecting(ExpectedCompactDelivery::new(DeliveryClass::Reliable, 1));
+            table.observe(&left(a, 3)).expect("PlayerLeft a");
+            let log = Arc::new(EventLog::new());
+            let survived = handle_compact_inbound(
+                &recipient,
+                frame,
+                &mut table,
+                &registry,
+                Instant::now(),
+                &log,
+                NO_EXPERIMENT,
+            )
+            .await;
+            assert!(!survived, "{detail}");
+            let records = log.take_records();
+            assert!(records.receipts.is_empty(), "{detail}");
+            assert!(records.gaps.is_empty(), "{detail}");
+            assert_eq!(records.faults.len(), 1, "{:?}", records.faults);
+            let fault = serde_json::to_value(&records.faults[0]).expect("fault JSON");
+            assert_eq!(fault["kind"], "malformed_server_frame", "{fault}");
+            assert!(fault.to_string().contains(detail), "{fault}");
+        }
+    }
+
+    /// #2049: a snapshot in a live session (`RoomJoined`, `Reconnected`)
+    /// replaces the senders but keeps the run's expected delivery, so the
+    /// next valid frame records a receipt.
+    #[tokio::test]
+    async fn compact_snapshots_keep_the_runs_expected_delivery() {
+        let [a, b] = [1, 2].map(PlayerId::from_u128);
+        let recipient: ReceiptName = "r0p1".into();
+        let registry: SenderRegistry = Arc::new(dashmap::DashMap::from_iter([
+            (a, ("r0p0".into(), 1)),
+            (b, ("r0p2".into(), 1)),
+        ]));
+        let members = vec![player(a, Some(0), None), player(b, Some(1), None)];
+        for snapshot in [room_joined(members.clone()), reconnected(members)] {
+            let mut table = CompactSenderTable::from_snapshot(&[player(a, Some(0), None)])
+                .expect("snapshot")
+                .expecting(ExpectedCompactDelivery::new(DeliveryClass::Reliable, 1));
+            let log = Arc::new(EventLog::new());
+            let epoch = Instant::now();
+            for frame in [
+                text(&snapshot),
+                Ok(Message::Binary(
+                    server_frame(CompactDelivery::Reliable, 1, 1, &ledger("r0p2", 0)).into(),
+                )),
+            ] {
+                let survived = handle_compact_inbound(
+                    &recipient,
+                    frame,
+                    &mut table,
+                    &registry,
+                    epoch,
+                    &log,
+                    NO_EXPERIMENT,
+                )
+                .await;
+                assert!(survived, "{:?}", log.take_records().faults);
+            }
+            assert_eq!(table.indexes(), BTreeMap::from([(0, a), (1, b)]));
+            let records = log.take_records();
+            assert!(records.faults.is_empty(), "{:?}", records.faults);
+            assert_eq!(records.receipts.len(), 1);
+            assert_eq!(records.receipts[0].sender.as_str(), "r0p2");
+        }
+    }
+
+    /// #2049: the delivery class needs no ledger. A frame of the wrong class
+    /// is a fault before its index resolves, even when its payload is no
+    /// ledger. A non-ledger payload of the right class keeps its byte
+    /// evidence as unidentified game data; for `latest`, only the class can
+    /// be checked without the ledger seq.
+    #[tokio::test]
+    async fn compact_frames_without_a_ledger_still_carry_the_runs_class() {
+        let player_id = PlayerId::from_u128(1);
+        let recipient: ReceiptName = "r0p1".into();
+        let registry: SenderRegistry = Arc::new(dashmap::DashMap::from_iter([(
+            player_id,
+            ("r0p0".into(), 1),
+        )]));
+        let not_a_ledger = rmp_serde::to_vec_named(&json!({"x": 1})).expect("MessagePack");
+        for (class, delivery, survives, kind) in [
+            (
+                DeliveryClass::Reliable,
+                CompactDelivery::Volatile,
+                false,
+                "malformed_server_frame",
+            ),
+            (
+                DeliveryClass::Reliable,
+                CompactDelivery::Latest { key: 0 },
+                false,
+                "malformed_server_frame",
+            ),
+            (
+                DeliveryClass::Latest,
+                CompactDelivery::Reliable,
+                false,
+                "malformed_server_frame",
+            ),
+            (
+                DeliveryClass::Volatile,
+                CompactDelivery::Reliable,
+                false,
+                "malformed_server_frame",
+            ),
+            (
+                DeliveryClass::Reliable,
+                CompactDelivery::Reliable,
+                true,
+                "unidentified_game_data",
+            ),
+            (
+                DeliveryClass::Latest,
+                CompactDelivery::Latest { key: 3 },
+                true,
+                "unidentified_game_data",
+            ),
+            (
+                DeliveryClass::Volatile,
+                CompactDelivery::Volatile,
+                true,
+                "unidentified_game_data",
+            ),
+        ] {
+            // final_seq 1: a frame that resolves the index retires it.
+            let mut table = CompactSenderTable::from_snapshot(&[player(player_id, Some(0), None)])
+                .expect("snapshot")
+                .expecting(ExpectedCompactDelivery::new(class, 4));
+            table.observe(&left(player_id, 1)).expect("PlayerLeft");
+            let log = Arc::new(EventLog::new());
+            let survived = handle_compact_inbound(
+                &recipient,
+                Ok(Message::Binary(
+                    server_frame(delivery, 0, 1, &not_a_ledger).into(),
+                )),
+                &mut table,
+                &registry,
+                Instant::now(),
+                &log,
+                NO_EXPERIMENT,
+            )
+            .await;
+            let context = format!("{class:?}, {delivery:?}");
+            assert_eq!(survived, survives, "{context}");
+            assert_eq!(
+                table.indexes().is_empty(),
+                survives,
+                "{context}: only a frame of the right class resolves its index"
+            );
+            let records = log.take_records();
+            assert!(records.receipts.is_empty(), "{context}");
+            assert_eq!(records.faults.len(), 1, "{context}: {:?}", records.faults);
+            let fault = serde_json::to_value(&records.faults[0]).expect("fault JSON");
+            assert_eq!(fault["kind"], kind, "{context}: {fault}");
+        }
     }
 
     /// #2049: a compact server frame records one exact receipt through the

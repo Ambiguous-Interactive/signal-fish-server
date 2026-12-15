@@ -2715,7 +2715,9 @@ async fn v3_compact_churn_completes_every_stream_across_new_sender_indexes() {
 
 /// #2049: a server without `protocol.enable_compact_game_data` never echoes
 /// the capability. A `v3-compact` run against it fails at setup and names
-/// the switch, instead of measuring another wire.
+/// the switch, instead of measuring another wire. The evidence must come
+/// from the handshake: the runner applies no overlay to an external server,
+/// so its preflight does not refuse the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn v3_compact_runs_fail_loudly_without_the_server_switch() {
@@ -2726,26 +2728,46 @@ async fn v3_compact_runs_fail_loudly_without_the_server_switch() {
     let mut config = wire_correctness_config(Encoding::V3Compact);
     config.endpoint = Some(format!("ws://127.0.0.1:{}", server.port));
     config.output_dir = output.path().to_path_buf();
-    let failures = match runner::run(config).await {
-        Ok(outcome) => {
-            assert!(!outcome.summary.valid);
-            outcome
-                .summary
-                .reasons
-                .iter()
-                .find_map(|reason| match reason {
-                    oracle::InvalidReason::JoinFailed { failures } => Some(failures.join("\n")),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("no join failure: {:?}", outcome.summary.reasons))
-        }
-        Err(error) => error,
-    };
+    config.server_overlay = RunConfig::default_server_overlay();
+    let outcome = runner::run(config)
+        .await
+        .unwrap_or_else(|error| panic!("the run must reach the handshake: {error}"));
+    assert!(!outcome.summary.valid);
+    let failures = outcome
+        .summary
+        .reasons
+        .iter()
+        .find_map(|reason| match reason {
+            oracle::InvalidReason::JoinFailed { failures } => Some(failures.join("\n")),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no join failure: {:?}", outcome.summary.reasons));
     assert!(
-        failures.contains("compact_game_data")
+        failures.contains("the server did not echo the requested \"compact_game_data\"")
             && failures.contains("SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true"),
         "{failures}"
     );
+}
+
+/// #2049: an external server with the compact switch on runs a
+/// `v3-compact` cell. The runner applies no overlay to an external server,
+/// so a recorded overlay without the switch does not refuse the run; the
+/// server's handshake decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn v3_compact_runs_reach_an_external_compact_server() {
+    let server =
+        websocket_test_helpers::server_process::spawn_server(RunConfig::compact_overlay()).await;
+    let mut config = wire_correctness_config(Encoding::V3Compact);
+    config.endpoint = Some(format!("ws://127.0.0.1:{}", server.port));
+    config.server_overlay = RunConfig::default_server_overlay();
+    let (outcome, _output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
+    assert!(outcome.summary.valid, "{:?}", outcome.summary.reasons);
+    assert!(outcome
+        .summary
+        .per_recipient
+        .iter()
+        .all(|recipient| recipient.missing == 0 && recipient.duplicates == 0));
 }
 
 #[test]
@@ -5007,30 +5029,48 @@ async fn v3_msgpack_mismatches_are_refused_before_any_spawn() {
 /// #2049: a `v3-compact` run is a padding-shaped, default-contract cell
 /// whose overlay keeps MessagePack and turns the compact switch on. Compact
 /// frames carry the delivery class, so every class is admitted. Each
-/// refusal comes before any spawn or write.
+/// refusal comes before any spawn or write. The padding check also refuses
+/// a run against an external server. The unsupported-format experiment
+/// names its own encoding requirement, also with the overlay that the
+/// environment parser gives it (no compact switch).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v3_compact_mismatches_are_refused_before_any_spawn() {
     let probe = tempfile::tempdir().expect("refusal probe");
     let mut config = scenario_config(Encoding::V3Compact);
     config.output_dir = probe.path().join("not-created");
     assert_eq!(config.server_overlay, RunConfig::compact_overlay());
-    let mut mismatch = config.clone();
-    mismatch.payload_shape = config::PayloadShape::FloatHeavy;
-    mismatch.payload_bytes = 1_024;
-    let error = runner::run(mismatch)
-        .await
-        .expect_err("float-heavy compact run");
-    assert!(
-        error.contains("\"v3-compact\"") && error.contains("\"padding\""),
-        "{error}"
-    );
-    let mut mismatch = config.clone();
-    mismatch.experiment = Some(Experiment::UnsupportedFormat);
-    mismatch.server_overlay["protocol"]["enable_rkyv_game_data"] = true.into();
-    let error = runner::run(mismatch)
-        .await
-        .expect_err("experiment compact run");
-    assert!(error.contains("\"v3-json\""), "{error}");
+    // A bound port that serves nothing: the refusal comes before any dial.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let external = format!("ws://{}", listener.local_addr().expect("listener address"));
+    for endpoint in [None, Some(external)] {
+        let mut mismatch = config.clone();
+        mismatch.endpoint = endpoint;
+        mismatch.payload_shape = config::PayloadShape::FloatHeavy;
+        mismatch.payload_bytes = 1_024;
+        let error = runner::run(mismatch)
+            .await
+            .expect_err("float-heavy compact run");
+        assert!(
+            error.contains("\"v3-compact\"") && error.contains("\"padding\""),
+            "{error}"
+        );
+    }
+    let mut with_rkyv = RunConfig::compact_overlay();
+    with_rkyv["protocol"]["enable_rkyv_game_data"] = true.into();
+    let parsed =
+        RunConfig::server_overlay_for(Encoding::V3Compact, Some(Experiment::UnsupportedFormat));
+    for overlay in [with_rkyv, parsed] {
+        let mut mismatch = config.clone();
+        mismatch.experiment = Some(Experiment::UnsupportedFormat);
+        mismatch.server_overlay = overlay;
+        let error = runner::run(mismatch)
+            .await
+            .expect_err("experiment compact run");
+        assert!(
+            error.contains("the unsupported-format experiment requires encoding \"v3-json\""),
+            "{error}"
+        );
+    }
     let mut mismatch = config.clone();
     mismatch.server_overlay["protocol"]["enable_message_pack_game_data"] = false.into();
     let error = runner::run(mismatch)
