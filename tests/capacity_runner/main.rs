@@ -50,8 +50,10 @@ mod websocket_test_helpers;
 
 mod artifacts;
 mod attempt_artifacts;
+mod codec;
 mod config;
 mod diagnostics;
+mod game_model;
 mod oracle;
 mod partition_oracle;
 mod received_counts;

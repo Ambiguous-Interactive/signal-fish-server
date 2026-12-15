@@ -559,10 +559,10 @@ fn apply_churn_shifts(
     Ok((plans, churn))
 }
 
-/// splitmix64: a tiny, dependency-free, platform-stable PRNG. Only the
-/// schedule consumes it, and only through `next_u64`, so the stream is
+/// splitmix64: a tiny, dependency-free, platform-stable PRNG. The schedule
+/// and the game-like payload model (#2058) consume it, so the stream is
 /// fixed forever by this file.
-fn splitmix64(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
