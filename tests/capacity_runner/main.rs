@@ -2685,8 +2685,10 @@ async fn payload_model_cells_deliver_model_frames_and_replay() {
         let mut config = wire_correctness_config(Encoding::V3Compact);
         config.payload_model = Some(preset);
         config.duration = Duration::from_secs(2);
-        // A model run ignores the send rate, even one that is not valid.
+        // A model run ignores the send rate and the payload size, even
+        // values that are not valid.
         config.send_rate_per_sender = 0.0;
+        config.payload_bytes = 0;
         let (outcome, output, _first_attempt) =
             run_cell_with_host_pause_retry(config.clone()).await;
         assert!(

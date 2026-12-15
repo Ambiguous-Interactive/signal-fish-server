@@ -760,9 +760,10 @@ impl RunConfig {
         micros(self.duration).div_ceil(self.period_micros_for(player))
     }
 
-    /// Whether senders send at `send_rate_per_sender`. A payload-model run
-    /// (#2058) sends each role at its model rate and ignores the setting.
-    pub fn uses_send_rate(&self) -> bool {
+    /// Whether senders send ledger payloads: `payload_bytes` long, at
+    /// `send_rate_per_sender`. A payload-model run (#2058) sends model frames
+    /// at the rate of each role and ignores both settings.
+    pub fn uses_ledger_payloads(&self) -> bool {
         self.payload_model.is_none()
     }
 
@@ -797,7 +798,7 @@ impl RunConfig {
     }
 
     pub fn validate_planned_record_budget(&self) -> Result<u64, String> {
-        if self.uses_send_rate() {
+        if self.uses_ledger_payloads() {
             if !self.send_rate_per_sender.is_finite() || self.send_rate_per_sender <= 0.0 {
                 return Err("send rate must be finite and positive".to_string());
             }

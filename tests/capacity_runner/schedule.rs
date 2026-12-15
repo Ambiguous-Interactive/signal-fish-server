@@ -676,7 +676,7 @@ fn sender_timing(
 
 pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     // A payload-model run (#2058) ignores the send rate.
-    if config.uses_send_rate() {
+    if config.uses_ledger_payloads() {
         if !config.send_rate_per_sender.is_finite() || config.send_rate_per_sender <= 0.0 {
             return Err("send rate must be finite and positive".to_string());
         }
