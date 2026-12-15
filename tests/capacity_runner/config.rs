@@ -154,6 +154,41 @@ impl PayloadShape {
     }
 }
 
+/// A game-data codec arm (#2058): each compact frame carries a codec
+/// section, and its body is the compressed payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodecArm {
+    /// `zstd`: one zstd frame per payload.
+    Zstd,
+    /// `zstd_stream`: one zstd stream per sender session.
+    ZstdStream,
+}
+
+impl CodecArm {
+    /// The arm of `CAPACITY_RUNNER_CODEC`; `none` is no arm.
+    fn parse(raw: &str) -> Result<Option<Self>, String> {
+        match raw {
+            "none" => Ok(None),
+            "zstd" => Ok(Some(Self::Zstd)),
+            "zstd_stream" => Ok(Some(Self::ZstdStream)),
+            other => Err(format!(
+                "CAPACITY_RUNNER_CODEC: unsupported codec {other:?} (expected \"none\", \"zstd\" \
+                 or \"zstd_stream\")"
+            )),
+        }
+    }
+
+    /// The codec on the wire.
+    pub fn wire(self) -> signal_fish_server::protocol::compact::GameDataCodec {
+        use signal_fish_server::protocol::compact::GameDataCodec;
+        match self {
+            Self::Zstd => GameDataCodec::Zstd,
+            Self::ZstdStream => GameDataCodec::ZstdStream,
+        }
+    }
+}
+
 /// A labeled contract experiment: a run whose validation contract differs
 /// from the plain delivery-class semantics. Experiments are separate,
 /// labeled contract cells — their numbers are never read as capacity
@@ -350,6 +385,12 @@ pub struct RunConfig {
     /// `send_rate_per_sender` do not apply. Needs `v3-compact`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_model: Option<crate::game_model::ModelPreset>,
+    /// The game-data codec arm (#2058). `Some` negotiates the codec and
+    /// sends every payload in a codec frame; receivers decode it, and sends
+    /// and receipts record a payload digest. Needs `v3-compact` and a
+    /// server with `protocol.enable_game_data_codecs` on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_codec: Option<CodecArm>,
     /// Messages per second per sender.
     pub send_rate_per_sender: f64,
     /// How the senders of one room place their sends inside each period.
@@ -629,6 +670,13 @@ impl RunConfig {
         overlay
     }
 
+    /// The compact posture with the game-data codecs on (#2058).
+    pub fn codec_overlay() -> Value {
+        let mut overlay = Self::compact_overlay();
+        overlay["protocol"]["enable_game_data_codecs"] = Value::Bool(true);
+        overlay
+    }
+
     /// The spawned-server posture a run's encoding and experiment need.
     pub fn server_overlay_for(encoding: Encoding, experiment: Option<Experiment>) -> Value {
         match (experiment, encoding) {
@@ -767,6 +815,12 @@ impl RunConfig {
         self.payload_model.is_none()
     }
 
+    /// Whether the run uses the #2058 additions (a payload model or a codec
+    /// arm), which write artifact schema 16 (17 with room-spool capture).
+    pub fn uses_game_payloads(&self) -> bool {
+        self.payload_model.is_some() || self.game_data_codec.is_some()
+    }
+
     /// How the oracle checks application sizes: the configured size, or in
     /// a payload-model run the size of each delivery's own send.
     pub fn payload_size_rule(&self) -> crate::oracle::PayloadSizeRule {
@@ -787,14 +841,32 @@ impl RunConfig {
                 .checked_mul(u64::from(self.players_per_room))
                 .and_then(|senders| senders.checked_mul(u64::from(self.payload_bytes))),
         }
+        .and_then(|bytes| bytes.checked_add(self.stream_codec_bytes()?))
         .ok_or_else(|| "sender payload byte count overflows".to_string())?;
         if self.sender_payload_budget_bytes == 0 || bytes > self.sender_payload_budget_bytes {
             return Err(format!(
-                "one payload per sender needs {bytes} application bytes; sender_payload_budget_bytes is {}. Reduce the workload or explicitly set CAPACITY_RUNNER_SENDER_PAYLOAD_BUDGET_BYTES for a provisioned host",
+                "one payload per sender (and any zstd_stream codec state) needs {bytes} bytes; sender_payload_budget_bytes is {}. Reduce the workload or explicitly set CAPACITY_RUNNER_SENDER_PAYLOAD_BUDGET_BYTES for a provisioned host",
                 self.sender_payload_budget_bytes
             ));
         }
         Ok(bytes)
+    }
+
+    /// The `zstd_stream` state of a codec run (#2058): an encoder per sender,
+    /// and at each recipient a decoder per other sender. 0 in other runs.
+    fn stream_codec_bytes(&self) -> Option<u64> {
+        if self.game_data_codec != Some(CodecArm::ZstdStream) {
+            return Some(0);
+        }
+        let players = u64::from(self.players_per_room);
+        let per_room = players
+            .checked_mul(crate::codec::STREAM_ENCODER_BYTES)?
+            .checked_add(
+                players
+                    .checked_mul(players.saturating_sub(1))?
+                    .checked_mul(crate::codec::STREAM_DECODER_BYTES)?,
+            )?;
+        per_room.checked_mul(u64::from(self.rooms))
     }
 
     pub fn validate_planned_record_budget(&self) -> Result<u64, String> {
@@ -883,6 +955,10 @@ impl RunConfig {
     /// game-like payload model of #2058, see `game_model.rs`; it needs
     /// `v3-compact` and jittered sends, sends each role at its model rate,
     /// and replaces `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` and `RATE_PER_SENDER`),
+    /// `CODEC` (`none` | `zstd` | `zstd_stream`: the game-data codec arm of
+    /// #2058 on `v3-compact`; `zstd_stream` needs class `reliable` and churn
+    /// `none`; a spawned server gets [`Self::codec_overlay`], an external
+    /// one needs `SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true`),
     /// `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
     /// `tick-aligned`), `CLASS`
     /// (`reliable` | `latest` | `volatile`), `EXPERIMENT`
@@ -953,6 +1029,10 @@ impl RunConfig {
                 })
             })
             .transpose()?;
+        let game_data_codec = match var("CODEC")? {
+            Some(raw) => CodecArm::parse(raw.trim())?,
+            None => None,
+        };
         let send_alignment = match var("SEND_ALIGNMENT")? {
             Some(raw) => SendAlignment::parse(&raw)?,
             None => SendAlignment::default(),
@@ -1090,6 +1170,7 @@ impl RunConfig {
             payload_bytes: payload.unwrap_or(96),
             payload_shape,
             payload_model,
+            game_data_codec,
             send_rate_per_sender: rate.unwrap_or(20.0),
             send_alignment,
             delivery_class: delivery_class.unwrap_or(DeliveryClass::Reliable),
@@ -1107,7 +1188,10 @@ impl RunConfig {
             planned_record_budget,
             sender_payload_budget_bytes,
             raw_event_budget_bytes,
-            server_overlay: Self::server_overlay_for(encoding, experiment),
+            server_overlay: match (game_data_codec, experiment, encoding) {
+                (Some(_), None, Encoding::V3Compact) => Self::codec_overlay(),
+                _ => Self::server_overlay_for(encoding, experiment),
+            },
             pause_sends: None,
             pause_reads: None,
             latest_keys_per_sender: latest_keys.unwrap_or_else(default_latest_keys),

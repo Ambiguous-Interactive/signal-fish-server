@@ -281,6 +281,7 @@ pub(super) fn planned_disk_floor(config: &crate::config::RunConfig) -> Result<u6
             application_bytes: 0,
             encoded_frame_body_bytes: 0,
             phase,
+            payload_digest: 0,
         })
     };
     let received = RoomEvent::Receipt(ReceiptEvent {
@@ -292,6 +293,7 @@ pub(super) fn planned_disk_floor(config: &crate::config::RunConfig) -> Result<u6
         received_us: 0,
         application_bytes: 0,
         encoded_frame_body_bytes: 0,
+        payload_digest: 0,
     });
     let frame_bytes = |event: RoomEvent| {
         rmp_serde::to_vec(&event)

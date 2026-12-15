@@ -19,6 +19,13 @@ pub(crate) const CODEC_LEVEL: i32 = 3;
 pub(crate) const STREAM_WINDOW_LOG: u32 = 17;
 /// The largest window that a decoder accepts: 1 MiB.
 const MAX_WINDOW_LOG: u32 = 20;
+/// The memory of one `zstd_stream` decoder with the 128 KiB window, rounded
+/// up: 311 KB measured on the zstd 1.6.0 that `zstd-sys` builds. A runner
+/// recipient holds one per sender, so a run's admission charges it.
+pub(crate) const STREAM_DECODER_BYTES: u64 = 320 * 1024;
+/// The memory of one `zstd_stream` encoder at level 3 with the 128 KiB
+/// window, rounded up: 990 KB measured. A runner sender holds one.
+pub(crate) const STREAM_ENCODER_BYTES: u64 = 1024 * 1024;
 /// The scratch size of one encoder or decoder step.
 const SCRATCH: usize = 16 * 1024;
 
@@ -88,8 +95,21 @@ pub(crate) fn decode_zstd(body: &[u8], max_len: usize) -> Result<Vec<u8>, String
             frame.len() - first
         ));
     }
-    let decoded = zstd::bulk::Decompressor::new()
-        .and_then(|mut decompressor| decompressor.decompress(frame, claimed))
+    // One decompressor per thread: a new one per body would allocate its
+    // context for each frame.
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let decoded = DECOMPRESSOR
+        .with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let decompressor = match slot.as_mut() {
+                Some(decompressor) => decompressor,
+                None => slot.insert(zstd::bulk::Decompressor::new()?),
+            };
+            decompressor.decompress(frame, claimed)
+        })
         .map_err(|error| format!("zstd body: {error}"))?;
     if decoded.len() != claimed {
         return Err(format!(
@@ -148,6 +168,15 @@ impl StreamEncoder {
 }
 
 /// A recipient's `zstd_stream` decoder for one sender incarnation.
+impl std::fmt::Debug for StreamDecoder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamDecoder")
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) struct StreamDecoder {
     inner: Decoder<'static>,
     scratch: Vec<u8>,

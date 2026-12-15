@@ -26,12 +26,12 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use signal_fish_server::protocol::compact::{
-    decode_compact_server_frame, encode_compact_client_frame, CompactClientFrame, CompactDelivery,
-    CompactServerFrame, COMPACT_CLIENT_ENVELOPE_MAX_LEN,
+    decode_compact_server_frame, encode_compact_client_frame, CompactClientFrame,
+    CompactCodecSection, CompactDelivery, CompactServerFrame, COMPACT_CLIENT_ENVELOPE_MAX_LEN,
 };
 use signal_fish_server::protocol::{
     decode_v3_binary_game_data, ClientMessage, GameDataEncoding, PlayerId, PlayerInfo,
-    ServerMessage, Topology, Transport, COMPACT_GAME_DATA_CAPABILITY,
+    ServerMessage, Topology, Transport, COMPACT_GAME_DATA_CAPABILITY, GAME_DATA_CODECS_CAPABILITY,
 };
 // The runner's config delivery class and the wire enum share the token set;
 // the alias keeps the mapping at the one boundary where they meet.
@@ -43,16 +43,17 @@ use crate::artifacts::{
     self, BuildIdentity, ConfigProvenance, IntervalSample, SamplerTiming, ServerIdentity,
     WorkloadShape,
 };
+use crate::codec::{decode_zstd, encode_zstd, StreamDecoder, StreamEncoder};
 use crate::config::{
-    count_u64, count_usize, default_latest_keys, micros, ChurnSchedule, DeliveryClass, Encoding,
-    Experiment, PayloadShape, RunConfig, SendPause,
+    count_u64, count_usize, default_latest_keys, micros, ChurnSchedule, CodecArm, DeliveryClass,
+    Encoding, Experiment, PayloadShape, RunConfig, SendPause,
 };
 use crate::diagnostics;
 use crate::game_model::{decode_model_ledger, ModelLedger, ModelPreset};
 use crate::oracle::{self, InvalidReason, OutcomeSummary};
 use crate::records::{
-    ChurnEvent, ChurnPhase, DisconnectEvent, DisconnectObservation, EventLog, GapEvent,
-    ReceiptEvent, ReceiptName, RunRecords, SentEvent, UnsupportedNoticeEvent,
+    payload_digest, ChurnEvent, ChurnPhase, DisconnectEvent, DisconnectObservation, EventLog,
+    GapEvent, ReceiptEvent, ReceiptName, RunRecords, SentEvent, UnsupportedNoticeEvent,
 };
 use crate::schedule::{build_run_shape, ScheduledSend, SenderPlan};
 use crate::websocket_test_helpers;
@@ -932,6 +933,49 @@ pub(super) async fn run_with_capture(
              has no float-heavy layout"
                 .to_string(),
         );
+    }
+    // A codec run (#2058) sends codec frames: it needs `v3-compact` and the
+    // default contract. `zstd_stream` runs only on reliable broadcasts, and
+    // a member that joins after a reset gets no frame of that stream, so a
+    // churn run would lose frames by design: it needs churn none.
+    if let Some(codec) = config.game_data_codec {
+        if config.encoding != Encoding::V3Compact {
+            return Err(format!(
+                "a codec run requires encoding \"v3-compact\" (got {:?})",
+                config.encoding
+            ));
+        }
+        if config.experiment.is_some() {
+            return Err("a codec run has no contract experiment".to_string());
+        }
+        if codec == CodecArm::ZstdStream {
+            if config.delivery_class != DeliveryClass::Reliable {
+                return Err(
+                    "a zstd_stream run requires delivery class \"reliable\": the server \
+                     refuses a zstd_stream frame of another class"
+                        .to_string(),
+                );
+            }
+            if config.churn != ChurnSchedule::None {
+                return Err(
+                    "a zstd_stream run requires churn none: a member that joins after a \
+                     reset gets no frame of that stream"
+                        .to_string(),
+                );
+            }
+        }
+        let codecs_off = config
+            .server_overlay
+            .get("protocol")
+            .and_then(|protocol| protocol.get("enable_game_data_codecs"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true);
+        if config.endpoint.is_none() && codecs_off {
+            return Err("a codec run requires the server overlay to enable \
+                 protocol.enable_game_data_codecs (RunConfig::codec_overlay; an external server \
+                 needs SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true)"
+                .to_string());
+        }
     }
     if config.encoding == Encoding::V3Compact && config.endpoint.is_none() {
         let protocol_switch = |name: &str| {
@@ -2171,7 +2215,15 @@ async fn connect_and_join(
     let (mut sink, mut rx) = stream.split();
     let compact = encoding == Encoding::V3Compact;
     if encoding.is_v3() {
-        authenticate_v3(&mut sink, &mut rx, game_data_format, compact, progress).await?;
+        authenticate_v3(
+            &mut sink,
+            &mut rx,
+            game_data_format,
+            compact,
+            dialer.codec,
+            progress,
+        )
+        .await?;
     }
     let joined = join_room(
         &mut sink,
@@ -2324,6 +2376,9 @@ pub(crate) struct Dialer {
     url: String,
     tls: Option<Arc<rustls::ClientConfig>>,
     sources: Arc<[std::net::IpAddr]>,
+    /// The game-data codec that each connection of a codec run (#2058)
+    /// negotiates.
+    codec: Option<CodecArm>,
 }
 
 impl std::fmt::Debug for Dialer {
@@ -2333,6 +2388,7 @@ impl std::fmt::Debug for Dialer {
             .field("url", &self.url)
             .field("tls", &self.tls.is_some())
             .field("sources", &self.sources)
+            .field("codec", &self.codec)
             .finish()
     }
 }
@@ -2344,6 +2400,7 @@ impl Dialer {
             url: url.into(),
             tls: None,
             sources: Arc::from(Vec::new()),
+            codec: None,
         }
     }
 
@@ -2363,6 +2420,7 @@ impl Dialer {
             url,
             tls,
             sources: Arc::from(config.source_addrs.clone()),
+            codec: config.game_data_codec,
         })
     }
 
@@ -2514,8 +2572,18 @@ async fn authenticate_v3(
     rx: &mut WsReceiver,
     game_data_format: Option<GameDataEncoding>,
     compact: bool,
+    codec: Option<CodecArm>,
     progress: Option<&PeerProgress>,
 ) -> Result<(), String> {
+    // A codec run (#2058) also requests the codecs and lists its one codec.
+    let codec = codec.filter(|_| compact).map(CodecArm::wire);
+    let requested_capabilities = compact.then(|| {
+        let mut capabilities = vec![COMPACT_GAME_DATA_CAPABILITY.to_string()];
+        if codec.is_some() {
+            capabilities.push(GAME_DATA_CODECS_CAPABILITY.to_string());
+        }
+        capabilities
+    });
     let authenticate = ClientMessage::Authenticate {
         app_id: GAME_NAME.to_string(),
         connect_token: None,
@@ -2525,8 +2593,8 @@ async fn authenticate_v3(
         protocol_version: Some(3),
         supported_transports: Some(vec![Transport::Relay]),
         supported_topologies: Some(vec![Topology::Relay]),
-        requested_capabilities: compact.then(|| vec![COMPACT_GAME_DATA_CAPABILITY.to_string()]),
-        game_data_codecs: None,
+        requested_capabilities,
+        game_data_codecs: codec.map(|codec| vec![codec.id()]),
     };
     if let Some(progress) = progress {
         progress.connection_stage("authentication_write");
@@ -2538,6 +2606,7 @@ async fn authenticate_v3(
     let mut authenticated = false;
     let mut advertised_formats: Option<Vec<GameDataEncoding>> = None;
     let mut echoed_capabilities = Vec::new();
+    let mut accepted_codecs = None;
     let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     while !(authenticated && advertised_formats.is_some()) {
         let frame = match tokio::time::timeout_at(deadline, rx.next()).await {
@@ -2551,6 +2620,7 @@ async fn authenticate_v3(
             ServerMessage::ProtocolInfo(payload) => {
                 advertised_formats = Some(payload.game_data_formats);
                 echoed_capabilities = payload.capabilities;
+                accepted_codecs = payload.game_data_codecs;
             }
             ServerMessage::AuthenticationError { error, .. } => {
                 return Err(format!("v3 authentication refused: {error}"))
@@ -2577,6 +2647,19 @@ async fn authenticate_v3(
              (echoed: {echoed_capabilities:?}); enable protocol.enable_compact_game_data on the \
              server (SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true) for a v3-compact run"
         ));
+    }
+    if let Some(codec) = codec {
+        let echoed = echoed_capabilities
+            .iter()
+            .any(|capability| capability == GAME_DATA_CODECS_CAPABILITY);
+        if !echoed || !accepted_codecs.is_some_and(|accepted| accepted.contains(codec)) {
+            return Err(format!(
+                "the server did not accept the requested game-data codec {codec:?} (echoed: \
+                 {echoed_capabilities:?}, accepted: {accepted_codecs:?}); enable \
+                 protocol.enable_game_data_codecs on the server \
+                 (SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true) for a codec run"
+            ));
+        }
     }
     Ok(())
 }
@@ -3065,6 +3148,14 @@ impl MessagePackOutgoingLedger {
         Ok(Self { template })
     }
 
+    /// The MessagePack payload of one sequence.
+    fn payload(&self, seq: u64) -> Vec<u8> {
+        let mut payload = self.template.clone();
+        let slot = payload.len() - 8;
+        payload[slot..].copy_from_slice(&seq.to_be_bytes());
+        payload
+    }
+
     /// The binary frame for one sequence and its application bytes (the
     /// whole MessagePack payload, which is the whole message body).
     fn encode(&self, seq: u64) -> (Message, u64) {
@@ -3124,6 +3215,86 @@ fn encode_compact_payload(
     )
     .map_err(|error| format!("encode compact frame: {error}"))?;
     Ok((Message::Binary(frame.into()), count_u64(payload.len())))
+}
+
+/// The largest payload that a codec run's receiver decodes (#2058).
+const MAX_DECODED_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// One sender's codec state in a codec run (#2058).
+struct SenderCodec {
+    arm: CodecArm,
+    /// The `zstd_stream` encoder; `None` for `zstd`.
+    stream: Option<StreamEncoder>,
+    /// The next `zstd_stream` frame must reset: true at the start of each
+    /// session (a new incarnation has no stream on the server).
+    reset_needed: bool,
+}
+
+impl SenderCodec {
+    fn new(arm: CodecArm) -> Result<Self, String> {
+        let stream = match arm {
+            CodecArm::Zstd => None,
+            CodecArm::ZstdStream => Some(StreamEncoder::new()?),
+        };
+        Ok(Self {
+            arm,
+            stream,
+            reset_needed: true,
+        })
+    }
+}
+
+/// The compact client frame of one payload, its application bytes, and its
+/// digest (0 without a codec). With a codec, the body is the compressed
+/// payload. A `zstd_stream` reset names `basis`, the highest room index that
+/// the sender knows.
+fn encode_compact_send(
+    payload: &[u8],
+    delivery: CompactDelivery,
+    codec: Option<&mut SenderCodec>,
+    basis: Option<u32>,
+) -> Result<(Message, u64, u64), String> {
+    let Some(codec) = codec else {
+        return encode_compact_payload(payload, delivery).map(|(frame, bytes)| (frame, bytes, 0));
+    };
+    let (section, body) = match (codec.arm, codec.stream.as_mut()) {
+        (CodecArm::ZstdStream, Some(stream)) => {
+            let reset = codec.reset_needed;
+            let section = if reset {
+                let basis = basis.ok_or_else(|| {
+                    "a zstd_stream reset needs the room's indexes, and the session has none"
+                        .to_string()
+                })?;
+                CompactCodecSection::reset(codec.arm.wire(), basis)
+            } else {
+                CompactCodecSection::new(codec.arm.wire())
+            };
+            let body = stream.encode(payload, reset)?;
+            codec.reset_needed = false;
+            (section, body)
+        }
+        (CodecArm::ZstdStream, None) => return Err("the zstd_stream encoder is gone".to_string()),
+        (CodecArm::Zstd, _) => (
+            CompactCodecSection::new(codec.arm.wire()),
+            encode_zstd(payload)?,
+        ),
+    };
+    let mut frame = Vec::with_capacity(COMPACT_CLIENT_ENVELOPE_MAX_LEN + 6 + body.len());
+    encode_compact_client_frame(
+        &CompactClientFrame::Broadcast {
+            encoding: GameDataEncoding::MessagePack,
+            delivery,
+            codec: Some(section),
+            payload: &body,
+        },
+        &mut frame,
+    )
+    .map_err(|error| format!("encode compact codec frame: {error}"))?;
+    Ok((
+        Message::Binary(frame.into()),
+        count_u64(payload.len()),
+        payload_digest(payload),
+    ))
 }
 
 /// Decode one MessagePack ledger payload back to its borrowed
@@ -3329,7 +3500,8 @@ async fn peer_task(
     // connection whose snapshot starts a new table.
     let expected_delivery =
         ExpectedCompactDelivery::new(facts.delivery_class, facts.latest_keys_per_sender)
-            .with_model_payload(facts.payload_model.is_some());
+            .with_model_payload(facts.payload_model.is_some())
+            .with_codec(facts.dialer.codec);
     let mut compact_senders = initial.4.map(|table| table.expecting(expected_delivery));
     let mut sends = plan.sends.iter().peekable();
     let mut churn_cursor = 0usize;
@@ -3348,6 +3520,12 @@ async fn peer_task(
         .map(|(model, seed)| ModelLedger::new(model, seed, plan.room, plan.player));
     let compact_ledger = (!plan.sends.is_empty() && compact && model_ledger.is_none())
         .then(|| MessagePackOutgoingLedger::new(&plan.name, facts.payload_bytes));
+    // A codec run's sender (#2058) compresses each payload.
+    let mut sender_codec = facts
+        .dialer
+        .codec
+        .filter(|_| !plan.sends.is_empty() && compact)
+        .map(SenderCodec::new);
     let reliable_ledger = (!plan.sends.is_empty()
         && facts.delivery_class == DeliveryClass::Reliable
         && !facts.experiment.opaque_sender
@@ -3427,6 +3605,11 @@ async fn peer_task(
                 }
             }
         };
+        // A new session is a new incarnation: the server holds no stream for
+        // it, so its first `zstd_stream` frame resets.
+        if let Some(Ok(codec)) = sender_codec.as_mut() {
+            codec.reset_needed = true;
+        }
 
         let mut prefer_read = true;
         let mut quiescence = std::pin::pin!(tokio::time::sleep_until(until));
@@ -3439,6 +3622,11 @@ async fn peer_task(
                 } else {
                     sends.peek().copied()
                 };
+                // A `zstd_stream` reset names the highest room index that the
+                // session knows when the send starts.
+                let basis = compact_senders
+                    .as_ref()
+                    .and_then(CompactSenderTable::highest_index);
                 let mut writer = std::pin::pin!(async {
                     let Some(send) = next_send else {
                         return std::future::pending::<SendOutcome>().await;
@@ -3535,17 +3723,34 @@ async fn peer_task(
                         }
                     };
 
-                    let model = model_ledger.as_mut().map(|ledger| {
-                        CompactDelivery::from_class_and_key(class, key)
-                            .ok_or_else(|| {
+                    // A model sender, and any sender of a codec run (#2058),
+                    // builds the payload first; a codec run then compresses
+                    // it and records its digest.
+                    let shaped = (model_ledger.is_some() || sender_codec.is_some()).then(|| {
+                        let codec = match sender_codec.as_mut() {
+                            Some(Ok(codec)) => Some(codec),
+                            Some(Err(detail)) => return Err(detail.clone()),
+                            None => None,
+                        };
+                        let delivery =
+                            CompactDelivery::from_class_and_key(class, key).ok_or_else(|| {
                                 format!("class {class:?} and key {key:?} form no compact delivery")
-                            })
-                            .and_then(|delivery| {
-                                let payload = ledger.payload(send.seq)?;
-                                encode_compact_payload(payload, delivery)
-                            })
+                            })?;
+                        let payload = match (model_ledger.as_mut(), &compact_ledger) {
+                            (Some(ledger), _) => {
+                                std::borrow::Cow::Borrowed(ledger.payload(send.seq)?)
+                            }
+                            (None, Some(Ok(ledger))) => {
+                                std::borrow::Cow::Owned(ledger.payload(send.seq))
+                            }
+                            (None, Some(Err(detail))) => return Err(detail.clone()),
+                            (None, None) => {
+                                return Err("the compact sender has no ledger".to_string())
+                            }
+                        };
+                        encode_compact_send(&payload, delivery, codec, basis)
                     });
-                    let encoded = match model {
+                    let encoded = match shaped {
                         Some(encoded) => encoded,
                         None => match (&compact_ledger, &message_pack_ledger, &reliable_ledger) {
                             (Some(Ok(ledger)), _, _) => CompactDelivery::from_class_and_key(
@@ -3575,9 +3780,10 @@ async fn peer_task(
                                 ),
                                 Err(detail) => Err(detail.clone()),
                             },
-                        },
+                        }
+                        .map(|(frame, application_bytes)| (frame, application_bytes, 0)),
                     };
-                    let (frame, application_bytes) = match encoded {
+                    let (frame, application_bytes, payload_digest) = match encoded {
                         Ok(encoded) => encoded,
                         Err(detail) => {
                             mark_send_stage("preparation_failed");
@@ -3638,6 +3844,7 @@ async fn peer_task(
                         phase: send.phase,
                         application_bytes,
                         encoded_frame_body_bytes,
+                        payload_digest,
                     });
                     if let Some(progress) = &facts.progress {
                         progress.send_completed(send.seq, incarnation);
@@ -3920,6 +4127,8 @@ struct GameDataReceipt<'a> {
     received_us: u64,
     application_bytes: u64,
     encoded_frame_body_bytes: u64,
+    /// The decoded payload's digest in a codec run (#2058), else 0.
+    payload_digest: u64,
 }
 
 impl GameDataReceipt<'_> {
@@ -3931,6 +4140,7 @@ impl GameDataReceipt<'_> {
             received_us,
             application_bytes,
             encoded_frame_body_bytes,
+            payload_digest,
         } = self;
         let resolve = || {
             let (ledger_sender, seq) = ledger
@@ -3957,6 +4167,7 @@ impl GameDataReceipt<'_> {
                 received_us,
                 application_bytes,
                 encoded_frame_body_bytes,
+                payload_digest,
             })
         };
         match resolve() {
@@ -4016,6 +4227,7 @@ fn record_message_pack_delivery(
         received_us,
         application_bytes: count_u64(envelope.payload.len()),
         encoded_frame_body_bytes: count_u64(wire.len()),
+        payload_digest: 0,
     }
     .record(recipient, registry, log)
 }
@@ -4130,6 +4342,11 @@ impl CompactSender {
 #[derive(Debug, Default)]
 pub(crate) struct CompactSenderTable {
     senders: std::collections::HashMap<u32, CompactSender>,
+    /// The highest index that the session learned: the basis of a
+    /// `zstd_stream` reset (#2058).
+    highest_index: Option<u32>,
+    /// The `zstd_stream` decoder of each sender index in a codec run.
+    streams: std::collections::HashMap<u32, StreamDecoder>,
     /// The delivery every frame must carry; `None` until the session sets
     /// it, and a frame before that is a fault.
     expected: Option<ExpectedCompactDelivery>,
@@ -4145,6 +4362,8 @@ pub(crate) struct ExpectedCompactDelivery {
     latest_keys_per_sender: u32,
     /// The run sends model payloads (#2058), not MessagePack ledger maps.
     model_payload: bool,
+    /// The codec of every frame in a codec run (#2058).
+    codec: Option<CodecArm>,
 }
 
 impl ExpectedCompactDelivery {
@@ -4153,7 +4372,14 @@ impl ExpectedCompactDelivery {
             class,
             latest_keys_per_sender,
             model_payload: false,
+            codec: None,
         }
+    }
+
+    /// Expect a codec section with `codec` on every frame (#2058).
+    pub(crate) fn with_codec(mut self, codec: Option<CodecArm>) -> Self {
+        self.codec = codec;
+        self
     }
 
     /// Expect model payloads (#2058) when `model_payload` is set.
@@ -4246,6 +4472,7 @@ impl CompactSenderTable {
                     index,
                     CompactSender::new(player, epoch, covered, predecessors),
                 );
+                self.highest_index = self.highest_index.max(Some(index));
                 Ok(())
             }
         }
@@ -4254,8 +4481,31 @@ impl CompactSenderTable {
     /// Replace the senders with a snapshot's. The run's expected delivery
     /// stays: it belongs to the session, not to the room.
     fn replace(&mut self, players: &[PlayerInfo]) -> Result<(), String> {
-        self.senders = Self::from_snapshot(players)?.senders;
+        let table = Self::from_snapshot(players)?;
+        self.senders = table.senders;
+        self.highest_index = self.highest_index.max(table.highest_index);
+        self.streams.clear();
         Ok(())
+    }
+
+    /// The highest room index that this session knows, its own included.
+    pub(crate) fn highest_index(&self) -> Option<u32> {
+        self.highest_index
+    }
+
+    /// Decode one `zstd_stream` body from the sender at `index` (#2058).
+    fn decode_stream(&mut self, index: u32, body: &[u8], reset: bool) -> Result<Vec<u8>, String> {
+        if !self.senders.contains_key(&index) {
+            return Err(format!(
+                "zstd_stream frame names sender_index {index}, which no announcement in this \
+                 session named or which has retired"
+            ));
+        }
+        let decoder = match self.streams.entry(index) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(StreamDecoder::new()?),
+        };
+        decoder.decode(body, reset, MAX_DECODED_PAYLOAD_BYTES)
     }
 
     /// Cover `from..=to` for every index of `player`'s `epoch` and retire the
@@ -4410,13 +4660,14 @@ fn record_compact_delivery(
         });
         false
     };
-    let (sender_index, seq, delivery, payload) = match decode_compact_server_frame(wire) {
-        // The runner never negotiates game-data codecs (#2057), so a codec
-        // frame is a server fault, never plain data.
+    let codec_run = senders.expected.and_then(|expected| expected.codec);
+    let (sender_index, seq, delivery, codec, body) = match decode_compact_server_frame(wire) {
+        // A run without a codec arm never negotiates game-data codecs
+        // (#2057), so a codec frame is a server fault, never plain data.
         Ok(CompactServerFrame::Broadcast {
             codec: Some(section),
             ..
-        }) => {
+        }) if codec_run.is_none() => {
             return fault(format!(
                 "codec frame ({:?}) in a run without game-data codecs",
                 section.codec
@@ -4428,8 +4679,8 @@ fn record_compact_delivery(
             sender_index,
             seq,
             payload,
-            codec: None,
-        }) => (sender_index, seq, delivery, payload),
+            codec,
+        }) => (sender_index, seq, delivery, codec, payload),
         Ok(CompactServerFrame::Broadcast { encoding, .. }) => {
             return fault(format!(
                 "compact frame carries a {encoding:?} payload; the run negotiated MessagePack"
@@ -4457,6 +4708,32 @@ fn record_compact_delivery(
             expected.class
         ));
     }
+    // A codec run (#2058) decodes each body; the decoded payload takes the
+    // plain path below, and its digest names its exact bytes.
+    let decoded = match (codec_run, codec) {
+        (None, _) => std::borrow::Cow::Borrowed(body),
+        (Some(arm), None) => return fault(format!("plain compact frame in a {arm:?} codec run")),
+        (Some(arm), Some(section)) if section.codec != arm.wire() || section.batch => {
+            return fault(format!("codec section {section:?} in a {arm:?} codec run"))
+        }
+        (Some(CodecArm::Zstd), Some(section)) => {
+            if section.reset_basis.is_some() {
+                return fault("a zstd frame carries a reset".to_string());
+            }
+            match decode_zstd(body, MAX_DECODED_PAYLOAD_BYTES) {
+                Ok(decoded) => std::borrow::Cow::Owned(decoded),
+                Err(detail) => return fault(detail),
+            }
+        }
+        (Some(CodecArm::ZstdStream), Some(section)) => {
+            match senders.decode_stream(sender_index, body, section.reset_basis.is_some()) {
+                Ok(decoded) => std::borrow::Cow::Owned(decoded),
+                Err(detail) => return fault(detail),
+            }
+        }
+    };
+    let payload: &[u8] = &decoded;
+    let payload_digest = codec_run.map_or(0, |_| crate::records::payload_digest(payload));
     // A model payload (#2058) carries only the send sequence; the sender
     // index names the sender.
     let message_pack_ledger = (!expected.model_payload)
@@ -4505,6 +4782,7 @@ fn record_compact_delivery(
         received_us,
         application_bytes: count_u64(payload.len()),
         encoded_frame_body_bytes: count_u64(wire.len()),
+        payload_digest,
     }
     .record(recipient, registry, log)
 }
@@ -4598,6 +4876,7 @@ pub(crate) async fn handle_inbound(
                 received_us,
                 application_bytes: frame.data.application_bytes(),
                 encoded_frame_body_bytes: count_u64(text.len()),
+                payload_digest: 0,
             }
             .record(recipient, registry, log);
         }
@@ -4619,6 +4898,7 @@ pub(crate) async fn handle_inbound(
                         json_byte_count(&data).expect("received JSON value serializes"),
                     ),
                     encoded_frame_body_bytes: count_u64(text.len()),
+                    payload_digest: 0,
                 }
                 .record(recipient, registry, log);
             }

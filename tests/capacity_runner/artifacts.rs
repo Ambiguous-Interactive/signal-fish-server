@@ -68,9 +68,12 @@ use crate::schedule::build_run_shape;
 /// payload-size check from them. Version 15 is version 14 with room-spool
 /// capture. Version 16 is a payload-model run (#2058): the config records the
 /// model, each role sends at its model period, each receipt's size is checked
-/// against its own send, and the summary adds `room_rates`. Version 17 is
-/// version 16 with room-spool capture. A run without a payload model keeps
-/// version 14 or 15.
+/// against its own send, and the summary adds `room_rates`. A codec run
+/// (#2058) also writes version 16: the config records the codec arm, sends
+/// and decoded receipts record a payload digest, and the oracle checks each
+/// receipt's digest against its send. Version 17 is version 16 with
+/// room-spool capture. A run without a payload model or a codec keeps version
+/// 14 or 15.
 pub const SCHEMA_VERSION: u64 = 14;
 const ROOM_SPOOL_SCHEMA_VERSION: u64 = 15;
 const MODEL_SCHEMA_VERSION: u64 = 16;
@@ -621,11 +624,11 @@ pub fn write_manifest(
     room_spool_budget_bytes: Option<u64>,
 ) -> Result<(), String> {
     let manifest = Manifest {
-        schema_version: match (room_spool_budget_bytes, config.payload_model) {
-            (Some(_), None) => ROOM_SPOOL_SCHEMA_VERSION,
-            (None, None) => SCHEMA_VERSION,
-            (Some(_), Some(_)) => MODEL_ROOM_SPOOL_SCHEMA_VERSION,
-            (None, Some(_)) => MODEL_SCHEMA_VERSION,
+        schema_version: match (room_spool_budget_bytes, config.uses_game_payloads()) {
+            (Some(_), false) => ROOM_SPOOL_SCHEMA_VERSION,
+            (None, false) => SCHEMA_VERSION,
+            (Some(_), true) => MODEL_ROOM_SPOOL_SCHEMA_VERSION,
+            (None, true) => MODEL_SCHEMA_VERSION,
         },
         run_id: run_id.to_string(),
         created_at_rfc3339: jiff::Timestamp::now()
@@ -1135,7 +1138,7 @@ pub fn replay(output_dir: &Path) -> Result<OutcomeSummary, String> {
 
 fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<OutcomeSummary, String> {
     let manifest = read_manifest_with_limits(&output_dir.join(MANIFEST_FILE), limits)?;
-    let model = manifest.config.payload_model.is_some();
+    let model = manifest.config.uses_game_payloads();
     match (
         manifest.schema_version,
         manifest.room_spool_budget_bytes,

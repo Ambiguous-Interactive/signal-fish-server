@@ -86,6 +86,11 @@ pub enum InvalidReason {
         count: u64,
         first: PayloadSizeViolation,
     },
+    /// A decoded codec receipt (#2058) holds other bytes than its send.
+    PayloadDigestMismatch {
+        count: u64,
+        first: PayloadDigestViolation,
+    },
     /// A raw byte total exceeded the summary integer range.
     PayloadByteTotalOverflow {
         count: u64,
@@ -350,6 +355,17 @@ pub struct PayloadSizeViolation {
     pub expected_application_bytes: u32,
 }
 
+/// The first codec receipt whose decoded payload differs from its send
+/// (#2058). `sent_digest` is `None` when the receipt has no send.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PayloadDigestViolation {
+    pub sender: String,
+    pub recipient: String,
+    pub seq: u64,
+    pub sent_digest: Option<u64>,
+    pub received_digest: u64,
+}
+
 /// Observed byte sizes. Empty populations have zero minimum and maximum.
 /// Totals saturate only when the verdict records `PayloadByteTotalOverflow`.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
@@ -457,13 +473,15 @@ pub struct RoomRates {
     pub egress: DirectionRate,
 }
 
-/// The rates per room-second of a payload-model run, or `None` for any
-/// other run (its summary keeps its schema).
+/// The rates per room-second of a payload-model or codec run, or `None` for
+/// any other run (its summary keeps its schema).
 pub fn room_rates_for(
     config: &crate::config::RunConfig,
     payload: &PayloadBytes,
 ) -> Option<RoomRates> {
-    config.payload_model?;
+    if config.payload_model.is_none() && config.game_data_codec.is_none() {
+        return None;
+    }
     let measured_seconds = config.duration.as_secs_f64();
     let room_seconds = f64::from(config.rooms) * measured_seconds;
     if room_seconds <= 0.0 {
@@ -2143,7 +2161,8 @@ fn raw_event_evidence(
                      application: u64,
                      encoded: u64,
                      overflow: bool,
-                     receipt_index: Option<usize>| {
+                     receipt_index: Option<usize>,
+                     compressed: bool| {
         let expected = expected_size(direction, sender, seq);
         let expected_application_bytes = expected
             .and_then(|bytes| u32::try_from(bytes).ok())
@@ -2168,9 +2187,10 @@ fn raw_event_evidence(
                 violation()
             });
         }
-        // Current formats contain the full application value in their body.
+        // Current formats contain the full application value in their body,
+        // except a codec frame (#2058), whose body is the compressed value.
         // Do not infer an envelope size: actual encoded sizes are raw evidence.
-        if encoded < application || encoded == 0 {
+        if (encoded < application && !compressed) || encoded == 0 {
             invalid_bodies.0 += 1;
             invalid_bodies.1.get_or_insert_with(|| {
                 position.body = receipt_index;
@@ -2195,8 +2215,10 @@ fn raw_event_evidence(
             sent.encoded_frame_body_bytes,
             overflow,
             None,
+            sent.payload_digest != 0,
         );
     }
+    let mut digest_mismatches = (0_u64, None);
     for (ordinal, receipt) in records.receipts.iter().enumerate() {
         let timing = foreign
             .and_then(|timings| timings.get(&ordinal))
@@ -2237,7 +2259,26 @@ fn raw_event_evidence(
             receipt.encoded_frame_body_bytes,
             overflow,
             Some(ordinal),
+            receipt.payload_digest != 0,
         );
+        // A decoded codec receipt (#2058) holds exactly its send's bytes.
+        if receipt.payload_digest != 0 {
+            let sent_digest = sent_by_key
+                .get(&receipt.sender, receipt.seq)
+                .map(|sent| sent.payload_digest);
+            if sent_digest != Some(receipt.payload_digest) {
+                digest_mismatches.0 += 1;
+                digest_mismatches
+                    .1
+                    .get_or_insert_with(|| PayloadDigestViolation {
+                        sender: receipt.sender.to_string(),
+                        recipient: receipt.recipient.to_string(),
+                        seq: receipt.seq,
+                        sent_digest,
+                        received_digest: receipt.payload_digest,
+                    });
+            }
+        }
     }
     // Unidentified deliveries are structured raw faults rather than fabricated
     // receipt keys. They still contribute observed bytes and size validation.
@@ -2261,6 +2302,7 @@ fn raw_event_evidence(
                 *encoded_frame_body_bytes,
                 overflow,
                 None,
+                false,
             );
         }
     }
@@ -2285,6 +2327,12 @@ fn raw_event_evidence(
     if let Some(first) = invalid_bodies.1 {
         reasons.push(InvalidReason::InvalidEncodedFrameBodySize {
             count: invalid_bodies.0,
+            first,
+        });
+    }
+    if let Some(first) = digest_mismatches.1 {
+        reasons.push(InvalidReason::PayloadDigestMismatch {
+            count: digest_mismatches.0,
             first,
         });
     }
@@ -8685,6 +8733,7 @@ mod coverage_tests {
                     application_bytes: 96,
                     encoded_frame_body_bytes: 150,
                     phase: send.phase,
+                    payload_digest: 0,
                 });
                 records.gaps.push(GapEvent {
                     sender: sender.clone(),
