@@ -821,12 +821,17 @@ impl RunConfig {
         self.payload_model.is_some() || self.game_data_codec.is_some()
     }
 
-    /// How the oracle checks application sizes: the configured size, or in
-    /// a payload-model run the size of each delivery's own send.
-    pub fn payload_size_rule(&self) -> crate::oracle::PayloadSizeRule {
-        match self.payload_model {
+    /// How the oracle checks each event's payload: sizes by the configured
+    /// size, or in a payload-model run by each delivery's own send; and in a
+    /// codec run (#2058) the payload digests.
+    pub fn payload_rule(&self) -> crate::oracle::PayloadRule {
+        let size = match self.payload_model {
             Some(_) => crate::oracle::PayloadSizeRule::AsSent,
             None => crate::oracle::PayloadSizeRule::Exact(self.payload_bytes),
+        };
+        crate::oracle::PayloadRule {
+            size,
+            digests: self.game_data_codec.is_some(),
         }
     }
 

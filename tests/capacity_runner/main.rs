@@ -2941,19 +2941,38 @@ async fn codec_cells_deliver_exact_decoded_payloads_and_replay() {
             tampered.path().join(artifacts::MANIFEST_FILE),
         )
         .expect("copy manifest");
-        let mut changed = records.clone();
-        changed.receipts[0].payload_digest ^= 1;
-        artifacts::write_deliveries(tampered.path(), &changed).expect("tampered deliveries");
-        let replay = artifacts::replay(tampered.path()).expect("tampered replay");
-        assert!(!replay.valid, "{label}");
-        assert!(
-            replay.reasons.iter().any(|reason| matches!(
-                reason,
-                oracle::InvalidReason::PayloadDigestMismatch { count: 1, .. }
-            )),
-            "{label}: {:?}",
-            replay.reasons
-        );
+        // One receipt with other bytes, one receipt whose digest is gone,
+        // and a run whose digests are all gone: each is invalid.
+        let mut other_bytes = records.clone();
+        other_bytes.receipts[0].payload_digest ^= 1;
+        let mut dropped = records.clone();
+        dropped.receipts[0].payload_digest = 0;
+        let mut stripped = records.clone();
+        for sent in &mut stripped.sent {
+            sent.payload_digest = 0;
+        }
+        for receipt in &mut stripped.receipts {
+            receipt.payload_digest = 0;
+        }
+        let events = config::count_u64(records.sent.len() + records.receipts.len());
+        for (case, changed, count) in [
+            ("other bytes", other_bytes, 1),
+            ("dropped digest", dropped, 1),
+            ("stripped digests", stripped, events),
+        ] {
+            artifacts::write_deliveries(tampered.path(), &changed).expect("tampered deliveries");
+            let replay = artifacts::replay(tampered.path()).expect("tampered replay");
+            assert!(!replay.valid, "{label}: {case}");
+            assert!(
+                replay.reasons.iter().any(|reason| matches!(
+                    reason,
+                    oracle::InvalidReason::PayloadDigestMismatch { count: found, .. }
+                        if *found == count
+                )),
+                "{label}: {case}: {:?}",
+                replay.reasons
+            );
+        }
     }
 }
 

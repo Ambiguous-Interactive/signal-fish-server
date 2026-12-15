@@ -43,7 +43,7 @@ use crate::artifacts::{
     self, BuildIdentity, ConfigProvenance, IntervalSample, SamplerTiming, ServerIdentity,
     WorkloadShape,
 };
-use crate::codec::{decode_zstd, encode_zstd, StreamDecoder, StreamEncoder};
+use crate::codec::{decode_zstd, StreamDecoder, StreamEncoder, ZstdEncoder};
 use crate::config::{
     count_u64, count_usize, default_latest_keys, micros, ChurnSchedule, CodecArm, DeliveryClass,
     Encoding, Experiment, PayloadShape, RunConfig, SendPause,
@@ -1785,7 +1785,7 @@ pub(super) async fn run_with_capture(
                 &roster,
                 &records,
                 micros(config.generator_lag_bound),
-                config.payload_size_rule(),
+                config.payload_rule(),
                 config.delivery_class,
                 &churn_plan,
                 config.experiment,
@@ -3225,6 +3225,9 @@ struct SenderCodec {
     arm: CodecArm,
     /// The `zstd_stream` encoder; `None` for `zstd`.
     stream: Option<StreamEncoder>,
+    /// The `zstd` encoder, one context for every send; `None` for
+    /// `zstd_stream`.
+    zstd: Option<ZstdEncoder>,
     /// The next `zstd_stream` frame must reset: true at the start of each
     /// session (a new incarnation has no stream on the server).
     reset_needed: bool,
@@ -3232,13 +3235,14 @@ struct SenderCodec {
 
 impl SenderCodec {
     fn new(arm: CodecArm) -> Result<Self, String> {
-        let stream = match arm {
-            CodecArm::Zstd => None,
-            CodecArm::ZstdStream => Some(StreamEncoder::new()?),
+        let (stream, zstd) = match arm {
+            CodecArm::Zstd => (None, Some(ZstdEncoder::new()?)),
+            CodecArm::ZstdStream => (Some(StreamEncoder::new()?), None),
         };
         Ok(Self {
             arm,
             stream,
+            zstd,
             reset_needed: true,
         })
     }
@@ -3276,7 +3280,11 @@ fn encode_compact_send(
         (CodecArm::ZstdStream, None) => return Err("the zstd_stream encoder is gone".to_string()),
         (CodecArm::Zstd, _) => (
             CompactCodecSection::new(codec.arm.wire()),
-            encode_zstd(payload)?,
+            codec
+                .zstd
+                .as_mut()
+                .ok_or_else(|| "the zstd encoder is gone".to_string())?
+                .encode(payload)?,
         ),
     };
     let mut frame = Vec::with_capacity(COMPACT_CLIENT_ENVELOPE_MAX_LEN + 6 + body.len());

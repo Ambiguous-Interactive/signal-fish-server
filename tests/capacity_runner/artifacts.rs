@@ -1217,7 +1217,7 @@ fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<Outcome
         &roster,
         &records,
         micros(manifest.config.generator_lag_bound),
-        manifest.config.payload_size_rule(),
+        manifest.config.payload_rule(),
         manifest.config.delivery_class,
         &churn,
         manifest.config.experiment,

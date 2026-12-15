@@ -57,21 +57,47 @@ fn read_varint(bytes: &[u8]) -> Result<(u32, usize), String> {
     Err("zstd body: truncated length varint".to_string())
 }
 
-/// Encode a `zstd` body.
+/// A reusable `zstd` body encoder: one compression context for every body
+/// of a sender, as a client keeps one.
+pub(crate) struct ZstdEncoder {
+    compressor: zstd::bulk::Compressor<'static>,
+}
+
+impl ZstdEncoder {
+    pub(crate) fn new() -> Result<Self, String> {
+        let mut compressor =
+            zstd::bulk::Compressor::new(CODEC_LEVEL).map_err(|error| format!("zstd: {error}"))?;
+        compressor
+            .context_mut()
+            .set_parameter(CParameter::ContentSizeFlag(false))
+            .map_err(|code| format!("zstd parameter: {code}"))?;
+        Ok(Self { compressor })
+    }
+
+    /// Encode one `zstd` body: the length varint and one zstd frame.
+    pub(crate) fn encode(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let frame = self
+            .compressor
+            .compress(payload)
+            .map_err(|error| format!("zstd: {error}"))?;
+        let mut body = Vec::with_capacity(5 + frame.len());
+        write_varint(&mut body, u64::try_from(payload.len()).unwrap_or(u64::MAX));
+        body.extend_from_slice(&frame);
+        Ok(body)
+    }
+}
+
+impl std::fmt::Debug for ZstdEncoder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ZstdEncoder")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Encode one `zstd` body with a new context.
 pub(crate) fn encode_zstd(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut compressor =
-        zstd::bulk::Compressor::new(CODEC_LEVEL).map_err(|error| format!("zstd: {error}"))?;
-    compressor
-        .context_mut()
-        .set_parameter(CParameter::ContentSizeFlag(false))
-        .map_err(|code| format!("zstd parameter: {code}"))?;
-    let frame = compressor
-        .compress(payload)
-        .map_err(|error| format!("zstd: {error}"))?;
-    let mut body = Vec::with_capacity(5 + frame.len());
-    write_varint(&mut body, u64::try_from(payload.len()).unwrap_or(u64::MAX));
-    body.extend_from_slice(&frame);
-    Ok(body)
+    ZstdEncoder::new()?.encode(payload)
 }
 
 /// Decode a `zstd` body. A body that claims or decodes to more than
@@ -260,8 +286,11 @@ mod tests {
 
     #[test]
     fn zstd_bodies_round_trip_and_name_their_length() {
+        let mut reused = ZstdEncoder::new().expect("zstd encoder");
         for payload in payloads().iter().chain([&Vec::new()]) {
             let body = encode_zstd(payload).expect("encode");
+            // A reused context writes the same body.
+            assert_eq!(reused.encode(payload).expect("reused encode"), body);
             let (claimed, _) = read_varint(&body).expect("prefix");
             assert_eq!(claimed, u32::try_from(payload.len()).expect("fits"));
             assert_eq!(decode_zstd(&body, payload.len()).expect("decode"), *payload);
