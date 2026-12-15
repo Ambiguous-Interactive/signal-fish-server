@@ -3250,7 +3250,9 @@ async fn peer_task(
     let mut session: Option<(WsSink, WsReceiver)> = Some((initial.0, initial.1));
     // A `v3-compact` session's sender-index table. Each rejoin is a new
     // connection whose snapshot starts a new table.
-    let mut compact_senders = initial.4;
+    let expected_delivery =
+        ExpectedCompactDelivery::new(facts.delivery_class, facts.latest_keys_per_sender);
+    let mut compact_senders = initial.4.map(|table| table.expecting(expected_delivery));
     let mut sends = plan.sends.iter().peekable();
     let mut churn_cursor = 0usize;
     // Generator failure stops sends for every later incarnation. Keep the
@@ -3313,7 +3315,7 @@ async fn peer_task(
                 {
                     Ok((next_sink, next_rx, player_id, tails, senders)) => {
                         incarnation += 1;
-                        compact_senders = senders;
+                        compact_senders = senders.map(|table| table.expecting(expected_delivery));
                         if let Some(progress) = &facts.progress {
                             progress.enter("active", incarnation);
                         }
@@ -3970,9 +3972,53 @@ impl CompactSender {
 #[derive(Debug, Default)]
 pub(crate) struct CompactSenderTable {
     senders: std::collections::HashMap<u32, CompactSender>,
+    /// The delivery every frame must carry; `None` until the session sets
+    /// it, and a frame before that is a fault.
+    expected: Option<ExpectedCompactDelivery>,
+}
+
+/// The delivery a `v3-compact` recipient expects on each frame (#2049): the
+/// run's class, and for `latest` the key that the sender derives from its
+/// ledger seq (the send path's round robin). A frame with any other delivery
+/// is a fault, so a run cannot pass while it measures another contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExpectedCompactDelivery {
+    class: DeliveryClass,
+    latest_keys_per_sender: u32,
+}
+
+impl ExpectedCompactDelivery {
+    pub(crate) fn new(class: DeliveryClass, latest_keys_per_sender: u32) -> Self {
+        Self {
+            class,
+            latest_keys_per_sender,
+        }
+    }
+
+    /// The delivery of the frame that carries ledger seq `ledger_seq`.
+    fn for_ledger_seq(self, ledger_seq: u64) -> Result<CompactDelivery, String> {
+        match self.class {
+            DeliveryClass::Reliable => Ok(CompactDelivery::Reliable),
+            DeliveryClass::Volatile => Ok(CompactDelivery::Volatile),
+            DeliveryClass::Latest => {
+                let key = ledger_seq
+                    .checked_rem(u64::from(self.latest_keys_per_sender))
+                    .ok_or_else(|| "latest_keys_per_sender is 0".to_string())?;
+                u32::try_from(key)
+                    .map(|key| CompactDelivery::Latest { key })
+                    .map_err(|error| error.to_string())
+            }
+        }
+    }
 }
 
 impl CompactSenderTable {
+    /// Set the delivery every later frame must carry.
+    pub(crate) fn expecting(mut self, expected: ExpectedCompactDelivery) -> Self {
+        self.expected = Some(expected);
+        self
+    }
+
     /// The table a join snapshot starts. A compact recipient's snapshot
     /// names every member's index; a missing or repeated index is a
     /// protocol violation.
@@ -4177,14 +4223,15 @@ fn record_compact_delivery(
         });
         false
     };
-    let (sender_index, seq, payload) = match decode_compact_server_frame(wire) {
+    let (sender_index, seq, delivery, payload) = match decode_compact_server_frame(wire) {
         Ok(CompactServerFrame::Broadcast {
             encoding: GameDataEncoding::MessagePack,
+            delivery,
             sender_index,
             seq,
             payload,
             ..
-        }) => (sender_index, seq, payload),
+        }) => (sender_index, seq, delivery, payload),
         Ok(CompactServerFrame::Broadcast { encoding, .. }) => {
             return fault(format!(
                 "compact frame carries a {encoding:?} payload; the run negotiated MessagePack"
@@ -4195,13 +4242,29 @@ fn record_compact_delivery(
         }
         Err(error) => return fault(format!("compact frame: {error}")),
     };
+    let Some(expected) = senders.expected else {
+        return fault("the compact session has no expected delivery".to_string());
+    };
+    let ledger = decode_message_pack_ledger(payload);
+    // A payload without a ledger is a fault of the receipt below.
+    if let Some((_, ledger_seq)) = ledger {
+        match expected.for_ledger_seq(ledger_seq) {
+            Ok(wanted) if wanted == delivery => {}
+            Ok(wanted) => {
+                return fault(format!(
+                    "compact frame carries delivery {delivery:?}; the run sends {wanted:?}"
+                ))
+            }
+            Err(detail) => return fault(detail),
+        }
+    }
     let from_player = match senders.resolve(sender_index, seq) {
         Ok(player) => player,
         Err(detail) => return fault(detail),
     };
     GameDataReceipt {
         from_player,
-        ledger: decode_message_pack_ledger(payload),
+        ledger,
         server_seq: Some(seq),
         received_us,
         application_bytes: count_u64(payload.len()),
@@ -9190,11 +9253,35 @@ mod compact_tests {
             .await
         );
         let mut expected = Vec::new();
-        for (index, sender, seq, delivery) in [
-            (3, "r0p0", 0, CompactDelivery::Reliable),
-            (130, "r0p2", 0, CompactDelivery::Latest { key: 7 }),
-            (3, "r0p0", 1, CompactDelivery::Volatile),
+        // A run has one class; each frame here sets the class it was sent
+        // with. Latest: ledger seq 7 with 8 keys per sender is key 7.
+        for (index, sender, seq, delivery, class, keys) in [
+            (
+                3,
+                "r0p0",
+                0,
+                CompactDelivery::Reliable,
+                DeliveryClass::Reliable,
+                1,
+            ),
+            (
+                130,
+                "r0p2",
+                7,
+                CompactDelivery::Latest { key: 7 },
+                DeliveryClass::Latest,
+                8,
+            ),
+            (
+                3,
+                "r0p0",
+                1,
+                CompactDelivery::Volatile,
+                DeliveryClass::Volatile,
+                1,
+            ),
         ] {
+            table.expected = Some(ExpectedCompactDelivery::new(class, keys));
             let ledger = MessagePackOutgoingLedger::new(sender, 96).expect("ledger");
             let payload = binary_body(ledger.encode(seq).0);
             let wire = server_frame(delivery, index, seq + 1, &payload);
@@ -9250,6 +9337,66 @@ mod compact_tests {
             ),
             (2, 3, 4)
         );
+    }
+
+    /// #2049: each compact frame must carry the run's delivery: its class,
+    /// and for `latest` the key that the sender derives from the ledger seq.
+    /// Any other delivery, or a session with no expected delivery, is a
+    /// fault that ends the session, never a receipt.
+    #[tokio::test]
+    async fn compact_frames_must_carry_the_runs_delivery() {
+        let player_id = PlayerId::new_v4();
+        let recipient: ReceiptName = "r0p1".into();
+        let registry: SenderRegistry = Arc::new(dashmap::DashMap::from_iter([(
+            player_id,
+            ("r0p0".into(), 1),
+        )]));
+        let epoch = Instant::now();
+        let ledger = binary_body(
+            MessagePackOutgoingLedger::new("r0p0", 96)
+                .expect("ledger")
+                .encode(5)
+                .0,
+        );
+        let reliable = Some(ExpectedCompactDelivery::new(DeliveryClass::Reliable, 1));
+        // Ledger seq 5 with 4 keys per sender is key 1.
+        let latest = Some(ExpectedCompactDelivery::new(DeliveryClass::Latest, 4));
+        for (expected, delivery, survives) in [
+            (reliable, CompactDelivery::Reliable, true),
+            (reliable, CompactDelivery::Volatile, false),
+            (reliable, CompactDelivery::Latest { key: 1 }, false),
+            (latest, CompactDelivery::Latest { key: 1 }, true),
+            (latest, CompactDelivery::Latest { key: 2 }, false),
+            (latest, CompactDelivery::Reliable, false),
+            (None, CompactDelivery::Reliable, false),
+        ] {
+            let mut table = CompactSenderTable::from_snapshot(&[player(player_id, Some(0), None)])
+                .expect("snapshot");
+            table.expected = expected;
+            let log = Arc::new(EventLog::new());
+            let survived = handle_compact_inbound(
+                &recipient,
+                Ok(Message::Binary(
+                    server_frame(delivery, 0, 6, &ledger).into(),
+                )),
+                &mut table,
+                &registry,
+                epoch,
+                &log,
+                NO_EXPERIMENT,
+            )
+            .await;
+            let records = log.take_records();
+            let context = format!("{expected:?}, {delivery:?}");
+            assert_eq!(survived, survives, "{context}");
+            assert_eq!(
+                records.faults.is_empty(),
+                survives,
+                "{context}: {:?}",
+                records.faults
+            );
+            assert_eq!(records.receipts.len(), usize::from(survives), "{context}");
+        }
     }
 
     /// #2049: an unknown sender index, a malformed or addressed compact
@@ -9347,7 +9494,8 @@ mod compact_tests {
             ),
         ] {
             let mut table = CompactSenderTable::from_snapshot(&[player(player_id, Some(0), None)])
-                .expect("snapshot");
+                .expect("snapshot")
+                .expecting(ExpectedCompactDelivery::new(DeliveryClass::Reliable, 1));
             let log = Arc::new(EventLog::new());
             let survived = handle_compact_inbound(
                 &recipient,
