@@ -242,6 +242,9 @@ serial_test = "4.0.1"
 tower = { version = "0.5.3", features = ["util"] }
 proptest = "1.12.0"
 criterion = "0.8.2"
+# The capacity runner's codec arms (#2058) encode and decode `zstd` and
+# `zstd_stream` game-data bodies, as the SDKs do; the server never decodes them.
+zstd = { version = "0.14.5", default-features = false }
 stats_alloc = "0.1.10"
 libtest-mimic = "0.8.2"
 syn = { version = "3.0.9", features = ["full", "visit"] }
