@@ -760,6 +760,12 @@ impl RunConfig {
         micros(self.duration).div_ceil(self.period_micros_for(player))
     }
 
+    /// Whether senders send at `send_rate_per_sender`. A payload-model run
+    /// (#2058) sends each role at its model rate and ignores the setting.
+    pub fn uses_send_rate(&self) -> bool {
+        self.payload_model.is_none()
+    }
+
     /// How the oracle checks application sizes: the configured size, or in
     /// a payload-model run the size of each delivery's own send.
     pub fn payload_size_rule(&self) -> crate::oracle::PayloadSizeRule {
@@ -791,11 +797,13 @@ impl RunConfig {
     }
 
     pub fn validate_planned_record_budget(&self) -> Result<u64, String> {
-        if !self.send_rate_per_sender.is_finite() || self.send_rate_per_sender <= 0.0 {
-            return Err("send rate must be finite and positive".to_string());
+        if self.uses_send_rate() {
+            if !self.send_rate_per_sender.is_finite() || self.send_rate_per_sender <= 0.0 {
+                return Err("send rate must be finite and positive".to_string());
+            }
+            Duration::try_from_secs_f64(1.0 / self.send_rate_per_sender)
+                .map_err(|_| "send period exceeds the run clock".to_string())?;
         }
-        Duration::try_from_secs_f64(1.0 / self.send_rate_per_sender)
-            .map_err(|_| "send period exceeds the run clock".to_string())?;
         if self.warmup.as_micros() > u128::from(u64::MAX)
             || self.duration.as_micros() > u128::from(u64::MAX)
         {

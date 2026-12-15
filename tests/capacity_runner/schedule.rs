@@ -675,11 +675,14 @@ fn sender_timing(
 }
 
 pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
-    if !config.send_rate_per_sender.is_finite() || config.send_rate_per_sender <= 0.0 {
-        return Err("send rate must be finite and positive".to_string());
+    // A payload-model run (#2058) ignores the send rate.
+    if config.uses_send_rate() {
+        if !config.send_rate_per_sender.is_finite() || config.send_rate_per_sender <= 0.0 {
+            return Err("send rate must be finite and positive".to_string());
+        }
+        std::time::Duration::try_from_secs_f64(1.0 / config.send_rate_per_sender)
+            .map_err(|_| "send period exceeds the run clock".to_string())?;
     }
-    std::time::Duration::try_from_secs_f64(1.0 / config.send_rate_per_sender)
-        .map_err(|_| "send period exceeds the run clock".to_string())?;
     if !(1..=RunConfig::MAX_ROOMS).contains(&config.rooms) {
         return Err(format!(
             "schedule rooms must be in 1..={}",

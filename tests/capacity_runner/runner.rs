@@ -760,7 +760,7 @@ pub(super) async fn run_with_capture(
             "players_per_room must be at least 2 (a solo peer has no recipients)".to_string(),
         );
     }
-    if config.send_rate_per_sender <= 0.0 {
+    if config.uses_send_rate() && config.send_rate_per_sender <= 0.0 {
         return Err("send_rate_per_sender must be positive".to_string());
     }
     if config.payload_bytes == 0 {
