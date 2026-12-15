@@ -760,6 +760,12 @@ pub(super) async fn run_with_capture(
             "players_per_room must be at least 2 (a solo peer has no recipients)".to_string(),
         );
     }
+    // Every run records its rate in the manifest, and JSON has no
+    // non-finite number: replay could not read the manifest back. A run with
+    // ledger payloads also needs a positive rate.
+    if !config.send_rate_per_sender.is_finite() {
+        return Err("send_rate_per_sender must be finite".to_string());
+    }
     if config.uses_ledger_payloads() && config.send_rate_per_sender <= 0.0 {
         return Err("send_rate_per_sender must be positive".to_string());
     }

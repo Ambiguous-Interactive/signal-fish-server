@@ -2861,6 +2861,19 @@ async fn payload_model_mismatches_are_refused_before_any_spawn() {
         .await
         .expect_err("float-heavy model run");
     assert!(error.contains("replaces the payload shape"), "{error}");
+    // A model run ignores a finite rate, but the manifest records the rate,
+    // and JSON has no non-finite number.
+    for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut mismatch = config.clone();
+        mismatch.send_rate_per_sender = rate;
+        let error = runner::run(mismatch)
+            .await
+            .expect_err("non-finite rate in a model run");
+        assert!(
+            error.contains("send_rate_per_sender must be finite"),
+            "{error}"
+        );
+    }
     assert!(!probe.path().join("not-created").exists());
 }
 
