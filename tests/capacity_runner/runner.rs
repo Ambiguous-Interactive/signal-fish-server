@@ -911,20 +911,29 @@ pub(super) async fn run_with_capture(
     // A payload-model run (#2058) sends model frames in compact frames: it
     // needs `v3-compact`, the default contract, and the padding shape (the
     // model replaces the shape; a float-heavy setting would be ignored).
-    if config.payload_model.is_some() {
+    // A corpus run (#2058) replays captured frames the same way.
+    if config.frame_payloads() {
+        let kind = if config.payload_corpus.is_some() {
+            "corpus"
+        } else {
+            "payload-model"
+        };
+        if config.payload_model.is_some() && config.payload_corpus.is_some() {
+            return Err("a run has a payload model or a corpus, not both".to_string());
+        }
         if config.encoding != Encoding::V3Compact {
             return Err(format!(
-                "a payload-model run requires encoding \"v3-compact\" (got {:?})",
+                "a {kind} run requires encoding \"v3-compact\" (got {:?})",
                 config.encoding
             ));
         }
         if config.experiment.is_some() {
-            return Err("a payload-model run has no contract experiment".to_string());
+            return Err(format!("a {kind} run has no contract experiment"));
         }
         if config.payload_shape != PayloadShape::Padding {
-            return Err(
-                "a payload-model run replaces the payload shape: leave it \"padding\"".to_string(),
-            );
+            return Err(format!(
+                "a {kind} run replaces the payload shape: leave it \"padding\""
+            ));
         }
     }
     if config.encoding == Encoding::V3Compact && config.payload_shape != PayloadShape::Padding {
@@ -1072,7 +1081,7 @@ pub(super) async fn run_with_capture(
     // cross-talk).
     config.room_code_prefix = Some(room_code_prefix(&run_id));
     let (plans, churn_plan) = build_run_shape(&config)?;
-    if config.payload_model.is_none() {
+    if !config.frame_payloads() {
         validate_payload_size(
             &plans,
             config.payload_bytes,
@@ -1080,6 +1089,9 @@ pub(super) async fn run_with_capture(
             config.encoding,
         )?;
     }
+    // A corpus run loads its capture once, before any spawn, and refuses a
+    // file that changed since the config recorded it.
+    let payload_frames = PayloadFrames::for_run(&config)?;
     let roster: Vec<(String, u32)> = plans
         .iter()
         .map(|plan| (plan.name.clone(), plan.room))
@@ -1192,8 +1204,9 @@ pub(super) async fn run_with_capture(
         scheduled_sends_per_sender: plans.first().map_or(0, |plan| count_u64(plan.sends.len())),
         warmup_sends_per_sender: config.warmup_sends_for(0),
         measured_sends_per_sender: config.measured_sends_for(0),
-        // A payload-model run sends each role at its own rate.
-        per_player: if config.payload_model.is_some() {
+        // A payload-model run sends each role at its own rate, and a corpus
+        // run each track at its own rate.
+        per_player: if config.frame_payloads() {
             (0..config.players_per_room)
                 .map(|player| crate::artifacts::PlayerSends {
                     player,
@@ -1602,7 +1615,7 @@ pub(super) async fn run_with_capture(
                 players_per_room: config.players_per_room,
                 payload_bytes: config.payload_bytes,
                 payload_shape: config.payload_shape,
-                payload_model: config.payload_model.map(|model| (model, config.seed)),
+                payload_frames: payload_frames.clone(),
                 delivery_class: config.delivery_class,
                 latest_keys_per_sender: config.latest_keys_per_sender,
                 generator_lag_bound_us: micros(config.generator_lag_bound),
@@ -3220,6 +3233,35 @@ fn encode_compact_payload(
 /// The largest payload that a codec run's receiver decodes (#2058).
 const MAX_DECODED_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+/// The frames that payload-model and corpus senders send (#2058).
+#[derive(Debug, Clone)]
+enum PayloadFrames {
+    /// A payload model and the run seed.
+    Model(ModelPreset, u64),
+    /// A loaded capture, shared by every sender.
+    Corpus(Arc<crate::corpus::Corpus>),
+}
+
+impl PayloadFrames {
+    fn for_run(config: &RunConfig) -> Result<Option<Self>, String> {
+        if let Some(spec) = &config.payload_corpus {
+            return Ok(Some(Self::Corpus(Arc::new(crate::corpus::load_spec(
+                spec,
+            )?))));
+        }
+        Ok(config
+            .payload_model
+            .map(|model| Self::Model(model, config.seed)))
+    }
+
+    fn ledger(&self, room: u32, player: u32) -> Option<ModelLedger> {
+        match self {
+            Self::Model(model, seed) => Some(ModelLedger::new(*model, *seed, room, player)),
+            Self::Corpus(corpus) => corpus.track_of(player).map(ModelLedger::from_track),
+        }
+    }
+}
+
 /// One sender's codec state in a codec run (#2058).
 struct SenderCodec {
     arm: CodecArm,
@@ -3377,8 +3419,8 @@ struct PeerFacts {
     players_per_room: u32,
     payload_bytes: u32,
     payload_shape: PayloadShape,
-    /// The payload model and the run seed of a payload-model run (#2058).
-    payload_model: Option<(ModelPreset, u64)>,
+    /// The frames of a payload-model or corpus run (#2058).
+    payload_frames: Option<PayloadFrames>,
     delivery_class: DeliveryClass,
     latest_keys_per_sender: u32,
     generator_lag_bound_us: u64,
@@ -3508,7 +3550,7 @@ async fn peer_task(
     // connection whose snapshot starts a new table.
     let expected_delivery =
         ExpectedCompactDelivery::new(facts.delivery_class, facts.latest_keys_per_sender)
-            .with_model_payload(facts.payload_model.is_some())
+            .with_model_payload(facts.payload_frames.is_some())
             .with_codec(facts.dialer.codec);
     let mut compact_senders = initial.4.map(|table| table.expecting(expected_delivery));
     let mut sends = plan.sends.iter().peekable();
@@ -3521,11 +3563,12 @@ async fn peer_task(
     // A `v3-compact` sender wraps the same MessagePack ledger in compact
     // frames.
     let compact = facts.encoding == Encoding::V3Compact;
-    // A payload-model sender (#2058) sends its model frames instead.
+    // A payload-model or corpus sender (#2058) sends its frames instead.
     let mut model_ledger = facts
-        .payload_model
+        .payload_frames
+        .as_ref()
         .filter(|_| !plan.sends.is_empty() && compact)
-        .map(|(model, seed)| ModelLedger::new(model, seed, plan.room, plan.player));
+        .and_then(|frames| frames.ledger(plan.room, plan.player));
     let compact_ledger = (!plan.sends.is_empty() && compact && model_ledger.is_none())
         .then(|| MessagePackOutgoingLedger::new(&plan.name, facts.payload_bytes));
     // A codec run's sender (#2058) compresses each payload.
@@ -7079,7 +7122,7 @@ mod session_poll_tests {
                 players_per_room: 4,
                 payload_bytes: 96,
                 payload_shape: PayloadShape::Padding,
-                payload_model: None,
+                payload_frames: None,
                 delivery_class: DeliveryClass::Reliable,
                 latest_keys_per_sender: 1,
                 generator_lag_bound_us: 1_000_000,
@@ -8256,7 +8299,7 @@ mod session_poll_tests {
                     players_per_room: 4,
                     payload_bytes: if saturated { 96 } else { 0 },
                     payload_shape: PayloadShape::Padding,
-                    payload_model: None,
+                    payload_frames: None,
                     delivery_class: DeliveryClass::Reliable,
                     latest_keys_per_sender: 1,
                     generator_lag_bound_us: if saturated { 0 } else { 1_000_000 },

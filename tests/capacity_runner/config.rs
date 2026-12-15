@@ -15,7 +15,7 @@
 //! contract experiment (the seventh runner PR). The input surface exists so
 //! later slices extend the enums instead of reshaping every call site.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -385,6 +385,12 @@ pub struct RunConfig {
     /// `send_rate_per_sender` do not apply. Needs `v3-compact`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_model: Option<crate::game_model::ModelPreset>,
+    /// A captured session to replay (#2058). `Some` replaces the ledger
+    /// payloads as a payload model does: player `p` sends the frames of
+    /// track `p % tracks` in order at the track's mean rate. The file stays
+    /// outside the repository; the config records its digest and tracks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_corpus: Option<crate::corpus::CorpusSpec>,
     /// The game-data codec arm (#2058). `Some` negotiates the codec and
     /// sends every payload in a codec frame; receivers decode it, and sends
     /// and receipts record a payload digest. Needs `v3-compact` and a
@@ -789,13 +795,27 @@ impl RunConfig {
     }
 
     /// The send period of `player`'s sender, in microseconds: the run's
-    /// period, or in a payload-model run the mean period of the player's
-    /// role (player 0 is the host).
+    /// period, in a payload-model run the mean period of the player's role
+    /// (player 0 is the host), or in a corpus run the mean period of the
+    /// player's track.
     pub fn period_micros_for(&self, player: u32) -> u64 {
+        if let Some(track) = self
+            .payload_corpus
+            .as_ref()
+            .and_then(|corpus| corpus.track_of(player))
+        {
+            return track.period_us.max(1);
+        }
         match self.payload_model {
             Some(model) => model.params().mean_period_us(player == 0),
             None => self.period_micros(),
         }
+    }
+
+    /// Whether senders send frames (a payload model or a corpus, #2058)
+    /// instead of ledger payloads of one size.
+    pub fn frame_payloads(&self) -> bool {
+        self.payload_model.is_some() || self.payload_corpus.is_some()
     }
 
     /// Scheduled warm-up sends of `player`'s sender (floor).
@@ -810,24 +830,26 @@ impl RunConfig {
 
     /// Whether senders send ledger payloads: `payload_bytes` long, at
     /// `send_rate_per_sender`. A payload-model run (#2058) sends model frames
-    /// at the rate of each role and ignores both settings.
+    /// at the rate of each role, and a corpus run (#2058) replays each track
+    /// at its own rate; both ignore the two settings.
     pub fn uses_ledger_payloads(&self) -> bool {
-        self.payload_model.is_none()
+        !self.frame_payloads()
     }
 
     /// Whether the run uses the #2058 additions (a payload model or a codec
     /// arm), which write artifact schema 16 (17 with room-spool capture).
     pub fn uses_game_payloads(&self) -> bool {
-        self.payload_model.is_some() || self.game_data_codec.is_some()
+        self.frame_payloads() || self.game_data_codec.is_some()
     }
 
     /// How the oracle checks each event's payload: sizes by the configured
-    /// size, or in a payload-model run by each delivery's own send; and in a
-    /// codec run (#2058) the payload digests.
+    /// size, or in a payload-model or corpus run by each delivery's own
+    /// send; and in a codec run (#2058) the payload digests.
     pub fn payload_rule(&self) -> crate::oracle::PayloadRule {
-        let size = match self.payload_model {
-            Some(_) => crate::oracle::PayloadSizeRule::AsSent,
-            None => crate::oracle::PayloadSizeRule::Exact(self.payload_bytes),
+        let size = if self.frame_payloads() {
+            crate::oracle::PayloadSizeRule::AsSent
+        } else {
+            crate::oracle::PayloadSizeRule::Exact(self.payload_bytes)
         };
         crate::oracle::PayloadRule {
             size,
@@ -836,13 +858,19 @@ impl RunConfig {
     }
 
     pub fn validate_sender_payload_budget(&self) -> Result<u64, String> {
-        let bytes = match self.payload_model {
+        let bytes = match (&self.payload_corpus, self.payload_model) {
+            // A corpus run holds the tracks once, and each sender holds its
+            // current frame.
+            (Some(corpus), _) => corpus
+                .room_payload_bytes(self.players_per_room)
+                .and_then(|room| room.checked_mul(u64::from(self.rooms)))
+                .and_then(|senders| senders.checked_add(corpus.total_bytes()?)),
             // A model sender holds its model state and its current frame.
-            Some(model) => model
+            (None, Some(model)) => model
                 .params()
                 .room_payload_bytes(self.players_per_room)
                 .and_then(|room| room.checked_mul(u64::from(self.rooms))),
-            None => u64::from(self.rooms)
+            (None, None) => u64::from(self.rooms)
                 .checked_mul(u64::from(self.players_per_room))
                 .and_then(|senders| senders.checked_mul(u64::from(self.payload_bytes))),
         }
@@ -960,6 +988,9 @@ impl RunConfig {
     /// game-like payload model of #2058, see `game_model.rs`; it needs
     /// `v3-compact` and jittered sends, sends each role at its model rate,
     /// and replaces `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` and `RATE_PER_SENDER`),
+    /// `PAYLOAD_CORPUS` (the path of a local capture to replay instead, see
+    /// `corpus.rs`; the same needs and replacements as `PAYLOAD_MODEL`) with
+    /// `PAYLOAD_CORPUS_EXCLUDE_TAGS` (comma-separated tags to skip),
     /// `CODEC` (`none` | `zstd` | `zstd_stream`: the game-data codec arm of
     /// #2058 on `v3-compact`; `zstd_stream` needs class `reliable` and churn
     /// `none`; a spawned server gets [`Self::codec_overlay`], an external
@@ -1034,6 +1065,23 @@ impl RunConfig {
                 })
             })
             .transpose()?;
+        let payload_corpus = match var("PAYLOAD_CORPUS")? {
+            Some(raw) => {
+                let exclude_tags: Vec<String> = var("PAYLOAD_CORPUS_EXCLUDE_TAGS")?
+                    .map(|tags| {
+                        tags.split(',')
+                            .map(str::trim)
+                            .filter(|tag| !tag.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let corpus = crate::corpus::load(Path::new(raw.trim()), &exclude_tags)
+                    .map_err(|error| format!("CAPACITY_RUNNER_PAYLOAD_CORPUS: {error}"))?;
+                Some(corpus.spec)
+            }
+            None => None,
+        };
         let game_data_codec = match var("CODEC")? {
             Some(raw) => CodecArm::parse(raw.trim())?,
             None => None,
@@ -1175,6 +1223,7 @@ impl RunConfig {
             payload_bytes: payload.unwrap_or(96),
             payload_shape,
             payload_model,
+            payload_corpus,
             game_data_codec,
             send_rate_per_sender: rate.unwrap_or(20.0),
             send_alignment,

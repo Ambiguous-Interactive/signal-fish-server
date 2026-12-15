@@ -704,7 +704,7 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     {
         return Err("schedule duration exceeds the run clock".to_string());
     }
-    if tick_aligned && config.payload_model.is_some() {
+    if tick_aligned && config.frame_payloads() {
         return Err(
             "a payload-model run needs jittered sends: its host and players send at different \
              periods, so a room has no one tick"

@@ -80,6 +80,17 @@ Slice #2015 extends the capacity runner for this campaign. One cell is these
   room-second in each direction for the measured window. Each payload is
   one MessagePack `bin` value (2-5 bytes of header) that holds the frame,
   with the send sequence in the frame's first 8 bytes.
+- `PAYLOAD_CORPUS` (a path; #2058): replays a captured session instead of
+  model frames, with the same needs as `PAYLOAD_MODEL`. The capture is a
+  JSONL file with one WebSocket message per line (`t`, `conn`, `dir`, `op`
+  and `hex`); see `tests/capacity_runner/corpus.rs`. Each captured
+  connection's client binary messages are one track, and player `p` sends
+  track `p % tracks` in order, at the track's mean rate, from the start
+  again at its end. `PAYLOAD_CORPUS_EXCLUDE_TAGS` (comma-separated) skips
+  messages by tag, for example test-only diagnostics frames. The config
+  records the file's SHA-256 and its tracks, so replay needs no file and a
+  changed file refuses the run. Captures are local: never commit one or
+  use one in CI.
 - `CODEC` (`none`, `zstd` or `zstd_stream`; #2058): each compact frame
   carries a codec section, and its body is the compressed payload (see
   "Game-data codecs" in `docs/protocol.md`). Every recipient decodes every

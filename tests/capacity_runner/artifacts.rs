@@ -68,7 +68,9 @@ use crate::schedule::build_run_shape;
 /// payload-size check from them. Version 15 is version 14 with room-spool
 /// capture. Version 16 is a payload-model run (#2058): the config records the
 /// model, each role sends at its model period, each receipt's size is checked
-/// against its own send, and the summary adds `room_rates`. A codec run
+/// against its own send, and the summary adds `room_rates`. A corpus run
+/// (#2058) writes version 16 the same way; its config records the capture's
+/// digest and tracks. A codec run
 /// (#2058) also writes version 16: the config records the codec arm, sends
 /// and decoded receipts record a payload digest, and the oracle checks each
 /// receipt's digest against its send. Version 17 is version 16 with
@@ -599,7 +601,8 @@ pub struct WorkloadShape {
     pub warmup_sends_per_sender: u64,
     pub measured_sends_per_sender: u64,
     /// The send counts of each player index, when they differ by player: a
-    /// payload-model run (#2058) sends each role at its own rate.
+    /// payload-model run (#2058) sends each role at its own rate, and a
+    /// corpus run each track at its own rate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_player: Vec<PlayerSends>,
 }
@@ -1158,7 +1161,7 @@ fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<Outcome
     validate_replay_shape(&manifest.config, limits)?;
     manifest.validate_config_provenance()?;
     let (plans, churn) = build_run_shape(&manifest.config)?;
-    if manifest.config.payload_model.is_none() {
+    if !manifest.config.frame_payloads() {
         crate::runner::validate_payload_size(
             &plans,
             manifest.config.payload_bytes,

@@ -673,9 +673,32 @@ const FRAME_HEAD_BYTES: usize = 12;
 /// over the frame's 8-byte prefix. The receiver reads the sequence back with
 /// [`decode_model_ledger`]; the compact sender index names the sender.
 pub(crate) struct ModelLedger {
-    model: SenderModel,
+    source: FrameSource,
     next_seq: u64,
     current: Option<(u64, Vec<u8>)>,
+}
+
+/// Where a ledger gets its frames: a sender model, or a captured track that
+/// it replays in order and from the start again at its end (#2058).
+enum FrameSource {
+    Model(Box<SenderModel>),
+    Track {
+        frames: crate::corpus::Track,
+        next: usize,
+    },
+}
+
+impl FrameSource {
+    fn next_frame(&mut self) -> Vec<u8> {
+        match self {
+            Self::Model(model) => model.next_frame().bytes,
+            Self::Track { frames, next } => {
+                let frame = frames.get(*next % frames.len().max(1));
+                *next = next.wrapping_add(1);
+                frame.map(|frame| frame.to_vec()).unwrap_or_default()
+            }
+        }
+    }
 }
 
 impl ModelLedger {
@@ -683,7 +706,20 @@ impl ModelLedger {
     pub(crate) fn new(preset: ModelPreset, run_seed: u64, room: u32, player: u32) -> Self {
         let sender = usize::try_from(player).unwrap_or(usize::MAX);
         Self {
-            model: SenderModel::new(preset.params(), room_seed(run_seed, room), sender),
+            source: FrameSource::Model(Box::new(SenderModel::new(
+                preset.params(),
+                room_seed(run_seed, room),
+                sender,
+            ))),
+            next_seq: 0,
+            current: None,
+        }
+    }
+
+    /// The ledger that replays a captured track (#2058).
+    pub(crate) fn from_track(frames: crate::corpus::Track) -> Self {
+        Self {
+            source: FrameSource::Track { frames, next: 0 },
             next_seq: 0,
             current: None,
         }
@@ -701,7 +737,7 @@ impl ModelLedger {
                     self.next_seq
                 ));
             }
-            let mut frame = self.model.next_frame().bytes;
+            let mut frame = self.source.next_frame();
             if frame.len() < FRAME_HEAD_BYTES {
                 return Err(format!("model frame of {} bytes has no head", frame.len()));
             }
@@ -723,17 +759,22 @@ impl ModelLedger {
     }
 }
 
-/// The send sequence of a payload-model payload: one MessagePack `bin` value
-/// that holds a model frame with a known tag, and nothing after it. Any other
-/// payload is `None`.
+/// Whether `tag` can name a frame: four ASCII letters or digits. Model tags
+/// and the tags of a replayed capture (#2058) are such tags.
+pub(crate) fn is_frame_tag(tag: &[u8]) -> bool {
+    tag.len() == 4 && tag.iter().all(u8::is_ascii_alphanumeric)
+}
+
+/// The send sequence of a payload-model or corpus payload: one MessagePack
+/// `bin` value that holds a frame with a frame tag ([`is_frame_tag`]), and
+/// nothing after it. Any other payload is `None`.
 pub(crate) fn decode_model_ledger(payload: &[u8]) -> Option<u64> {
     let mut rest = payload;
     let len = rmp::decode::read_bin_len(&mut rest).ok()?;
     if usize::try_from(len).ok()? != rest.len() || rest.len() < FRAME_HEAD_BYTES {
         return None;
     }
-    let tag = rest.get(8..FRAME_HEAD_BYTES)?;
-    if !FrameKind::ALL.iter().any(|kind| kind.tag() == tag) {
+    if !is_frame_tag(rest.get(8..FRAME_HEAD_BYTES)?) {
         return None;
     }
     let seq = rest.get(..8)?.try_into().ok()?;
@@ -1032,6 +1073,27 @@ mod tests {
     }
 
     #[test]
+    fn a_track_ledger_replays_its_frames_in_a_loop() {
+        let frames: crate::corpus::Track = vec![
+            b"\x01\0\0\0\0\0\0\0ABC1one".to_vec().into_boxed_slice(),
+            b"\x02\0\0\0\0\0\0\0XYZ9second".to_vec().into_boxed_slice(),
+        ]
+        .into();
+        let mut ledger = ModelLedger::from_track(frames.clone());
+        for seq in 0..5_u64 {
+            let payload = ledger.payload(seq).expect("payload").to_vec();
+            assert_eq!(decode_model_ledger(&payload), Some(seq));
+            let mut rest = payload.as_slice();
+            rmp::decode::read_bin_len(&mut rest).expect("bin");
+            let frame = &frames[usize::try_from(seq % 2).expect("index")];
+            assert_eq!(&rest[..8], &seq.to_le_bytes());
+            assert_eq!(&rest[8..], &frame[8..]);
+        }
+        assert!(ledger.payload(7).is_err());
+        assert!(is_frame_tag(b"MVS5") && !is_frame_tag(b"MV-5") && !is_frame_tag(b"MVS"));
+    }
+
+    #[test]
     fn the_model_ledger_refuses_other_payloads() {
         let mut ledger = ModelLedger::new(ModelPreset::Browser, 1, 0, 1);
         let payload = ledger.payload(0).expect("payload").to_vec();
@@ -1042,7 +1104,7 @@ mod tests {
         let mut unknown_tag = payload.clone();
         let mut rest = payload.as_slice();
         rmp::decode::read_bin_len(&mut rest).expect("bin");
-        unknown_tag[payload.len() - rest.len() + 8] = b'X';
+        unknown_tag[payload.len() - rest.len() + 8] = b'-';
         assert_eq!(decode_model_ledger(&unknown_tag), None);
         // A short frame and a MessagePack string are no model payloads.
         assert_eq!(decode_model_ledger(&[0xc4, 4, 0, 0, 0, 0]), None);
