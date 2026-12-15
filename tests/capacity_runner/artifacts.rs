@@ -590,9 +590,24 @@ pub struct Manifest {
 pub struct WorkloadShape {
     pub senders: u64,
     pub recipients: u64,
+    /// The send counts of one sender, or of player 0 when `per_player` is
+    /// set.
     pub scheduled_sends_per_sender: u64,
     pub warmup_sends_per_sender: u64,
     pub measured_sends_per_sender: u64,
+    /// The send counts of each player index, when they differ by player: a
+    /// payload-model run (#2058) sends each role at its own rate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_player: Vec<PlayerSends>,
+}
+
+/// The send counts of one player index in every room (#2058).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlayerSends {
+    pub player: u32,
+    pub scheduled_sends: u64,
+    pub warmup_sends: u64,
+    pub measured_sends: u64,
 }
 
 /// Write the manifest for a run about to start.
@@ -1457,6 +1472,7 @@ mod tests {
                 scheduled_sends_per_sender: plans[0].sends.len() as u64,
                 warmup_sends_per_sender: config.warmup_sends_per_sender(),
                 measured_sends_per_sender: config.measured_sends_per_sender(),
+                per_player: Vec::new(),
             },
             ServerIdentity {
                 endpoint: config.endpoint.clone().unwrap(),
@@ -1631,6 +1647,7 @@ mod tests {
                 scheduled_sends_per_sender: 28,
                 warmup_sends_per_sender: 4,
                 measured_sends_per_sender: 24,
+                per_player: Vec::new(),
             },
             ServerIdentity {
                 endpoint: config.endpoint.clone().unwrap(),

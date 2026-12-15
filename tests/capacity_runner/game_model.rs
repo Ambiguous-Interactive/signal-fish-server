@@ -205,7 +205,9 @@ impl ModelParams {
 
     /// The payload memory of one room of `players` for the run's admission
     /// check: about 1 KiB per host entity (the world and its snapshot) and
-    /// 1 KiB per player (the state and the current frame).
+    /// 1 KiB per player (the state and the current frame). Only the host's
+    /// model holds the world and the loot, so the entities count once per
+    /// room.
     pub(crate) fn room_payload_bytes(&self, players: u32) -> Option<u64> {
         let entities = u64::try_from(self.entities).ok()?;
         entities.checked_add(u64::from(players))?.checked_mul(1_024)

@@ -4241,6 +4241,7 @@ mod coverage_tests {
                             scheduled_sends_per_sender: 4,
                             warmup_sends_per_sender: 0,
                             measured_sends_per_sender: 4,
+                            per_player: Vec::new(),
                         },
                         crate::artifacts::ServerIdentity {
                             endpoint,

@@ -2716,6 +2716,22 @@ async fn payload_model_cells_deliver_model_frames_and_replay() {
             );
         }
         assert!(config.period_micros_for(0) < config.period_micros_for(1));
+        // The manifest records each role's counts.
+        let per_player = &manifest.workload.per_player;
+        assert_eq!(
+            per_player.len(),
+            config::count_usize(config.players_per_room)
+        );
+        for (player, sends) in (0..).zip(per_player) {
+            assert_eq!(sends.player, player, "{label}");
+            assert_eq!(
+                sends.scheduled_sends,
+                sends.warmup_sends + sends.measured_sends,
+                "{label}"
+            );
+            assert_eq!(sends.measured_sends, config.measured_sends_for(player));
+        }
+        assert!(per_player[0].scheduled_sends > per_player[1].scheduled_sends);
         let fan_out = config::count_usize(config.players_per_room - 1);
         assert_eq!(records.receipts.len(), records.sent.len() * fan_out);
         let sizes: std::collections::BTreeSet<u64> = records

@@ -1142,6 +1142,22 @@ pub(super) async fn run_with_capture(
         scheduled_sends_per_sender: plans.first().map_or(0, |plan| count_u64(plan.sends.len())),
         warmup_sends_per_sender: config.warmup_sends_for(0),
         measured_sends_per_sender: config.measured_sends_for(0),
+        // A payload-model run sends each role at its own rate.
+        per_player: if config.payload_model.is_some() {
+            (0..config.players_per_room)
+                .map(|player| crate::artifacts::PlayerSends {
+                    player,
+                    scheduled_sends: plans
+                        .iter()
+                        .find(|plan| plan.player == player)
+                        .map_or(0, |plan| count_u64(plan.sends.len())),
+                    warmup_sends: config.warmup_sends_for(player),
+                    measured_sends: config.measured_sends_for(player),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     let identity = match &config.endpoint {
         Some(base) => ServerIdentity {
