@@ -708,7 +708,7 @@ async fn a_room_that_used_every_sender_index_refuses_a_join() {
         .database
         .create_room(
             "index-game".to_string(),
-            Some("INDX01".to_string()),
+            Some("IDXEND".to_string()),
             4,
             true,
             PlayerId::new_v4(),
@@ -734,7 +734,7 @@ async fn a_room_that_used_every_sender_index_refuses_a_join() {
         .handle_join_room(
             &joiner,
             "index-game".to_string(),
-            Some("INDX01".to_string()),
+            Some("IDXEND".to_string()),
             "joiner".to_string(),
             Some(4),
             Some(true),
