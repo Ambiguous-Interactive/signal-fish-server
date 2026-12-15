@@ -69,6 +69,17 @@ Slice #2015 extends the capacity runner for this campaign. One cell is these
   `SENDER_PAYLOAD_BUDGET_BYTES`: raise them on a generator host with the
   memory for the cell. The runner refuses a run that does not fit before
   it connects.
+- `PAYLOAD_MODEL` (`static`, `browser` or `active`; #2058): each sender
+  sends game-like frames from `tests/capacity_runner/game_model.rs` instead
+  of a ledger payload. The host sends snapshots and a loot table; every
+  sender sends states and events. Each role sends at the mean rate of its
+  frames, so `RATE_PER_SENDER`, `PAYLOAD_BYTES` and `PAYLOAD_SHAPE` do not
+  apply. The run needs `ENCODING=v3-compact` and jittered sends. Each
+  receipt must carry the bytes of its own send, and `summary.json` adds
+  `room_rates`: frames, application bytes and encoded body bytes per
+  room-second in each direction for the measured window. Each payload is
+  one MessagePack `bin` value (2-5 bytes of header) that holds the frame,
+  with the send sequence in the frame's first 8 bytes.
 
 A server that the runner spawns raises its connection, room, and
 player-count limits to the runner's own limits. An external server needs

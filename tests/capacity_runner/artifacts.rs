@@ -66,9 +66,15 @@ use crate::schedule::build_run_shape;
 /// room-spool capture. Version 14 records the payload shape and the send
 /// alignment in the run config, because replay rebuilds the schedule and the
 /// payload-size check from them. Version 15 is version 14 with room-spool
-/// capture.
+/// capture. Version 16 is a payload-model run (#2058): the config records the
+/// model, each role sends at its model period, each receipt's size is checked
+/// against its own send, and the summary adds `room_rates`. Version 17 is
+/// version 16 with room-spool capture. A run without a payload model keeps
+/// version 14 or 15.
 pub const SCHEMA_VERSION: u64 = 14;
 const ROOM_SPOOL_SCHEMA_VERSION: u64 = 15;
+const MODEL_SCHEMA_VERSION: u64 = 16;
+const MODEL_ROOM_SPOOL_SCHEMA_VERSION: u64 = 17;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DELIVERIES_FILE: &str = "deliveries.jsonl";
@@ -584,9 +590,24 @@ pub struct Manifest {
 pub struct WorkloadShape {
     pub senders: u64,
     pub recipients: u64,
+    /// The send counts of one sender, or of player 0 when `per_player` is
+    /// set.
     pub scheduled_sends_per_sender: u64,
     pub warmup_sends_per_sender: u64,
     pub measured_sends_per_sender: u64,
+    /// The send counts of each player index, when they differ by player: a
+    /// payload-model run (#2058) sends each role at its own rate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_player: Vec<PlayerSends>,
+}
+
+/// The send counts of one player index in every room (#2058).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlayerSends {
+    pub player: u32,
+    pub scheduled_sends: u64,
+    pub warmup_sends: u64,
+    pub measured_sends: u64,
 }
 
 /// Write the manifest for a run about to start.
@@ -600,10 +621,11 @@ pub fn write_manifest(
     room_spool_budget_bytes: Option<u64>,
 ) -> Result<(), String> {
     let manifest = Manifest {
-        schema_version: if room_spool_budget_bytes.is_some() {
-            ROOM_SPOOL_SCHEMA_VERSION
-        } else {
-            SCHEMA_VERSION
+        schema_version: match (room_spool_budget_bytes, config.payload_model) {
+            (Some(_), None) => ROOM_SPOOL_SCHEMA_VERSION,
+            (None, None) => SCHEMA_VERSION,
+            (Some(_), Some(_)) => MODEL_ROOM_SPOOL_SCHEMA_VERSION,
+            (None, Some(_)) => MODEL_SCHEMA_VERSION,
         },
         run_id: run_id.to_string(),
         created_at_rfc3339: jiff::Timestamp::now()
@@ -1113,8 +1135,16 @@ pub fn replay(output_dir: &Path) -> Result<OutcomeSummary, String> {
 
 fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<OutcomeSummary, String> {
     let manifest = read_manifest_with_limits(&output_dir.join(MANIFEST_FILE), limits)?;
-    match (manifest.schema_version, manifest.room_spool_budget_bytes) {
-        (SCHEMA_VERSION, None) | (ROOM_SPOOL_SCHEMA_VERSION, Some(1..)) => {}
+    let model = manifest.config.payload_model.is_some();
+    match (
+        manifest.schema_version,
+        manifest.room_spool_budget_bytes,
+        model,
+    ) {
+        (SCHEMA_VERSION, None, false)
+        | (ROOM_SPOOL_SCHEMA_VERSION, Some(1..), false)
+        | (MODEL_SCHEMA_VERSION, None, true)
+        | (MODEL_ROOM_SPOOL_SCHEMA_VERSION, Some(1..), true) => {}
         _ => {
             return Err(format!(
                 "unsupported artifact schema {} (expected {SCHEMA_VERSION})",
@@ -1125,12 +1155,14 @@ fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<Outcome
     validate_replay_shape(&manifest.config, limits)?;
     manifest.validate_config_provenance()?;
     let (plans, churn) = build_run_shape(&manifest.config)?;
-    crate::runner::validate_payload_size(
-        &plans,
-        manifest.config.payload_bytes,
-        manifest.config.payload_shape,
-        manifest.config.encoding,
-    )?;
+    if manifest.config.payload_model.is_none() {
+        crate::runner::validate_payload_size(
+            &plans,
+            manifest.config.payload_bytes,
+            manifest.config.payload_shape,
+            manifest.config.encoding,
+        )?;
+    }
     let roster = plans
         .iter()
         .map(|plan| (plan.name.clone(), plan.room))
@@ -1177,16 +1209,18 @@ fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<Outcome
         })?;
         spool.restore_hot_records(&mut records, rows, limits.raw_event_bytes)?;
     }
-    Ok(summarize(
+    let mut summary = summarize(
         &plans,
         &roster,
         &records,
         micros(manifest.config.generator_lag_bound),
-        manifest.config.payload_bytes,
+        manifest.config.payload_size_rule(),
         manifest.config.delivery_class,
         &churn,
         manifest.config.experiment,
-    ))
+    );
+    summary.room_rates = crate::oracle::room_rates_for(&manifest.config, &summary.payload_bytes);
+    Ok(summary)
 }
 
 fn validate_replay_shape(config: &RunConfig, limits: ReplayLimits) -> Result<(), String> {
@@ -1438,6 +1472,7 @@ mod tests {
                 scheduled_sends_per_sender: plans[0].sends.len() as u64,
                 warmup_sends_per_sender: config.warmup_sends_per_sender(),
                 measured_sends_per_sender: config.measured_sends_per_sender(),
+                per_player: Vec::new(),
             },
             ServerIdentity {
                 endpoint: config.endpoint.clone().unwrap(),
@@ -1612,6 +1647,7 @@ mod tests {
                 scheduled_sends_per_sender: 28,
                 warmup_sends_per_sender: 4,
                 measured_sends_per_sender: 24,
+                per_player: Vec::new(),
             },
             ServerIdentity {
                 endpoint: config.endpoint.clone().unwrap(),

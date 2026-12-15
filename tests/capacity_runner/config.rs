@@ -344,6 +344,12 @@ pub struct RunConfig {
     /// The JSON shape that fills `payload_bytes`.
     #[serde(default)]
     pub payload_shape: PayloadShape,
+    /// The game-like payload model (#2058). `Some` replaces the ledger
+    /// payloads: each sender sends its model frames in order at the mean
+    /// rate of its role, and `payload_bytes`, `payload_shape` and
+    /// `send_rate_per_sender` do not apply. Needs `v3-compact`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_model: Option<crate::game_model::ModelPreset>,
     /// Messages per second per sender.
     pub send_rate_per_sender: f64,
     /// How the senders of one room place their sends inside each period.
@@ -734,11 +740,54 @@ impl RunConfig {
         micros(self.duration).div_ceil(self.period_micros())
     }
 
+    /// The send period of `player`'s sender, in microseconds: the run's
+    /// period, or in a payload-model run the mean period of the player's
+    /// role (player 0 is the host).
+    pub fn period_micros_for(&self, player: u32) -> u64 {
+        match self.payload_model {
+            Some(model) => model.params().mean_period_us(player == 0),
+            None => self.period_micros(),
+        }
+    }
+
+    /// Scheduled warm-up sends of `player`'s sender (floor).
+    pub fn warmup_sends_for(&self, player: u32) -> u64 {
+        micros(self.warmup) / self.period_micros_for(player)
+    }
+
+    /// Scheduled measured sends of `player`'s sender (ceil).
+    pub fn measured_sends_for(&self, player: u32) -> u64 {
+        micros(self.duration).div_ceil(self.period_micros_for(player))
+    }
+
+    /// Whether senders send ledger payloads: `payload_bytes` long, at
+    /// `send_rate_per_sender`. A payload-model run (#2058) sends model frames
+    /// at the rate of each role and ignores both settings.
+    pub fn uses_ledger_payloads(&self) -> bool {
+        self.payload_model.is_none()
+    }
+
+    /// How the oracle checks application sizes: the configured size, or in
+    /// a payload-model run the size of each delivery's own send.
+    pub fn payload_size_rule(&self) -> crate::oracle::PayloadSizeRule {
+        match self.payload_model {
+            Some(_) => crate::oracle::PayloadSizeRule::AsSent,
+            None => crate::oracle::PayloadSizeRule::Exact(self.payload_bytes),
+        }
+    }
+
     pub fn validate_sender_payload_budget(&self) -> Result<u64, String> {
-        let bytes = u64::from(self.rooms)
-            .checked_mul(u64::from(self.players_per_room))
-            .and_then(|senders| senders.checked_mul(u64::from(self.payload_bytes)))
-            .ok_or_else(|| "sender payload byte count overflows".to_string())?;
+        let bytes = match self.payload_model {
+            // A model sender holds its model state and its current frame.
+            Some(model) => model
+                .params()
+                .room_payload_bytes(self.players_per_room)
+                .and_then(|room| room.checked_mul(u64::from(self.rooms))),
+            None => u64::from(self.rooms)
+                .checked_mul(u64::from(self.players_per_room))
+                .and_then(|senders| senders.checked_mul(u64::from(self.payload_bytes))),
+        }
+        .ok_or_else(|| "sender payload byte count overflows".to_string())?;
         if self.sender_payload_budget_bytes == 0 || bytes > self.sender_payload_budget_bytes {
             return Err(format!(
                 "one payload per sender needs {bytes} application bytes; sender_payload_budget_bytes is {}. Reduce the workload or explicitly set CAPACITY_RUNNER_SENDER_PAYLOAD_BUDGET_BYTES for a provisioned host",
@@ -749,21 +798,30 @@ impl RunConfig {
     }
 
     pub fn validate_planned_record_budget(&self) -> Result<u64, String> {
-        if !self.send_rate_per_sender.is_finite() || self.send_rate_per_sender <= 0.0 {
-            return Err("send rate must be finite and positive".to_string());
+        if self.uses_ledger_payloads() {
+            if !self.send_rate_per_sender.is_finite() || self.send_rate_per_sender <= 0.0 {
+                return Err("send rate must be finite and positive".to_string());
+            }
+            Duration::try_from_secs_f64(1.0 / self.send_rate_per_sender)
+                .map_err(|_| "send period exceeds the run clock".to_string())?;
         }
-        Duration::try_from_secs_f64(1.0 / self.send_rate_per_sender)
-            .map_err(|_| "send period exceeds the run clock".to_string())?;
         if self.warmup.as_micros() > u128::from(u64::MAX)
             || self.duration.as_micros() > u128::from(u64::MAX)
         {
             return Err("schedule duration exceeds the run clock".to_string());
         }
-        let planned = self
-            .warmup_sends_per_sender()
-            .checked_add(self.measured_sends_per_sender())
-            .and_then(|sends| sends.checked_mul(u64::from(self.rooms)))
-            .and_then(|sends| sends.checked_mul(u64::from(self.players_per_room)))
+        // Each send is one send record and a receipt at every other member:
+        // players_per_room records per send. A payload-model run gives each
+        // role its own period, so the room's sends are a sum over players.
+        let room_sends = (0..self.players_per_room)
+            .try_fold(0_u64, |total, player| {
+                self.warmup_sends_for(player)
+                    .checked_add(self.measured_sends_for(player))
+                    .and_then(|sends| total.checked_add(sends))
+            })
+            .ok_or_else(|| "planned record count overflows".to_string())?;
+        let planned = room_sends
+            .checked_mul(u64::from(self.rooms))
             .and_then(|sends| sends.checked_mul(u64::from(self.players_per_room)))
             .ok_or_else(|| "planned record count overflows".to_string())?;
         if self.planned_record_budget == 0 || planned > self.planned_record_budget {
@@ -821,7 +879,11 @@ impl RunConfig {
     /// the spawned server gets from [`Self::compact_overlay`] and an external
     /// one from `SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true`),
     /// `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` (`padding` |
-    /// `float-heavy`), `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
+    /// `float-heavy`), `PAYLOAD_MODEL` (`static` | `browser` | `active`: the
+    /// game-like payload model of #2058, see `game_model.rs`; it needs
+    /// `v3-compact` and jittered sends, sends each role at its model rate,
+    /// and replaces `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` and `RATE_PER_SENDER`),
+    /// `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
     /// `tick-aligned`), `CLASS`
     /// (`reliable` | `latest` | `volatile`), `EXPERIMENT`
     /// (`unsupported-format`), `LATEST_KEYS`, `WARMUP_SECS`,
@@ -881,6 +943,16 @@ impl RunConfig {
             Some(raw) => PayloadShape::parse(&raw)?,
             None => PayloadShape::default(),
         };
+        let payload_model = var("PAYLOAD_MODEL")?
+            .map(|raw| {
+                crate::game_model::ModelPreset::parse(raw.trim()).ok_or_else(|| {
+                    format!(
+                        "CAPACITY_RUNNER_PAYLOAD_MODEL: unsupported payload model {raw:?} \
+                         (expected \"static\", \"browser\" or \"active\")"
+                    )
+                })
+            })
+            .transpose()?;
         let send_alignment = match var("SEND_ALIGNMENT")? {
             Some(raw) => SendAlignment::parse(&raw)?,
             None => SendAlignment::default(),
@@ -1017,6 +1089,7 @@ impl RunConfig {
             encoding,
             payload_bytes: payload.unwrap_or(96),
             payload_shape,
+            payload_model,
             send_rate_per_sender: rate.unwrap_or(20.0),
             send_alignment,
             delivery_class: delivery_class.unwrap_or(DeliveryClass::Reliable),

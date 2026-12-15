@@ -631,12 +631,58 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 /// advance by the period. The offset is per-send jitter derived per sender
 /// from the seed, or one room phase for tick-aligned sends, so the stream each
 /// sender sees is stable across replays and hosts.
-pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
-    if !config.send_rate_per_sender.is_finite() || config.send_rate_per_sender <= 0.0 {
-        return Err("send rate must be finite and positive".to_string());
+/// The period and send counts of one player's sender.
+struct SenderTiming {
+    period_us: u64,
+    warmup_sends: u64,
+    count: usize,
+}
+
+/// Check that `player`'s schedule fits the run clock and this host.
+fn sender_timing(
+    config: &RunConfig,
+    player: u32,
+    warmup_micros: u64,
+) -> Result<SenderTiming, String> {
+    let period = config.period_micros_for(player);
+    let warmup_sends = config.warmup_sends_for(player);
+    let measured_sends = config.measured_sends_for(player);
+    let jitter_bound = jitter_bound_micros(period);
+    let total = warmup_sends
+        .checked_add(measured_sends)
+        .ok_or_else(|| "scheduled send count overflows".to_string())?;
+    let count =
+        usize::try_from(total).map_err(|_| "scheduled send count exceeds this host".to_string())?;
+    warmup_sends
+        .checked_add(1)
+        .ok_or_else(|| "warmup send count overflows".to_string())?;
+    if measured_sends > 0 {
+        period
+            .checked_mul(measured_sends)
+            .and_then(|span| warmup_micros.checked_add(span))
+            .and_then(|last| last.checked_add(jitter_bound - 1))
+            .ok_or_else(|| "scheduled send time overflows the run clock".to_string())?;
+    } else {
+        warmup_micros
+            .checked_add(jitter_bound - 1)
+            .ok_or_else(|| "warmup send time overflows the run clock".to_string())?;
     }
-    std::time::Duration::try_from_secs_f64(1.0 / config.send_rate_per_sender)
-        .map_err(|_| "send period exceeds the run clock".to_string())?;
+    Ok(SenderTiming {
+        period_us: period,
+        warmup_sends,
+        count,
+    })
+}
+
+pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
+    // A payload-model run (#2058) ignores the send rate.
+    if config.uses_ledger_payloads() {
+        if !config.send_rate_per_sender.is_finite() || config.send_rate_per_sender <= 0.0 {
+            return Err("send rate must be finite and positive".to_string());
+        }
+        std::time::Duration::try_from_secs_f64(1.0 / config.send_rate_per_sender)
+            .map_err(|_| "send period exceeds the run clock".to_string())?;
+    }
     if !(1..=RunConfig::MAX_ROOMS).contains(&config.rooms) {
         return Err(format!(
             "schedule rooms must be in 1..={}",
@@ -658,37 +704,30 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     {
         return Err("schedule duration exceeds the run clock".to_string());
     }
-    let period = config.period_micros();
-    let warmup_sends = config.warmup_sends_per_sender();
-    let measured_sends = config.measured_sends_per_sender();
+    if tick_aligned && config.payload_model.is_some() {
+        return Err(
+            "a payload-model run needs jittered sends: its host and players send at different \
+             periods, so a room has no one tick"
+                .to_string(),
+        );
+    }
     let warmup_micros = micros(config.warmup);
-    // Jitter and room phase both stay below this bound, so the overflow
-    // checks below cover the largest offset of either alignment.
-    let jitter_bound = jitter_bound_micros(period);
+    // One timing per player index: every sender has the run's period, or in
+    // a payload-model run the period of its role. Jitter and room phase both
+    // stay below the jitter bound, so the overflow checks cover the largest
+    // offset of either alignment.
+    let timings = (0..config.players_per_room)
+        .map(|player| sender_timing(config, player, warmup_micros))
+        .collect::<Result<Vec<_>, String>>()?;
+    let jitter_bound = timings
+        .first()
+        .map_or(1, |timing| jitter_bound_micros(timing.period_us));
     if tick_aligned && config.rooms > 1 && jitter_bound < 2 {
+        let period = config.period_micros();
         return Err(format!(
             "tick-aligned rooms need a send period of at least 20 µs (got {period} µs): a \
              shorter period leaves one room phase, so every room shares one tick"
         ));
-    }
-    let total = warmup_sends
-        .checked_add(measured_sends)
-        .ok_or_else(|| "scheduled send count overflows".to_string())?;
-    let count =
-        usize::try_from(total).map_err(|_| "scheduled send count exceeds this host".to_string())?;
-    warmup_sends
-        .checked_add(1)
-        .ok_or_else(|| "warmup send count overflows".to_string())?;
-    if measured_sends > 0 {
-        period
-            .checked_mul(measured_sends)
-            .and_then(|span| warmup_micros.checked_add(span))
-            .and_then(|last| last.checked_add(jitter_bound - 1))
-            .ok_or_else(|| "scheduled send time overflows the run clock".to_string())?;
-    } else {
-        warmup_micros
-            .checked_add(jitter_bound - 1)
-            .ok_or_else(|| "warmup send time overflows the run clock".to_string())?;
     }
     let capacity = usize::try_from(u64::from(config.rooms) * u64::from(config.players_per_room))
         .map_err(|_| "peer count exceeds this host".to_string())?;
@@ -697,7 +736,7 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     let mut plans = Vec::with_capacity(capacity);
     for room in 0..config.rooms {
         let room_phase_us = tick_aligned.then(|| room_phases.phase(room));
-        for player in 0..config.players_per_room {
+        for (player, timing) in (0..config.players_per_room).zip(&timings) {
             let name = RunConfig::peer_name(room, player);
             // Seed the per-sender stream from the name so renaming a sender
             // (a workload change) re-derives jitter rather than silently
@@ -712,10 +751,10 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
                     .map(|(index, byte)| (byte as u64).wrapping_mul(1 + index as u64))
                     .fold(config.seed, u64::wrapping_add);
             let sends = SendSchedule {
-                warmup_count: warmup_sends,
-                count,
+                warmup_count: timing.warmup_sends,
+                count: timing.count,
                 warmup_us: warmup_micros,
-                period_us: period,
+                period_us: timing.period_us,
                 initial_state: state,
                 room_phase_us,
                 shifts: Vec::new(),

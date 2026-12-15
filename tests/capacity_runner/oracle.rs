@@ -321,6 +321,22 @@ pub struct Totals {
     pub gap_covered: u64,
 }
 
+/// How the oracle checks the application size of each send and receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadSizeRule {
+    /// Every send and receipt carries exactly this many application bytes.
+    Exact(u32),
+    /// A payload-model run (#2058): sizes vary per send, and each receipt
+    /// carries exactly the application bytes of its own send.
+    AsSent,
+}
+
+impl From<u32> for PayloadSizeRule {
+    fn from(bytes: u32) -> Self {
+        Self::Exact(bytes)
+    }
+}
+
 /// The first raw size violation, including its direction and event identity.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PayloadSizeViolation {
@@ -415,6 +431,58 @@ pub struct OutcomeSummary {
     /// attaches them, and in old artifacts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_resources: Option<crate::artifacts::ServerResources>,
+    /// Frames and bytes per room-second in the measured window (#2058), in a
+    /// payload-model run. The runner and replay attach them from the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_rates: Option<RoomRates>,
+}
+
+/// Frames and bytes per room-second of one direction in the measured window.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DirectionRate {
+    pub frames_per_room_second: f64,
+    pub application_bytes_per_room_second: f64,
+    /// Encoded message bodies: WebSocket, TLS and TCP overhead are not in
+    /// them.
+    pub encoded_frame_body_bytes_per_room_second: f64,
+}
+
+/// The measured window's rates per room-second (#2058): `ingress` is what
+/// the senders sent, `egress` what the recipients received.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RoomRates {
+    pub rooms: u32,
+    pub measured_seconds: f64,
+    pub ingress: DirectionRate,
+    pub egress: DirectionRate,
+}
+
+/// The rates per room-second of a payload-model run, or `None` for any
+/// other run (its summary keeps its schema).
+pub fn room_rates_for(
+    config: &crate::config::RunConfig,
+    payload: &PayloadBytes,
+) -> Option<RoomRates> {
+    config.payload_model?;
+    let measured_seconds = config.duration.as_secs_f64();
+    let room_seconds = f64::from(config.rooms) * measured_seconds;
+    if room_seconds <= 0.0 {
+        return None;
+    }
+    // Totals stay far below 2^53 in any run, so the conversion is exact.
+    #[allow(clippy::cast_precision_loss)]
+    let rate = |direction: &DirectionBytes| DirectionRate {
+        frames_per_room_second: direction.application.samples as f64 / room_seconds,
+        application_bytes_per_room_second: direction.application.total_bytes as f64 / room_seconds,
+        encoded_frame_body_bytes_per_room_second: direction.encoded_frame_body.total_bytes as f64
+            / room_seconds,
+    };
+    Some(RoomRates {
+        rooms: config.rooms,
+        measured_seconds,
+        ingress: rate(&payload.measured.ingress),
+        egress: rate(&payload.measured.egress),
+    })
 }
 
 /// Category accumulator: total count plus the first offending key.
@@ -2047,7 +2115,7 @@ pub(super) struct RawViolationPositions {
 fn raw_event_evidence(
     records: &RunRecords,
     sent_by_key: &SendIndex<'_>,
-    expected_application_bytes: u32,
+    size_rule: PayloadSizeRule,
     reasons: &mut Vec<InvalidReason>,
     foreign: Option<&ForeignReceiptTimings>,
 ) -> (PayloadBytes, RawViolationPositions) {
@@ -2057,6 +2125,17 @@ fn raw_event_evidence(
     let mut invalid_bodies = (0_u64, None);
     let mut overflows = (0_u64, None);
     let mut early_receipts = (0_u64, None);
+    // The expected size of one event: the rule's size, or under `AsSent`
+    // the size of a receipt's own send (a send, and a receipt without a
+    // send, have no reference size).
+    let expected_size = |direction: &str, sender: Option<&str>, seq: Option<u64>| match size_rule {
+        PayloadSizeRule::Exact(bytes) => Some(u64::from(bytes)),
+        PayloadSizeRule::AsSent if direction == "egress" => sender
+            .zip(seq)
+            .and_then(|(sender, seq)| sent_by_key.get(sender, seq))
+            .map(|sent| sent.application_bytes),
+        PayloadSizeRule::AsSent => None,
+    };
     let mut check = |direction: &str,
                      sender: Option<&str>,
                      recipient: Option<&str>,
@@ -2065,6 +2144,10 @@ fn raw_event_evidence(
                      encoded: u64,
                      overflow: bool,
                      receipt_index: Option<usize>| {
+        let expected = expected_size(direction, sender, seq);
+        let expected_application_bytes = expected
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .unwrap_or(u32::MAX);
         let violation = || PayloadSizeViolation {
             direction: direction.to_string(),
             sender: sender.map(str::to_string),
@@ -2078,7 +2161,7 @@ fn raw_event_evidence(
             overflows.0 += 1;
             overflows.1.get_or_insert_with(violation);
         }
-        if application != u64::from(expected_application_bytes) {
+        if expected.is_some_and(|expected| application != expected) {
             mismatches.0 += 1;
             mismatches.1.get_or_insert_with(|| {
                 position.size = receipt_index;
@@ -2211,13 +2294,13 @@ fn raw_event_evidence(
 /// A room capture keeps unidentified GameData evidence with its controls.
 pub(super) fn control_payload_evidence(
     records: &RunRecords,
-    expected_application_bytes: u32,
+    size_rule: PayloadSizeRule,
 ) -> (PayloadBytes, Vec<InvalidReason>) {
     let mut reasons = Vec::new();
     let (payload, _) = raw_event_evidence(
         records,
         &SendIndex::new(&records.sent),
-        expected_application_bytes,
+        size_rule,
         &mut reasons,
         None,
     );
@@ -2252,7 +2335,7 @@ pub fn summarize(
     roster: &[(String, u32)],
     records: &RunRecords,
     generator_lag_bound_us: u64,
-    expected_application_bytes: u32,
+    size_rule: impl Into<PayloadSizeRule>,
     delivery_class: DeliveryClass,
     churn: &ChurnPlan,
     experiment: Option<Experiment>,
@@ -2262,7 +2345,7 @@ pub fn summarize(
         roster,
         records,
         generator_lag_bound_us,
-        expected_application_bytes,
+        size_rule.into(),
         delivery_class,
         churn,
         experiment,
@@ -2277,7 +2360,7 @@ pub(super) fn summarize_with_foreign(
     roster: &[(String, u32)],
     records: &RunRecords,
     generator_lag_bound_us: u64,
-    expected_application_bytes: u32,
+    size_rule: PayloadSizeRule,
     delivery_class: DeliveryClass,
     churn: &ChurnPlan,
     experiment: Option<Experiment>,
@@ -2290,13 +2373,8 @@ pub(super) fn summarize_with_foreign(
     let room_of = &roster_index.room_of;
     let members_of_room = &roster_index.members_of_room;
     let mut reasons = records.faults.clone();
-    let (payload_bytes, raw_positions) = raw_event_evidence(
-        records,
-        &sent_by_key,
-        expected_application_bytes,
-        &mut reasons,
-        foreign,
-    );
+    let (payload_bytes, raw_positions) =
+        raw_event_evidence(records, &sent_by_key, size_rule, &mut reasons, foreign);
     churn_evidence(churn, room_of, records, &mut reasons);
     if !records.join_failures.is_empty() {
         reasons.push(InvalidReason::JoinFailed {
@@ -2944,6 +3022,7 @@ pub(super) fn summarize_with_foreign(
         experiment: experiment.map(Experiment::label).map(str::to_string),
         unsupported_notices: count_u64(records.unsupported_notices.len()),
         server_resources: None,
+        room_rates: None,
     };
     (summary, raw_positions, latency.histogram)
 }
@@ -3617,7 +3696,7 @@ mod coverage_tests {
                     );
                 }
                 let mut reasons = Vec::new();
-                raw_event_evidence(&records, index, 96, &mut reasons, None);
+                raw_event_evidence(&records, index, 96.into(), &mut reasons, None);
                 assert_eq!(
                     reasons,
                     vec![InvalidReason::InvalidReceiptTimes {
@@ -4162,6 +4241,7 @@ mod coverage_tests {
                             scheduled_sends_per_sender: 4,
                             warmup_sends_per_sender: 0,
                             measured_sends_per_sender: 4,
+                            per_player: Vec::new(),
                         },
                         crate::artifacts::ServerIdentity {
                             endpoint,
@@ -7175,7 +7255,7 @@ mod coverage_tests {
                 let (actual, _) = raw_event_evidence(
                     &records,
                     &SendIndex::new(&records.sent),
-                    96,
+                    96.into(),
                     &mut reasons,
                     None,
                 );

@@ -31,6 +31,12 @@
 //!
 //! The model uses integer units only: positions are tenths, `f32` state
 //! fields are hundredths, and probabilities are parts per million.
+//!
+//! In a payload-model run (`CAPACITY_RUNNER_PAYLOAD_MODEL`), each sender
+//! sends its model frames in order, one per scheduled send, at the mean rate
+//! of its role ([`ModelParams::mean_period_us`]). [`ModelLedger`] puts each
+//! frame in one MessagePack `bin` value and writes the send sequence over
+//! the frame's prefix, so the receiver names the send without a ledger map.
 
 use std::fmt::Write as _;
 
@@ -58,7 +64,7 @@ impl FrameKind {
         Self::Loot,
     ];
 
-    const fn tag(self) -> &'static [u8; 4] {
+    pub(crate) const fn tag(self) -> &'static [u8; 4] {
         match self {
             Self::Snapshot => b"SNP1",
             Self::State => b"PST1",
@@ -69,9 +75,10 @@ impl FrameKind {
     }
 }
 
-/// A model preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ModelPreset {
+/// A model preset. The run config records it by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelPreset {
     Static,
     Browser,
     Active,
@@ -170,6 +177,41 @@ pub(crate) struct ModelParams {
     pub(crate) loot_period_us: u64,
     /// The loot items that change per loot event.
     pub(crate) loot_changes: usize,
+}
+
+impl ModelParams {
+    /// The mean period of one sender's frames, in microseconds: the inverse
+    /// of the sum of its sources' rates. Every sender sends states, tiny
+    /// events and JSON events; the host also sends the snapshot and the loot
+    /// table.
+    pub(crate) fn mean_period_us(&self, host: bool) -> u64 {
+        // Rates in frames per 10^12 microseconds keep the sum exact enough
+        // in integers: the shortest period gives at most 10^12 per source.
+        const SCALE: u64 = 1_000_000_000_000;
+        let mut periods = vec![
+            self.state_period_us,
+            self.tiny_period_us,
+            self.event_period_us,
+        ];
+        if host {
+            periods.extend([self.snapshot_period_us, self.loot_period_us]);
+        }
+        let rate: u64 = periods
+            .into_iter()
+            .map(|period| SCALE / period.max(1))
+            .sum();
+        (SCALE / rate.max(1)).max(1)
+    }
+
+    /// The payload memory of one room of `players` for the run's admission
+    /// check: about 1 KiB per host entity (the world and its snapshot) and
+    /// 1 KiB per player (the state and the current frame). Only the host's
+    /// model holds the world and the loot, so the entities count once per
+    /// room.
+    pub(crate) fn room_payload_bytes(&self, players: u32) -> Option<u64> {
+        let entities = u64::try_from(self.entities).ok()?;
+        entities.checked_add(u64::from(players))?.checked_mul(1_024)
+    }
 }
 
 /// One frame of the model.
@@ -616,6 +658,88 @@ impl SenderModel {
     }
 }
 
+/// The model seed of `room` in a run whose seed is `run_seed`.
+pub(crate) fn room_seed(run_seed: u64, room: u32) -> u64 {
+    let mut state = run_seed ^ (u64::from(room) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    splitmix64(&mut state)
+}
+
+/// The smallest model frame: the prefix and the tag.
+const FRAME_HEAD_BYTES: usize = 12;
+
+/// One sender's payloads in a payload-model run: the sender's model frames
+/// in order, one per send. Each payload is one MessagePack `bin` value that
+/// holds the frame, with the send sequence (`u64`, little endian) written
+/// over the frame's 8-byte prefix. The receiver reads the sequence back with
+/// [`decode_model_ledger`]; the compact sender index names the sender.
+pub(crate) struct ModelLedger {
+    model: SenderModel,
+    next_seq: u64,
+    current: Option<(u64, Vec<u8>)>,
+}
+
+impl ModelLedger {
+    /// The ledger of `player` (0 is the host) in `room`.
+    pub(crate) fn new(preset: ModelPreset, run_seed: u64, room: u32, player: u32) -> Self {
+        let sender = usize::try_from(player).unwrap_or(usize::MAX);
+        Self {
+            model: SenderModel::new(preset.params(), room_seed(run_seed, room), sender),
+            next_seq: 0,
+            current: None,
+        }
+    }
+
+    /// The MessagePack payload of send `seq`. Sends go in sequence order. A
+    /// send that is prepared again (a session that ends before the write)
+    /// gets the same bytes.
+    pub(crate) fn payload(&mut self, seq: u64) -> Result<&[u8], String> {
+        let cached = matches!(&self.current, Some((current, _)) if *current == seq);
+        if !cached {
+            if seq != self.next_seq {
+                return Err(format!(
+                    "model payloads go in sequence order: the next is {}, not {seq}",
+                    self.next_seq
+                ));
+            }
+            let mut frame = self.model.next_frame().bytes;
+            if frame.len() < FRAME_HEAD_BYTES {
+                return Err(format!("model frame of {} bytes has no head", frame.len()));
+            }
+            frame[..8].copy_from_slice(&seq.to_le_bytes());
+            let len = u32::try_from(frame.len())
+                .map_err(|_| format!("model frame of {} bytes exceeds a bin32", frame.len()))?;
+            let mut payload = Vec::with_capacity(frame.len() + 5);
+            rmp::encode::write_bin_len(&mut payload, len)
+                .map_err(|error| format!("encode model payload: {error}"))?;
+            payload.extend_from_slice(&frame);
+            self.current = Some((seq, payload));
+            self.next_seq = seq + 1;
+        }
+        Ok(self
+            .current
+            .as_ref()
+            .map(|(_, payload)| payload.as_slice())
+            .unwrap_or_default())
+    }
+}
+
+/// The send sequence of a payload-model payload: one MessagePack `bin` value
+/// that holds a model frame with a known tag, and nothing after it. Any other
+/// payload is `None`.
+pub(crate) fn decode_model_ledger(payload: &[u8]) -> Option<u64> {
+    let mut rest = payload;
+    let len = rmp::decode::read_bin_len(&mut rest).ok()?;
+    if usize::try_from(len).ok()? != rest.len() || rest.len() < FRAME_HEAD_BYTES {
+        return None;
+    }
+    let tag = rest.get(8..FRAME_HEAD_BYTES)?;
+    if !FrameKind::ALL.iter().any(|kind| kind.tag() == tag) {
+        return None;
+    }
+    let seq = rest.get(..8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(seq))
+}
+
 /// Every frame of a room before `end_us`, in time order (ties in sender
 /// order).
 pub(crate) fn room_frames(
@@ -830,5 +954,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn presets_serialize_by_name() {
+        for preset in ModelPreset::ALL {
+            let json = serde_json::to_value(preset).expect("serialize");
+            assert_eq!(json, preset.name());
+            assert_eq!(
+                serde_json::from_value::<ModelPreset>(json).expect("parse"),
+                preset
+            );
+        }
+    }
+
+    #[test]
+    fn the_mean_period_matches_the_frames_of_each_role() {
+        // The static preset: 13.22 host frames and 7.85 player frames a
+        // second.
+        let params = ModelPreset::Static.params();
+        assert_eq!(params.mean_period_us(true), 75_642);
+        assert_eq!(params.mean_period_us(false), 127_388);
+        let seconds = 120;
+        for preset in ModelPreset::ALL {
+            let params = preset.params();
+            for (sender, host) in [(0, true), (1, false)] {
+                let mut model = SenderModel::new(params, 3, sender);
+                let mut frames = 0_u64;
+                while model.next_at_us() < seconds * SECOND_US {
+                    model.next_frame();
+                    frames += 1;
+                }
+                let expected = seconds * SECOND_US / params.mean_period_us(host);
+                assert!(
+                    frames.abs_diff(expected) <= 5,
+                    "{} sender {sender}: {frames} frames, expected {expected}",
+                    preset.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_model_ledger_names_each_send_and_repeats_a_prepared_one() {
+        let mut ledger = ModelLedger::new(ModelPreset::Static, 9, 2, 0);
+        let mut kinds = std::collections::BTreeSet::new();
+        for seq in 0..200 {
+            let payload = ledger.payload(seq).expect("payload").to_vec();
+            assert_eq!(decode_model_ledger(&payload), Some(seq));
+            assert_eq!(ledger.payload(seq).expect("again"), payload.as_slice());
+            let mut rest = payload.as_slice();
+            let len = rmp::decode::read_bin_len(&mut rest).expect("bin");
+            assert_eq!(count_u64(rest.len()), u64::from(len));
+            kinds.insert(rest[8..12].to_vec());
+        }
+        // The host sends every kind within 200 frames (15 s).
+        assert_eq!(kinds.len(), FrameKind::ALL.len());
+        assert!(
+            ledger.payload(201).is_err(),
+            "a skipped sequence is refused"
+        );
+        assert!(
+            ledger.payload(198).is_err(),
+            "an earlier sequence is refused"
+        );
+        // The same sender in the same room makes the same frames.
+        let mut again = ModelLedger::new(ModelPreset::Static, 9, 2, 0);
+        let mut other_room = ModelLedger::new(ModelPreset::Static, 9, 3, 0);
+        let first = again.payload(0).expect("payload").to_vec();
+        assert_eq!(
+            first,
+            ModelLedger::new(ModelPreset::Static, 9, 2, 0)
+                .payload(0)
+                .expect("payload")
+        );
+        assert_ne!(first, other_room.payload(0).expect("payload"));
+    }
+
+    #[test]
+    fn the_model_ledger_refuses_other_payloads() {
+        let mut ledger = ModelLedger::new(ModelPreset::Browser, 1, 0, 1);
+        let payload = ledger.payload(0).expect("payload").to_vec();
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        assert_eq!(decode_model_ledger(&trailing), None);
+        assert_eq!(decode_model_ledger(&payload[..payload.len() - 1]), None);
+        let mut unknown_tag = payload.clone();
+        let mut rest = payload.as_slice();
+        rmp::decode::read_bin_len(&mut rest).expect("bin");
+        unknown_tag[payload.len() - rest.len() + 8] = b'X';
+        assert_eq!(decode_model_ledger(&unknown_tag), None);
+        // A short frame and a MessagePack string are no model payloads.
+        assert_eq!(decode_model_ledger(&[0xc4, 4, 0, 0, 0, 0]), None);
+        let mut text = Vec::new();
+        rmp::encode::write_str(&mut text, "0123456789abcdef").expect("str");
+        assert_eq!(decode_model_ledger(&text), None);
     }
 }
