@@ -34,6 +34,14 @@ pub enum Encoding {
     /// Control messages stay JSON text. Binary frames carry no delivery
     /// class, so these runs use the reliable class only.
     V3MessagePack,
+    /// v3 clients that negotiate MessagePack game data and the
+    /// `compact_game_data` capability over `/v3/ws` (#2049). Each game-data
+    /// message is a compact client frame around the same MessagePack ledger
+    /// as `V3MessagePack`; each delivery arrives as a compact server frame
+    /// that names its sender by sender index. Compact frames carry the
+    /// delivery class, so every class runs. Control messages stay JSON text.
+    /// The server must enable `protocol.enable_compact_game_data`.
+    V3Compact,
 }
 
 impl Encoding {
@@ -41,7 +49,7 @@ impl Encoding {
     pub fn ws_path(self) -> &'static str {
         match self {
             Encoding::V2Json => "/v2/ws",
-            Encoding::V3Json | Encoding::V3MessagePack => "/v3/ws",
+            Encoding::V3Json | Encoding::V3MessagePack | Encoding::V3Compact => "/v3/ws",
         }
     }
 
@@ -49,7 +57,7 @@ impl Encoding {
     pub fn is_v3(self) -> bool {
         match self {
             Encoding::V2Json => false,
-            Encoding::V3Json | Encoding::V3MessagePack => true,
+            Encoding::V3Json | Encoding::V3MessagePack | Encoding::V3Compact => true,
         }
     }
 
@@ -58,9 +66,10 @@ impl Encoding {
             "v2-json" => Ok(Encoding::V2Json),
             "v3-json" => Ok(Encoding::V3Json),
             "v3-msgpack" => Ok(Encoding::V3MessagePack),
+            "v3-compact" => Ok(Encoding::V3Compact),
             other => Err(format!(
-                "unsupported encoding {other:?} (expected \"v2-json\", \"v3-json\", or \
-                 \"v3-msgpack\")"
+                "unsupported encoding {other:?} (expected \"v2-json\", \"v3-json\", \
+                 \"v3-msgpack\", or \"v3-compact\")"
             )),
         }
     }
@@ -329,7 +338,8 @@ pub struct RunConfig {
     pub players_per_room: u32,
     pub encoding: Encoding,
     /// Exact compact JSON bytes of GameData.data, including ledger metadata
-    /// (`v3-msgpack`: exact MessagePack bytes of the binary payload).
+    /// (`v3-msgpack` and `v3-compact`: exact MessagePack bytes of the binary
+    /// payload).
     pub payload_bytes: u32,
     /// The JSON shape that fills `payload_bytes`.
     #[serde(default)]
@@ -603,6 +613,27 @@ impl RunConfig {
         overlay
     }
 
+    /// The `v3-compact` cells' spawned-server posture (#2049):
+    /// [`Self::default_server_overlay`] plus the opt-in compact game-data
+    /// switch. The runner refuses a `v3-compact` run whose overlay does not
+    /// enable it.
+    pub fn compact_overlay() -> Value {
+        let mut overlay = Self::default_server_overlay();
+        overlay["protocol"]["enable_compact_game_data"] = Value::Bool(true);
+        overlay
+    }
+
+    /// The spawned-server posture a run's encoding and experiment need.
+    pub fn server_overlay_for(encoding: Encoding, experiment: Option<Experiment>) -> Value {
+        match (experiment, encoding) {
+            (Some(_), _) => Self::unsupported_format_overlay(),
+            (None, Encoding::V3Compact) => Self::compact_overlay(),
+            (None, Encoding::V2Json | Encoding::V3Json | Encoding::V3MessagePack) => {
+                Self::default_server_overlay()
+            }
+        }
+    }
+
     /// Six-character room code for one run's room (the server pins
     /// `room_code_length` to 6). The prefix is run-scoped, so concurrent
     /// runs against one shared external server start from distinct room
@@ -785,7 +816,11 @@ impl RunConfig {
     ///
     /// `ENDPOINT` (optional), `EXTERNAL_HOST_EVIDENCE` (optional JSON file,
     /// embedded before the run; requires `ENDPOINT`), `SEED`, `ROOMS`, `PLAYERS`, `ENCODING`
-    /// (`v2-json` | `v3-json` | `v3-msgpack`), `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` (`padding` |
+    /// (`v2-json` | `v3-json` | `v3-msgpack` | `v3-compact`; a `v3-compact`
+    /// run needs a server with `protocol.enable_compact_game_data` on, which
+    /// the spawned server gets from [`Self::compact_overlay`] and an external
+    /// one from `SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true`),
+    /// `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` (`padding` |
     /// `float-heavy`), `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
     /// `tick-aligned`), `CLASS`
     /// (`reliable` | `latest` | `volatile`), `EXPERIMENT`
@@ -858,6 +893,7 @@ impl RunConfig {
             Some(raw) => Some(Experiment::parse(&raw)?),
             None => None,
         };
+        let encoding = encoding.unwrap_or(Encoding::V3Json);
         let churn_fraction = var("CHURN_FRACTION_PERCENT")?
             .map(|raw| raw.parse::<u32>())
             .transpose()
@@ -978,7 +1014,7 @@ impl RunConfig {
             seed: seed.unwrap_or(0xC0FFEE),
             rooms: rooms.unwrap_or(1),
             players_per_room: players.unwrap_or(4),
-            encoding: encoding.unwrap_or(Encoding::V3Json),
+            encoding,
             payload_bytes: payload.unwrap_or(96),
             payload_shape,
             send_rate_per_sender: rate.unwrap_or(20.0),
@@ -998,11 +1034,7 @@ impl RunConfig {
             planned_record_budget,
             sender_payload_budget_bytes,
             raw_event_budget_bytes,
-            server_overlay: if experiment.is_some() {
-                Self::unsupported_format_overlay()
-            } else {
-                Self::default_server_overlay()
-            },
+            server_overlay: Self::server_overlay_for(encoding, experiment),
             pause_sends: None,
             pause_reads: None,
             latest_keys_per_sender: latest_keys.unwrap_or_else(default_latest_keys),
@@ -1400,6 +1432,60 @@ mod encoding_tests {
         assert_eq!(
             serde_json::to_value(Encoding::V3MessagePack).unwrap(),
             "V3MessagePack"
+        );
+    }
+
+    /// #2049: `v3-compact` parses into a v3 encoding on the v3 endpoint, the
+    /// manifest records it by name, and an unknown value names it among the
+    /// accepted encodings.
+    #[test]
+    fn v3_compact_parses_as_a_v3_encoding() {
+        let encoding = Encoding::parse("v3-compact").expect("v3-compact parses");
+        assert_eq!(encoding, Encoding::V3Compact);
+        assert_eq!(encoding.ws_path(), "/v3/ws");
+        assert!(encoding.is_v3());
+        assert_eq!(serde_json::to_value(encoding).unwrap(), "V3Compact");
+        assert_eq!(
+            serde_json::from_value::<Encoding>("V3Compact".into()).unwrap(),
+            Encoding::V3Compact
+        );
+        for raw in [
+            "compact",
+            "v3-Compact",
+            "v3_compact",
+            "V3Compact",
+            "v3-compact ",
+        ] {
+            let error = Encoding::parse(raw).unwrap_err();
+            assert!(
+                error.contains("\"v3-compact\"") && error.contains("\"v3-msgpack\""),
+                "{error}"
+            );
+        }
+    }
+
+    /// #2049: only a `v3-compact` run's spawned server turns the compact
+    /// switch on; the experiment keeps its own overlay.
+    #[test]
+    fn the_server_overlay_follows_the_encoding() {
+        let compact = RunConfig::server_overlay_for(Encoding::V3Compact, None);
+        assert_eq!(compact, RunConfig::compact_overlay());
+        assert_eq!(compact["protocol"]["enable_compact_game_data"], true);
+        let mut without_switch = compact.clone();
+        without_switch["protocol"]
+            .as_object_mut()
+            .unwrap()
+            .remove("enable_compact_game_data");
+        assert_eq!(without_switch, RunConfig::default_server_overlay());
+        for encoding in [Encoding::V2Json, Encoding::V3Json, Encoding::V3MessagePack] {
+            assert_eq!(
+                RunConfig::server_overlay_for(encoding, None),
+                RunConfig::default_server_overlay()
+            );
+        }
+        assert_eq!(
+            RunConfig::server_overlay_for(Encoding::V3Json, Some(Experiment::UnsupportedFormat)),
+            RunConfig::unsupported_format_overlay()
         );
     }
 }
