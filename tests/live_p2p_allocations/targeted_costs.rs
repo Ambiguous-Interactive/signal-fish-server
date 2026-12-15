@@ -191,6 +191,8 @@ pub(crate) fn player_events_do_not_copy_hidden_metadata() {
             seq: Some(19),
             sender_index: None,
             region_id: "region".into(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         for reconnected in [false, true] {
             let message = if reconnected {

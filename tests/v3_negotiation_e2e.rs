@@ -170,6 +170,7 @@ async fn v3_client_negotiates_v3_and_protocol_info_reports_it() {
         supported_transports: Some(vec![Transport::Relay, Transport::WebRtc]),
         supported_topologies: Some(vec![Topology::Relay, Topology::Mesh]),
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     match authenticate(&mut ws, auth).await {
@@ -228,6 +229,7 @@ async fn game_data_size_ceilings_are_disclosed_to_v3_clients_only() {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         }
     }
 
@@ -428,6 +430,7 @@ fn version_only_auth(protocol_version: Option<u16>) -> ClientMessage {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     }
 }
 
@@ -641,6 +644,7 @@ async fn v3_client_is_clamped_to_v2_when_deployment_caps_at_v2() {
         supported_transports: Some(vec![Transport::WebRtc, Transport::Direct]),
         supported_topologies: Some(vec![Topology::Mesh, Topology::Host]),
         requested_capabilities: Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]),
+        game_data_codecs: None,
     };
     match authenticate(&mut ws, auth).await {
         ServerMessage::ProtocolInfo(info) => {
@@ -698,6 +702,7 @@ async fn v2_client_omitting_fields_is_recorded_as_v2() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     match authenticate(&mut ws, auth).await {
@@ -737,6 +742,7 @@ async fn v3_ws_alias_defaults_to_v3_when_client_omits_version() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     match authenticate(&mut ws, auth).await {
@@ -774,6 +780,7 @@ async fn v3_ws_alias_respects_explicit_client_version_over_path_default() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     match authenticate(&mut ws, auth).await {
@@ -807,6 +814,7 @@ async fn v2_ws_alias_defaults_to_v2_when_client_omits_version() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     match authenticate(&mut ws, auth).await {
@@ -835,6 +843,7 @@ async fn allowlist_disabled_v3_ws_authenticate_still_negotiates_v3_webrtc() {
         supported_transports: Some(vec![Transport::Relay, Transport::WebRtc]),
         supported_topologies: Some(vec![Topology::Relay, Topology::Mesh]),
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     match authenticate(&mut ws, auth).await {
@@ -877,6 +886,7 @@ async fn open_policy_v3_ws_respects_explicit_v2_without_version_fields() {
         supported_transports: Some(vec![Transport::Relay, Transport::WebRtc]),
         supported_topologies: Some(vec![Topology::Relay, Topology::Mesh]),
         requested_capabilities: None,
+        game_data_codecs: None,
     };
 
     match authenticate(&mut ws, auth).await {

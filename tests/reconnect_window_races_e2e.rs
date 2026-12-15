@@ -216,6 +216,7 @@ async fn authenticate_v3(ws: &mut WsStream) {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;
@@ -249,6 +250,7 @@ async fn authenticate_correlated_operations(ws: &mut WsStream) {
                 ROOM_OPERATION_IDS_CAPABILITY.to_string(),
                 ROOM_OPERATION_IDS_CAPABILITY.to_string(),
             ]),
+            game_data_codecs: None,
         },
     )
     .await;

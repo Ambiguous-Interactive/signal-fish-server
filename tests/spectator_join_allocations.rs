@@ -98,6 +98,9 @@ async fn prepare_admission(spectators: u128) -> AdmissionFixture {
                     id: Uuid::from_u128(index + 3),
                     name: format!("Viewer{index}"),
                     connected_at: None,
+                    sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             )
             .await

@@ -90,6 +90,7 @@ async fn connect_with_public_app_id(addr: std::net::SocketAddr, app_id: &str) ->
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;
@@ -639,6 +640,7 @@ async fn test_unloggable_app_id_fails_authentication_with_invalid_app_id() {
                 supported_transports: None,
                 supported_topologies: None,
                 requested_capabilities: None,
+                game_data_codecs: None,
             },
         )
         .await;
@@ -732,6 +734,7 @@ async fn attempt_authenticate(
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;
@@ -1260,6 +1263,7 @@ async fn enforced_open_mode_below_floor_authenticate_is_retryable() {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;
@@ -1296,6 +1300,7 @@ async fn enforced_open_mode_below_floor_authenticate_is_retryable() {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;

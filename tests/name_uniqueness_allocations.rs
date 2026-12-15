@@ -29,6 +29,8 @@ fn ascii_player_name_checks_allocate_only_the_collision_error() {
                         seq: None,
                         sender_index: None,
                         region_id: "test".into(),
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 )
             })

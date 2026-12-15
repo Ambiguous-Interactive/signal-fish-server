@@ -538,6 +538,18 @@ means that each write found one frame ready. That is normal for sparse traffic, 
 each frame alone. Close flushes, Pings, close frames, pending unsupported-format reports and undeliverable-data notices are not counted. The JSON snapshot has the same data at
 `metricsSnapshot.connections.websocket_flush_frames`.
 
+Game-data codecs (#2057) have three counters. The JSON snapshot has the same data at `metricsSnapshot.connections.game_data_codecs`.
+
+- `signal_fish_game_data_codec_frames_relayed_total{codec}` counts admitted codec frames, one per frame. `codec` is `zstd` or `zstd_stream`.
+- `signal_fish_game_data_codec_frames_withheld_total{reason}` counts codec frame deliveries that the writer withheld, one per recipient. `codec` means that the recipient did not
+  negotiate the codec. `format` means that its game-data format is not the frame's `enc`. `barrier` means that the recipient's room index is above the basis of the
+  sender's last stream reset, or that the writer has no room index for the recipient. A recipient can already be in the room at such a reset, when the sender chose the basis
+  before it read the join announcement. A steady `barrier` rate means that senders reset late, or not at all, after members join or reconnect.
+- `signal_fish_game_data_codec_resync_requests_total{outcome}` counts `GameDataCodecResync` requests. `relayed` means that the server accepted the request and started an
+  asynchronous relay to the sender. The relay sends nothing when the requester or the sender changed its room index before the send, and the count stays. `rate_limited` came
+  within one second of an earlier request from the same requester to the same sender index in the same room. `dropped` named the requester itself, an unknown or retired index,
+  a spectator, or a member without `zstd_stream`.
+
 ### Rate-Limit Rejection Forensics
 
 The global rejection counters say that the server rejects. The server log says who. Each limiter writes two info lines per affected player or room per window:

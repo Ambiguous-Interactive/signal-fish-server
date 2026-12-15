@@ -348,6 +348,12 @@ impl<'a> RuntimeServerValidation<'a> {
                  requested room capacity, so no client can ever join a room"
             );
         }
+        if protocol.enable_game_data_codecs && !protocol.enable_compact_game_data {
+            anyhow::bail!(
+                "protocol.enable_game_data_codecs needs protocol.enable_compact_game_data: \
+                 codec frames are compact frames (#2057)"
+            );
+        }
         if self.default_max_players == 0 {
             anyhow::bail!(
                 "server.default_max_players must be greater than 0: a zero default rejects every \
@@ -655,6 +661,7 @@ fn reserved_room_joined_envelope(
     enable_reconnection: bool,
     max_players: u8,
     compact_game_data: bool,
+    game_data_codecs: bool,
 ) -> crate::protocol::ServerMessage {
     use crate::protocol::{
         LobbyState, PlayerId, PlayerInfo, RoomId, RoomJoinedPayload, ServerMessage,
@@ -694,10 +701,17 @@ fn reserved_room_joined_envelope(
             seq: (version >= 3).then_some(u64::MAX),
             /*
                A compact v3 recipient also reads each member's sender index
-               (#2049). Reserve its widest value when the switch is on.
+               (#2049), and a codec recipient (#2057) also reads the member's
+               codec ids and its format: reserve the widest values. Codecs
+               need compact frames, so the codec switch implies the index.
             */
-            sender_index: (version >= 3 && compact_game_data).then_some(u32::MAX),
+            sender_index: (version >= 3 && (compact_game_data || game_data_codecs))
+                .then_some(u32::MAX),
             region_id: String::new(),
+            game_data_codecs: (version >= 3 && game_data_codecs)
+                .then(crate::protocol::compact::GameDataCodecSet::all),
+            game_data_format: (version >= 3 && game_data_codecs)
+                .then_some(crate::protocol::GameDataEncoding::MessagePack),
         }],
         is_authority: false,
         lobby_state: LobbyState::Finalized,
@@ -738,6 +752,7 @@ fn validate_room_code_frame_limits(
                     enable_reconnection,
                     protocol.max_players_limit,
                     protocol.enable_compact_game_data,
+                    protocol.enable_game_data_codecs,
                 ))?
                 .len(),
             );
@@ -2325,6 +2340,7 @@ mod tests {
             true,
             super::super::ProtocolConfig::default().max_players_limit,
             false,
+            false,
         ))
         .unwrap()
         .len();
@@ -2416,6 +2432,7 @@ mod tests {
                 reconnect,
                 protocol.max_players_limit,
                 false,
+                protocol.enable_game_data_codecs,
             ))
             .unwrap();
             let data = &message["data"];
@@ -2486,6 +2503,7 @@ mod tests {
             &relay.default_relay_type,
             true,
             base.max_players_limit,
+            false,
             false,
         ))
         .unwrap()
@@ -2815,6 +2833,35 @@ mod tests {
                 err.contains(consequence),
                 "error for {field} must state its consequence ({consequence}): {err}"
             );
+        }
+    }
+
+    /// #2057: codec frames are compact frames, so the codec switch without
+    /// the compact switch fails startup, and with it passes.
+    #[test]
+    fn game_data_codecs_need_compact_game_data() {
+        for (compact, codecs, valid) in [
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+            (false, true, false),
+        ] {
+            let mut config = Config::default();
+            config.security.require_metrics_auth = false;
+            config.protocol.enable_compact_game_data = compact;
+            config.protocol.enable_game_data_codecs = codecs;
+            match validate_config_security(&config) {
+                Ok(()) => assert!(valid, "compact={compact} codecs={codecs} must fail"),
+                Err(error) => {
+                    assert!(!valid, "compact={compact} codecs={codecs}: {error}");
+                    assert!(
+                        error.to_string().contains(
+                            "protocol.enable_game_data_codecs needs protocol.enable_compact_game_data"
+                        ),
+                        "{error}"
+                    );
+                }
+            }
         }
     }
 

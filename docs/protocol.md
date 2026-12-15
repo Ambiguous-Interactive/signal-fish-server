@@ -756,7 +756,7 @@ in both directions:
 +---+-----------+-------+-------+
 | X |   kind    |  enc  | class |
 +---+-----------+-------+-------+
-X     = 0 (a frame with this bit set is refused)
+X     = 1: a codec section follows the fields (needs game_data_codecs; refused otherwise)
 kind  = 000 room broadcast | 001 addressed | 010-111 reserved (refused)
 enc   = 00 json | 01 message_pack | 10 rkyv | 11 protobuf   (the payload's encoding)
 class = 00 reliable | 01 latest (a key follows) | 10 volatile | 11 refused
@@ -785,7 +785,8 @@ in the payload's own format gets the payload as `reliable`, because its frame ha
 
 **Sender indexes.** The server gives each new incarnation the next value of a per-room u32 counter. A join, a seat-fill join and a reconnect each start a new incarnation. The
 server never reuses an index while the room lives. After the room assigns index 4294967295, it refuses each new incarnation: a join gets `RoomJoinFailed` with `ROOM_FULL`, and a
-reconnect gets `ReconnectionFailed` with `RECONNECTION_FAILED` and keeps its token. A compact recipient reads the indexes from `sender_index`:
+reconnect gets `ReconnectionFailed` with `RECONNECTION_FAILED` and keeps its token. A codec spectator also takes a room index, so it gets `SpectatorJoinFailed` with
+`ROOM_FULL`. A compact recipient reads the indexes from `sender_index`:
 
 - on each `PlayerInfo` in `RoomJoined`, `Reconnected` and `SpectatorJoined` `current_players`, and in `PlayerJoined.player` and `PlayerReconnected.player`;
 - on `PlayerReconnected` itself, beside `epoch`.
@@ -843,6 +844,142 @@ K = 00 01 02 ... 1f, sequence 258, frame 05 07 81 a1 78 01, no fingerprint:
 ```
 
 `tests/v3_compact_wire_golden.rs` pins these bytes. The Rust reference codec is `signal_fish_server::protocol::compact`.
+
+### Game-data codecs
+
+Codec frames (#2057) are compact frames with a compressed body. The server offers the `game_data_codecs` capability only when `protocol.enable_game_data_codecs` is on (default
+off). The switch needs `protocol.enable_compact_game_data`. With the switch off, no byte on the wire changes.
+
+**Negotiation.** A client requests both `compact_game_data` and `game_data_codecs` in `Authenticate.requested_capabilities`. It lists the codec ids that it decodes in
+`Authenticate.game_data_codecs`. The server ignores unknown and reserved ids. When compact frames are negotiated and at least one id is known, `ProtocolInfo.capabilities` echoes
+the token and `ProtocolInfo.game_data_codecs` lists the accepted ids. Use only those ids.
+
+| Id | Name | State |
+| --- | --- | --- |
+| 0 | `zstd` | Stateless. Each body is a varint decoded length and one complete zstd frame. |
+| 1 | `zstd_stream` | Stateful. Each body continues the sender's zstd stream since its last reset. |
+| 2-7 | Reserved | Refused. Id 2 was `xor_zstd`; the design dropped it. |
+
+**Codec section.** Header bit 7 (X) set to 1 adds a codec section after the envelope fields of the frame. The codec body follows the section and fills the rest of the message:
+
+```text
+  7   6   5   4   3   2   1   0
++-----------+---+---+-----------+
+|   codec   | R | B | reserved  |
++-----------+---+---+-----------+
+codec    = the codec id
+R        = 1: reset. A basis varint (u32) follows the codec byte.
+B        = 1: batch. The decoded body is a sequence of messages.
+reserved = 000
+```
+
+| Direction | Kind | Fields after the header byte |
+| --- | --- | --- |
+| Server to client | Broadcast | `sender_index`, `seq`, `key` (`latest` only), codec byte, `basis` (reset only), codec body |
+| Server to client | Addressed | `sender_index`, `receipt`, codec byte, codec body |
+| Client to server | Broadcast | `key` (`latest` only), codec byte, `basis` (reset only), codec body |
+| Client to server | Addressed | `target_index`, codec byte, codec body |
+
+- `enc` names the encoding of the decoded body.
+- A `zstd` body is a varint (LEB128, u32) that gives the decoded length in bytes, then one complete zstd frame. The frame decodes to exactly that many bytes. A body whose
+  frame decodes to a different length is a protocol violation.
+- A `zstd_stream` body is the encoder output for one frame, flushed so that the recipient can decode it at once (`ZSTD_e_flush`). It has no length prefix. The bodies from a
+  reset frame up to the next reset form one zstd frame. The encoder window is at most 1 MiB.
+- Only `zstd_stream` can reset. A reset of `zstd` is refused.
+- `zstd_stream` is allowed only on a reliable broadcast. A `latest`, `volatile` or addressed `zstd_stream` frame is refused.
+- The section adds at most 6 bytes.
+
+**Batches.** With B = 1, the decoded body is one or more messages, each written as a varint byte length and then the message in the frame's `enc`. A sender can hold the
+messages that the application sends and put them into one frame, compressed together. The server reads only the bit and relays it with the frame; it never reads the sequence.
+A batch is one frame for every server rule: one `seq`, one class, one `key`, one target, one rate-limit charge and one delivery report.
+
+Batching trades delay for bytes: a held message waits until the SDK flushes the batch. So batching is optional, and the SDKs make it a setting, off by default:
+
+- **Off:** each message is its own frame.
+- **Per tick:** flush at the end of each engine frame, or when the application flushes.
+- **Window:** flush when the oldest held message reaches a maximum delay, or when the batch reaches a maximum size or message count.
+
+A send can also ask for an immediate flush, for a message that must not wait.
+
+- Batch only messages that have the same class, `key` and target.
+- Deliver the messages of a batch in order, each with the frame's sender and `seq`.
+- A batch that does not decode is an error of that frame. With `zstd_stream`, it starts a stream recovery (see the SDK rules).
+
+The server never decodes, decompresses or converts a codec body. It reads only the codec byte and the basis. It relays the section and the body unchanged, also for `enc=json`.
+A token-bound client appends the compact tag to a codec frame too. The tag covers the codec section and the body.
+
+**Refusals.** The server refuses each of these frames with `INVALID_INPUT`. The connection stays open.
+
+- A frame with X = 1 from a connection without the capability. The error text is the same as before codecs: `compact frame header has the reserved bit set`.
+- A codec byte with a reserved bit set, a reserved codec id, or a codec that the connection did not negotiate.
+- A reset of `zstd`, or `zstd_stream` on a frame that is not a reliable broadcast.
+- A `zstd_stream` frame that is not a reset when the sender has no stream. A sender has no stream at the start of each incarnation and after each refused codec frame.
+- A reset `basis` above the highest index that the room has issued.
+- An addressed codec frame to a target that did not negotiate the codec.
+
+Each refused codec frame ends the sender's stream. Its next `zstd_stream` frame must be a reset.
+
+**Room indexes.** The sender indexes of compact frames are also the room indexes of the codec barrier. A codec spectator takes the next value of the same room counter when it
+joins. A codec recipient reads each member's room index, codec ids and format:
+
+- `sender_index`, `game_data_codecs` and `game_data_format` on each `PlayerInfo` in `RoomJoined`, `Reconnected` and `SpectatorJoined`, and in `PlayerJoined.player` and
+  `PlayerReconnected.player`;
+- the same fields on each `SpectatorInfo` in those snapshots, and on `NewSpectatorJoined.spectator`.
+
+`game_data_codecs` is a list of ids. An empty list means that the member has no codec. Other recipients never get the codec fields. `Reconnected.missed_events` never carries them.
+
+**Stream barrier.** A reset frame carries a `basis`. Set it to the highest room index that you know, your own index included. The server stores the basis of each sender's last
+reset. It sends a `zstd_stream` frame from sender S to recipient R only when:
+
+- R negotiated `zstd_stream`;
+- R's `game_data_format` is the frame's `enc`; and
+- R's room index is at or below S's stored basis.
+
+A member that joins or reconnects after a reset gets a new index above the basis. It gets no frame of that stream. It gets every frame from S's next reset with a basis at or above
+its index. A `zstd` frame needs the first two conditions only.
+
+A withheld frame is reported like an `unsupported_format` delivery: a `DeliveryReport` gap and a rate-limited `UNSUPPORTED_GAME_DATA_FORMAT` error. A v2 recipient gets the error
+only. Non-codec recipients (v2, v3 JSON, v3 binary-map and compact without codecs) never get a codec frame.
+
+**Resync.** Send `GameDataCodecResync { sender_index }` to ask one sender for a new reset. The server sends `GameDataCodecResyncRequested { by }` to that sender, where `by` is your
+room index. Reset with a basis at or above `by`.
+
+- The server relays at most one request for each requester and sender in one second. It drops the other requests without a reply.
+- It also drops a request for your own index, for an unknown or retired index, for a spectator's index, and for a member that did not negotiate `zstd_stream`. None of
+  these can reset a stream.
+- A connection without the capability gets `INVALID_INPUT`. A connection with no room index gets `NOT_IN_ROOM`.
+
+**SDK rules.**
+
+- On `PlayerJoined`, `PlayerReconnected` and `NewSpectatorJoined` of a codec member, reset your stream with a basis at or above the new index. Do this before the application sees
+  the event.
+- After your own join or reconnect, send a reset before the first `zstd_stream` frame. Do this before the application sees `RoomJoined` or `Reconnected`.
+- On `GameDataCodecResyncRequested`, reset with a basis at or above `by`.
+- Clear the decoder state of a sender at each reset frame from it, and at each new incarnation of it.
+- Set a cap on the decoded size of each body, for example the outbound frame cap. A body that decodes above the cap, or that does not decode, is a protocol violation by its
+  sender. Drop the frame. A failed `zstd` body affects only its own frame. A failed `zstd_stream` body starts a stream recovery: the next stream frames can depend on it.
+- **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on a `DeliveryReport` gap from it while you hold its `zstd_stream` decoder
+  state. A gap does not tell you which frames were stream frames, and a later stream frame can depend on a missing one. In a recovery, drop the sender's decoder state, ignore
+  its `zstd_stream` frames up to its next reset frame, and send `GameDataCodecResync` for it. Keep at most one recovery for each sender incarnation. If no reset frame from the
+  sender arrives within one second, send the request again: the server drops a second request within one second. The recovery ends at the sender's next reset frame, or when
+  its incarnation ends.
+
+Goldens (codec body `28 b5 2f fd 00 01` is opaque):
+
+```text
+server, broadcast reliable MessagePack zstd, index 3, seq 43:
+  84 03 2b 00 28 b5 2f fd 00 01
+server, broadcast reliable MessagePack zstd_stream reset, index 3, seq 44, basis 5:
+  84 03 2c 30 05 28 b5 2f fd 00 01
+server, broadcast reliable MessagePack zstd_stream, index 3, seq 45, body 01 02:
+  84 03 2d 20 01 02
+server, addressed MessagePack zstd, index 3, receipt 9:
+  94 03 09 00 28 b5 2f fd 00 01
+client, broadcast reliable MessagePack zstd_stream reset, basis 300:
+  84 30 ac 02 28 b5 2f fd 00 01
+client, addressed MessagePack zstd, target index 2:
+  94 02 00 28 b5 2f fd 00 01
+```
 
 ### Delivery semantics
 
@@ -1174,7 +1311,8 @@ Successful restores include optional `player` metadata for the returning member.
 readiness fields; do not emit a second join callback. The metadata ID matches `player_id`. In v3, its epoch matches `epoch` and its sequence starts at zero. In v2, the metadata
 omits epoch and sequence. Old servers and terminal repair notifications can omit `player`; do not invent missing metadata. The returning client still uses its full `Reconnected`
 baseline. Process replay history before that baseline, or ignore it for roster state. Client SDKs must add support for `player` to restore observers admitted during absence. A
-recipient that negotiated [`compact_game_data`](#compact-game-data) also gets `sender_index`, here and in `player`: the new incarnation's compact sender index.
+recipient that negotiated [`compact_game_data`](#compact-game-data) also gets `sender_index`, here and in `player`: the new incarnation's compact sender index. A recipient that
+negotiated [`game_data_codecs`](#game-data-codecs) also gets `game_data_codecs` and `game_data_format` in `player`.
 
 ```json
 
@@ -1490,6 +1628,8 @@ These messages exist only on a negotiated v3 connection (and the correlated pair
 | `GoingAway` | server → client | Shutdown-drain advisory sent before the server closes the socket with `4000 server_shutdown` |
 | `RoomOperation` | client → server | Wrap one join, leave, reconnect, spectator, moderation, authority-transfer, or promotion command with a client UUID |
 | `RoomOperationResult` | server → client | Echo that UUID on the command's terminal result |
+| `GameDataCodecResync` | client → server | `game_data_codecs` only: ask one sender for a new codec stream reset (see [Game-data codecs](#game-data-codecs)) |
+| `GameDataCodecResyncRequested` | server → client | `game_data_codecs` only: a member asks this sender for a new codec stream reset |
 
 #### Correlated room operations
 

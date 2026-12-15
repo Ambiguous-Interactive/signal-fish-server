@@ -67,6 +67,8 @@ fn player_info_a_with_epoch() -> PlayerInfo {
         seq: Some(42),
         sender_index: None,
         region_id: String::new(),
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -250,6 +252,7 @@ fn golden_server_game_data_binary_with_seq_in_memory_repr_not_wire() {
         class: None,
         key: None,
         sender_index: None,
+        codec: None,
     };
     assert_json(
         &msg,
@@ -614,6 +617,8 @@ fn golden_player_joined_player_info_with_epoch() {
             seq: Some(0),
             sender_index: None,
             region_id: String::new(),
+            game_data_codecs: None,
+            game_data_format: None,
         },
     };
     assert_json(

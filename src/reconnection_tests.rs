@@ -1723,6 +1723,8 @@ async fn same_room_reregistration_preserves_disconnect_snapshot() {
         seq: None,
         sender_index: None,
         region_id: "test".to_string(),
+        game_data_codecs: None,
+        game_data_format: None,
     };
 
     let token = manager.pre_issue_token(player, room).await;
@@ -2014,11 +2016,16 @@ async fn only_room_uniform_control_events_are_replayable() {
         seq: None,
         sender_index: None,
         region_id: "test".to_string(),
+        game_data_codecs: None,
+        game_data_format: None,
     };
     let spectator = SpectatorInfo {
         id: player_id,
         name: "Spectator".to_string(),
         connected_at: Some(Timestamp::now()),
+        sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     };
 
     // Every room-uniform control event buffers.

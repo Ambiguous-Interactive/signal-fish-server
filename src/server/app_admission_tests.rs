@@ -340,6 +340,8 @@ async fn successful_reconnect_but_not_spectator_adopts_pending_ownership_claim()
                 seq: None,
                 sender_index: None,
                 region_id: "test".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await

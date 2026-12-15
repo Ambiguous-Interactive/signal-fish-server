@@ -606,7 +606,113 @@ impl EnhancedGameServer {
                         .await;
                 }
             }
+            ClientMessage::GameDataCodecResync { sender_index } => {
+                self.handle_game_data_codec_resync(player_id, sender_index, source_lifecycle)
+                    .await;
+            }
         }
+    }
+
+    /// Relay a codec resync request (#2057) to the sender that holds
+    /// `sender_index` in the requester's room, as
+    /// `GameDataCodecResyncRequested { by }` with the requester's index.
+    ///
+    /// A connection without the `game_data_codecs` capability gets
+    /// `INVALID_INPUT`, and a requester with no room index gets
+    /// `NOT_IN_ROOM`. A request for an index that names no current codec
+    /// sender, or for the requester itself, is dropped. At most one request
+    /// per requester and sender goes out per second; the server drops the
+    /// rest. Dropped requests get no reply and are counted.
+    async fn handle_game_data_codec_resync(
+        self: &Arc<Self>,
+        player_id: &PlayerId,
+        sender_index: u32,
+        source_lifecycle: Option<Arc<ClientLifecycle>>,
+    ) {
+        use crate::metrics::CodecResyncOutcome;
+        use crate::protocol::ErrorCode;
+        let refusal = |message: &str, code| ServerMessage::Error {
+            message: message.to_string(),
+            error_code: Some(code),
+        };
+        if self
+            .connection_manager
+            .game_data_codecs(player_id)
+            .is_empty()
+        {
+            self.send_router_refusal(
+                player_id,
+                refusal(
+                    "GameDataCodecResync needs the game_data_codecs capability",
+                    ErrorCode::InvalidInput,
+                ),
+                source_lifecycle,
+                None,
+            )
+            .await;
+            return;
+        }
+        let Some((room_id, by)) = self.connection_manager.current_member_index(player_id) else {
+            self.send_router_refusal(
+                player_id,
+                refusal("Not in a room", ErrorCode::NotInRoom),
+                source_lifecycle,
+                None,
+            )
+            .await;
+            return;
+        };
+        // Only a seated member with `zstd_stream` can reset a stream: the
+        // owner lookup finds seated members only, so a spectator's index
+        // names no target.
+        let target = self
+            .connection_manager
+            .sender_index_owner(&room_id, sender_index)
+            .filter(|target| {
+                target != player_id
+                    && self
+                        .connection_manager
+                        .game_data_codecs(target)
+                        .contains(crate::protocol::compact::GameDataCodec::ZstdStream)
+            });
+        let Some(target) = target else {
+            self.metrics
+                .increment_codec_resync_requests(CodecResyncOutcome::Dropped);
+            return;
+        };
+        if !self.connection_manager.admit_codec_resync(
+            player_id,
+            room_id,
+            sender_index,
+            tokio::time::Instant::now(),
+        ) {
+            self.metrics
+                .increment_codec_resync_requests(CodecResyncOutcome::RateLimited);
+            return;
+        }
+        self.metrics
+            .increment_codec_resync_requests(CodecResyncOutcome::Relayed);
+        // A slow target must not hold the requester's socket reader.
+        let coordinator = Arc::clone(&self.message_coordinator);
+        let connection_manager = Arc::clone(&self.connection_manager);
+        let requester = *player_id;
+        tokio::spawn(async move {
+            let still_current = || {
+                connection_manager.current_member_index(&requester) == Some((room_id, by))
+                    && connection_manager.sender_index_owner(&room_id, sender_index) == Some(target)
+            };
+            if let Err(error) = coordinator
+                .send_to_player_in_room_if(
+                    &target,
+                    &room_id,
+                    Arc::new(ServerMessage::GameDataCodecResyncRequested { by }),
+                    &still_current,
+                )
+                .await
+            {
+                tracing::debug!(%requester, %target, %error, "Codec resync relay failed");
+            }
+        });
     }
 
     async fn send_router_refusal(

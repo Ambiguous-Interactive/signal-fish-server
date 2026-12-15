@@ -94,6 +94,8 @@ fn player_info(id: PlayerId, name: &str) -> PlayerInfo {
         seq: None,
         sender_index: None,
         region_id: "region-a".to_string(),
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -1890,6 +1892,7 @@ async fn real_socket_lobby_refusal_does_not_hold_up_reconnect() {
                 supported_transports: Some(vec![Transport::Relay]),
                 supported_topologies: Some(vec![Topology::Relay]),
                 requested_capabilities: None,
+                game_data_codecs: None,
             },
         )
         .await;
@@ -3604,6 +3607,8 @@ fn snapshot_readiness_preserves_identity_metadata_and_ready_order() {
                     epoch,
                     seq,
                     sender_index,
+                    game_data_codecs,
+                    game_data_format,
                     region_id,
                 } = actual;
                 assert_eq!(
@@ -3617,6 +3622,8 @@ fn snapshot_readiness_preserves_identity_metadata_and_ready_order() {
                         epoch,
                         seq,
                         sender_index,
+                        game_data_codecs,
+                        game_data_format,
                         region_id,
                     ),
                     (
@@ -3629,6 +3636,8 @@ fn snapshot_readiness_preserves_identity_metadata_and_ready_order() {
                         &expected.epoch,
                         &expected.seq,
                         &expected.sender_index,
+                        &expected.game_data_codecs,
+                        &expected.game_data_format,
                         &expected.region_id,
                     ),
                     "members={count}, ready={ready_count}"

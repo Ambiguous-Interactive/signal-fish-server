@@ -1862,6 +1862,8 @@ mod handler_honesty {
                     seq: None,
                     sender_index: None,
                     region_id: "region-a".to_string(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             )
             .await

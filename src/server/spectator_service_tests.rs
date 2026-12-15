@@ -1319,6 +1319,72 @@ async fn spectator_snapshot_carries_live_player_epoch() {
     }
 }
 
+/// #2049 and #2057: a codec spectator takes a room index, and indexes are
+/// never reused. A room that issued `u32::MAX` refuses the codec spectator,
+/// as it refuses a seat join, and keeps no spectator state for it.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_room_that_used_every_index_refuses_a_codec_spectator() {
+    let (service, room, _creator_id, coordinator, _database) = setup_service().await;
+    let spectator_id = PlayerId::new_v4();
+    let (spectator_tx, _spectator_rx) = tokio::sync::mpsc::channel(1);
+    service
+        .connection_manager
+        .connect_test_client(
+            spectator_id,
+            spectator_tx,
+            "127.0.0.1:35011".parse().expect("test socket address"),
+        )
+        .await;
+    let protocol = crate::server::connection_manager::NegotiatedProtocol {
+        version: 3,
+        ..Default::default()
+    };
+    service
+        .connection_manager
+        .set_protocol(&spectator_id, protocol);
+    service
+        .connection_manager
+        .set_compact_game_data(&spectator_id, true);
+    service.connection_manager.set_game_data_codecs(
+        &spectator_id,
+        crate::protocol::compact::GameDataCodecSet::all(),
+    );
+    service
+        .connection_manager
+        .set_next_sender_index_for_test(room.id, u64::from(u32::MAX) + 1);
+
+    let refusal = service
+        .join(
+            &spectator_id,
+            room.game_name.clone(),
+            room.code.clone(),
+            "Late Watcher".to_string(),
+        )
+        .await;
+    let error = refusal.expect_err("an exhausted room refuses a codec spectator");
+    assert_eq!(error.code, Some(ErrorCode::RoomFull));
+    assert!(error.message.contains("sender index"), "{}", error.message);
+    assert!(!service.is_spectating(&spectator_id));
+    assert_eq!(
+        service
+            .connection_manager
+            .current_member_index(&spectator_id),
+        None
+    );
+    assert_eq!(
+        service.connection_manager.highest_room_index(&room.id),
+        Some(u32::MAX),
+        "the counter never moves back"
+    );
+    let joined = coordinator
+        .messages_for(&spectator_id)
+        .await
+        .into_iter()
+        .any(|message| matches!(message, ServerMessage::SpectatorJoined(_)));
+    assert!(!joined, "the refused spectator gets no snapshot");
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn spectator_snapshot_excludes_database_only_pending_join() {
@@ -2009,6 +2075,9 @@ async fn retry_disconnected_detaches_publishes_a_correcting_event_for_a_deleted_
                 id: ghost_id,
                 name: "Ghost Watcher".to_string(),
                 connected_at: Some(jiff::Timestamp::now()),
+                sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -2082,6 +2151,9 @@ async fn ghost_repair_notification_is_retried_after_a_storage_fault() {
                 id: ghost_id,
                 name: "Ghost Watcher".to_string(),
                 connected_at: Some(jiff::Timestamp::now()),
+                sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -2160,6 +2232,9 @@ async fn ghost_notify_retry_survives_a_later_rollback_for_the_same_identity() {
                 id: ghost_id,
                 name: "Ghost Watcher".to_string(),
                 connected_at: Some(jiff::Timestamp::now()),
+                sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await

@@ -217,6 +217,8 @@ fn readiness_projection(criterion: &mut Criterion) {
                     seq: None,
                     sender_index: None,
                     region_id: String::new(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 })
                 .collect();
             let ready: Vec<_> = (0..ready_count)

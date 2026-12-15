@@ -9,3 +9,4 @@
 {"type": "TransportStatus", "data": {"transport": "webrtc", "connected": true}}
 {"type": "Authenticate", "data": {"app_id": "mb_app_abc123", "sdk_version": "1.2.3", "platform": "unity", "game_data_format": "protobuf", "protocol_version": 3, "supported_transports": ["relay"], "supported_topologies": ["relay"], "requested_capabilities": ["room_operation_ids"]}}
 {"type": "RoomOperation", "data": {"operation_id": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "operation": {"type": "PromoteToMesh"}}}
+{"type": "GameDataCodecResync", "data": {"sender_index": 3}}

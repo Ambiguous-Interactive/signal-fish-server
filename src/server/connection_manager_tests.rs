@@ -1072,6 +1072,8 @@ async fn pending_room_assignment_refuses_relay_stamps() {
     // the index before the join publication announces it. It is not an
     // addressed target yet either.
     assert_eq!(manager.sender_index_owner(&room_id, 0), None);
+    // #2057: nor is it a member index for the codec barrier or a resync.
+    assert_eq!(manager.current_member_index(&player), None);
 
     caller.abort();
     assert!(caller
@@ -1694,6 +1696,45 @@ async fn reconnect_cycles_keep_one_owner_entry_per_member() {
             "cycle {cycle}: one owner entry per member"
         );
     }
+}
+
+/// A prepared move keeps the old generation's member index for its queued
+/// frames, and a rollback forgets the move's index (#2057). With one shared
+/// slot, the move's index hid the old one, so the writer withheld a queued
+/// stream frame from a recipient that kept its index after the rollback.
+#[tokio::test]
+async fn a_prepared_move_keeps_the_queued_generations_member_index() {
+    let manager = make_manager(8);
+    let (room, other_room) = (RoomId::from_u128(52), RoomId::from_u128(53));
+    let (sender, receiver) = crate::coordination::outbound_queue::channel(4, 4);
+    let a = manager
+        .register_classified_client(
+            DeliverySender::classified(sender),
+            ConnectionCloseSignal::detached(),
+            "127.0.0.1:5403".parse().unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("classified registration succeeds");
+    // Registration is generation 0; the join opens generation 1.
+    manager.assign_client_to_room(&a, room).await;
+    assert_eq!(manager.current_member_index(&a), Some((room, 0)));
+    assert_eq!(receiver.member_index(1), Some(0));
+
+    let (_, _, prepared) = manager
+        .prepare_client_to_room_with_rollback(&a, other_room)
+        .expect("prepared move");
+    assert_eq!(receiver.member_index(2), Some(0), "the move's index");
+    assert_eq!(
+        receiver.member_index(1),
+        Some(0),
+        "generation 1's queued frames keep their index"
+    );
+
+    assert!(manager.restore_uncommitted_room_assignment(&a, prepared));
+    assert_eq!(manager.current_member_index(&a), Some((room, 0)));
+    assert_eq!(receiver.member_index(1), Some(0));
+    assert_eq!(receiver.member_index(2), None, "the undone move");
 }
 
 /// Every rollback path retires the index it abandons and keeps the restored
@@ -3463,4 +3504,309 @@ async fn blocked_queue_scrape_does_not_hold_the_live_connection_registry() {
         "a queue scrape must release registry guards before waiting on a queue"
     );
     assert!(manager.has_client(&player));
+}
+
+/// #2057: the codec checks refuse an unnegotiated codec first, then a reset
+/// basis above the room's highest index, then a stateful follow-on frame
+/// without a stream of its codec.
+#[test]
+fn codec_section_check_applies_each_rule() {
+    use crate::protocol::compact::CompactCodecSection;
+
+    let all = GameDataCodecSet::all();
+    let zstd_only = GameDataCodecSet::EMPTY.with(GameDataCodec::Zstd);
+    let zstd = CompactCodecSection::new(GameDataCodec::Zstd);
+    let follow = CompactCodecSection::new(GameDataCodec::ZstdStream);
+    let stream = Some(CodecStream {
+        codec: GameDataCodec::ZstdStream,
+        basis: 4,
+    });
+
+    assert_eq!(
+        check_codec_section(GameDataCodecSet::EMPTY, None, zstd, || Some(9)),
+        Err(CodecRefusal::NotNegotiated(GameDataCodec::Zstd))
+    );
+    assert_eq!(
+        check_codec_section(zstd_only, stream, follow, || Some(9)),
+        Err(CodecRefusal::NotNegotiated(GameDataCodec::ZstdStream))
+    );
+    assert_eq!(check_codec_section(zstd_only, None, zstd, || None), Ok(()));
+
+    for (basis, highest, expected) in [
+        (0, Some(0), Ok(())),
+        (5, Some(5), Ok(())),
+        (5, Some(9), Ok(())),
+        (
+            6,
+            Some(5),
+            Err(CodecRefusal::BasisAboveHighestIndex {
+                basis: 6,
+                highest: Some(5),
+            }),
+        ),
+        (
+            0,
+            None,
+            Err(CodecRefusal::BasisAboveHighestIndex {
+                basis: 0,
+                highest: None,
+            }),
+        ),
+    ] {
+        let reset = CompactCodecSection::reset(GameDataCodec::ZstdStream, basis);
+        assert_eq!(
+            check_codec_section(all, None, reset, || highest),
+            expected,
+            "basis {basis}, highest {highest:?}"
+        );
+    }
+
+    assert_eq!(
+        check_codec_section(all, None, follow, || Some(9)),
+        Err(CodecRefusal::StreamNotStarted(GameDataCodec::ZstdStream))
+    );
+    assert_eq!(check_codec_section(all, stream, follow, || None), Ok(()));
+}
+
+#[test]
+fn codec_refusal_texts_name_the_fix() {
+    assert_eq!(
+        CodecRefusal::NotNegotiated(GameDataCodec::ZstdStream).to_string(),
+        "Codec frames need the game_data_codecs capability with codec 1 (zstd_stream)"
+    );
+    assert_eq!(
+        CodecRefusal::StreamNotStarted(GameDataCodec::ZstdStream).to_string(),
+        "A zstd_stream frame must follow a reset frame of the same stream; send a reset frame"
+    );
+    assert_eq!(
+        CodecRefusal::BasisAboveHighestIndex {
+            basis: 7,
+            highest: Some(3)
+        }
+        .to_string(),
+        "Codec reset basis 7 is above the room's highest issued index 3"
+    );
+    assert_eq!(
+        CodecRefusal::BasisAboveHighestIndex {
+            basis: 7,
+            highest: None
+        }
+        .to_string(),
+        "Codec reset basis 7 is above the room's highest issued index (none)"
+    );
+}
+
+#[test]
+fn codec_relay_carries_the_stream_basis() {
+    use crate::protocol::compact::{CompactCodecRelay, CompactCodecSection};
+
+    let zstd = CompactCodecSection::new(GameDataCodec::Zstd);
+    let follow = CompactCodecSection::new(GameDataCodec::ZstdStream);
+    let reset = CompactCodecSection::reset(GameDataCodec::ZstdStream, 8);
+    let stream = Some(CodecStream {
+        codec: GameDataCodec::ZstdStream,
+        basis: 4,
+    });
+
+    assert_eq!(
+        codec_relay_for(stream, zstd),
+        Some(CompactCodecRelay {
+            section: zstd,
+            stream_basis: None
+        })
+    );
+    assert_eq!(
+        codec_relay_for(stream, reset),
+        Some(CompactCodecRelay {
+            section: reset,
+            stream_basis: Some(8)
+        })
+    );
+    assert_eq!(
+        codec_relay_for(stream, follow),
+        Some(CompactCodecRelay {
+            section: follow,
+            stream_basis: Some(4)
+        })
+    );
+    assert_eq!(codec_relay_for(None, follow), None);
+}
+
+#[test]
+fn codec_resync_admits_one_request_per_target_each_interval() {
+    let start = Instant::now();
+    let mut relayed = Vec::new();
+    let (room, other_room) = (RoomId::from_u128(1), RoomId::from_u128(2));
+
+    assert!(admit_codec_resync_at(&mut relayed, (room, 3), start));
+    assert!(!admit_codec_resync_at(&mut relayed, (room, 3), start));
+    assert!(admit_codec_resync_at(&mut relayed, (room, 4), start));
+    // The same index in another room names another sender.
+    assert!(admit_codec_resync_at(&mut relayed, (other_room, 3), start));
+
+    let almost = start + CODEC_RESYNC_INTERVAL - std::time::Duration::from_millis(1);
+    assert!(!admit_codec_resync_at(&mut relayed, (room, 3), almost));
+    assert!(!admit_codec_resync_at(
+        &mut relayed,
+        (other_room, 3),
+        almost
+    ));
+    assert_eq!(relayed.len(), 3);
+
+    let later = start + CODEC_RESYNC_INTERVAL;
+    assert!(admit_codec_resync_at(&mut relayed, (room, 3), later));
+    // The expired entries are pruned; only the new entry is left.
+    assert_eq!(relayed, vec![((room, 3), later)]);
+    assert!(!admit_codec_resync_at(&mut relayed, (room, 3), later));
+}
+
+#[test]
+fn a_new_incarnation_keeps_only_the_negotiated_codecs() {
+    let fresh = ConnectionCodecs::for_new_incarnation(GameDataCodecSet::all());
+    assert_eq!(fresh.negotiated, GameDataCodecSet::all());
+    assert_eq!(fresh.stream, None);
+    assert_eq!(fresh.spectator_index, None);
+    assert!(fresh.resync_relayed.is_empty());
+}
+
+/// #2057: a reset stamp stores the sender's stream; a follow-on frame then
+/// carries the stored basis. A refused frame and a new room incarnation end
+/// the stream. The resync limit is kept per requester.
+#[tokio::test]
+async fn codec_stream_lives_for_one_incarnation() {
+    use crate::protocol::compact::CompactCodecSection;
+
+    let manager = make_manager(8);
+    let room = RoomId::from_u128(30);
+    let (a, b) = (PlayerId::from_u128(1), PlayerId::from_u128(2));
+    let mut receivers = Vec::new();
+    for (player, addr) in [(a, "127.0.0.1:5201"), (b, "127.0.0.1:5202")] {
+        let (sender, receiver) = channel();
+        receivers.push(receiver);
+        manager
+            .connect_test_client(player, sender, addr.parse().unwrap())
+            .await;
+    }
+    manager.set_game_data_codecs(&a, GameDataCodecSet::all());
+    assert_eq!(manager.game_data_codecs(&a), GameDataCodecSet::all());
+    assert_eq!(manager.game_data_codecs(&b), GameDataCodecSet::EMPTY);
+    assert_eq!(manager.highest_room_index(&room), None);
+
+    manager.assign_client_to_room(&a, room).await;
+    manager.assign_client_to_room(&b, room).await;
+    assert_eq!(manager.current_member_index(&a), Some((room, 0)));
+    assert_eq!(manager.current_member_index(&b), Some((room, 1)));
+    assert_eq!(manager.highest_room_index(&room), Some(1));
+
+    let follow = CompactCodecSection::new(GameDataCodec::ZstdStream);
+    let reset = CompactCodecSection::reset(GameDataCodec::ZstdStream, 1);
+    assert_eq!(
+        manager.check_codec_frame(&a, &room, follow),
+        Err(CodecRefusal::StreamNotStarted(GameDataCodec::ZstdStream))
+    );
+    assert_eq!(
+        manager.check_codec_frame(&b, &room, reset),
+        Err(CodecRefusal::NotNegotiated(GameDataCodec::ZstdStream))
+    );
+    assert_eq!(
+        manager.check_codec_frame(
+            &a,
+            &room,
+            CompactCodecSection::reset(GameDataCodec::ZstdStream, 2)
+        ),
+        Err(CodecRefusal::BasisAboveHighestIndex {
+            basis: 2,
+            highest: Some(1)
+        })
+    );
+    assert_eq!(manager.check_codec_frame(&a, &room, reset), Ok(()));
+
+    let epoch = manager
+        .current_relay_stamp_in_room(&a, &room)
+        .expect("seated sender")
+        .epoch;
+    let (stamp, relay) = manager
+        .next_codec_relay_stamp_at_epoch(&a, &room, Some(epoch), None, reset)
+        .expect("a reset stamps");
+    assert_eq!((stamp.seq, stamp.sender_index), (1, 0));
+    assert_eq!(relay.stream_basis, Some(1));
+    assert_eq!(manager.check_codec_frame(&a, &room, follow), Ok(()));
+    let (_, relay) = manager
+        .next_codec_relay_stamp_at_epoch(&a, &room, Some(epoch), None, follow)
+        .expect("a follow-on frame stamps");
+    assert_eq!(relay.stream_basis, Some(1));
+
+    manager.end_codec_stream(&a);
+    assert_eq!(
+        manager.check_codec_frame(&a, &room, follow),
+        Err(CodecRefusal::StreamNotStarted(GameDataCodec::ZstdStream))
+    );
+    assert_eq!(
+        manager.next_codec_relay_stamp_at_epoch(&a, &room, Some(epoch), None, follow),
+        None,
+        "a follow-on frame without a stream never stamps"
+    );
+
+    // A new incarnation in the room starts without a stream.
+    let (_, _) = manager
+        .next_codec_relay_stamp_at_epoch(&a, &room, Some(epoch), None, reset)
+        .expect("a reset stamps");
+    assert!(manager.clear_room_assignment(&a).is_some());
+    manager.assign_client_to_room(&a, room).await;
+    assert_eq!(manager.current_member_index(&a), Some((room, 2)));
+    assert_eq!(
+        manager.check_codec_frame(&a, &room, follow),
+        Err(CodecRefusal::StreamNotStarted(GameDataCodec::ZstdStream))
+    );
+
+    let now = Instant::now();
+    assert!(manager.admit_codec_resync(&b, room, 2, now));
+    assert!(!manager.admit_codec_resync(&b, room, 2, now));
+    assert!(
+        manager.admit_codec_resync(&b, RoomId::from_u128(99), 2, now),
+        "own limit per room: a requester that changed rooms asks another sender"
+    );
+    assert!(
+        manager.admit_codec_resync(&a, room, 2, now),
+        "own limit per requester"
+    );
+    assert!(!manager.admit_codec_resync(&PlayerId::from_u128(9), room, 2, now));
+    drop(receivers);
+}
+
+/// #2057: a spectator index takes the next room counter value, names no
+/// sender, and counts only in its own room.
+#[tokio::test]
+async fn spectator_index_takes_the_next_room_index() {
+    let manager = make_manager(8);
+    let room = RoomId::from_u128(40);
+    let (a, watcher) = (PlayerId::from_u128(1), PlayerId::from_u128(3));
+    let mut receivers = Vec::new();
+    for (player, addr) in [(a, "127.0.0.1:5301"), (watcher, "127.0.0.1:5302")] {
+        let (sender, receiver) = channel();
+        receivers.push(receiver);
+        manager
+            .connect_test_client(player, sender, addr.parse().unwrap())
+            .await;
+    }
+    manager.assign_client_to_room(&a, room).await;
+    assert_eq!(manager.current_member_index(&watcher), None);
+    assert_eq!(manager.assign_spectator_index(&watcher, room), Some(1));
+    assert_eq!(manager.current_member_index(&watcher), Some((room, 1)));
+    assert_eq!(manager.spectator_index_in_room(&watcher, &room), Some(1));
+    assert_eq!(
+        manager.spectator_index_in_room(&watcher, &RoomId::from_u128(41)),
+        None
+    );
+    assert_eq!(manager.highest_room_index(&room), Some(1));
+    assert_eq!(manager.sender_index_owner(&room, 1), None, "not a sender");
+    assert_eq!(
+        manager.assign_spectator_index(&PlayerId::from_u128(9), room),
+        None
+    );
+    assert_eq!(
+        manager.member_codec_profile(&watcher),
+        Some((GameDataCodecSet::EMPTY, GameDataEncoding::Json))
+    );
+    drop(receivers);
 }

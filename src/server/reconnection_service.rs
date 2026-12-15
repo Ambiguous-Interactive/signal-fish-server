@@ -1845,6 +1845,12 @@ impl EnhancedGameServer {
             && self
                 .connection_manager
                 .supports_compact_game_data(reconnect_player_id);
+        // A codec recipient reads each member's codec profile (#2057).
+        let recipient_reads_codecs = recipient_is_compact
+            && !self
+                .connection_manager
+                .game_data_codecs(reconnect_player_id)
+                .is_empty();
         let response_room_id = *room_id;
         let response_player_id = *reconnect_player_id;
         let reconnection_manager_for_baseline = Arc::clone(reconnection_manager);
@@ -2102,6 +2108,14 @@ impl EnhancedGameServer {
                             None
                         };
                         let missed_events = missed_events.events;
+                        let mut current_spectators = current_room.get_spectators();
+                        if recipient_reads_codecs {
+                            server.connection_manager.fill_snapshot_codec_profiles(
+                                &mut response_players,
+                                &mut current_spectators,
+                                &response_room_id,
+                            );
+                        }
                         let baseline = (ServerMessage::Reconnected(Box::new(ReconnectedPayload {
                             room_id: response_room_id,
                             room_code: current_room.code.clone(),
@@ -2114,7 +2128,7 @@ impl EnhancedGameServer {
                             lobby_state: current_room.lobby_state.clone(),
                             ready_players: response_ready_players,
                             relay_type: current_room.relay_type.clone(),
-                            current_spectators: current_room.get_spectators(),
+                            current_spectators,
                             // v3 ICE pre-gather (deferred refinement): empty —
                             // and skipped on the wire — unless this reconnector passes
                             // the pre-gather gate (its original credentials may have
@@ -2342,6 +2356,10 @@ impl EnhancedGameServer {
             player.epoch = Some(stamp.epoch);
             player.seq = Some(0);
             player.sender_index = Some(stamp.sender_index);
+            if self.protocol_config().enable_game_data_codecs {
+                self.connection_manager
+                    .fill_player_codec_profile(&mut player);
+            }
             player
         });
         // The writer sends the sender index to compact recipients only.

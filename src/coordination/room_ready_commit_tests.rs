@@ -39,6 +39,9 @@ async fn lobby_promotion_requires_an_effective_routed_member() {
                         id: other,
                         name: "Observer".into(),
                         connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 )
                 .await

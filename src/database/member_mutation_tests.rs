@@ -598,6 +598,9 @@ async fn spectator_snapshot_preserves_atomic_code_roster_and_read_failures() {
                         id,
                         name: format!("名称\0-{index}"),
                         connected_at: Some(jiff::Timestamp::from_second(1234).unwrap()),
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     },
                 );
             }

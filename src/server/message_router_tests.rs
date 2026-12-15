@@ -107,6 +107,7 @@ async fn delayed_authenticate_is_rejected_with_warning_only() {
                 supported_transports: None,
                 supported_topologies: None,
                 requested_capabilities: None,
+                game_data_codecs: None,
             },
         )
         .await;
@@ -1945,6 +1946,8 @@ async fn setup_claimable_reconnect(
                 seq: None,
                 sender_index: None,
                 region_id: "region-a".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         )
         .await
@@ -2147,6 +2150,8 @@ async fn transport_status_unknown_routing_preserves_filtered_delivery_and_errors
                             seq: None,
                             sender_index: None,
                             region_id: "test".into(),
+                            game_data_codecs: None,
+                            game_data_format: None,
                         }
                     )
                     .await
@@ -2900,6 +2905,7 @@ async fn check_real_socket_refusal(
                 supported_transports: Some(vec![Transport::Relay]),
                 supported_topologies: Some(vec![Topology::Relay]),
                 requested_capabilities: None,
+                game_data_codecs: None,
             },
         )
         .await;

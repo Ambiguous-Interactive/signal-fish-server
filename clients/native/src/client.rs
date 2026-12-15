@@ -875,6 +875,7 @@ async fn authenticate(ws: &mut WsStream, cli: &Cli) -> Result<(u16, GameDataEnco
         requested_capabilities: cli
             .promote_mesh_on_peer_leave
             .then(|| vec!["room_operation_ids".to_string()]),
+        game_data_codecs: None,
     };
     send_handshake_message(ws, &message, deadline).await?;
 
@@ -7555,6 +7556,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         let error = validate_json_negotiated_server_message(&message).unwrap_err();
         assert_eq!(error.code, EXIT_PROTOCOL_ERROR);

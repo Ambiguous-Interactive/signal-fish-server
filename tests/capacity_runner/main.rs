@@ -2600,6 +2600,7 @@ async fn v3_compact_cells_deliver_exact_compact_frames_and_replay() {
             let frame = CompactClientFrame::Broadcast {
                 encoding: GameDataEncoding::MessagePack,
                 delivery,
+                codec: None,
                 payload: &payload,
             };
             assert_eq!(
@@ -2616,6 +2617,7 @@ async fn v3_compact_cells_deliver_exact_compact_frames_and_replay() {
                 delivery,
                 sender_index: 0,
                 seq: receipt.server_seq,
+                codec: None,
                 payload: &payload,
             };
             assert_eq!(

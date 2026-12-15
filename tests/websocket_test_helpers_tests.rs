@@ -478,6 +478,8 @@ fn player_with_stamp(player_id: PlayerId, epoch: Option<u32>, seq: Option<u64>) 
         seq,
         region_id: String::new(),
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -2334,6 +2336,7 @@ fn conformance_text_entrypoint_rejects_the_physical_binary_shadow() {
         class: None,
         key: None,
         sender_index: None,
+        codec: None,
     })
     .expect("serialize in-memory carrier shadow");
     let auditor = ConformanceAuditor::new(ReceiverProtocolMode::V3);

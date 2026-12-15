@@ -424,6 +424,7 @@ async fn send_authentication<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + U
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     socket
         .send(Message::Text(
@@ -740,6 +741,7 @@ async fn required_mtls_without_token_binding_keeps_unsigned_json_and_binary_path
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     socket
         .send(Message::Text(
@@ -1109,6 +1111,7 @@ async fn fingerprint_bound_authentication_advertises_signed_messagepack() {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     };
     send_signed(&mut socket, &mut binding, &message, Some(&fingerprint)).await;
 
@@ -1271,6 +1274,7 @@ fn h2_authentication() -> ClientMessage {
         supported_transports: None,
         supported_topologies: None,
         requested_capabilities: None,
+        game_data_codecs: None,
     }
 }
 

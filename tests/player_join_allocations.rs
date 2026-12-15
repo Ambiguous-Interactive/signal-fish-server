@@ -65,6 +65,9 @@ async fn player_admission_does_not_copy_the_room_to_find_its_lane() {
                         id: Uuid::from_u128(index + 3),
                         name: format!("Viewer{index}"),
                         connected_at: None,
+                        sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     }
                 )
                 .await

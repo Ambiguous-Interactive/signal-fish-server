@@ -179,6 +179,8 @@ fn player_info(id: PlayerId, name: &str) -> PlayerInfo {
         seq: None,
         sender_index: None,
         region_id: "region-a".to_string(),
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -2750,6 +2752,7 @@ async fn real_socket_close_releases_metadata_refusal_before_reconnect() {
                 supported_transports: None,
                 supported_topologies: None,
                 requested_capabilities: None,
+                game_data_codecs: None,
             },
         )
         .await;

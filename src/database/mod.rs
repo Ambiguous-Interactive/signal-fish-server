@@ -2619,6 +2619,8 @@ impl InMemoryDatabase {
             seq: None,
             sender_index: None,
             region_id: region_id.clone(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         let mut players = HashMap::new();
@@ -5742,6 +5744,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: "us-east-1".to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 
@@ -5750,6 +5754,9 @@ mod tests {
             id: Uuid::new_v4(),
             name: name.to_string(),
             connected_at: Some(jiff::Timestamp::now()),
+            sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 
@@ -6576,6 +6583,8 @@ mod tests {
                 seq: None,
                 sender_index: None,
                 region_id: "us-east-1".to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             };
             assert!(db
                 .add_player_to_room(&room.id, joined)
@@ -7513,6 +7522,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: "us-east-1".to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         assert!(db
             .add_player_to_room(&room.id, member)

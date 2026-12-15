@@ -102,6 +102,8 @@ pub(crate) fn session_selection_keeps_capabilities_inline() {
                     seq: None,
                     sender_index: None,
                     region_id: String::new(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 });
             }
             let region = stats_alloc::Region::new(ALLOCATOR);

@@ -41,6 +41,9 @@ fn session_snapshot_cost_does_not_grow_with_spectator_rosters() {
                             id: Uuid::from_u128(index + 2),
                             name: format!("Viewer-{index}-{}", "x".repeat(64)),
                             connected_at: None,
+                            sender_index: None,
+                            game_data_codecs: None,
+                            game_data_format: None,
                         }
                     )
                     .await
@@ -152,6 +155,9 @@ fn host_departure_replans_without_copying_spectator_rosters() {
                 assert!(server.database().add_spectator_to_room(&room_id, SpectatorInfo {
                     id: Uuid::from_u128(index + 3),
                     name: format!("Viewer-{index:023}"), connected_at: None,
+                    sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 }).await.unwrap());
             }
             let region = stats_alloc::Region::new(ALLOCATOR);

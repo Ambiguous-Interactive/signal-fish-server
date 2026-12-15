@@ -1346,6 +1346,9 @@ mod tests {
                             id: PlayerId::from_u128(2),
                             name: "Observer".into(),
                             connected_at: None,
+                            sender_index: None,
+                            game_data_codecs: None,
+                            game_data_format: None,
                         }
                     )
                     .await
@@ -1579,6 +1582,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: "region-a".to_string(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             )
             .await
@@ -2337,6 +2342,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: "test-region".to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 

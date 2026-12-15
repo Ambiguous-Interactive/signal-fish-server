@@ -59,6 +59,14 @@ pub struct ProtocolConfig {
     /// client keeps its existing game-data frames.
     #[serde(default)]
     pub enable_compact_game_data: bool,
+    /// Offer the `game_data_codecs` capability to compact clients that
+    /// request it (#2057).
+    ///
+    /// Opt-in: the default (off) never echoes the capability, refuses every
+    /// codec frame, and changes no wire byte. It needs
+    /// `enable_compact_game_data`.
+    #[serde(default)]
+    pub enable_game_data_codecs: bool,
     /// Lowest protocol version this deployment accepts (the v2 floor; default 2).
     #[serde(default = "default_min_protocol_version")]
     pub min_protocol_version: u16,
@@ -84,6 +92,7 @@ impl Default for ProtocolConfig {
             enable_rkyv_game_data: false,
             enable_protobuf_game_data: false,
             enable_compact_game_data: false,
+            enable_game_data_codecs: false,
             min_protocol_version: default_min_protocol_version(),
             max_protocol_version: default_max_protocol_version(),
             sdk_compatibility: SdkCompatibilityConfig::default(),

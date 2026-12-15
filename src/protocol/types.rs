@@ -1,4 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
+
+use super::compact::GameDataCodecSet;
 use uuid::Uuid;
 
 /// Default constants for validation (can be overridden by config)
@@ -340,6 +342,18 @@ pub struct PlayerInfo {
     /// recipient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_index: Option<u32>,
+    /// The codecs that this member negotiated in `game_data_codecs`
+    /// (#2057), as a list of codec ids. The server sends it only to a
+    /// recipient that negotiated `game_data_codecs`, beside
+    /// `game_data_format`. An empty list means that the member decodes no
+    /// codec. `None`, and absent from the wire, for every other recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_codecs: Option<GameDataCodecSet>,
+    /// The member's negotiated game-data format (#2057). Sent only with
+    /// `game_data_codecs`: the server cannot convert a codec payload, so a
+    /// sender uses a codec only when every recipient negotiated its format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_format: Option<GameDataEncoding>,
     /// Deployment region that currently hosts this player (internal only).
     #[serde(skip_serializing, skip_deserializing, default)]
     pub region_id: String,
@@ -362,6 +376,22 @@ pub struct SpectatorInfo {
         serialize_with = "crate::wall_time::serialize_optional_timestamp"
     )]
     pub connected_at: Option<jiff::Timestamp>,
+    /// The spectator's room index (#2057). With
+    /// `protocol.enable_game_data_codecs` on, a spectator join takes the next
+    /// value of the room's sender-index counter. A spectator never sends, but
+    /// the index orders its join against each sender's stream reset. The
+    /// server sends it only to a recipient that negotiated
+    /// `game_data_codecs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_index: Option<u32>,
+    /// The codecs that this spectator negotiated (#2057), as on
+    /// [`PlayerInfo::game_data_codecs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_codecs: Option<GameDataCodecSet>,
+    /// The spectator's negotiated game-data format (#2057), as on
+    /// [`PlayerInfo::game_data_format`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_format: Option<GameDataEncoding>,
 }
 
 /// Describes why a spectator state change occurred.
@@ -439,6 +469,11 @@ pub const ADDRESSED_BINARY_GAME_DATA_CAPABILITY: &str = "addressed_binary_game_d
 /// protocol v3 when `protocol.enable_compact_game_data` is on and the client
 /// requests it. `protocol::compact` holds the codec.
 pub const COMPACT_GAME_DATA_CAPABILITY: &str = "compact_game_data";
+/// Game-data codecs (#2057). The server offers this capability on protocol
+/// v3 when `protocol.enable_game_data_codecs` is on, the client requests it,
+/// lists codec ids in `Authenticate.game_data_codecs`, and negotiates
+/// `compact_game_data`.
+pub const GAME_DATA_CODECS_CAPABILITY: &str = "game_data_codecs";
 
 /// Describes negotiated protocol capabilities for a specific SDK.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,6 +540,10 @@ pub struct ProtocolInfoPayload {
     /// wire contract and the default no-knob v3 shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_data_limits: Option<Vec<GameDataLimitPayload>>,
+    /// The codec ids that the server accepts from this connection (#2057).
+    /// Present only when the connection negotiated `game_data_codecs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_codecs: Option<GameDataCodecSet>,
 }
 
 /// One per-encoding game-data payload ceiling disclosed in `ProtocolInfo`
@@ -706,6 +745,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: "test-region".to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 

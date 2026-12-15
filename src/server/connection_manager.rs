@@ -23,6 +23,9 @@ use crate::coordination::{
     ClientDeliveryHandle, CloseReason, ConnectionCloseSignal, DeliverySender, MessageCoordinator,
 };
 use crate::metrics::{RateLimitRejection, ServerMetrics};
+use crate::protocol::compact::{
+    CompactCodecRelay, CompactCodecSection, GameDataCodec, GameDataCodecSet,
+};
 use crate::protocol::{ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage, Transport};
 use crate::rate_limit::ErrorReplyGate;
 
@@ -74,6 +77,8 @@ pub(crate) struct ClientConnection {
     /// counter assigns a fresh value at each new incarnation, beside
     /// `game_data_epoch`; it is never reused while the room lives.
     game_data_sender_index: u32,
+    /// Game-data codec state (#2057).
+    codecs: ConnectionCodecs,
     /// Last data-path transport state this client reported via
     /// [`ClientMessage::TransportStatus`](crate::protocol::ClientMessage::TransportStatus)
     /// (v3 only), tagged with the room/spectator membership generation in which
@@ -152,6 +157,8 @@ struct RoomAssignmentSnapshot {
     game_data_seq: u64,
     game_data_epoch: u32,
     game_data_sender_index: u32,
+    codec_stream: Option<CodecStream>,
+    spectator_index: Option<(RoomId, u32)>,
     membership_generation: Uuid,
     prior_membership_generation: Option<Uuid>,
     pending_room_assignment: Option<u32>,
@@ -165,6 +172,8 @@ impl RoomAssignmentSnapshot {
             game_data_seq: client.game_data_seq,
             game_data_epoch: client.game_data_epoch,
             game_data_sender_index: client.game_data_sender_index,
+            codec_stream: client.codecs.stream,
+            spectator_index: client.codecs.spectator_index,
             membership_generation: client.membership_generation,
             prior_membership_generation: client.prior_membership_generation,
             pending_room_assignment: client.pending_room_assignment,
@@ -622,6 +631,161 @@ pub(crate) struct ConnectionManager {
     sender_indexes: DashMap<RoomId, RoomSenderIndexes>,
 }
 
+/// The game-data codec state of one connection (#2057).
+#[derive(Debug, Default)]
+struct ConnectionCodecs {
+    /// The codecs that this physical connection negotiated. Kept across a
+    /// reconnect identity swap, like `compact_game_data`.
+    negotiated: GameDataCodecSet,
+    /// The stateful stream of the current incarnation. A new incarnation,
+    /// and every refused codec frame, ends it.
+    stream: Option<CodecStream>,
+    /// The room and member index of the current spectator incarnation. A
+    /// spectator join takes the next value of the room's sender-index counter.
+    spectator_index: Option<(RoomId, u32)>,
+    /// When this connection last had a resync request relayed to each sender
+    /// index of each room (#2057). The room is part of the key: a connection
+    /// that changes rooms keeps this list, and an index of another room names
+    /// another sender. Entries older than [`CODEC_RESYNC_INTERVAL`] are
+    /// pruned at each request, so the list holds at most the senders asked
+    /// in the last second.
+    resync_relayed: Vec<(CodecResyncTarget, Instant)>,
+}
+
+impl ConnectionCodecs {
+    /// The state of a new incarnation on the same physical connection.
+    fn for_new_incarnation(negotiated: GameDataCodecSet) -> Self {
+        Self {
+            negotiated,
+            ..Self::default()
+        }
+    }
+}
+
+/// A sender's stateful codec stream (#2057): its codec and the basis of its
+/// last reset frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodecStream {
+    codec: GameDataCodec,
+    basis: u32,
+}
+
+/// The shortest time between two relayed resync requests from one
+/// connection to one sender (#2057).
+pub(crate) const CODEC_RESYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Why the server refuses a codec frame (#2057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodecRefusal {
+    /// The connection did not negotiate this codec.
+    NotNegotiated(GameDataCodec),
+    /// A stateful frame before the first reset frame of the incarnation, or
+    /// after a refused codec frame ended the stream.
+    StreamNotStarted(GameDataCodec),
+    /// The reset basis names an index that the room has not issued.
+    BasisAboveHighestIndex { basis: u32, highest: Option<u32> },
+}
+
+impl std::fmt::Display for CodecRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotNegotiated(codec) => write!(
+                f,
+                "Codec frames need the game_data_codecs capability with codec {} ({})",
+                codec.id(),
+                codec.as_str()
+            ),
+            Self::StreamNotStarted(codec) => write!(
+                f,
+                "A {} frame must follow a reset frame of the same stream; send a reset frame",
+                codec.as_str()
+            ),
+            Self::BasisAboveHighestIndex {
+                basis,
+                highest: Some(highest),
+            } => write!(
+                f,
+                "Codec reset basis {basis} is above the room's highest issued index {highest}"
+            ),
+            Self::BasisAboveHighestIndex {
+                basis,
+                highest: None,
+            } => write!(
+                f,
+                "Codec reset basis {basis} is above the room's highest issued index (none)"
+            ),
+        }
+    }
+}
+
+/// Check one codec section against the sender's negotiated codecs, its
+/// stream, and the room's highest issued index (#2057).
+fn check_codec_section(
+    negotiated: GameDataCodecSet,
+    stream: Option<CodecStream>,
+    section: CompactCodecSection,
+    highest_room_index: impl FnOnce() -> Option<u32>,
+) -> Result<(), CodecRefusal> {
+    if !negotiated.contains(section.codec) {
+        return Err(CodecRefusal::NotNegotiated(section.codec));
+    }
+    match section.reset_basis {
+        Some(basis) => {
+            let highest = highest_room_index();
+            if highest.is_none_or(|highest| basis > highest) {
+                return Err(CodecRefusal::BasisAboveHighestIndex { basis, highest });
+            }
+        }
+        None if section.codec.is_stateful()
+            && stream.is_none_or(|stream| stream.codec != section.codec) =>
+        {
+            return Err(CodecRefusal::StreamNotStarted(section.codec));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// The relay form of a codec section (#2057): a reset starts a stream at its
+/// basis, a follow-on frame keeps the stream's basis, and a stateless frame
+/// has none. `None` for a stateful follow-on frame without a stream of its
+/// codec.
+fn codec_relay_for(
+    stream: Option<CodecStream>,
+    section: CompactCodecSection,
+) -> Option<CompactCodecRelay> {
+    let stream_basis = match section.reset_basis {
+        Some(basis) => Some(basis),
+        None if section.codec.is_stateful() => {
+            Some(stream.filter(|stream| stream.codec == section.codec)?.basis)
+        }
+        None => None,
+    };
+    Some(CompactCodecRelay {
+        section,
+        stream_basis,
+    })
+}
+
+/// The room and sender index that a resync request names (#2057).
+type CodecResyncTarget = (RoomId, u32);
+
+/// Apply the resync rate limit to one connection's record (#2057): prune
+/// entries older than [`CODEC_RESYNC_INTERVAL`], then admit `target` when it
+/// has no recent entry.
+fn admit_codec_resync_at(
+    relayed: &mut Vec<(CodecResyncTarget, Instant)>,
+    target: CodecResyncTarget,
+    now: Instant,
+) -> bool {
+    relayed.retain(|(_, at)| now.saturating_duration_since(*at) < CODEC_RESYNC_INTERVAL);
+    if relayed.iter().any(|(index, _)| *index == target) {
+        return false;
+    }
+    relayed.push((target, now));
+    true
+}
+
 /// The compact sender indexes of one room (#2049).
 #[derive(Debug, Default)]
 struct RoomSenderIndexes {
@@ -867,6 +1031,7 @@ impl ConnectionManager {
             addressed_receipt: 0,
             compact_game_data: false,
             game_data_sender_index: 0,
+            codecs: ConnectionCodecs::default(),
             transport_status: None,
             membership_generation: Uuid::nil(),
             prior_membership_generation: None,
@@ -1023,6 +1188,7 @@ impl ConnectionManager {
             addressed_receipt: 0,
             compact_game_data: false,
             game_data_sender_index: 0,
+            codecs: ConnectionCodecs::default(),
             transport_status: None,
             membership_generation: Uuid::nil(),
             prior_membership_generation: None,
@@ -1170,8 +1336,11 @@ impl ConnectionManager {
         client: &mut ClientConnection,
     ) -> (ClientDeliveryHandle, RelayStamp) {
         client.room_id = Some(room_id);
-        // A new incarnation takes a fresh compact sender index (#2049).
+        // A new incarnation takes a fresh compact sender index (#2049) and
+        // starts with no codec stream (#2057).
         client.game_data_sender_index = sender_index;
+        client.codecs.stream = None;
+        client.codecs.spectator_index = None;
         Self::advance_membership_generation(client);
         // Fresh room membership => fresh per-(sender, room) relay stamp stream.
         client.game_data_seq = 0;
@@ -1190,6 +1359,8 @@ impl ConnectionManager {
             );
         }
         client.sender = client.sender.next_generation();
+        // The codec stream barrier (#2057) reads this generation's index.
+        client.sender.record_member_index(sender_index);
         let stamp = RelayStamp {
             seq: client.game_data_seq,
             epoch: client.game_data_epoch,
@@ -1205,6 +1376,25 @@ impl ConnectionManager {
     /// incarnation.
     fn allocate_sender_index(&self, room_id: RoomId, player_id: PlayerId) -> Option<u32> {
         let mut room = self.sender_indexes.entry(room_id).or_default();
+        let index = Self::take_room_index(&mut room, room_id, player_id)?;
+        room.owners.insert(index, player_id);
+        Some(index)
+    }
+
+    /// Set the next compact sender index of `room_id`, for exhaustion tests.
+    #[cfg(test)]
+    pub(super) fn set_next_sender_index_for_test(&self, room_id: RoomId, next: u64) {
+        self.sender_indexes.entry(room_id).or_default().next = next;
+    }
+
+    /// Advance a room's index counter and return the value it held (#2049).
+    /// After the room issues `u32::MAX`, this gives `None`: an index is never
+    /// reused, so the caller refuses the new incarnation.
+    fn take_room_index(
+        room: &mut RoomSenderIndexes,
+        room_id: RoomId,
+        player_id: PlayerId,
+    ) -> Option<u32> {
         let Ok(index) = u32::try_from(room.next) else {
             // Unreachable in practice (2^32 incarnations in one room), but
             // never silent.
@@ -1216,14 +1406,169 @@ impl ConnectionManager {
             return None;
         };
         room.next = u64::from(index) + 1;
-        room.owners.insert(index, player_id);
         Some(index)
     }
 
-    /// Set the next compact sender index of `room_id`, for exhaustion tests.
-    #[cfg(test)]
-    pub(super) fn set_next_sender_index_for_test(&self, room_id: RoomId, next: u64) {
-        self.sender_indexes.entry(room_id).or_default().next = next;
+    /// The highest index that the room's counter has issued (#2057), or
+    /// `None` before the first.
+    pub(super) fn highest_room_index(&self, room_id: &RoomId) -> Option<u32> {
+        self.sender_indexes
+            .get(room_id)
+            .and_then(|room| room.next.checked_sub(1))
+            .and_then(|highest| u32::try_from(highest).ok())
+    }
+
+    /// Give `player_id`'s new spectator incarnation in `room_id` the next
+    /// room index (#2057), and record it for the queue generation that the
+    /// spectator join opened. A spectator never sends, so the index names no
+    /// sender: it orders the join against each sender's stream reset. Gives
+    /// `None` when the connection is gone or the room used every index.
+    pub(super) fn assign_spectator_index(
+        &self,
+        player_id: &PlayerId,
+        room_id: RoomId,
+    ) -> Option<u32> {
+        let mut client = self.clients.get_mut(player_id)?;
+        let index = {
+            let mut room = self.sender_indexes.entry(room_id).or_default();
+            Self::take_room_index(&mut room, room_id, *player_id)?
+        };
+        client.codecs.spectator_index = Some((room_id, index));
+        client.sender.record_member_index(index);
+        Some(index)
+    }
+
+    /// The room and member index of `player_id`'s current incarnation
+    /// (#2057): its seat, or else its spectator index.
+    pub(super) fn current_member_index(&self, player_id: &PlayerId) -> Option<(RoomId, u32)> {
+        let client = self.clients.get(player_id)?;
+        if let Some(room_id) = client.room_id {
+            return (client.game_data_epoch != 0 && client.pending_room_assignment.is_none())
+                .then_some((room_id, client.game_data_sender_index));
+        }
+        client.codecs.spectator_index
+    }
+
+    /// The spectator index of `player_id` in `room_id` (#2057).
+    pub(super) fn spectator_index_in_room(
+        &self,
+        player_id: &PlayerId,
+        room_id: &RoomId,
+    ) -> Option<u32> {
+        self.clients
+            .get(player_id)?
+            .codecs
+            .spectator_index
+            .and_then(|(room, index)| (room == *room_id).then_some(index))
+    }
+
+    /// Record the codecs that the connection negotiated (#2057) on the
+    /// connection and on its outbound queue.
+    pub(super) fn set_game_data_codecs(&self, player_id: &PlayerId, codecs: GameDataCodecSet) {
+        if let Some(mut client) = self.clients.get_mut(player_id) {
+            client.codecs.negotiated = codecs;
+            client.sender.set_game_data_codecs(codecs);
+        }
+    }
+
+    /// The codecs that the connection negotiated (#2057).
+    pub(super) fn game_data_codecs(&self, player_id: &PlayerId) -> GameDataCodecSet {
+        self.clients
+            .get(player_id)
+            .map_or(GameDataCodecSet::EMPTY, |client| client.codecs.negotiated)
+    }
+
+    /// A member's codecs and format (#2057), as a codec-capable recipient
+    /// reads them on `PlayerInfo` and `SpectatorInfo`.
+    pub(super) fn member_codec_profile(
+        &self,
+        player_id: &PlayerId,
+    ) -> Option<(GameDataCodecSet, GameDataEncoding)> {
+        self.clients
+            .get(player_id)
+            .map(|client| (client.codecs.negotiated, client.game_data_format))
+    }
+
+    /// Fill a player's codec ids and format (#2057) from its connection.
+    /// The writer sends them only to codec recipients.
+    pub(crate) fn fill_player_codec_profile(&self, player: &mut crate::protocol::PlayerInfo) {
+        if let Some((codecs, format)) = self.member_codec_profile(&player.id) {
+            player.game_data_codecs = Some(codecs);
+            player.game_data_format = Some(format);
+        }
+    }
+
+    /// Fill a spectator's room index, codec ids and format in `room_id`
+    /// (#2057) from its connection.
+    pub(crate) fn fill_spectator_codec_profile(
+        &self,
+        spectator: &mut crate::protocol::SpectatorInfo,
+        room_id: &RoomId,
+    ) {
+        spectator.sender_index = self.spectator_index_in_room(&spectator.id, room_id);
+        if let Some((codecs, format)) = self.member_codec_profile(&spectator.id) {
+            spectator.game_data_codecs = Some(codecs);
+            spectator.game_data_format = Some(format);
+        }
+    }
+
+    /// Fill the codec profile of every member of a snapshot (#2057) for a
+    /// recipient that negotiated codecs.
+    pub(crate) fn fill_snapshot_codec_profiles(
+        &self,
+        players: &mut [crate::protocol::PlayerInfo],
+        spectators: &mut [crate::protocol::SpectatorInfo],
+        room_id: &RoomId,
+    ) {
+        for player in players {
+            self.fill_player_codec_profile(player);
+        }
+        for spectator in spectators {
+            self.fill_spectator_codec_profile(spectator, room_id);
+        }
+    }
+
+    /// Check a codec frame from `player_id` before admission (#2057). This
+    /// reads state only; the stamp stores a reset.
+    pub(super) fn check_codec_frame(
+        &self,
+        player_id: &PlayerId,
+        room_id: &RoomId,
+        section: CompactCodecSection,
+    ) -> Result<(), CodecRefusal> {
+        let (negotiated, stream) = self
+            .clients
+            .get(player_id)
+            .map(|client| (client.codecs.negotiated, client.codecs.stream))
+            .unwrap_or_default();
+        check_codec_section(negotiated, stream, section, || {
+            self.highest_room_index(room_id)
+        })
+    }
+
+    /// End `player_id`'s codec stream (#2057): its next stateful frame must
+    /// be a reset. The server calls this when it refuses a codec frame, so a
+    /// recipient never gets a stream frame after a gap in the stream.
+    pub(super) fn end_codec_stream(&self, player_id: &PlayerId) {
+        if let Some(mut client) = self.clients.get_mut(player_id) {
+            client.codecs.stream = None;
+        }
+    }
+
+    /// Whether a resync request from `requester` to sender index `target`
+    /// may be relayed now (#2057): at most one per requester, room, sender
+    /// index and [`CODEC_RESYNC_INTERVAL`]. A relayed request is recorded.
+    pub(super) fn admit_codec_resync(
+        &self,
+        requester: &PlayerId,
+        room_id: RoomId,
+        target: u32,
+        now: Instant,
+    ) -> bool {
+        let Some(mut client) = self.clients.get_mut(requester) else {
+            return false;
+        };
+        admit_codec_resync_at(&mut client.codecs.resync_relayed, (room_id, target), now)
     }
 
     /// Forget a retired incarnation's owner entry, when it still names
@@ -1295,10 +1640,21 @@ impl ConnectionManager {
         client.game_data_seq = prepared.previous.game_data_seq;
         client.game_data_epoch = prepared.previous.game_data_epoch;
         client.game_data_sender_index = prepared.previous.game_data_sender_index;
+        client.codecs.stream = prepared.previous.codec_stream;
+        client.codecs.spectator_index = prepared.previous.spectator_index;
         client.membership_generation = prepared.previous.membership_generation;
         client.prior_membership_generation = prepared.previous.prior_membership_generation;
         client.pending_room_assignment = prepared.previous.pending_room_assignment;
         client.sender = prepared.previous.delivery.sender;
+        // The restored generation serves the restored incarnation (#2057).
+        let restored_index = match (prepared.previous.room_id, prepared.previous.spectator_index) {
+            (Some(_), _) => Some(client.game_data_sender_index),
+            (None, Some((_, index))) => Some(index),
+            (None, None) => None,
+        };
+        if let Some(index) = restored_index {
+            client.sender.record_member_index(index);
+        }
         drop(client);
         // The undone incarnation never published: retire its index. A
         // restored index in the same room is a different key and stays.
@@ -1706,6 +2062,7 @@ impl ConnectionManager {
             let left_room = client.room_id;
             client.room_id = None;
             client.pending_room_assignment = None;
+            client.codecs.stream = None;
             Self::advance_membership_generation(&mut client);
             // Membership ended: the next room (same or different) starts a
             // fresh stamp stream (see the `game_data_seq` field doc).
@@ -1736,6 +2093,9 @@ impl ConnectionManager {
         self.clients.get_mut(player_id).map(|mut client| {
             Self::advance_membership_generation(&mut client);
             client.sender = client.sender.next_generation();
+            // A spectator transition ends the spectator incarnation (#2057);
+            // a spectator join assigns a new index after this advance.
+            client.codecs.spectator_index = None;
             client.delivery_handle()
         })
     }
@@ -1767,6 +2127,8 @@ impl ConnectionManager {
         let delivery = self.clients.get_mut(player_id).map(|mut client| {
             Self::rollback_membership_generation(&mut client);
             client.sender = client.sender.previous_generation();
+            // The rolled-back spectator incarnation never published (#2057).
+            client.codecs.spectator_index = None;
             client.delivery_handle()
         });
         if let Some(delivery) = delivery {
@@ -1824,6 +2186,47 @@ impl ConnectionManager {
         expected_epoch: Option<u32>,
         source_lifecycle: Option<&Arc<ClientLifecycle>>,
     ) -> Option<RelayStamp> {
+        self.advance_relay_stamp_with_codec(
+            player_id,
+            expected_room,
+            expected_epoch,
+            source_lifecycle,
+            None,
+        )
+        .map(|(stamp, _)| stamp)
+    }
+
+    /// Stamp a codec frame (#2057) as [`Self::next_relay_stamp_at_epoch`]
+    /// does, and under the same lock apply its codec section to the sender's
+    /// stream: a reset stores the codec and basis. The result carries the
+    /// stream basis that the writer's barrier reads. A stateful frame with
+    /// no stream of its codec is canceled without consuming a sequence.
+    pub(crate) fn next_codec_relay_stamp_at_epoch(
+        &self,
+        player_id: &PlayerId,
+        expected_room: &RoomId,
+        expected_epoch: Option<u32>,
+        source_lifecycle: Option<&Arc<ClientLifecycle>>,
+        section: CompactCodecSection,
+    ) -> Option<(RelayStamp, CompactCodecRelay)> {
+        let (stamp, relay) = self.advance_relay_stamp_with_codec(
+            player_id,
+            expected_room,
+            Some(expected_epoch?),
+            source_lifecycle,
+            Some(section),
+        )?;
+        Some((stamp, relay?))
+    }
+
+    fn advance_relay_stamp_with_codec(
+        &self,
+        player_id: &PlayerId,
+        expected_room: &RoomId,
+        expected_epoch: Option<u32>,
+        source_lifecycle: Option<&Arc<ClientLifecycle>>,
+        codec: Option<CompactCodecSection>,
+    ) -> Option<(RelayStamp, Option<CompactCodecRelay>)> {
         let mut client = self.clients.get_mut(player_id)?;
         if client.room_id != Some(*expected_room)
             || client.pending_room_assignment.is_some()
@@ -1833,6 +2236,10 @@ impl ConnectionManager {
             return None;
         }
         let client = client.value_mut();
+        let relay = match codec {
+            Some(section) => Some(codec_relay_for(client.codecs.stream, section)?),
+            None => None,
+        };
         let Some(next_seq) = client.game_data_seq.checked_add(1) else {
             tracing::error!(%player_id, %expected_room, "Relay sequence exhausted; canceling delivery");
             return None;
@@ -1840,11 +2247,22 @@ impl ConnectionManager {
         // A stamped frame owns delivery even if the source closes later.
         client.close.commit_if_open(|| {
             client.game_data_seq = next_seq;
-            RelayStamp {
-                seq: next_seq,
-                epoch: client.game_data_epoch,
-                sender_index: client.game_data_sender_index,
+            if let Some(relay) = relay {
+                if let Some(basis) = relay.section.reset_basis {
+                    client.codecs.stream = Some(CodecStream {
+                        codec: relay.section.codec,
+                        basis,
+                    });
+                }
             }
+            (
+                RelayStamp {
+                    seq: next_seq,
+                    epoch: client.game_data_epoch,
+                    sender_index: client.game_data_sender_index,
+                },
+                relay,
+            )
         })
     }
 
@@ -2076,6 +2494,8 @@ impl ConnectionManager {
         }
         let mut delivery = old_connection.delivery_handle();
         delivery.sender = delivery.sender.next_generation();
+        // The codec stream barrier (#2057) reads this generation's index.
+        delivery.sender.record_member_index(sender_index);
         let prior_membership_generation = old_connection.membership_generation;
         let membership_generation = Self::fresh_membership_generation(
             prior_membership_generation,
@@ -2100,6 +2520,7 @@ impl ConnectionManager {
             addressed_receipt: old_connection.addressed_receipt,
             compact_game_data: old_connection.compact_game_data,
             game_data_sender_index: sender_index,
+            codecs: ConnectionCodecs::for_new_incarnation(old_connection.codecs.negotiated),
             // Preserve any roomless transient-socket status only as rollback
             // state. Advancing the membership generation below makes it
             // ineligible for reconnect deduplication, so the restored player
@@ -2184,6 +2605,7 @@ impl ConnectionManager {
             addressed_receipt: reassigned_connection.addressed_receipt,
             compact_game_data: reassigned_connection.compact_game_data,
             game_data_sender_index: 0,
+            codecs: ConnectionCodecs::for_new_incarnation(reassigned_connection.codecs.negotiated),
             transport_status: reassigned_connection.transport_status,
             membership_generation,
             prior_membership_generation: None,

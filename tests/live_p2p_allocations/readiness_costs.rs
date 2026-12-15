@@ -48,6 +48,8 @@ pub(crate) fn readiness_reuses_membership(lobby: bool) {
                                 seq: None,
                                 sender_index: None,
                                 region_id: "test".into(),
+                                game_data_codecs: None,
+                                game_data_format: None,
                             }
                         )
                         .await

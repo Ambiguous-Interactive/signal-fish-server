@@ -42,8 +42,8 @@ pub use types::{
     SessionPeer, SessionPlanPayload, SpectatorInfo, SpectatorStateChangeReason, Topology,
     Transport, ADDRESSED_BINARY_GAME_DATA_CAPABILITY, COMPACT_GAME_DATA_CAPABILITY,
     DEFAULT_MAX_GAME_NAME_LENGTH, DEFAULT_MAX_PLAYERS_LIMIT, DEFAULT_MAX_PLAYER_NAME_LENGTH,
-    DEFAULT_REGION_ID, DEFAULT_ROOM_CODE_LENGTH, PROTOCOL_INFO_TRANSPORT_WEBSOCKET,
-    ROOM_OPERATION_IDS_CAPABILITY, SPECTATOR_RELAY_CAPABILITY,
+    DEFAULT_REGION_ID, DEFAULT_ROOM_CODE_LENGTH, GAME_DATA_CODECS_CAPABILITY,
+    PROTOCOL_INFO_TRANSPORT_WEBSOCKET, ROOM_OPERATION_IDS_CAPABILITY, SPECTATOR_RELAY_CAPABILITY,
 };
 
 // From messages
@@ -105,6 +105,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         let player2 = PlayerInfo {
@@ -118,6 +120,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         assert!(room.add_player(player1));
@@ -135,6 +139,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         assert!(!room.add_player(player3));
@@ -162,6 +168,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         room.add_player(player);
@@ -192,6 +200,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         room.add_player(player);
@@ -266,6 +276,8 @@ mod tests {
                 seq: None,
                 sender_index: None,
                 region_id: types::DEFAULT_REGION_ID.to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             },
         );
 
@@ -334,6 +346,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         room.add_player(player1);
@@ -355,6 +369,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         room.add_player(player2);
@@ -389,6 +405,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let player2 = PlayerInfo {
             id: player2_id,
@@ -401,6 +419,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         room.add_player(player1);
@@ -450,6 +470,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let player2 = PlayerInfo {
             id: player2_id,
@@ -462,6 +484,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         room.add_player(player1);
@@ -502,6 +526,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         auth_room.add_player(player);
@@ -532,6 +558,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
 
         no_auth_room.add_player(player2);
@@ -571,6 +599,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         room.add_player(player1);
 
@@ -601,6 +631,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         };
         room.add_player(player2);
         assert_eq!(room.ready_players.len(), 1);
@@ -647,6 +679,8 @@ mod tests {
                 seq: None,
                 sender_index: None,
                 region_id: types::DEFAULT_REGION_ID.to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             });
         }
 
@@ -694,6 +728,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         });
 
         room.add_player(PlayerInfo {
@@ -707,6 +743,8 @@ mod tests {
             seq: None,
             sender_index: None,
             region_id: types::DEFAULT_REGION_ID.to_string(),
+            game_data_codecs: None,
+            game_data_format: None,
         });
 
         assert!(room.set_authority(Some(player1_id)));
@@ -749,6 +787,8 @@ mod tests {
                 seq: None,
                 sender_index: None,
                 region_id: types::DEFAULT_REGION_ID.to_string(),
+                game_data_codecs: None,
+                game_data_format: None,
             });
         }
 
@@ -1010,6 +1050,7 @@ mod tests {
             class: None,
             key: None,
             sender_index: None,
+            codec: None,
         };
         let raw = ServerMessage::GameDataRaw {
             from_player,

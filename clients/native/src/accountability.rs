@@ -1048,6 +1048,8 @@ mod tests {
             seq: Some(0),
             region_id: String::new(),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 

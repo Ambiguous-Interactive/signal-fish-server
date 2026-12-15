@@ -390,6 +390,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: "test".into(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             )]);
             for candidate in &names {
@@ -583,6 +585,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: crate::protocol::types::DEFAULT_REGION_ID.to_string(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             );
             assert!(
@@ -609,6 +613,8 @@ mod tests {
                     seq: None,
                     sender_index: None,
                     region_id: crate::protocol::types::DEFAULT_REGION_ID.to_string(),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             );
             assert!(

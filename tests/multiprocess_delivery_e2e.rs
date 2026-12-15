@@ -254,6 +254,7 @@ async fn authenticate_raw_v3(sink: &mut WsSink, receiver: &mut WsReceiver) {
             supported_transports: Some(vec![Transport::Relay]),
             supported_topologies: Some(vec![Topology::Relay]),
             requested_capabilities: None,
+            game_data_codecs: None,
         },
     )
     .await;

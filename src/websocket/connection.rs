@@ -5,11 +5,13 @@ use crate::coordination::{
     deliver_or_disconnect, ClientDeliveryHandle, CloseReason, ConnectionCloseListener,
     ConnectionCloseSignal, DeliveryOutcome,
 };
+use crate::protocol::compact::GameDataCodecSet;
 use crate::protocol::{
     ClientMessage, ErrorCode, GameDataEncoding, GameDataLimitPayload, PlayerId,
     PlayerNameRulesPayload, ProtocolInfoPayload, RateLimitInfo, ServerMessage,
     ADDRESSED_BINARY_GAME_DATA_CAPABILITY, COMPACT_GAME_DATA_CAPABILITY,
-    PROTOCOL_INFO_TRANSPORT_WEBSOCKET, ROOM_OPERATION_IDS_CAPABILITY, SPECTATOR_RELAY_CAPABILITY,
+    GAME_DATA_CODECS_CAPABILITY, PROTOCOL_INFO_TRANSPORT_WEBSOCKET, ROOM_OPERATION_IDS_CAPABILITY,
+    SPECTATOR_RELAY_CAPABILITY,
 };
 #[cfg(test)]
 use crate::protocol::{Topology, Transport};
@@ -1338,6 +1340,7 @@ fn protocol_info_capabilities(
     room_operation_ids: bool,
     addressed_binary: bool,
     compact_game_data: bool,
+    game_data_codecs: bool,
     protocol_version: u16,
 ) -> Vec<String> {
     compatibility_capabilities.retain(|capability| {
@@ -1345,6 +1348,7 @@ fn protocol_info_capabilities(
             && capability != ADDRESSED_BINARY_GAME_DATA_CAPABILITY
             && capability != SPECTATOR_RELAY_CAPABILITY
             && capability != COMPACT_GAME_DATA_CAPABILITY
+            && capability != GAME_DATA_CODECS_CAPABILITY
     });
     if protocol_version >= 3 {
         compatibility_capabilities.push(SPECTATOR_RELAY_CAPABILITY.to_string());
@@ -1358,7 +1362,26 @@ fn protocol_info_capabilities(
     if compact_game_data {
         compatibility_capabilities.push(COMPACT_GAME_DATA_CAPABILITY.to_string());
     }
+    if game_data_codecs {
+        compatibility_capabilities.push(GAME_DATA_CODECS_CAPABILITY.to_string());
+    }
     compatibility_capabilities
+}
+
+/// The codecs that a connection negotiates (#2057): none unless the
+/// deployment switch is on, the connection negotiated compact frames, and
+/// the client requested the capability. Then the ids that the client lists
+/// and the server knows. Unknown and reserved ids are ignored.
+fn negotiate_game_data_codecs(
+    enabled: bool,
+    compact_game_data: bool,
+    requested: bool,
+    client_ids: Option<&[u8]>,
+) -> GameDataCodecSet {
+    if !(enabled && compact_game_data && requested) {
+        return GameDataCodecSet::EMPTY;
+    }
+    client_ids.map_or(GameDataCodecSet::EMPTY, GameDataCodecSet::from_ids)
 }
 
 fn decode_addressed_binary_ingress(
@@ -2505,6 +2528,7 @@ async fn handle_socket_supervised(
                             supported_transports,
                             supported_topologies,
                             requested_capabilities,
+                            game_data_codecs,
                         } => {
                             let _source_guard = lifecycle_for_receive.lock().await;
                             if lifecycle_for_receive.player_id() != active_player_id
@@ -2843,6 +2867,18 @@ async fn handle_socket_supervised(
                                         &active_player_id,
                                         compact_game_data,
                                     );
+                                    // Codecs (#2057): only on a compact
+                                    // connection, behind their own switch.
+                                    let game_data_codecs = negotiate_game_data_codecs(
+                                        server_clone.protocol_config().enable_game_data_codecs,
+                                        compact_game_data,
+                                        requested(GAME_DATA_CODECS_CAPABILITY),
+                                        game_data_codecs.as_deref(),
+                                    );
+                                    server_clone.set_client_game_data_codecs(
+                                        &active_player_id,
+                                        game_data_codecs,
+                                    );
                                     // A compact connection sends binary frames
                                     // in every format, so it can also address.
                                     let addressed_binary = server_clone
@@ -2942,6 +2978,7 @@ async fn handle_socket_supervised(
                                                 room_operation_ids,
                                                 addressed_binary,
                                                 compact_game_data,
+                                                !game_data_codecs.is_empty(),
                                                 negotiated_version,
                                             ),
                                             notes: compatibility.notes.clone(),
@@ -2958,6 +2995,8 @@ async fn handle_socket_supervised(
                                             implementation_version: (negotiated_version >= 3)
                                                 .then(|| env!("CARGO_PKG_VERSION").to_string()),
                                             game_data_limits,
+                                            game_data_codecs: (!game_data_codecs.is_empty())
+                                                .then_some(game_data_codecs),
                                         },
                                     ));
 
@@ -3513,6 +3552,7 @@ mod tests {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         };
         for stale_frame in [
             TungsteniteMessage::Text("{".into()),
@@ -4712,12 +4752,12 @@ mod tests {
             ROOM_OPERATION_IDS_CAPABILITY.to_string(),
         ];
         assert_eq!(
-            protocol_info_capabilities(compatibility.clone(), false, false, false, 2),
+            protocol_info_capabilities(compatibility.clone(), false, false, false, false, 2),
             vec!["sdk_feature"],
             "a compatibility manifest cannot pre-enable a reserved wire extension"
         );
         assert_eq!(
-            protocol_info_capabilities(compatibility, true, false, false, 2),
+            protocol_info_capabilities(compatibility, true, false, false, false, 2),
             vec![
                 "sdk_feature".to_string(),
                 ROOM_OPERATION_IDS_CAPABILITY.to_string()
@@ -4733,7 +4773,7 @@ mod tests {
             COMPACT_GAME_DATA_CAPABILITY.to_string(),
         ];
         assert_eq!(
-            protocol_info_capabilities(manifest.clone(), false, false, false, 3),
+            protocol_info_capabilities(manifest.clone(), false, false, false, false, 3),
             vec![
                 "sdk_feature".to_string(),
                 SPECTATOR_RELAY_CAPABILITY.to_string()
@@ -4741,13 +4781,63 @@ mod tests {
             "a compatibility manifest cannot pre-enable compact frames"
         );
         assert_eq!(
-            protocol_info_capabilities(manifest, false, false, true, 3),
+            protocol_info_capabilities(manifest, false, false, true, false, 3),
             vec![
                 "sdk_feature".to_string(),
                 SPECTATOR_RELAY_CAPABILITY.to_string(),
                 COMPACT_GAME_DATA_CAPABILITY.to_string()
             ],
             "negotiation echoes the token exactly once"
+        );
+    }
+
+    #[test]
+    fn codec_capability_requires_explicit_negotiation() {
+        let manifest = vec![
+            "sdk_feature".to_string(),
+            GAME_DATA_CODECS_CAPABILITY.to_string(),
+        ];
+        assert_eq!(
+            protocol_info_capabilities(manifest.clone(), false, false, true, false, 3),
+            vec![
+                "sdk_feature".to_string(),
+                SPECTATOR_RELAY_CAPABILITY.to_string(),
+                COMPACT_GAME_DATA_CAPABILITY.to_string()
+            ],
+            "a compatibility manifest cannot pre-enable codecs"
+        );
+        assert_eq!(
+            protocol_info_capabilities(manifest, false, false, true, true, 3),
+            vec![
+                "sdk_feature".to_string(),
+                SPECTATOR_RELAY_CAPABILITY.to_string(),
+                COMPACT_GAME_DATA_CAPABILITY.to_string(),
+                GAME_DATA_CODECS_CAPABILITY.to_string()
+            ],
+            "negotiation echoes the token exactly once"
+        );
+    }
+
+    #[test]
+    fn codec_negotiation_needs_every_condition() {
+        let all = GameDataCodecSet::all();
+        let ids: &[u8] = &[0, 1, 2, 7, 1];
+        assert_eq!(negotiate_game_data_codecs(true, true, true, Some(ids)), all);
+        for (enabled, compact, requested) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert!(
+                negotiate_game_data_codecs(enabled, compact, requested, Some(ids)).is_empty(),
+                "enabled={enabled} compact={compact} requested={requested}"
+            );
+        }
+        assert!(negotiate_game_data_codecs(true, true, true, None).is_empty());
+        assert!(negotiate_game_data_codecs(true, true, true, Some(&[2, 3])).is_empty());
+        assert_eq!(
+            negotiate_game_data_codecs(true, true, true, Some(&[1])),
+            GameDataCodecSet::EMPTY.with(crate::protocol::compact::GameDataCodec::ZstdStream)
         );
     }
 
@@ -4760,6 +4850,7 @@ mod tests {
                     SPECTATOR_RELAY_CAPABILITY.into(),
                     SPECTATOR_RELAY_CAPABILITY.into(),
                 ],
+                false,
                 false,
                 false,
                 false,
@@ -5877,6 +5968,7 @@ mod tests {
                     class: None,
                     key: None,
                     sender_index: None,
+                    codec: None,
                 }),
                 crate::coordination::outbound_queue::DataDeliveryMetadata {
                     class: crate::protocol::DeliveryClass::Reliable,
@@ -8056,6 +8148,7 @@ mod tests {
             supported_transports: None,
             supported_topologies: None,
             requested_capabilities: None,
+            game_data_codecs: None,
         };
         client
             .send(TungsteniteMessage::Text(

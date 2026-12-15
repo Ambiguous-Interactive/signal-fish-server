@@ -176,6 +176,7 @@ async fn authenticate(
             supported_transports: transports,
             supported_topologies: topologies,
             requested_capabilities,
+            game_data_codecs: None,
         },
     )
     .await;

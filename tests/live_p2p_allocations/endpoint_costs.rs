@@ -78,6 +78,8 @@ pub(crate) fn disabled_direct_start_skips_endpoints() {
                         seq: Some(0),
                         sender_index: None,
                         region_id: "test".into(),
+                        game_data_codecs: None,
+                        game_data_format: None,
                     });
                 }
                 let mut profiles = Vec::new();
@@ -265,6 +267,8 @@ pub(crate) fn webrtc_refresh_skips_direct_endpoints() {
                                 seq: Some(0),
                                 sender_index: None,
                                 region_id: "test".into(),
+                                game_data_codecs: None,
+                                game_data_format: None,
                             }
                         )
                         .await

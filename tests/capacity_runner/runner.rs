@@ -2480,6 +2480,7 @@ async fn authenticate_v3(
         supported_transports: Some(vec![Transport::Relay]),
         supported_topologies: Some(vec![Topology::Relay]),
         requested_capabilities: compact.then(|| vec![COMPACT_GAME_DATA_CAPABILITY.to_string()]),
+        game_data_codecs: None,
     };
     if let Some(progress) = progress {
         progress.connection_stage("authentication_write");
@@ -3042,6 +3043,7 @@ impl MessagePackOutgoingLedger {
             &CompactClientFrame::Broadcast {
                 encoding: GameDataEncoding::MessagePack,
                 delivery,
+                codec: None,
                 payload: &[],
             },
             &mut frame,
@@ -4307,13 +4309,24 @@ fn record_compact_delivery(
         false
     };
     let (sender_index, seq, delivery, payload) = match decode_compact_server_frame(wire) {
+        // The runner never negotiates game-data codecs (#2057), so a codec
+        // frame is a server fault, never plain data.
+        Ok(CompactServerFrame::Broadcast {
+            codec: Some(section),
+            ..
+        }) => {
+            return fault(format!(
+                "codec frame ({:?}) in a run without game-data codecs",
+                section.codec
+            ))
+        }
         Ok(CompactServerFrame::Broadcast {
             encoding: GameDataEncoding::MessagePack,
             delivery,
             sender_index,
             seq,
             payload,
-            ..
+            codec: None,
         }) => (sender_index, seq, delivery, payload),
         Ok(CompactServerFrame::Broadcast { encoding, .. }) => {
             return fault(format!(
@@ -5576,6 +5589,8 @@ mod session_poll_tests {
                 seq: (index != 1).then_some(u64::MAX - index as u64),
                 sender_index: None,
                 region_id: String::new(),
+                game_data_codecs: None,
+                game_data_format: None,
             })
             .collect();
         let expected: BTreeMap<_, _> = players
@@ -7985,6 +8000,8 @@ mod session_poll_tests {
                             seq: Some(3),
                             sender_index: None,
                             region_id: String::new(),
+                            game_data_codecs: None,
+                            game_data_format: None,
                         }],
                         is_authority: false,
                         lobby_state: signal_fish_server::protocol::LobbyState::Lobby,
@@ -9069,7 +9086,8 @@ mod message_pack_tests {
 mod compact_tests {
     use super::*;
     use signal_fish_server::protocol::compact::{
-        decode_compact_client_frame, encode_compact_server_frame,
+        decode_compact_client_frame, encode_compact_server_frame, CompactCodecSection,
+        GameDataCodec,
     };
     use signal_fish_server::protocol::{
         DeliveryGap, DeliveryGapReason, DeliveryReportPayload, LobbyState, ReconnectedPayload,
@@ -9094,6 +9112,8 @@ mod compact_tests {
             seq,
             sender_index,
             region_id: String::new(),
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 
@@ -9135,6 +9155,7 @@ mod compact_tests {
                 delivery,
                 sender_index,
                 seq,
+                codec: None,
                 payload,
             },
             &mut wire,
@@ -9236,6 +9257,7 @@ mod compact_tests {
                     let CompactClientFrame::Broadcast {
                         encoding,
                         delivery: decoded_delivery,
+                        codec: None,
                         payload,
                     } = decoded
                     else {
@@ -9816,9 +9838,23 @@ mod compact_tests {
                 delivery: CompactDelivery::Reliable,
                 sender_index: 0,
                 seq: 1,
+                codec: None,
                 payload: br#"{"x":1}"#,
             },
             &mut json_frame,
+        )
+        .unwrap();
+        let mut codec_frame = Vec::new();
+        encode_compact_server_frame(
+            &CompactServerFrame::Broadcast {
+                encoding: GameDataEncoding::MessagePack,
+                delivery: CompactDelivery::Reliable,
+                sender_index: 0,
+                seq: 1,
+                codec: Some(CompactCodecSection::new(GameDataCodec::Zstd)),
+                payload: &ledger,
+            },
+            &mut codec_frame,
         )
         .unwrap();
         let mut addressed = Vec::new();
@@ -9827,6 +9863,7 @@ mod compact_tests {
                 encoding: GameDataEncoding::MessagePack,
                 sender_index: 0,
                 receipt: 1,
+                codec: None,
                 payload: &ledger,
             },
             &mut addressed,
@@ -9851,10 +9888,10 @@ mod compact_tests {
                 "sender_index 9",
             ),
             (
-                Message::Binary(vec![0x80].into()),
+                Message::Binary(vec![0xff].into()),
                 false,
                 "malformed_server_frame",
-                "reserved bit",
+                "is reserved",
             ),
             (
                 Message::Binary(json_frame.into()),
@@ -9867,6 +9904,12 @@ mod compact_tests {
                 false,
                 "malformed_server_frame",
                 "addressed",
+            ),
+            (
+                Message::Binary(codec_frame.into()),
+                false,
+                "malformed_server_frame",
+                "codec frame",
             ),
             (
                 Message::Text(text_game_data.into()),
