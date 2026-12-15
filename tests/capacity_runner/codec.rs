@@ -30,16 +30,24 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value.to_le_bytes()[0]);
 }
 
-/// The value and the byte length of a leading varint of at most five bytes.
-fn read_varint(bytes: &[u8]) -> Result<(u64, usize), String> {
-    let mut value = 0u64;
-    for (index, byte) in bytes.iter().take(5).enumerate() {
-        value |= u64::from(byte & 0x7f) << (7 * index);
+/// The value and the byte length of a leading `u32` varint, by the rule of
+/// the server's compact codec: at most five bytes, a fifth byte of at most
+/// `0x0f`, and no trailing zero group.
+fn read_varint(bytes: &[u8]) -> Result<(u32, usize), String> {
+    let mut value = 0u32;
+    for (index, &byte) in bytes.iter().take(5).enumerate() {
+        if index == 4 && byte > 0x0f {
+            return Err("zstd body: length varint above u32".to_string());
+        }
+        value |= u32::from(byte & 0x7f) << (7 * index);
         if byte & 0x80 == 0 {
+            if byte == 0 && index > 0 {
+                return Err("zstd body: length varint is not minimal".to_string());
+            }
             return Ok((value, index + 1));
         }
     }
-    Err("zstd body: truncated or oversized length varint".to_string())
+    Err("zstd body: truncated length varint".to_string())
 }
 
 /// Encode a `zstd` body.
@@ -70,6 +78,16 @@ pub(crate) fn decode_zstd(body: &[u8], max_len: usize) -> Result<Vec<u8>, String
         ));
     }
     let frame = body.get(prefix..).unwrap_or_default();
+    // The body holds one complete frame: a second frame after it is refused,
+    // although the bulk decoder would append its bytes.
+    let first = zstd::zstd_safe::find_frame_compressed_size(frame)
+        .map_err(|code| format!("zstd body: no complete frame ({code})"))?;
+    if first != frame.len() {
+        return Err(format!(
+            "zstd body: {} bytes follow its frame",
+            frame.len() - first
+        ));
+    }
     let decoded = zstd::bulk::Decompressor::new()
         .and_then(|mut decompressor| decompressor.decompress(frame, claimed))
         .map_err(|error| format!("zstd body: {error}"))?;
@@ -216,7 +234,7 @@ mod tests {
         for payload in payloads().iter().chain([&Vec::new()]) {
             let body = encode_zstd(payload).expect("encode");
             let (claimed, _) = read_varint(&body).expect("prefix");
-            assert_eq!(claimed, u64::try_from(payload.len()).expect("fits"));
+            assert_eq!(claimed, u32::try_from(payload.len()).expect("fits"));
             assert_eq!(decode_zstd(&body, payload.len()).expect("decode"), *payload);
         }
     }
@@ -235,6 +253,36 @@ mod tests {
         // A truncated frame.
         assert!(decode_zstd(&body[..body.len() - 1], payload.len()).is_err());
         assert!(decode_zstd(&[0x80, 0x80, 0x80, 0x80, 0x80], 10).is_err());
+    }
+
+    #[test]
+    fn the_length_varint_is_a_minimal_u32() {
+        assert_eq!(
+            read_varint(&[0xff, 0xff, 0xff, 0xff, 0x0f]),
+            Ok((u32::MAX, 5))
+        );
+        // 2^32 needs a fifth byte above 0x0f.
+        let error = read_varint(&[0x80, 0x80, 0x80, 0x80, 0x10]).expect_err("2^32");
+        assert!(error.contains("above u32"), "{error}");
+        let error = read_varint(&[0x81, 0x00]).expect_err("trailing zero group");
+        assert!(error.contains("not minimal"), "{error}");
+        assert_eq!(read_varint(&[0x00]), Ok((0, 1)));
+    }
+
+    #[test]
+    fn a_zstd_body_holds_exactly_one_frame() {
+        let first = zstd::bulk::compress(b"a", CODEC_LEVEL).expect("frame a");
+        let second = zstd::bulk::compress(b"b", CODEC_LEVEL).expect("frame b");
+        let mut body = Vec::new();
+        write_varint(&mut body, 2);
+        body.extend_from_slice(&first);
+        body.extend_from_slice(&second);
+        let error = decode_zstd(&body, 16).expect_err("two frames");
+        assert!(error.contains("follow its frame"), "{error}");
+        let mut one = Vec::new();
+        write_varint(&mut one, 1);
+        one.extend_from_slice(&first);
+        assert_eq!(decode_zstd(&one, 16).expect("one frame"), b"a");
     }
 
     #[test]
