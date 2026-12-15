@@ -25,9 +25,13 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+use signal_fish_server::protocol::compact::{
+    decode_compact_server_frame, encode_compact_client_frame, CompactClientFrame, CompactDelivery,
+    CompactServerFrame, COMPACT_CLIENT_ENVELOPE_MAX_LEN,
+};
 use signal_fish_server::protocol::{
-    decode_v3_binary_game_data, ClientMessage, GameDataEncoding, PlayerId, ServerMessage, Topology,
-    Transport,
+    decode_v3_binary_game_data, ClientMessage, GameDataEncoding, PlayerId, PlayerInfo,
+    ServerMessage, Topology, Transport, COMPACT_GAME_DATA_CAPABILITY,
 };
 // The runner's config delivery class and the wire enum share the token set;
 // the alias keeps the mapping at the one boundary where they meet.
@@ -842,6 +846,41 @@ pub(super) async fn run_with_capture(
             );
         }
     }
+    // A `v3-compact` run (#2049) wraps the same MessagePack ledger in compact
+    // frames, which carry the delivery class: every class runs. It needs the
+    // padding layout, MessagePack, and the server's compact switch, or every
+    // peer's negotiation fails and the cell measures nothing.
+    if config.encoding == Encoding::V3Compact {
+        if config.payload_shape != PayloadShape::Padding {
+            return Err(
+                "encoding \"v3-compact\" requires payload shape \"padding\": the MessagePack \
+                 ledger has no float-heavy layout"
+                    .to_string(),
+            );
+        }
+        let protocol_switch = |name: &str| {
+            config
+                .server_overlay
+                .get("protocol")
+                .and_then(|protocol| protocol.get(name))
+                .and_then(serde_json::Value::as_bool)
+        };
+        if protocol_switch("enable_message_pack_game_data") == Some(false) {
+            return Err(
+                "encoding \"v3-compact\" requires the server overlay to keep \
+                 protocol.enable_message_pack_game_data enabled"
+                    .to_string(),
+            );
+        }
+        if protocol_switch("enable_compact_game_data") != Some(true) {
+            return Err(
+                "encoding \"v3-compact\" requires the server overlay to enable \
+                 protocol.enable_compact_game_data (RunConfig::compact_overlay; an external \
+                 server needs SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true)"
+                    .to_string(),
+            );
+        }
+    }
     // The unsupported-format experiment is a single-fault, v3, reliable cell:
     // binary frames carry no delivery class (the opaque lane is the reliable
     // lane), v2 recipients have no DeliveryReports to validate (advisories
@@ -894,8 +933,9 @@ pub(super) async fn run_with_capture(
     if config.churn != ChurnSchedule::None {
         if config.encoding == Encoding::V2Json {
             return Err(
-                "churn requires a v3 encoding (\"v3-json\" or \"v3-msgpack\"): only v3 \
-                 receipts carry the per-epoch stream stamps the oracle validates across a rejoin"
+                "churn requires a v3 encoding (\"v3-json\", \"v3-msgpack\", or \"v3-compact\"): \
+                 only v3 receipts carry the per-epoch stream stamps the oracle validates across \
+                 a rejoin"
                     .to_string(),
             );
         }
@@ -1149,13 +1189,15 @@ pub(super) async fn run_with_capture(
     // so `DeliveryReport` gap ranges attribute their omissions to a sender.
     let registry: SenderRegistry = Arc::new(dashmap::DashMap::new());
     // One joined peer: its plan identity, the session halves, its PlayerId
-    // (the registry key), and the join snapshot's `(id, seq tail)` stamps.
+    // (the registry key), the join snapshot's `(id, seq tail)` stamps, and
+    // (`v3-compact`) its sender-index table.
     struct JoinedPeer {
         plan: SenderPlan,
         sink: WsSink,
         rx: WsReceiver,
         player_id: PlayerId,
         tails: crate::snapshot_tails::SnapshotTails,
+        senders: Option<CompactSenderTable>,
     }
     let (release_joins, joined) = tokio::sync::watch::channel(false);
     let mut prepared = tokio::task::JoinSet::new();
@@ -1243,13 +1285,14 @@ pub(super) async fn run_with_capture(
                 rooms_in_flight = rooms_in_flight.saturating_sub(1);
             }
         }
-        if let Ok((sink, mut rx, player_id, tails)) = result {
+        if let Ok((sink, mut rx, player_id, tails, mut senders)) = result {
             let plan = plan.clone();
             let progress = progress.clone();
             let log = Arc::clone(&log);
             let joined = joined.clone();
             prepared.spawn(async move {
-                if let Err(error) = service_prepared_socket(&mut rx, joined).await {
+                if let Err(error) = service_prepared_socket(&mut rx, joined, senders.as_mut()).await
+                {
                     progress.returned();
                     log.push_join_failure(format!("{}: {error}", plan.name));
                     return None;
@@ -1260,6 +1303,7 @@ pub(super) async fn run_with_capture(
                     rx,
                     player_id,
                     tails,
+                    senders,
                 })
             });
         }
@@ -1410,6 +1454,7 @@ pub(super) async fn run_with_capture(
         rx,
         player_id,
         tails,
+        senders,
     } in peers
     {
         let name = plan.name.clone();
@@ -1471,7 +1516,10 @@ pub(super) async fn run_with_capture(
                 experiment: ExperimentContext {
                     active: config.experiment == Some(Experiment::UnsupportedFormat),
                     opaque_sender,
-                    message_pack: game_data_format == Some(GameDataEncoding::MessagePack),
+                    // A `v3-compact` peer also negotiates MessagePack, but
+                    // its frames are compact frames, not v3 binary maps.
+                    message_pack: game_data_format == Some(GameDataEncoding::MessagePack)
+                        && config.encoding != Encoding::V3Compact,
                 },
                 game_data_format,
                 progress: Some(progress),
@@ -1481,7 +1529,7 @@ pub(super) async fn run_with_capture(
             start_rx.clone(),
             ready_tx,
             Arc::clone(&registry),
-            (sink, rx, player_id, tails),
+            (sink, rx, player_id, tails, senders),
             Arc::clone(&log),
             quiescence_us,
             hard_deadline_us,
@@ -2023,23 +2071,35 @@ fn opaque_sender_format(config: &RunConfig, player: u32) -> Option<GameDataEncod
 }
 
 /// The game-data format one peer negotiates: MessagePack for every peer of
-/// a `v3-msgpack` run, the experiment's opaque format for its sender, and
-/// `None` (JSON) otherwise.
+/// a `v3-msgpack` or `v3-compact` run, the experiment's opaque format for
+/// its sender, and `None` (JSON) otherwise.
 fn peer_game_data_format(config: &RunConfig, player: u32) -> Option<GameDataEncoding> {
     match config.encoding {
-        Encoding::V3MessagePack => Some(GameDataEncoding::MessagePack),
+        Encoding::V3MessagePack | Encoding::V3Compact => Some(GameDataEncoding::MessagePack),
         Encoding::V2Json | Encoding::V3Json => opaque_sender_format(config, player),
     }
 }
 
+/// One joined socket: the session halves, the peer's own `PlayerId`, the
+/// join snapshot's per-member `(id, seq tail)` stamps, and (`v3-compact`)
+/// the sender-index table the snapshot starts.
+type JoinedSocket = (
+    WsSink,
+    WsReceiver,
+    PlayerId,
+    crate::snapshot_tails::SnapshotTails,
+    Option<CompactSenderTable>,
+);
+
 /// One peer: connect (clamped for the designated reader hooks), negotiate
 /// (v3), join. Returns the sink, the receive half, the peer's own
-/// `PlayerId`, and the snapshot's per-member `(id, seq tail)` stamps for
-/// the churn record. The incarnation index is the runner's own counter (one
-/// join per connection), not the snapshot's server-epoch field: the
-/// server's epoch is per connection, so a fresh rejoin is a new member
-/// whose relay stream restarts at `(epoch 1, seq 1)` under a new
-/// `PlayerId`.
+/// `PlayerId`, the snapshot's per-member `(id, seq tail)` stamps for the
+/// churn record, and a `v3-compact` session's sender-index table. The
+/// incarnation index is the runner's own counter (one join per connection),
+/// not the snapshot's server-epoch field: the server's epoch is per
+/// connection, so a fresh rejoin is a new member whose relay stream
+/// restarts at `(epoch 1, seq 1)` under a new `PlayerId` (and, compact, a
+/// new sender index).
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_join(
     dialer: &Dialer,
@@ -2051,22 +2111,15 @@ async fn connect_and_join(
     game_data_format: Option<GameDataEncoding>,
     progress: Option<&PeerProgress>,
     retain_tails: bool,
-) -> Result<
-    (
-        WsSink,
-        WsReceiver,
-        signal_fish_server::protocol::PlayerId,
-        crate::snapshot_tails::SnapshotTails,
-    ),
-    String,
-> {
+) -> Result<JoinedSocket, String> {
     let name = RunConfig::peer_name(plan.room, plan.player);
     let source = dialer.source_for(plan.room, plan.player, players_per_room);
     let recv_buffer_bytes = designated.then_some(SLOW_READER_RECV_BUFFER_BYTES);
     let stream = dial(dialer, source, recv_buffer_bytes, progress).await?;
     let (mut sink, mut rx) = stream.split();
+    let compact = encoding == Encoding::V3Compact;
     if encoding.is_v3() {
-        authenticate_v3(&mut sink, &mut rx, game_data_format, progress).await?;
+        authenticate_v3(&mut sink, &mut rx, game_data_format, compact, progress).await?;
     }
     let joined = join_room(
         &mut sink,
@@ -2077,11 +2130,17 @@ async fn connect_and_join(
         progress,
     )
     .await?;
+    // A compact session names each sender by the index its snapshot (and
+    // the later announcements) carries.
+    let senders = compact
+        .then(|| CompactSenderTable::from_snapshot(&joined.current_players))
+        .transpose()
+        .map_err(|detail| format!("join {room_code}: {detail}"))?;
     // Snapshot tails: per member, the id whose registry entry names its
     // incarnation, and the seq tail its stream already reached ("a
     // recipient owes no GameData at or below this sequence").
     let tails = collect_join_tails(joined.current_players, retain_tails);
-    Ok((sink, rx, joined.player_id, tails))
+    Ok((sink, rx, joined.player_id, tails, senders))
 }
 
 /// Rejoin inside the run's hard peer deadline. The inner dial, upgrade,
@@ -2097,15 +2156,7 @@ async fn reconnect_and_join(
     plan: &SenderPlan,
     game_data_format: Option<GameDataEncoding>,
     progress: Option<&PeerProgress>,
-) -> Result<
-    (
-        WsSink,
-        WsReceiver,
-        signal_fish_server::protocol::PlayerId,
-        crate::snapshot_tails::SnapshotTails,
-    ),
-    String,
-> {
+) -> Result<JoinedSocket, String> {
     match tokio::time::timeout_at(
         deadline,
         connect_and_join(
@@ -2158,9 +2209,12 @@ fn paused_reader_name(config: &RunConfig) -> Option<String> {
 }
 
 /// Poll the read half so tungstenite flushes automatic Pong replies during setup.
+/// A `v3-compact` socket's table takes the announcements of the room's later
+/// joiners here, before any of their frames can arrive.
 async fn service_prepared_socket(
     rx: &mut WsReceiver,
     mut release: tokio::sync::watch::Receiver<bool>,
+    mut senders: Option<&mut CompactSenderTable>,
 ) -> Result<(), String> {
     loop {
         let frame = tokio::select! {
@@ -2183,7 +2237,11 @@ async fn service_prepared_socket(
                         "server error during preparation: {message} ({error_code:?})"
                     ));
                 }
-                Ok(_) => {}
+                Ok(message) => {
+                    if let Some(senders) = senders.as_deref_mut() {
+                        senders.observe(&message)?;
+                    }
+                }
                 Err(error) => {
                     return Err(format!("invalid server frame during preparation: {error}"))
                 }
@@ -2396,11 +2454,14 @@ async fn connect_with_socket(
 /// A requested `game_data_format` must be advertised by the server's
 /// `ProtocolInfo` — the negotiation refusing it would silently downgrade the
 /// session to JSON and the run would measure a different cell than its
-/// manifest claims, so that refusal is loud here.
+/// manifest claims, so that refusal is loud here. A `compact` session
+/// requests `compact_game_data`, and `ProtocolInfo.capabilities` must echo
+/// it for the same reason.
 async fn authenticate_v3(
     sink: &mut WsSink,
     rx: &mut WsReceiver,
     game_data_format: Option<GameDataEncoding>,
+    compact: bool,
     progress: Option<&PeerProgress>,
 ) -> Result<(), String> {
     let authenticate = ClientMessage::Authenticate {
@@ -2412,7 +2473,7 @@ async fn authenticate_v3(
         protocol_version: Some(3),
         supported_transports: Some(vec![Transport::Relay]),
         supported_topologies: Some(vec![Topology::Relay]),
-        requested_capabilities: None,
+        requested_capabilities: compact.then(|| vec![COMPACT_GAME_DATA_CAPABILITY.to_string()]),
     };
     if let Some(progress) = progress {
         progress.connection_stage("authentication_write");
@@ -2423,6 +2484,7 @@ async fn authenticate_v3(
     }
     let mut authenticated = false;
     let mut advertised_formats: Option<Vec<GameDataEncoding>> = None;
+    let mut echoed_capabilities = Vec::new();
     let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     while !(authenticated && advertised_formats.is_some()) {
         let frame = match tokio::time::timeout_at(deadline, rx.next()).await {
@@ -2435,6 +2497,7 @@ async fn authenticate_v3(
             ServerMessage::Authenticated { .. } => authenticated = true,
             ServerMessage::ProtocolInfo(payload) => {
                 advertised_formats = Some(payload.game_data_formats);
+                echoed_capabilities = payload.capabilities;
             }
             ServerMessage::AuthenticationError { error, .. } => {
                 return Err(format!("v3 authentication refused: {error}"))
@@ -2450,6 +2513,17 @@ async fn authenticate_v3(
                  (advertised: {advertised:?}); the run would silently negotiate down to JSON"
             ));
         }
+    }
+    if compact
+        && !echoed_capabilities
+            .iter()
+            .any(|capability| capability == COMPACT_GAME_DATA_CAPABILITY)
+    {
+        return Err(format!(
+            "the server did not echo the requested {COMPACT_GAME_DATA_CAPABILITY:?} capability \
+             (echoed: {echoed_capabilities:?}); enable protocol.enable_compact_game_data on the \
+             server (SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true) for a v3-compact run"
+        ));
     }
     Ok(())
 }
@@ -2947,6 +3021,34 @@ impl MessagePackOutgoingLedger {
         let application_bytes = count_u64(payload.len());
         (Message::Binary(payload.into()), application_bytes)
     }
+
+    /// The compact client frame for one sequence (#2049) and its application
+    /// bytes (the MessagePack payload). The reference codec writes the
+    /// header byte (`enc = message_pack` and the delivery class) and the
+    /// `latest` key; the payload is the same ledger [`Self::encode`] sends.
+    fn encode_compact(
+        &self,
+        seq: u64,
+        delivery: CompactDelivery,
+    ) -> Result<(Message, u64), String> {
+        let mut frame = Vec::with_capacity(COMPACT_CLIENT_ENVELOPE_MAX_LEN + self.template.len());
+        encode_compact_client_frame(
+            &CompactClientFrame::Broadcast {
+                encoding: GameDataEncoding::MessagePack,
+                delivery,
+                payload: &[],
+            },
+            &mut frame,
+        )
+        .map_err(|error| format!("encode compact frame: {error}"))?;
+        frame.extend_from_slice(&self.template);
+        let slot = frame.len() - 8;
+        frame[slot..].copy_from_slice(&seq.to_be_bytes());
+        Ok((
+            Message::Binary(frame.into()),
+            count_u64(self.template.len()),
+        ))
+    }
 }
 
 /// Decode one MessagePack ledger payload back to its borrowed
@@ -2994,7 +3096,9 @@ pub(crate) fn validate_payload_size(
     for plan in plans {
         if let Some(seq) = plan.sends.last().map(|send| send.seq) {
             let metadata_bytes = match (encoding, shape) {
-                (Encoding::V3MessagePack, _) => message_pack_metadata_bytes(&plan.name)?,
+                (Encoding::V3MessagePack | Encoding::V3Compact, _) => {
+                    message_pack_metadata_bytes(&plan.name)?
+                }
                 (_, PayloadShape::Padding) => {
                     json_byte_count(&ledger_metadata(shape, &plan.name, seq, payload_bytes)?)
                         .map_err(|error| format!("serialize ledger metadata: {error}"))?
@@ -3123,12 +3227,7 @@ async fn peer_task(
     mut start: tokio::sync::watch::Receiver<Option<Instant>>,
     ready: tokio::sync::oneshot::Sender<()>,
     registry: SenderRegistry,
-    initial: (
-        WsSink,
-        WsReceiver,
-        PlayerId,
-        crate::snapshot_tails::SnapshotTails,
-    ),
+    initial: JoinedSocket,
     log: Arc<EventLog>,
     quiescence_us: u64,
     peer_deadline_us: u64,
@@ -3149,6 +3248,9 @@ async fn peer_task(
     // The next session's halves; `None` between a churn disconnect and its
     // rejoin.
     let mut session: Option<(WsSink, WsReceiver)> = Some((initial.0, initial.1));
+    // A `v3-compact` session's sender-index table. Each rejoin is a new
+    // connection whose snapshot starts a new table.
+    let mut compact_senders = initial.4;
     let mut sends = plan.sends.iter().peekable();
     let mut churn_cursor = 0usize;
     // Generator failure stops sends for every later incarnation. Keep the
@@ -3156,10 +3258,16 @@ async fn peer_task(
     let mut outbound_stopped = false;
     let message_pack_ledger = (!plan.sends.is_empty() && facts.experiment.message_pack)
         .then(|| MessagePackOutgoingLedger::new(&plan.name, facts.payload_bytes));
+    // A `v3-compact` sender wraps the same MessagePack ledger in compact
+    // frames.
+    let compact = facts.encoding == Encoding::V3Compact;
+    let compact_ledger = (!plan.sends.is_empty() && compact)
+        .then(|| MessagePackOutgoingLedger::new(&plan.name, facts.payload_bytes));
     let reliable_ledger = (!plan.sends.is_empty()
         && facts.delivery_class == DeliveryClass::Reliable
         && !facts.experiment.opaque_sender
-        && !facts.experiment.message_pack)
+        && !facts.experiment.message_pack
+        && !compact)
         .then(|| ReliableOutgoingLedger::new(&plan.name, facts.payload_bytes, facts.payload_shape));
     let mut outgoing_ledger = None;
     let epoch = match ready_for_epoch(ready, &mut start).await {
@@ -3203,8 +3311,9 @@ async fn peer_task(
                 )
                 .await
                 {
-                    Ok((next_sink, next_rx, player_id, tails)) => {
+                    Ok((next_sink, next_rx, player_id, tails, senders)) => {
                         incarnation += 1;
+                        compact_senders = senders;
                         if let Some(progress) = &facts.progress {
                             progress.enter("active", incarnation);
                         }
@@ -3341,12 +3450,18 @@ async fn peer_task(
                         }
                     };
 
-                    let encoded = match (&message_pack_ledger, &reliable_ledger) {
-                        (Some(Ok(ledger)), _) => Ok(ledger.encode(send.seq)),
-                        (Some(Err(detail)), _) => Err(detail.clone()),
-                        (None, Some(Ok(ledger))) => ledger.encode(send.seq),
-                        (None, Some(Err(detail))) => Err(detail.clone()),
-                        (None, None) => match outgoing_ledger.get_or_insert_with(|| {
+                    let encoded = match (&compact_ledger, &message_pack_ledger, &reliable_ledger) {
+                        (Some(Ok(ledger)), _, _) => CompactDelivery::from_class_and_key(class, key)
+                            .ok_or_else(|| {
+                                format!("class {class:?} and key {key:?} form no compact delivery")
+                            })
+                            .and_then(|delivery| ledger.encode_compact(send.seq, delivery)),
+                        (Some(Err(detail)), _, _) => Err(detail.clone()),
+                        (None, Some(Ok(ledger)), _) => Ok(ledger.encode(send.seq)),
+                        (None, Some(Err(detail)), _) => Err(detail.clone()),
+                        (None, None, Some(Ok(ledger))) => ledger.encode(send.seq),
+                        (None, None, Some(Err(detail))) => Err(detail.clone()),
+                        (None, None, None) => match outgoing_ledger.get_or_insert_with(|| {
                             OutgoingLedger::new(
                                 &plan.name,
                                 facts.payload_bytes,
@@ -3441,9 +3556,10 @@ async fn peer_task(
                     .await;
                     match event {
                         SessionEvent::Frame(Some(frame)) => {
-                            if !handle_inbound(
+                            if !handle_session_inbound(
                                 &receipt_recipient,
                                 frame,
+                                compact_senders.as_mut(),
                                 &registry,
                                 epoch,
                                 &log,
@@ -3476,6 +3592,7 @@ async fn peer_task(
                     drain_after_failed_write(
                         &receipt_recipient,
                         &mut rx,
+                        compact_senders.as_mut(),
                         &registry,
                         epoch,
                         quiescence.as_mut(),
@@ -3559,6 +3676,7 @@ fn failed_transport_write(log: &EventLog, sender: &str, detail: String) -> SendO
 async fn drain_after_failed_write<R>(
     recipient: &ReceiptName,
     reader: &mut R,
+    mut compact_senders: Option<&mut CompactSenderTable>,
     registry: &SenderRegistry,
     epoch: Instant,
     mut quiescence: std::pin::Pin<&mut tokio::time::Sleep>,
@@ -3584,7 +3702,17 @@ async fn drain_after_failed_write<R>(
         .await
         {
             SessionEvent::Frame(Some(frame)) => {
-                if !handle_inbound(recipient, frame, registry, epoch, log, experiment).await {
+                if !handle_session_inbound(
+                    recipient,
+                    frame,
+                    compact_senders.as_deref_mut(),
+                    registry,
+                    epoch,
+                    log,
+                    experiment,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -3787,6 +3915,357 @@ fn record_message_pack_delivery(
         encoded_frame_body_bytes: count_u64(wire.len()),
     }
     .record(recipient, registry, log)
+}
+
+/// One announced sender of a compact session's index table.
+#[derive(Debug)]
+struct CompactSender {
+    player: PlayerId,
+    /// The incarnation's server epoch, when the announcement carried it:
+    /// `DeliveryReport` gaps and `PlayerLeft` name the stream by epoch.
+    epoch: Option<u32>,
+    /// Highest relay sequence that a delivered frame or a gap covered.
+    covered: u64,
+    /// `PlayerLeft.final_seq`: the index retires once `covered` reaches it.
+    final_seq: Option<u64>,
+    /// Older indexes of the same player (a reconnect): they retire at the
+    /// first frame with this index.
+    predecessors: Vec<u32>,
+}
+
+impl CompactSender {
+    fn names(&self, player: PlayerId, epoch: Option<u32>) -> bool {
+        self.player == player
+            && match (self.epoch, epoch) {
+                (Some(own), Some(named)) => own == named,
+                _ => true,
+            }
+    }
+
+    fn finished(&self) -> bool {
+        self.final_seq
+            .is_some_and(|final_seq| self.covered >= final_seq)
+    }
+}
+
+/// A `v3-compact` session's sender-index table (#2049): each compact server
+/// frame names its sender by `sender_index`, and this table maps the index
+/// to the sender's `PlayerId`, which the shared registry resolves to the
+/// runner's peer and incarnation exactly as for the other encodings. The
+/// table follows the client rules of `docs/protocol.md` ("Compact game
+/// data"):
+///
+/// - a snapshot (`RoomJoined`, `Reconnected`) replaces the whole table, and
+///   `PlayerJoined` and `PlayerReconnected` add to it;
+/// - on `PlayerLeft`, an index retires once its frames and gaps cover
+///   `final_seq` (priority control can overtake queued data);
+/// - after a reconnect, the old index retires at the first frame with the
+///   new one;
+/// - a room change (`RoomLeft`) clears the table;
+/// - an unknown index is a protocol violation.
+///
+/// Every runner rejoin is a fresh connection, so its snapshot starts a new
+/// table, and the rejoined member reaches the seated peers as a
+/// `PlayerJoined` with a new index.
+#[derive(Debug, Default)]
+pub(crate) struct CompactSenderTable {
+    senders: std::collections::HashMap<u32, CompactSender>,
+}
+
+impl CompactSenderTable {
+    /// The table a join snapshot starts. A compact recipient's snapshot
+    /// names every member's index; a missing or repeated index is a
+    /// protocol violation.
+    pub(crate) fn from_snapshot(players: &[PlayerInfo]) -> Result<Self, String> {
+        let mut table = Self::default();
+        for player in players {
+            let index = player.sender_index.ok_or_else(|| {
+                format!(
+                    "the compact snapshot names player {} without a sender_index",
+                    player.id
+                )
+            })?;
+            if table.senders.contains_key(&index) {
+                return Err(format!("the compact snapshot repeats sender_index {index}"));
+            }
+            // The member's seq tail: the recipient owes no frame at or
+            // below it, so it counts as covered.
+            table.announce(
+                index,
+                player.id,
+                player.epoch,
+                player.seq.unwrap_or(0),
+                Vec::new(),
+            )?;
+        }
+        Ok(table)
+    }
+
+    /// The announced, not yet retired, indexes.
+    #[cfg(test)]
+    pub(crate) fn indexes(&self) -> std::collections::BTreeMap<u32, PlayerId> {
+        self.senders
+            .iter()
+            .map(|(index, sender)| (*index, sender.player))
+            .collect()
+    }
+
+    /// Add `player`'s announced index. The server never reuses an index
+    /// while the room lives, so a repeated announcement must name the same
+    /// player (a concurrent join can reach a member both in its snapshot and
+    /// as a `PlayerJoined`).
+    fn announce(
+        &mut self,
+        index: u32,
+        player: PlayerId,
+        epoch: Option<u32>,
+        covered: u64,
+        predecessors: Vec<u32>,
+    ) -> Result<(), String> {
+        match self.senders.get(&index) {
+            Some(sender) if sender.player == player => Ok(()),
+            Some(sender) => Err(format!(
+                "sender_index {index} names player {player}, but it already names player {}",
+                sender.player
+            )),
+            None => {
+                self.senders.insert(
+                    index,
+                    CompactSender {
+                        player,
+                        epoch,
+                        covered,
+                        final_seq: None,
+                        predecessors,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Raise the covered sequence of every index of `player`'s `epoch` and
+    /// retire the indexes whose `final_seq` is now covered.
+    fn cover(&mut self, player: PlayerId, epoch: Option<u32>, seq: u64) {
+        self.senders.retain(|_, sender| {
+            if sender.names(player, epoch) {
+                sender.covered = sender.covered.max(seq);
+            }
+            !sender.finished()
+        });
+    }
+
+    /// Apply one control message to the table. A text `GameData` is a
+    /// protocol violation: the server sends every relayed game-data message
+    /// to a compact connection as a compact frame.
+    pub(crate) fn observe(&mut self, message: &ServerMessage) -> Result<(), String> {
+        match message {
+            ServerMessage::RoomJoined(payload) => {
+                *self = Self::from_snapshot(&payload.current_players)?;
+            }
+            ServerMessage::Reconnected(payload) => {
+                *self = Self::from_snapshot(&payload.current_players)?;
+            }
+            ServerMessage::RoomLeft => self.senders.clear(),
+            ServerMessage::PlayerJoined { player } => {
+                let index = player.sender_index.ok_or_else(|| {
+                    format!(
+                        "PlayerJoined names player {} without a sender_index",
+                        player.id
+                    )
+                })?;
+                self.announce(
+                    index,
+                    player.id,
+                    player.epoch,
+                    player.seq.unwrap_or(0),
+                    Vec::new(),
+                )?;
+            }
+            ServerMessage::PlayerReconnected {
+                player_id,
+                epoch,
+                sender_index,
+                player,
+            } => {
+                let index = sender_index
+                    .or_else(|| player.as_ref().and_then(|player| player.sender_index))
+                    .ok_or_else(|| {
+                        format!("PlayerReconnected names player {player_id} without a sender_index")
+                    })?;
+                let predecessors = self
+                    .senders
+                    .iter()
+                    .filter(|(old, sender)| **old != index && sender.player == *player_id)
+                    .map(|(old, _)| *old)
+                    .collect();
+                // The new incarnation's stream starts empty.
+                self.announce(index, *player_id, *epoch, 0, predecessors)?;
+            }
+            ServerMessage::PlayerLeft {
+                player_id,
+                epoch,
+                final_seq: Some(final_seq),
+            } => {
+                for sender in self.senders.values_mut() {
+                    if sender.names(*player_id, *epoch) {
+                        sender.final_seq = Some(*final_seq);
+                    }
+                }
+                self.senders.retain(|_, sender| !sender.finished());
+            }
+            ServerMessage::DeliveryReport(report) => {
+                for gap in &report.gaps {
+                    self.cover(gap.from_player, Some(gap.epoch), gap.to_seq);
+                }
+            }
+            ServerMessage::GameData { from_player, .. }
+            | ServerMessage::GameDataRaw { from_player, .. } => {
+                return Err(format!(
+                    "a text GameData from player {from_player} reached a compact recipient; \
+                     the server must send it as a compact frame"
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The `PlayerId` behind a frame's `sender_index`, and the frame's
+    /// effect on retirement. An unknown (or retired) index is a protocol
+    /// violation.
+    pub(crate) fn resolve(&mut self, index: u32, seq: u64) -> Result<PlayerId, String> {
+        let Some(sender) = self.senders.get_mut(&index) else {
+            return Err(format!(
+                "compact frame (seq {seq}) names sender_index {index}, which no announcement \
+                 in this session named or which has retired"
+            ));
+        };
+        sender.covered = sender.covered.max(seq);
+        let player = sender.player;
+        let predecessors = std::mem::take(&mut sender.predecessors);
+        if sender.finished() {
+            self.senders.remove(&index);
+        }
+        for old in predecessors {
+            self.senders.remove(&old);
+        }
+        Ok(player)
+    }
+}
+
+/// Record one compact delivery of a `v3-compact` run (#2049): decode the
+/// compact server frame with the reference codec, resolve its
+/// `sender_index` through the session's table, then decode the MessagePack
+/// ledger. The frame's `seq` is the server stamp, and the registry names the
+/// sender's incarnation, as for the other encodings. The application bytes
+/// are the MessagePack payload; the frame body is the whole binary message.
+/// A malformed frame, an addressed or non-MessagePack frame, and an unknown
+/// index break the wire contract and end the session.
+fn record_compact_delivery(
+    recipient: &ReceiptName,
+    wire: &[u8],
+    senders: &mut CompactSenderTable,
+    registry: &SenderRegistry,
+    received_us: u64,
+    log: &EventLog,
+) -> bool {
+    let fault = |detail: String| {
+        log.push_fault(InvalidReason::MalformedServerFrame {
+            recipient: recipient.to_string(),
+            detail,
+        });
+        false
+    };
+    let (sender_index, seq, payload) = match decode_compact_server_frame(wire) {
+        Ok(CompactServerFrame::Broadcast {
+            encoding: GameDataEncoding::MessagePack,
+            sender_index,
+            seq,
+            payload,
+            ..
+        }) => (sender_index, seq, payload),
+        Ok(CompactServerFrame::Broadcast { encoding, .. }) => {
+            return fault(format!(
+                "compact frame carries a {encoding:?} payload; the run negotiated MessagePack"
+            ))
+        }
+        Ok(CompactServerFrame::Addressed { .. }) => {
+            return fault("addressed compact frame in a broadcast-only run".to_string())
+        }
+        Err(error) => return fault(format!("compact frame: {error}")),
+    };
+    let from_player = match senders.resolve(sender_index, seq) {
+        Ok(player) => player,
+        Err(detail) => return fault(detail),
+    };
+    GameDataReceipt {
+        from_player,
+        ledger: decode_message_pack_ledger(payload),
+        server_seq: Some(seq),
+        received_us,
+        application_bytes: count_u64(payload.len()),
+        encoded_frame_body_bytes: count_u64(wire.len()),
+    }
+    .record(recipient, registry, log)
+}
+
+/// Handle one inbound frame of a `v3-compact` session (#2049): a binary
+/// frame is a compact delivery; a text control message first updates the
+/// sender-index table, then takes the shared path ([`handle_inbound`]), so
+/// gap reports, errors and closes are accounted exactly as in the other
+/// encodings. Returns `false` when the session ended.
+pub(crate) async fn handle_compact_inbound(
+    recipient: &ReceiptName,
+    frame: Result<Message, tokio_tungstenite::tungstenite::Error>,
+    senders: &mut CompactSenderTable,
+    registry: &SenderRegistry,
+    epoch: Instant,
+    log: &Arc<EventLog>,
+    experiment: ExperimentContext,
+) -> bool {
+    match &frame {
+        Ok(Message::Binary(wire)) => {
+            let received_us = micros(epoch.elapsed());
+            return record_compact_delivery(recipient, wire, senders, registry, received_us, log);
+        }
+        Ok(Message::Text(text)) => {
+            // A frame that does not parse takes the shared path, which
+            // records it as malformed.
+            if let Ok(message) = serde_json::from_str::<ServerMessage>(text) {
+                if let Err(detail) = senders.observe(&message) {
+                    log.push_fault(InvalidReason::MalformedServerFrame {
+                        recipient: recipient.to_string(),
+                        detail,
+                    });
+                    return false;
+                }
+            }
+        }
+        _ => {}
+    }
+    handle_inbound(recipient, frame, registry, epoch, log, experiment).await
+}
+
+/// One session's inbound dispatch: a `v3-compact` session (with its table)
+/// or the shared path.
+#[allow(clippy::too_many_arguments)]
+async fn handle_session_inbound(
+    recipient: &ReceiptName,
+    frame: Result<Message, tokio_tungstenite::tungstenite::Error>,
+    compact_senders: Option<&mut CompactSenderTable>,
+    registry: &SenderRegistry,
+    epoch: Instant,
+    log: &Arc<EventLog>,
+    experiment: ExperimentContext,
+) -> bool {
+    match compact_senders {
+        Some(senders) => {
+            handle_compact_inbound(recipient, frame, senders, registry, epoch, log, experiment)
+                .await
+        }
+        None => handle_inbound(recipient, frame, registry, epoch, log, experiment).await,
+    }
 }
 
 /// Handle one inbound server frame: record the delivery with its same-clock
@@ -5186,7 +5665,7 @@ mod session_poll_tests {
                     };
                     let message: ClientMessage = serde_json::from_str(&frame).unwrap();
                     match encoding {
-                        Encoding::V3Json | Encoding::V3MessagePack => {
+                        Encoding::V3Json | Encoding::V3MessagePack | Encoding::V3Compact => {
                             assert!(matches!(message, ClientMessage::Authenticate { .. }))
                         }
                         Encoding::V2Json => {
@@ -5414,7 +5893,7 @@ mod session_poll_tests {
         );
         accepted.notified().await;
         tokio::time::advance(Duration::from_secs(6)).await;
-        let (_sink, _rx, _player, _tails) = reconnect
+        let (_sink, _rx, _player, _tails, _senders) = reconnect
             .await
             .expect("the hard deadline admits the full reconnect sequence");
         // The paused clock can auto-advance through unrelated timers while the
@@ -6029,7 +6508,7 @@ mod session_poll_tests {
             receiver,
             ready,
             Arc::clone(&registry),
-            (sink, reader, PlayerId::nil(), Default::default()),
+            (sink, reader, PlayerId::nil(), Default::default(), None),
             Arc::clone(&log),
             1_000_000,
             peer_deadline_us(1_000_000, 0, reconnect_budget_us(1)),
@@ -6978,6 +7457,7 @@ mod session_poll_tests {
             drain_after_failed_write(
                 &"r0p0".into(),
                 &mut reader,
+                None,
                 &registry,
                 epoch,
                 quiescence.as_mut(),
@@ -7212,7 +7692,7 @@ mod session_poll_tests {
                 receiver,
                 ready,
                 Arc::clone(&registry),
-                (sink, reader, PlayerId::new_v4(), Default::default()),
+                (sink, reader, PlayerId::new_v4(), Default::default(), None),
                 Arc::clone(&log),
                 4_000_000,
                 peer_deadline_us(4_000_000, 0, reconnect_budget_us(1)),
@@ -8421,5 +8901,471 @@ mod message_pack_tests {
         );
         let records = log.take_records();
         assert!(records.receipts.is_empty() && records.faults.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    use signal_fish_server::protocol::compact::{
+        decode_compact_client_frame, encode_compact_server_frame,
+    };
+    use signal_fish_server::protocol::{DeliveryGap, DeliveryGapReason, DeliveryReportPayload};
+
+    const NO_EXPERIMENT: ExperimentContext = ExperimentContext {
+        active: false,
+        opaque_sender: false,
+        message_pack: false,
+    };
+
+    fn player(id: PlayerId, sender_index: Option<u32>, seq: Option<u64>) -> PlayerInfo {
+        PlayerInfo {
+            id,
+            name: format!("p{id}"),
+            is_authority: false,
+            is_ready: false,
+            connected_at: None,
+            connection_info: None,
+            epoch: Some(1),
+            seq,
+            sender_index,
+            region_id: String::new(),
+        }
+    }
+
+    fn joined(player: PlayerInfo) -> ServerMessage {
+        ServerMessage::PlayerJoined { player }
+    }
+
+    fn left(player_id: PlayerId, final_seq: u64) -> ServerMessage {
+        ServerMessage::PlayerLeft {
+            player_id,
+            epoch: Some(1),
+            final_seq: Some(final_seq),
+        }
+    }
+
+    fn gap(from_player: PlayerId, from_seq: u64, to_seq: u64) -> ServerMessage {
+        ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
+            gaps: vec![DeliveryGap {
+                from_player,
+                epoch: 1,
+                from_seq,
+                to_seq,
+                reason: DeliveryGapReason::VolatileDropped,
+            }],
+            ..Default::default()
+        }))
+    }
+
+    fn server_frame(
+        delivery: CompactDelivery,
+        sender_index: u32,
+        seq: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        encode_compact_server_frame(
+            &CompactServerFrame::Broadcast {
+                encoding: GameDataEncoding::MessagePack,
+                delivery,
+                sender_index,
+                seq,
+                payload,
+            },
+            &mut wire,
+        )
+        .expect("server frame");
+        wire
+    }
+
+    fn binary_body(frame: Message) -> Vec<u8> {
+        match frame {
+            Message::Binary(bytes) => bytes.to_vec(),
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+    }
+
+    /// #2049: every compact ledger frame is one compact client frame: the
+    /// header names MessagePack and the cell's class, a `latest` frame
+    /// carries its key, and the payload is exactly the `v3-msgpack` ledger
+    /// of `payload_bytes`. The application bytes are the payload alone.
+    #[test]
+    fn compact_ledger_frames_wrap_the_message_pack_ledger() {
+        for payload_bytes in [42, 96, 255, 1_024, 65_545] {
+            let ledger = MessagePackOutgoingLedger::new("r0p0", payload_bytes).expect("ledger");
+            for (delivery, header, key_bytes) in [
+                (CompactDelivery::Reliable, 0x04, 0),
+                (CompactDelivery::Volatile, 0x06, 0),
+                (CompactDelivery::Latest { key: 0 }, 0x05, 1),
+                (CompactDelivery::Latest { key: 127 }, 0x05, 1),
+                (CompactDelivery::Latest { key: 128 }, 0x05, 2),
+                (CompactDelivery::Latest { key: u32::MAX }, 0x05, 5),
+            ] {
+                for seq in [0, 1, 300, u64::MAX] {
+                    let (frame, application_bytes) =
+                        ledger.encode_compact(seq, delivery).expect("compact frame");
+                    assert_eq!(application_bytes, u64::from(payload_bytes));
+                    let wire = binary_body(frame);
+                    assert_eq!(wire[0], header, "{delivery:?}");
+                    assert_eq!(wire.len(), 1 + key_bytes + count_usize(payload_bytes));
+                    let decoded = decode_compact_client_frame(&wire).expect("valid client frame");
+                    let CompactClientFrame::Broadcast {
+                        encoding,
+                        delivery: decoded_delivery,
+                        payload,
+                    } = decoded
+                    else {
+                        panic!("a broadcast frame: {decoded:?}");
+                    };
+                    assert_eq!(encoding, GameDataEncoding::MessagePack);
+                    assert_eq!(decoded_delivery, delivery);
+                    assert_eq!(payload, binary_body(ledger.encode(seq).0));
+                    assert_eq!(decode_message_pack_ledger(payload), Some(("r0p0", seq)));
+                }
+            }
+        }
+        // The documented golden: a `latest` MessagePack frame with key 7.
+        let ledger = MessagePackOutgoingLedger::new("r0p0", 42).expect("ledger");
+        let wire = binary_body(
+            ledger
+                .encode_compact(0, CompactDelivery::Latest { key: 7 })
+                .expect("compact frame")
+                .0,
+        );
+        assert_eq!(wire[..2], [0x05, 0x07]);
+    }
+
+    /// #2049: the sender-index table follows the documented client rules: a
+    /// snapshot names every index, announcements add to it, a departed
+    /// index retires once frames, gaps or the snapshot tail cover
+    /// `final_seq`, a reconnect retires the old index at the first frame
+    /// with the new one, a room change clears it, and an unknown index is a
+    /// violation.
+    #[test]
+    fn the_sender_index_table_follows_the_client_rules() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(PlayerId::from_u128);
+
+        // A snapshot needs every index, each once.
+        let missing =
+            CompactSenderTable::from_snapshot(&[player(a, Some(0), None), player(b, None, None)])
+                .expect_err("a member without an index");
+        assert!(missing.contains("without a sender_index"), "{missing}");
+        let repeated = CompactSenderTable::from_snapshot(&[
+            player(a, Some(0), None),
+            player(b, Some(0), None),
+        ])
+        .expect_err("a repeated index");
+        assert!(repeated.contains("repeats sender_index 0"), "{repeated}");
+
+        let mut table = CompactSenderTable::from_snapshot(&[
+            player(a, Some(0), None),
+            player(b, Some(1), Some(5)),
+        ])
+        .expect("snapshot");
+        assert_eq!(table.indexes(), BTreeMap::from([(0, a), (1, b)]));
+        assert_eq!(table.resolve(0, 1), Ok(a));
+        let unknown = table.resolve(7, 1).expect_err("an unannounced index");
+        assert!(unknown.contains("sender_index 7"), "{unknown}");
+
+        // Announcements add; a repeat must name the same player.
+        table
+            .observe(&joined(player(c, Some(2), None)))
+            .expect("PlayerJoined");
+        table
+            .observe(&joined(player(c, Some(2), None)))
+            .expect("repeated PlayerJoined");
+        assert_eq!(table.resolve(2, 1), Ok(c));
+        let conflict = table
+            .observe(&joined(player(d, Some(2), None)))
+            .expect_err("a reused index");
+        assert!(conflict.contains("sender_index 2"), "{conflict}");
+        let bare = table
+            .observe(&joined(player(d, None, None)))
+            .expect_err("PlayerJoined without an index");
+        assert!(bare.contains("without a sender_index"), "{bare}");
+
+        // b's snapshot tail (5) already covers its final_seq: it retires at
+        // once. a's frames still owe seq 2..=3.
+        table.observe(&left(b, 5)).expect("PlayerLeft b");
+        assert!(table.resolve(1, 6).is_err(), "b retired at its tail");
+        table.observe(&left(a, 3)).expect("PlayerLeft a");
+        assert_eq!(table.resolve(0, 2), Ok(a), "priority control overtook data");
+        assert_eq!(table.resolve(0, 3), Ok(a));
+        assert!(table.resolve(0, 4).is_err(), "a retired at final_seq");
+
+        // A gap can cover the rest; final_seq 0 retires at once.
+        table.observe(&left(c, 9)).expect("PlayerLeft c");
+        assert_eq!(table.resolve(2, 4), Ok(c));
+        table.observe(&gap(c, 5, 9)).expect("gap report");
+        assert!(
+            table.resolve(2, 9).is_err(),
+            "the gap covered c's final_seq"
+        );
+        table
+            .observe(&joined(player(d, Some(3), None)))
+            .expect("PlayerJoined d");
+        table.observe(&left(d, 0)).expect("PlayerLeft d");
+        assert!(table.indexes().is_empty(), "{:?}", table.indexes());
+
+        // A reconnect keeps the old index for old data, then retires it at
+        // the first frame with the new index.
+        let mut table =
+            CompactSenderTable::from_snapshot(&[player(a, Some(4), None)]).expect("snapshot");
+        table
+            .observe(&ServerMessage::PlayerReconnected {
+                player_id: a,
+                epoch: Some(2),
+                sender_index: Some(5),
+                player: None,
+            })
+            .expect("PlayerReconnected");
+        assert_eq!(
+            table.resolve(4, 8),
+            Ok(a),
+            "old incarnation data keeps its index"
+        );
+        assert_eq!(table.resolve(5, 1), Ok(a));
+        assert!(table.resolve(4, 9).is_err(), "the old index retired");
+        let bare = table
+            .observe(&ServerMessage::PlayerReconnected {
+                player_id: a,
+                epoch: Some(3),
+                sender_index: None,
+                player: None,
+            })
+            .expect_err("PlayerReconnected without an index");
+        assert!(bare.contains("without a sender_index"), "{bare}");
+
+        // A room change clears the table; text game data is a violation.
+        table.observe(&ServerMessage::RoomLeft).expect("RoomLeft");
+        assert!(table.indexes().is_empty());
+        let text = table
+            .observe(&ServerMessage::GameData {
+                from_player: a,
+                data: json!({}),
+                seq: Some(1),
+                epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
+            })
+            .expect_err("text game data");
+        assert!(text.contains("compact recipient"), "{text}");
+    }
+
+    /// #2049: a compact server frame records one exact receipt through the
+    /// session's table and the shared registry: the registered sender and
+    /// incarnation, the ledger sequence, the frame's server stamp, the
+    /// MessagePack payload as the application bytes, and the whole frame as
+    /// the frame body. Announcements and gap reports stay JSON text.
+    #[tokio::test]
+    async fn compact_frames_record_exact_receipts_through_the_index_table() {
+        let first = PlayerId::new_v4();
+        let joiner = PlayerId::new_v4();
+        let recipient: ReceiptName = "r0p1".into();
+        let registry: SenderRegistry = Arc::new(dashmap::DashMap::from_iter([
+            (first, ("r0p0".into(), 2)),
+            (joiner, ("r0p2".into(), 1)),
+        ]));
+        let mut table =
+            CompactSenderTable::from_snapshot(&[player(first, Some(3), None)]).expect("snapshot");
+        let epoch = Instant::now();
+        let log = Arc::new(EventLog::new());
+        let text = |message: &ServerMessage| {
+            Ok(Message::Text(
+                serde_json::to_string(message).unwrap().into(),
+            ))
+        };
+        assert!(
+            handle_compact_inbound(
+                &recipient,
+                text(&joined(player(joiner, Some(130), None))),
+                &mut table,
+                &registry,
+                epoch,
+                &log,
+                NO_EXPERIMENT,
+            )
+            .await
+        );
+        let mut expected = Vec::new();
+        for (index, sender, seq, delivery) in [
+            (3, "r0p0", 0, CompactDelivery::Reliable),
+            (130, "r0p2", 0, CompactDelivery::Latest { key: 7 }),
+            (3, "r0p0", 1, CompactDelivery::Volatile),
+        ] {
+            let ledger = MessagePackOutgoingLedger::new(sender, 96).expect("ledger");
+            let payload = binary_body(ledger.encode(seq).0);
+            let wire = server_frame(delivery, index, seq + 1, &payload);
+            expected.push((sender, seq, count_u64(wire.len())));
+            assert!(
+                handle_compact_inbound(
+                    &recipient,
+                    Ok(Message::Binary(wire.into())),
+                    &mut table,
+                    &registry,
+                    epoch,
+                    &log,
+                    NO_EXPERIMENT,
+                )
+                .await
+            );
+        }
+        assert!(
+            handle_compact_inbound(
+                &recipient,
+                text(&gap(first, 3, 4)),
+                &mut table,
+                &registry,
+                epoch,
+                &log,
+                NO_EXPERIMENT,
+            )
+            .await
+        );
+        let records = log.take_records();
+        assert!(records.faults.is_empty(), "{:?}", records.faults);
+        assert_eq!(records.receipts.len(), 3);
+        for (receipt, (sender, seq, frame_bytes)) in records.receipts.iter().zip(expected) {
+            assert_eq!(receipt.recipient, recipient);
+            assert_eq!(receipt.sender.as_str(), sender);
+            assert_eq!(receipt.seq, seq);
+            assert_eq!(receipt.server_seq, seq + 1);
+            assert_eq!(receipt.epoch, if sender == "r0p0" { 2 } else { 1 });
+            assert_eq!(receipt.application_bytes, 96);
+            assert_eq!(receipt.encoded_frame_body_bytes, frame_bytes);
+        }
+        // Index 130 is a two-byte varint, and `latest` adds its key.
+        assert_eq!(
+            records.receipts[1].encoded_frame_body_bytes,
+            1 + 2 + 1 + 1 + 96
+        );
+        assert_eq!(records.gaps.len(), 1);
+        assert_eq!(
+            (
+                records.gaps[0].epoch,
+                records.gaps[0].from_seq,
+                records.gaps[0].to_seq
+            ),
+            (2, 3, 4)
+        );
+    }
+
+    /// #2049: an unknown sender index, a malformed or addressed compact
+    /// frame, a payload in another encoding, and a text `GameData` each break
+    /// the compact wire contract: a recorded fault that ends the session,
+    /// never a guessed receipt. A frame whose payload is no ledger keeps its
+    /// byte evidence as unidentified game data.
+    #[tokio::test]
+    async fn compact_sessions_refuse_unknown_indexes_and_malformed_frames() {
+        let player_id = PlayerId::new_v4();
+        let recipient: ReceiptName = "r0p1".into();
+        let registry: SenderRegistry = Arc::new(dashmap::DashMap::from_iter([(
+            player_id,
+            ("r0p0".into(), 1),
+        )]));
+        let epoch = Instant::now();
+        let ledger = binary_body(
+            MessagePackOutgoingLedger::new("r0p0", 96)
+                .expect("ledger")
+                .encode(0)
+                .0,
+        );
+        let mut json_frame = Vec::new();
+        encode_compact_server_frame(
+            &CompactServerFrame::Broadcast {
+                encoding: GameDataEncoding::Json,
+                delivery: CompactDelivery::Reliable,
+                sender_index: 0,
+                seq: 1,
+                payload: br#"{"x":1}"#,
+            },
+            &mut json_frame,
+        )
+        .unwrap();
+        let mut addressed = Vec::new();
+        encode_compact_server_frame(
+            &CompactServerFrame::Addressed {
+                encoding: GameDataEncoding::MessagePack,
+                sender_index: 0,
+                receipt: 1,
+                payload: &ledger,
+            },
+            &mut addressed,
+        )
+        .unwrap();
+        let text_game_data = serde_json::to_string(&ServerMessage::GameData {
+            from_player: player_id,
+            data: json!({"ledger_sender": "r0p0", "padding": "", "seq": 0}),
+            seq: Some(1),
+            epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
+        })
+        .unwrap();
+        let not_a_ledger = rmp_serde::to_vec_named(&json!({"x": 1})).unwrap();
+        for (frame, survives, expected, detail) in [
+            (
+                Message::Binary(server_frame(CompactDelivery::Reliable, 9, 1, &ledger).into()),
+                false,
+                "malformed_server_frame",
+                "sender_index 9",
+            ),
+            (
+                Message::Binary(vec![0x80].into()),
+                false,
+                "malformed_server_frame",
+                "reserved bit",
+            ),
+            (
+                Message::Binary(json_frame.into()),
+                false,
+                "malformed_server_frame",
+                "Json payload",
+            ),
+            (
+                Message::Binary(addressed.into()),
+                false,
+                "malformed_server_frame",
+                "addressed",
+            ),
+            (
+                Message::Text(text_game_data.into()),
+                false,
+                "malformed_server_frame",
+                "compact recipient",
+            ),
+            (
+                Message::Binary(
+                    server_frame(CompactDelivery::Reliable, 0, 1, &not_a_ledger).into(),
+                ),
+                true,
+                "unidentified_game_data",
+                "ledger identity",
+            ),
+        ] {
+            let mut table = CompactSenderTable::from_snapshot(&[player(player_id, Some(0), None)])
+                .expect("snapshot");
+            let log = Arc::new(EventLog::new());
+            let survived = handle_compact_inbound(
+                &recipient,
+                Ok(frame),
+                &mut table,
+                &registry,
+                epoch,
+                &log,
+                NO_EXPERIMENT,
+            )
+            .await;
+            assert_eq!(survived, survives, "{expected}: {detail}");
+            let records = log.take_records();
+            assert!(records.receipts.is_empty());
+            assert_eq!(records.faults.len(), 1, "{:?}", records.faults);
+            let fault = serde_json::to_value(&records.faults[0]).unwrap();
+            assert_eq!(fault["kind"], expected, "{fault}");
+            assert!(fault.to_string().contains(detail), "{fault}");
+        }
     }
 }

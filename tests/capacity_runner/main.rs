@@ -21,6 +21,9 @@
 //!   exactly-once stream contract across the replacements' incarnations,
 //! - the `v3-msgpack` cells: binary MessagePack ledgers that arrive in the
 //!   server's v3 binary envelope and pass the same exact-delivery oracle,
+//! - the `v3-compact` cells: the same MessagePack ledgers in compact frames,
+//!   in every delivery class and across churn, whose sender indexes resolve
+//!   through each session's index table to the same exact-delivery oracle,
 //! - the unsupported-format contract experiment: the room's opaque `rkyv`
 //!   sender reaches no cross-format recipient — every omission arrives as
 //!   an exact `unsupported_format` gap report plus the rate-limited
@@ -2541,6 +2544,210 @@ async fn v3_msgpack_cells_deliver_exact_binary_frames_and_replay() {
     }
 }
 
+/// #2049: a live `v3-compact` cell sends each game-data message as one
+/// compact client frame around a MessagePack ledger of exactly
+/// `payload_bytes`, in every delivery class. Each delivery arrives as a
+/// compact server frame whose sender index the peer's table resolves. It
+/// passes the same exact-delivery oracle as the other encodings, and the
+/// replay reproduces the summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn v3_compact_cells_deliver_exact_compact_frames_and_replay() {
+    use signal_fish_server::protocol::compact::{
+        CompactClientFrame, CompactDelivery, CompactServerFrame,
+    };
+    use signal_fish_server::protocol::GameDataEncoding;
+    for (delivery_class, bytes) in [
+        (DeliveryClass::Reliable, 96),
+        (DeliveryClass::Reliable, 1024),
+        (DeliveryClass::Latest, 96),
+        (DeliveryClass::Volatile, 96),
+    ] {
+        let label = format!("v3-compact/{delivery_class:?}/{bytes}");
+        let mut config = wire_correctness_config(Encoding::V3Compact);
+        config.payload_bytes = bytes;
+        config.delivery_class = delivery_class;
+        let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
+        assert!(
+            outcome.summary.valid,
+            "{label}: {:?}",
+            outcome.summary.reasons
+        );
+        let manifest = artifacts::read_manifest(output.path()).expect("manifest");
+        assert_eq!(manifest.config.encoding, Encoding::V3Compact);
+        assert_eq!(
+            manifest.config.server_overlay["protocol"]["enable_compact_game_data"],
+            true
+        );
+        let records = artifacts::read_records(output.path()).expect("raw events");
+        assert!(!records.sent.is_empty() && !records.receipts.is_empty());
+        if delivery_class == DeliveryClass::Reliable {
+            let fan_out = manifest.config.players_per_room - 1;
+            assert_eq!(
+                records.receipts.len(),
+                records.sent.len() * config::count_usize(fan_out)
+            );
+        }
+        // One latest key per sender: every latest frame carries key 0.
+        let delivery = match delivery_class {
+            DeliveryClass::Reliable => CompactDelivery::Reliable,
+            DeliveryClass::Latest => CompactDelivery::Latest { key: 0 },
+            DeliveryClass::Volatile => CompactDelivery::Volatile,
+        };
+        let payload = vec![0; config::count_usize(bytes)];
+        for sent in &records.sent {
+            assert_eq!(sent.application_bytes, u64::from(bytes));
+            let frame = CompactClientFrame::Broadcast {
+                encoding: GameDataEncoding::MessagePack,
+                delivery,
+                payload: &payload,
+            };
+            assert_eq!(
+                sent.encoded_frame_body_bytes,
+                config::count_u64(frame.encoded_len()),
+                "{label}: {sent:?}"
+            );
+        }
+        for receipt in &records.receipts {
+            assert_eq!(receipt.application_bytes, u64::from(bytes));
+            // The indexes of a four-peer room are one-byte varints, as 0 is.
+            let frame = CompactServerFrame::Broadcast {
+                encoding: GameDataEncoding::MessagePack,
+                delivery,
+                sender_index: 0,
+                seq: receipt.server_seq,
+                payload: &payload,
+            };
+            assert_eq!(
+                receipt.encoded_frame_body_bytes,
+                config::count_u64(frame.encoded_len()),
+                "{label}: {receipt:?}"
+            );
+        }
+        let measured = &outcome.summary.payload_bytes.measured;
+        assert_eq!(
+            measured.egress.application.total_bytes,
+            measured.egress.application.samples * u64::from(bytes)
+        );
+        assert_eq!(
+            outcome
+                .summary
+                .payload_bytes
+                .unmatched_egress
+                .application
+                .samples,
+            0
+        );
+        let replay = artifacts::replay(output.path()).expect("compact replay");
+        assert_eq!(
+            serde_json::to_value(replay).expect("replay JSON"),
+            serde_json::to_value(outcome.summary).expect("summary JSON"),
+            "{label}"
+        );
+    }
+}
+
+/// #2049: churn on the compact wire. Every rejoin is a fresh connection: its
+/// snapshot starts a new sender-index table, the seated peers learn the
+/// rejoined member's new index from `PlayerJoined`, and they retire the
+/// departed index after `PlayerLeft`. Every stream completes exactly once
+/// across a reconnect burst and a room replacement, and each replay
+/// reproduces its summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn v3_compact_churn_completes_every_stream_across_new_sender_indexes() {
+    let burst = ChurnSchedule::ReconnectBurst {
+        fraction_percent: 50,
+        start: Duration::from_millis(400),
+        window: Duration::from_millis(300),
+    };
+    let replacement = ChurnSchedule::RoomReplacement {
+        fraction_percent: 50,
+        start: Duration::from_millis(400),
+        window: Duration::from_millis(200),
+        interval: Duration::from_millis(500),
+    };
+    for (churn, rooms, players, rejoins) in [(burst, 1, 4, 2), (replacement, 2, 2, 4)] {
+        let mut config = scenario_config(Encoding::V3Compact);
+        config.rooms = rooms;
+        config.players_per_room = players;
+        config.churn = churn;
+        config.generator_lag_bound = Duration::from_millis(500);
+        config.drain_grace = Duration::from_secs(2);
+        let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
+        let summary = &outcome.summary;
+        assert!(summary.valid, "{churn:?}: {:?}", summary.reasons);
+        assert_eq!(summary.totals.unsent, 0, "{churn:?}");
+        assert_eq!(summary.totals.outstanding, 0, "{churn:?}");
+        for recipient in &summary.per_recipient {
+            assert!(recipient.connected_through, "{}", recipient.recipient);
+            assert_eq!(recipient.missing, 0, "{}", recipient.recipient);
+            assert_eq!(recipient.duplicates, 0, "{}", recipient.recipient);
+            assert_eq!(recipient.misrouted, 0, "{}", recipient.recipient);
+        }
+        let records = artifacts::read_records(output.path()).expect("churn records");
+        let rejoined: Vec<_> = records
+            .churn
+            .iter()
+            .filter(|event| event.phase == records::ChurnPhase::Rejoined)
+            .collect();
+        assert_eq!(rejoined.len(), rejoins, "{:?}", records.churn);
+        assert!(
+            rejoined
+                .iter()
+                .all(|event| event.epoch.is_some_and(|epoch| epoch >= 2)),
+            "{rejoined:?}"
+        );
+        // Each rejoined incarnation's stream reached the peers through its
+        // new index.
+        assert!(
+            records.receipts.iter().any(|receipt| receipt.epoch >= 2),
+            "{churn:?}: no delivery from a rejoined incarnation"
+        );
+        let replayed = artifacts::replay(output.path()).expect("replay churn artifacts");
+        assert_eq!(
+            serde_json::to_value(&replayed).expect("serialize replay"),
+            serde_json::to_value(&outcome.summary).expect("serialize summary"),
+            "{churn:?}"
+        );
+    }
+}
+
+/// #2049: a server without `protocol.enable_compact_game_data` never echoes
+/// the capability. A `v3-compact` run against it fails at setup and names
+/// the switch, instead of measuring another wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn v3_compact_runs_fail_loudly_without_the_server_switch() {
+    let server =
+        websocket_test_helpers::server_process::spawn_server(RunConfig::default_server_overlay())
+            .await;
+    let output = tempfile::tempdir().expect("output");
+    let mut config = wire_correctness_config(Encoding::V3Compact);
+    config.endpoint = Some(format!("ws://127.0.0.1:{}", server.port));
+    config.output_dir = output.path().to_path_buf();
+    let failures = match runner::run(config).await {
+        Ok(outcome) => {
+            assert!(!outcome.summary.valid);
+            outcome
+                .summary
+                .reasons
+                .iter()
+                .find_map(|reason| match reason {
+                    oracle::InvalidReason::JoinFailed { failures } => Some(failures.join("\n")),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no join failure: {:?}", outcome.summary.reasons))
+        }
+        Err(error) => error,
+    };
+    assert!(
+        failures.contains("compact_game_data")
+            && failures.contains("SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true"),
+        "{failures}"
+    );
+}
+
 #[test]
 fn payload_size_validation_retains_wrong_warmup_duplicate_and_unknown_arrivals() {
     let context = unit_context();
@@ -4731,6 +4938,22 @@ fn the_environment_parser_shapes_a_run_and_rejects_unknown_values() {
     let config = RunConfig::from_env().expect("MessagePack env config parses");
     assert_eq!(config.encoding, Encoding::V3MessagePack);
     assert_eq!(config.server_overlay, RunConfig::default_server_overlay());
+
+    // #2049: the compact encoding parses with every class, and its spawned
+    // server turns the compact switch on.
+    std::env::set_var("CAPACITY_RUNNER_ENCODING", "v3-compact");
+    for (raw, class) in [
+        ("reliable", DeliveryClass::Reliable),
+        ("latest", DeliveryClass::Latest),
+        ("volatile", DeliveryClass::Volatile),
+    ] {
+        std::env::set_var("CAPACITY_RUNNER_CLASS", raw);
+        let config = RunConfig::from_env().expect("compact env config parses");
+        assert_eq!(config.encoding, Encoding::V3Compact);
+        assert_eq!(config.delivery_class, class);
+        assert_eq!(config.server_overlay, RunConfig::compact_overlay());
+    }
+    std::env::remove_var("CAPACITY_RUNNER_CLASS");
     std::env::remove_var("CAPACITY_RUNNER_ENCODING");
 }
 
@@ -4777,6 +5000,62 @@ async fn v3_msgpack_mismatches_are_refused_before_any_spawn() {
     let error = runner::run(mismatch)
         .await
         .expect_err("undersized binary ledger");
+    assert!(error.contains("ledger metadata size"), "{error}");
+    assert!(!config.output_dir.exists());
+}
+
+/// #2049: a `v3-compact` run is a padding-shaped, default-contract cell
+/// whose overlay keeps MessagePack and turns the compact switch on. Compact
+/// frames carry the delivery class, so every class is admitted. Each
+/// refusal comes before any spawn or write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v3_compact_mismatches_are_refused_before_any_spawn() {
+    let probe = tempfile::tempdir().expect("refusal probe");
+    let mut config = scenario_config(Encoding::V3Compact);
+    config.output_dir = probe.path().join("not-created");
+    assert_eq!(config.server_overlay, RunConfig::compact_overlay());
+    let mut mismatch = config.clone();
+    mismatch.payload_shape = config::PayloadShape::FloatHeavy;
+    mismatch.payload_bytes = 1_024;
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("float-heavy compact run");
+    assert!(
+        error.contains("\"v3-compact\"") && error.contains("\"padding\""),
+        "{error}"
+    );
+    let mut mismatch = config.clone();
+    mismatch.experiment = Some(Experiment::UnsupportedFormat);
+    mismatch.server_overlay["protocol"]["enable_rkyv_game_data"] = true.into();
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("experiment compact run");
+    assert!(error.contains("\"v3-json\""), "{error}");
+    let mut mismatch = config.clone();
+    mismatch.server_overlay["protocol"]["enable_message_pack_game_data"] = false.into();
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("MessagePack disabled");
+    assert!(error.contains("enable_message_pack_game_data"), "{error}");
+    for overlay in [RunConfig::default_server_overlay(), {
+        let mut overlay = RunConfig::compact_overlay();
+        overlay["protocol"]["enable_compact_game_data"] = false.into();
+        overlay
+    }] {
+        let mut mismatch = config.clone();
+        mismatch.server_overlay = overlay;
+        let error = runner::run(mismatch).await.expect_err("compact switch off");
+        assert!(
+            error.contains("protocol.enable_compact_game_data")
+                && error.contains("SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true"),
+            "{error}"
+        );
+    }
+    let mut mismatch = config.clone();
+    mismatch.payload_bytes = 41;
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("undersized compact ledger");
     assert!(error.contains("ledger metadata size"), "{error}");
     assert!(!config.output_dir.exists());
 }
@@ -7096,7 +7375,7 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         planned_record_budget: config::default_planned_record_budget(),
         sender_payload_budget_bytes: config::default_sender_payload_budget_bytes(),
         raw_event_budget_bytes: config::default_raw_event_budget_bytes(),
-        server_overlay: RunConfig::default_server_overlay(),
+        server_overlay: RunConfig::server_overlay_for(encoding, None),
         pause_sends: None,
         pause_reads: None,
         latest_keys_per_sender: 1,
