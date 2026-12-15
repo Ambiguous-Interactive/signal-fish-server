@@ -48,6 +48,7 @@ use crate::config::{
     Experiment, PayloadShape, RunConfig, SendPause,
 };
 use crate::diagnostics;
+use crate::game_model::{decode_model_ledger, ModelLedger, ModelPreset};
 use crate::oracle::{self, InvalidReason, OutcomeSummary};
 use crate::records::{
     ChurnEvent, ChurnPhase, DisconnectEvent, DisconnectObservation, EventLog, GapEvent,
@@ -900,6 +901,25 @@ pub(super) async fn run_with_capture(
     // applies the overlay only to a spawned server, so only a spawned server
     // gets the switch checks. The handshake refuses an external server that
     // does not echo the capability.
+    // A payload-model run (#2058) sends model frames in compact frames: it
+    // needs `v3-compact`, the default contract, and the padding shape (the
+    // model replaces the shape; a float-heavy setting would be ignored).
+    if config.payload_model.is_some() {
+        if config.encoding != Encoding::V3Compact {
+            return Err(format!(
+                "a payload-model run requires encoding \"v3-compact\" (got {:?})",
+                config.encoding
+            ));
+        }
+        if config.experiment.is_some() {
+            return Err("a payload-model run has no contract experiment".to_string());
+        }
+        if config.payload_shape != PayloadShape::Padding {
+            return Err(
+                "a payload-model run replaces the payload shape: leave it \"padding\"".to_string(),
+            );
+        }
+    }
     if config.encoding == Encoding::V3Compact && config.payload_shape != PayloadShape::Padding {
         return Err(
             "encoding \"v3-compact\" requires payload shape \"padding\": the MessagePack ledger \
@@ -1002,12 +1022,14 @@ pub(super) async fn run_with_capture(
     // cross-talk).
     config.room_code_prefix = Some(room_code_prefix(&run_id));
     let (plans, churn_plan) = build_run_shape(&config)?;
-    validate_payload_size(
-        &plans,
-        config.payload_bytes,
-        config.payload_shape,
-        config.encoding,
-    )?;
+    if config.payload_model.is_none() {
+        validate_payload_size(
+            &plans,
+            config.payload_bytes,
+            config.payload_shape,
+            config.encoding,
+        )?;
+    }
     let roster: Vec<(String, u32)> = plans
         .iter()
         .map(|plan| (plan.name.clone(), plan.room))
@@ -1118,8 +1140,8 @@ pub(super) async fn run_with_capture(
         senders: count_u64(plans.len()),
         recipients: count_u64(roster.len()),
         scheduled_sends_per_sender: plans.first().map_or(0, |plan| count_u64(plan.sends.len())),
-        warmup_sends_per_sender: config.warmup_sends_per_sender(),
-        measured_sends_per_sender: config.measured_sends_per_sender(),
+        warmup_sends_per_sender: config.warmup_sends_for(0),
+        measured_sends_per_sender: config.measured_sends_for(0),
     };
     let identity = match &config.endpoint {
         Some(base) => ServerIdentity {
@@ -1514,6 +1536,7 @@ pub(super) async fn run_with_capture(
                 players_per_room: config.players_per_room,
                 payload_bytes: config.payload_bytes,
                 payload_shape: config.payload_shape,
+                payload_model: config.payload_model.map(|model| (model, config.seed)),
                 delivery_class: config.delivery_class,
                 latest_keys_per_sender: config.latest_keys_per_sender,
                 generator_lag_bound_us: micros(config.generator_lag_bound),
@@ -1696,7 +1719,7 @@ pub(super) async fn run_with_capture(
                 &roster,
                 &records,
                 micros(config.generator_lag_bound),
-                config.payload_bytes,
+                config.payload_size_rule(),
                 config.delivery_class,
                 &churn_plan,
                 config.experiment,
@@ -1704,6 +1727,7 @@ pub(super) async fn run_with_capture(
             None,
         ),
     };
+    summary.room_rates = oracle::room_rates_for(&config, &summary.payload_bytes);
 
     summary.server_resources = artifacts::server_resources(&interval_samples);
     if spool_budget.is_none() {
@@ -3059,6 +3083,27 @@ impl MessagePackOutgoingLedger {
     }
 }
 
+/// The compact client frame (#2049) around one MessagePack payload, and its
+/// application bytes (the payload). A payload-model sender (#2058) sends its
+/// model payloads this way.
+fn encode_compact_payload(
+    payload: &[u8],
+    delivery: CompactDelivery,
+) -> Result<(Message, u64), String> {
+    let mut frame = Vec::with_capacity(COMPACT_CLIENT_ENVELOPE_MAX_LEN + payload.len());
+    encode_compact_client_frame(
+        &CompactClientFrame::Broadcast {
+            encoding: GameDataEncoding::MessagePack,
+            delivery,
+            codec: None,
+            payload,
+        },
+        &mut frame,
+    )
+    .map_err(|error| format!("encode compact frame: {error}"))?;
+    Ok((Message::Binary(frame.into()), count_u64(payload.len())))
+}
+
 /// Decode one MessagePack ledger payload back to its borrowed
 /// `(sender, seq)`. The payload must be exactly the three-field ledger map,
 /// in any key order and with any valid MessagePack headers, and nothing after
@@ -3131,6 +3176,8 @@ struct PeerFacts {
     players_per_room: u32,
     payload_bytes: u32,
     payload_shape: PayloadShape,
+    /// The payload model and the run seed of a payload-model run (#2058).
+    payload_model: Option<(ModelPreset, u64)>,
     delivery_class: DeliveryClass,
     latest_keys_per_sender: u32,
     generator_lag_bound_us: u64,
@@ -3259,7 +3306,8 @@ async fn peer_task(
     // A `v3-compact` session's sender-index table. Each rejoin is a new
     // connection whose snapshot starts a new table.
     let expected_delivery =
-        ExpectedCompactDelivery::new(facts.delivery_class, facts.latest_keys_per_sender);
+        ExpectedCompactDelivery::new(facts.delivery_class, facts.latest_keys_per_sender)
+            .with_model_payload(facts.payload_model.is_some());
     let mut compact_senders = initial.4.map(|table| table.expecting(expected_delivery));
     let mut sends = plan.sends.iter().peekable();
     let mut churn_cursor = 0usize;
@@ -3271,7 +3319,12 @@ async fn peer_task(
     // A `v3-compact` sender wraps the same MessagePack ledger in compact
     // frames.
     let compact = facts.encoding == Encoding::V3Compact;
-    let compact_ledger = (!plan.sends.is_empty() && compact)
+    // A payload-model sender (#2058) sends its model frames instead.
+    let mut model_ledger = facts
+        .payload_model
+        .filter(|_| !plan.sends.is_empty() && compact)
+        .map(|(model, seed)| ModelLedger::new(model, seed, plan.room, plan.player));
+    let compact_ledger = (!plan.sends.is_empty() && compact && model_ledger.is_none())
         .then(|| MessagePackOutgoingLedger::new(&plan.name, facts.payload_bytes));
     let reliable_ledger = (!plan.sends.is_empty()
         && facts.delivery_class == DeliveryClass::Reliable
@@ -3460,28 +3513,46 @@ async fn peer_task(
                         }
                     };
 
-                    let encoded = match (&compact_ledger, &message_pack_ledger, &reliable_ledger) {
-                        (Some(Ok(ledger)), _, _) => CompactDelivery::from_class_and_key(class, key)
+                    let model = model_ledger.as_mut().map(|ledger| {
+                        CompactDelivery::from_class_and_key(class, key)
+                            .ok_or_else(|| {
+                                format!("class {class:?} and key {key:?} form no compact delivery")
+                            })
+                            .and_then(|delivery| {
+                                let payload = ledger.payload(send.seq)?;
+                                encode_compact_payload(payload, delivery)
+                            })
+                    });
+                    let encoded = match model {
+                        Some(encoded) => encoded,
+                        None => match (&compact_ledger, &message_pack_ledger, &reliable_ledger) {
+                            (Some(Ok(ledger)), _, _) => CompactDelivery::from_class_and_key(
+                                class, key,
+                            )
                             .ok_or_else(|| {
                                 format!("class {class:?} and key {key:?} form no compact delivery")
                             })
                             .and_then(|delivery| ledger.encode_compact(send.seq, delivery)),
-                        (Some(Err(detail)), _, _) => Err(detail.clone()),
-                        (None, Some(Ok(ledger)), _) => Ok(ledger.encode(send.seq)),
-                        (None, Some(Err(detail)), _) => Err(detail.clone()),
-                        (None, None, Some(Ok(ledger))) => ledger.encode(send.seq),
-                        (None, None, Some(Err(detail))) => Err(detail.clone()),
-                        (None, None, None) => match outgoing_ledger.get_or_insert_with(|| {
-                            OutgoingLedger::new(
-                                &plan.name,
-                                facts.payload_bytes,
-                                facts.payload_shape,
-                            )
-                        }) {
-                            Ok(ledger) => {
-                                ledger.encode(send.seq, class, key, facts.experiment.opaque_sender)
-                            }
-                            Err(detail) => Err(detail.clone()),
+                            (Some(Err(detail)), _, _) => Err(detail.clone()),
+                            (None, Some(Ok(ledger)), _) => Ok(ledger.encode(send.seq)),
+                            (None, Some(Err(detail)), _) => Err(detail.clone()),
+                            (None, None, Some(Ok(ledger))) => ledger.encode(send.seq),
+                            (None, None, Some(Err(detail))) => Err(detail.clone()),
+                            (None, None, None) => match outgoing_ledger.get_or_insert_with(|| {
+                                OutgoingLedger::new(
+                                    &plan.name,
+                                    facts.payload_bytes,
+                                    facts.payload_shape,
+                                )
+                            }) {
+                                Ok(ledger) => ledger.encode(
+                                    send.seq,
+                                    class,
+                                    key,
+                                    facts.experiment.opaque_sender,
+                                ),
+                                Err(detail) => Err(detail.clone()),
+                            },
                         },
                     };
                     let (frame, application_bytes) = match encoded {
@@ -4050,6 +4121,8 @@ pub(crate) struct CompactSenderTable {
 pub(crate) struct ExpectedCompactDelivery {
     class: DeliveryClass,
     latest_keys_per_sender: u32,
+    /// The run sends model payloads (#2058), not MessagePack ledger maps.
+    model_payload: bool,
 }
 
 impl ExpectedCompactDelivery {
@@ -4057,7 +4130,14 @@ impl ExpectedCompactDelivery {
         Self {
             class,
             latest_keys_per_sender,
+            model_payload: false,
         }
+    }
+
+    /// Expect model payloads (#2058) when `model_payload` is set.
+    pub(crate) fn with_model_payload(mut self, model_payload: bool) -> Self {
+        self.model_payload = model_payload;
+        self
     }
 
     /// The delivery of the frame that carries ledger seq `ledger_seq`.
@@ -4355,10 +4435,19 @@ fn record_compact_delivery(
             expected.class
         ));
     }
-    let ledger = decode_message_pack_ledger(payload);
+    // A model payload (#2058) carries only the send sequence; the sender
+    // index names the sender.
+    let message_pack_ledger = (!expected.model_payload)
+        .then(|| decode_message_pack_ledger(payload))
+        .flatten();
+    let ledger_seq = if expected.model_payload {
+        decode_model_ledger(payload)
+    } else {
+        message_pack_ledger.map(|(_, ledger_seq)| ledger_seq)
+    };
     // A `latest` key follows from the ledger seq. A payload without a
     // ledger keeps its byte evidence as unidentified game data below.
-    if let Some((_, ledger_seq)) = ledger {
+    if let Some(ledger_seq) = ledger_seq {
         match expected.for_ledger_seq(ledger_seq) {
             Ok(wanted) if wanted == delivery => {}
             Ok(wanted) => {
@@ -4372,6 +4461,20 @@ fn record_compact_delivery(
     let from_player = match senders.resolve(sender_index, seq) {
         Ok(player) => player,
         Err(detail) => return fault(detail),
+    };
+    // The model ledger takes the registered name of the indexed sender, so
+    // the receipt names the same sender as its send.
+    let registered = expected
+        .model_payload
+        .then(|| {
+            registry
+                .get(&from_player)
+                .map(|entry| entry.value().0.clone())
+        })
+        .flatten();
+    let ledger = match (&registered, ledger_seq) {
+        (Some(sender), Some(ledger_seq)) => Some((sender.as_str(), ledger_seq)),
+        _ => message_pack_ledger,
     };
     GameDataReceipt {
         from_player,
@@ -6666,6 +6769,7 @@ mod session_poll_tests {
                 players_per_room: 4,
                 payload_bytes: 96,
                 payload_shape: PayloadShape::Padding,
+                payload_model: None,
                 delivery_class: DeliveryClass::Reliable,
                 latest_keys_per_sender: 1,
                 generator_lag_bound_us: 1_000_000,
@@ -7842,6 +7946,7 @@ mod session_poll_tests {
                     players_per_room: 4,
                     payload_bytes: if saturated { 96 } else { 0 },
                     payload_shape: PayloadShape::Padding,
+                    payload_model: None,
                     delivery_class: DeliveryClass::Reliable,
                     latest_keys_per_sender: 1,
                     generator_lag_bound_us: if saturated { 0 } else { 1_000_000 },

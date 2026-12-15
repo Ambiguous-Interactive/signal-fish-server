@@ -2249,6 +2249,25 @@ fn external_host_evidence_env_rejects_missing_and_malformed_files() {
     }
 }
 
+/// #2058: `CAPACITY_RUNNER_PAYLOAD_MODEL` names a preset; an unknown name is
+/// refused, and an unset variable keeps the ledger payloads.
+#[test]
+#[serial_test::serial]
+fn payload_model_env_names_a_preset() {
+    for preset in game_model::ModelPreset::ALL {
+        std::env::set_var("CAPACITY_RUNNER_PAYLOAD_MODEL", preset.name());
+        let result = RunConfig::from_env();
+        std::env::remove_var("CAPACITY_RUNNER_PAYLOAD_MODEL");
+        assert_eq!(result.expect("preset").payload_model, Some(preset));
+    }
+    std::env::set_var("CAPACITY_RUNNER_PAYLOAD_MODEL", "padding");
+    let result = RunConfig::from_env();
+    std::env::remove_var("CAPACITY_RUNNER_PAYLOAD_MODEL");
+    let error = result.expect_err("unknown preset");
+    assert!(error.contains("CAPACITY_RUNNER_PAYLOAD_MODEL"), "{error}");
+    assert_eq!(RunConfig::from_env().expect("default").payload_model, None);
+}
+
 #[test]
 fn exact_application_payload_includes_metadata_at_sequence_boundaries() {
     for bytes in [96, 1024] {
@@ -2649,6 +2668,180 @@ async fn v3_compact_cells_deliver_exact_compact_frames_and_replay() {
             "{label}"
         );
     }
+}
+
+/// #2058: a payload-model cell sends each sender's model frames in compact
+/// frames, the host at the host period and the players at the player
+/// period. Sizes vary per send; each receipt carries exactly its own send's
+/// bytes, the summary reports frames and bytes per room-second, and replay
+/// reproduces it. A receipt whose size differs from its send invalidates the
+/// replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn payload_model_cells_deliver_model_frames_and_replay() {
+    use game_model::ModelPreset;
+    for preset in [ModelPreset::Static, ModelPreset::Active] {
+        let label = preset.name();
+        let mut config = wire_correctness_config(Encoding::V3Compact);
+        config.payload_model = Some(preset);
+        config.duration = Duration::from_secs(2);
+        let (outcome, output, _first_attempt) =
+            run_cell_with_host_pause_retry(config.clone()).await;
+        assert!(
+            outcome.summary.valid,
+            "{label}: {:?}",
+            outcome.summary.reasons
+        );
+        let manifest = artifacts::read_manifest(output.path()).expect("manifest");
+        assert_eq!(manifest.schema_version, 16, "{label}");
+        assert_eq!(manifest.config.payload_model, Some(preset));
+        let recorded: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output.path().join(artifacts::MANIFEST_FILE)).expect("manifest bytes"),
+        )
+        .expect("manifest JSON");
+        assert_eq!(recorded["config"]["payload_model"], label);
+        let records = artifacts::read_records(output.path()).expect("raw events");
+        // The host and each player send at their role's period.
+        for player in 0..config.players_per_room {
+            let name = RunConfig::peer_name(0, player);
+            let sends = records
+                .sent
+                .iter()
+                .filter(|sent| sent.sender == name)
+                .count();
+            assert_eq!(
+                config::count_u64(sends),
+                config.warmup_sends_for(player) + config.measured_sends_for(player),
+                "{label}: {name}"
+            );
+        }
+        assert!(config.period_micros_for(0) < config.period_micros_for(1));
+        let fan_out = config::count_usize(config.players_per_room - 1);
+        assert_eq!(records.receipts.len(), records.sent.len() * fan_out);
+        let sizes: std::collections::BTreeSet<u64> = records
+            .sent
+            .iter()
+            .map(|sent| sent.application_bytes)
+            .collect();
+        // States, tiny events, JSON events, loot tables and snapshots.
+        assert!(sizes.len() >= 5, "{label}: sizes {sizes:?}");
+        // The host's snapshots are kilobytes; the smallest frame is a tiny
+        // event in a bin8 value.
+        assert!(sizes.last().is_some_and(|max| *max > 4_000), "{label}");
+        assert_eq!(sizes.first(), Some(&26), "{label}");
+        let sent_size: BTreeMap<(&str, u64), u64> = records
+            .sent
+            .iter()
+            .map(|sent| ((sent.sender.as_str(), sent.seq), sent.application_bytes))
+            .collect();
+        for receipt in &records.receipts {
+            assert_eq!(
+                Some(&receipt.application_bytes),
+                sent_size.get(&(receipt.sender.as_str(), receipt.seq)),
+                "{label}: {receipt:?}"
+            );
+        }
+        let rates = outcome.summary.room_rates.expect("room rates");
+        assert_eq!(rates.rooms, 1);
+        let measured = &outcome.summary.payload_bytes.measured;
+        assert_eq!(
+            measured.egress.application.samples,
+            measured.ingress.application.samples * config::count_u64(fan_out)
+        );
+        assert!(
+            (rates.egress.frames_per_room_second - rates.ingress.frames_per_room_second * 3.0)
+                .abs()
+                < 1e-9
+        );
+        // The room sends at the sum of its senders' rates.
+        #[allow(clippy::cast_precision_loss)]
+        let room_rate: f64 = (0..config.players_per_room)
+            .map(|player| 1e6 / config.period_micros_for(player) as f64)
+            .sum();
+        assert!(
+            (rates.ingress.frames_per_room_second / room_rate - 1.0).abs() < 0.1,
+            "{label}: {rates:?}, room rate {room_rate}"
+        );
+        let replay = artifacts::replay(output.path()).expect("model replay");
+        assert_eq!(
+            serde_json::to_value(replay).expect("replay JSON"),
+            serde_json::to_value(&outcome.summary).expect("summary JSON"),
+            "{label}"
+        );
+
+        // Tamper: one receipt one byte longer than its send.
+        let tampered = tempfile::tempdir().expect("tampered run");
+        std::fs::copy(
+            output.path().join(artifacts::MANIFEST_FILE),
+            tampered.path().join(artifacts::MANIFEST_FILE),
+        )
+        .expect("copy manifest");
+        let mut changed = records.clone();
+        changed.receipts[0].application_bytes += 1;
+        artifacts::write_deliveries(tampered.path(), &changed).expect("tampered deliveries");
+        let replay = artifacts::replay(tampered.path()).expect("tampered replay");
+        assert!(!replay.valid, "{label}");
+        assert!(
+            replay.reasons.iter().any(|reason| matches!(
+                reason,
+                oracle::InvalidReason::PayloadSizeMismatch { count: 1, .. }
+            )),
+            "{label}: {:?}",
+            replay.reasons
+        );
+        // The configured-size rule refuses the same run: its sizes vary.
+        let (plans, churn) = build_run_shape(&manifest.config).expect("shape");
+        let roster: Vec<(String, u32)> = plans
+            .iter()
+            .map(|plan| (plan.name.clone(), plan.room))
+            .collect();
+        let fixed = oracle::summarize(
+            &plans,
+            &roster,
+            &records,
+            config::micros(manifest.config.generator_lag_bound),
+            manifest.config.payload_bytes,
+            manifest.config.delivery_class,
+            &churn,
+            None,
+        );
+        assert!(!fixed.valid, "{label}");
+    }
+}
+
+/// #2058: a payload-model run needs `v3-compact`, jittered sends and the
+/// default contract; any other setting is refused before a spawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payload_model_mismatches_are_refused_before_any_spawn() {
+    let probe = tempfile::tempdir().expect("refusal probe");
+    let mut config = scenario_config(Encoding::V3Compact);
+    config.output_dir = probe.path().join("not-created");
+    config.payload_model = Some(game_model::ModelPreset::Static);
+    for encoding in [Encoding::V3Json, Encoding::V3MessagePack] {
+        let mut mismatch = config.clone();
+        mismatch.encoding = encoding;
+        mismatch.server_overlay = RunConfig::server_overlay_for(encoding, None);
+        let error = runner::run(mismatch)
+            .await
+            .expect_err("model on another wire");
+        assert!(
+            error.contains("a payload-model run requires encoding \"v3-compact\""),
+            "{error}"
+        );
+    }
+    let mut mismatch = config.clone();
+    mismatch.send_alignment = config::SendAlignment::TickAligned;
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("tick-aligned model run");
+    assert!(error.contains("needs jittered sends"), "{error}");
+    let mut mismatch = config.clone();
+    mismatch.payload_shape = config::PayloadShape::FloatHeavy;
+    let error = runner::run(mismatch)
+        .await
+        .expect_err("float-heavy model run");
+    assert!(error.contains("replaces the payload shape"), "{error}");
+    assert!(!probe.path().join("not-created").exists());
 }
 
 /// #2049: churn on the compact wire. Every rejoin is a fresh connection: its
@@ -7404,6 +7597,7 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         encoding,
         payload_bytes: 96,
         payload_shape: config::PayloadShape::Padding,
+        payload_model: None,
         send_rate_per_sender: 20.0,
         send_alignment: config::SendAlignment::Jittered,
         delivery_class: DeliveryClass::Reliable,
