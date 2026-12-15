@@ -171,6 +171,7 @@ async fn unobserved_relay_completions_deliver_or_prune_only_the_original_queue()
                 epoch: Some(1),
                 class: None,
                 key: None,
+                sender_index: None,
             };
             let expected_value = serde_json::to_value(&expected).unwrap();
             let mut message = Some(expected);
@@ -1123,6 +1124,7 @@ fn contended_game_data(sender_id: PlayerId) -> ServerMessage {
         epoch: Some(1),
         class: Some(DeliveryClass::Reliable),
         key: None,
+        sender_index: None,
     }
 }
 
@@ -1273,6 +1275,9 @@ async fn healthy_contention_fallback_finishes_without_a_completion_task() {
                         payload: bytes::Bytes::from_static(br#"{"exact":"fallback"}"#),
                         seq: Some(1),
                         epoch: Some(1),
+                        class: None,
+                        key: None,
+                        sender_index: None,
                     }
                 } else {
                     contended_game_data(source)
@@ -1478,7 +1483,12 @@ async fn builder_broadcast_backpressure_releases_routing_locks_and_keeps_snapsho
             handle.sender = handle.sender.next_generation();
             assert_eq!(
                 handle.sender.relay_projection(),
-                Some((true, GameDataEncoding::Json))
+                Some(
+                    crate::coordination::outbound_queue::RecipientWireProfile::legacy(
+                        true,
+                        GameDataEncoding::Json
+                    )
+                )
             );
             let transition = Arc::new(ServerMessage::SpectatorJoined(Box::new(
                 SpectatorJoinedPayload {
@@ -1515,6 +1525,7 @@ async fn builder_broadcast_backpressure_releases_routing_locks_and_keeps_snapsho
                             epoch: Some(1),
                             class: Some(DeliveryClass::Reliable),
                             key: None,
+                            sender_index: None,
                         }),
                         Some(room_id),
                     )
@@ -1540,6 +1551,7 @@ async fn builder_broadcast_backpressure_releases_routing_locks_and_keeps_snapsho
                             epoch: Some(1),
                             class: Some(DeliveryClass::Reliable),
                             key: None,
+                            sender_index: None,
                         }))
                     };
                     coordinator
@@ -1558,6 +1570,7 @@ async fn builder_broadcast_backpressure_releases_routing_locks_and_keeps_snapsho
                             epoch: Some(1),
                             class: Some(DeliveryClass::Reliable),
                             key: None,
+                            sender_index: None,
                         })
                     };
                     if builder_kind == "immediate-borrowed-owned" {
@@ -1598,6 +1611,7 @@ async fn builder_broadcast_backpressure_releases_routing_locks_and_keeps_snapsho
                                     epoch: Some(1),
                                     class: Some(DeliveryClass::Reliable),
                                     key: None,
+                                    sender_index: None,
                                 }))
                             }),
                         )
@@ -1745,6 +1759,7 @@ async fn terminal_unroute_captures_every_stamp_allocated_before_player_left() {
                     epoch: Some(stamp.epoch),
                     class: None,
                     key: None,
+                    sender_index: None,
                 }))
             });
             let mut build_message = move || build_once.take().and_then(|build| build());
@@ -2141,6 +2156,7 @@ fn relay_frame(from_player: PlayerId, seq: u64) -> ServerMessage {
         epoch: Some(1),
         class: None,
         key: None,
+        sender_index: None,
     }
 }
 

@@ -92,6 +92,7 @@ fn player_info(id: PlayerId, name: &str) -> PlayerInfo {
         connection_info: None,
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: "region-a".to_string(),
     }
 }
@@ -290,6 +291,70 @@ async fn prune_ready_players_drops_only_dead_rooms() {
         !after.contains(&dead_room.id),
         "dead room entry must be pruned"
     );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn prune_sender_indexes_drops_only_dead_rooms() {
+    // Compact sender-index counters (#2049) live per room. The maintenance
+    // sweep removes the counter of a room that storage no longer holds, keeps
+    // a live room's counter, and keeps both on a storage error.
+    let server = create_test_server().await;
+    let (live_player, _live_rx) = register_client(&server).await;
+    let (dead_player, _dead_rx) = register_client(&server).await;
+    let mut rooms = Vec::new();
+    for (name, creator) in [
+        ("prune-index-live", live_player),
+        ("prune-index-dead", dead_player),
+    ] {
+        let room = server
+            .database
+            .create_room(
+                name.to_string(),
+                None,
+                2,
+                true,
+                creator,
+                "udp".to_string(),
+                "region-a".to_string(),
+                None,
+            )
+            .await
+            .expect("room creation succeeds");
+        server
+            .connection_manager
+            .assign_client_to_room(&creator, room.id)
+            .await;
+        rooms.push(room.id);
+    }
+    let (live_room, dead_room) = (rooms[0], rooms[1]);
+    assert!(server
+        .database
+        .delete_room(&dead_room)
+        .await
+        .expect("delete dead room"));
+    let indexed = |room: &crate::protocol::RoomId| {
+        server
+            .connection_manager
+            .sender_index_room_ids()
+            .contains(room)
+    };
+    assert!(indexed(&live_room) && indexed(&dead_room));
+
+    let database = server
+        .database
+        .as_any()
+        .downcast_ref::<crate::database::InMemoryDatabase>()
+        .unwrap();
+    database.fail_get_room_by_id_for_test(true);
+    assert_eq!(server.prune_sender_indexes().await, 0);
+    assert!(indexed(&live_room) && indexed(&dead_room));
+    database.fail_get_room_by_id_for_test(false);
+
+    assert_eq!(server.prune_sender_indexes().await, 1);
+    assert!(indexed(&live_room), "live room counter must be retained");
+    assert!(!indexed(&dead_room), "dead room counter must be pruned");
+    assert_eq!(server.prune_sender_indexes().await, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3538,6 +3603,7 @@ fn snapshot_readiness_preserves_identity_metadata_and_ready_order() {
                     connection_info,
                     epoch,
                     seq,
+                    sender_index,
                     region_id,
                 } = actual;
                 assert_eq!(
@@ -3550,6 +3616,7 @@ fn snapshot_readiness_preserves_identity_metadata_and_ready_order() {
                         connection_info,
                         epoch,
                         seq,
+                        sender_index,
                         region_id,
                     ),
                     (
@@ -3561,6 +3628,7 @@ fn snapshot_readiness_preserves_identity_metadata_and_ready_order() {
                         &expected.connection_info,
                         &expected.epoch,
                         &expected.seq,
+                        &expected.sender_index,
                         &expected.region_id,
                     ),
                     "members={count}, ready={ready_count}"

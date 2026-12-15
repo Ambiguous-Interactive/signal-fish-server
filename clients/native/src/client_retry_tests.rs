@@ -515,6 +515,7 @@ async fn deferred_exchange_mesh_services_pong_and_relay_between_held_sends() {
                 epoch: Some(1),
                 class: None,
                 key: None,
+                sender_index: None,
             };
             server_ws
                 .send(Message::Text(serde_json::to_string(&relay).unwrap().into()))
@@ -643,6 +644,7 @@ async fn immediate_exchange_services_relay_before_the_next_label() {
             epoch: None,
             class: None,
             key: None,
+            sender_index: None,
         },
     ] {
         Frame::message(

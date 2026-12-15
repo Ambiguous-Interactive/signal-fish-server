@@ -234,6 +234,7 @@ fn player_info(player: Uuid, was_authority: bool, last_epoch: u32) -> Option<Pla
         connection_info: None,
         epoch: Some(last_epoch),
         seq: Some(u64::from(last_epoch)),
+        sender_index: None,
         region_id: "fuzz".to_owned(),
     })
 }

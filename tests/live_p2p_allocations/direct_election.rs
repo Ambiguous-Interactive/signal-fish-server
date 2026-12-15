@@ -117,6 +117,7 @@ pub(crate) fn direct_start_matches_borrowed_election_oracle() {
                                     connection_info,
                                     epoch: Some(1),
                                     seq: Some(0),
+                                    sender_index: None,
                                     region_id: "test".into(),
                                 }
                             })

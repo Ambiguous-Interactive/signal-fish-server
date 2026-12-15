@@ -1732,6 +1732,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
         connection_info: None,
         epoch: accountable.then_some(3),
         seq: accountable.then_some(7),
+        sender_index: None,
         region_id: String::new(),
     };
     let room_joined = |accountable: bool| {
@@ -1840,6 +1841,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
                 epoch: None,
                 class: None,
                 key: None,
+                sender_index: None,
             }),
         ),
         (
@@ -1851,6 +1853,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
                 epoch: Some(3),
                 class: Some(signal_fish_server::protocol::DeliveryClass::Latest),
                 key: Some(9),
+                sender_index: None,
             }),
         ),
         ("Reconnected", serde_json::to_value(reconnected(false))),
@@ -1861,6 +1864,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
                 player_id,
                 epoch: None,
                 player: None,
+                sender_index: None,
             }),
         ),
         (
@@ -1869,6 +1873,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
                 player_id,
                 epoch: Some(3),
                 player: None,
+                sender_index: None,
             }),
         ),
         (
@@ -1877,6 +1882,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
                 player_id,
                 epoch: None,
                 player: Some(Box::new(player(false))),
+                sender_index: None,
             }),
         ),
         (
@@ -1885,6 +1891,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
                 player_id,
                 epoch: Some(3),
                 player: Some(Box::new(player(true))),
+                sender_index: None,
             }),
         ),
         (
@@ -1943,6 +1950,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
         epoch: None,
         class: None,
         key: None,
+        sender_index: None,
     })
     .expect("serialize GameData");
     partial_data["data"]["seq"] = serde_json::json!(1);
@@ -1955,6 +1963,7 @@ fn accountability_message_schemas_accept_rust_wire_shapes_and_reject_hybrids() {
         epoch: None,
         class: None,
         key: None,
+        sender_index: None,
     })
     .expect("serialize GameData");
     class_without_stamp["data"]["class"] = serde_json::json!("volatile");

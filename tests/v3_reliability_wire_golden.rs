@@ -65,6 +65,7 @@ fn player_info_a_with_epoch() -> PlayerInfo {
         connection_info: None,
         epoch: Some(4),
         seq: Some(42),
+        sender_index: None,
         region_id: String::new(),
     }
 }
@@ -157,6 +158,7 @@ fn golden_server_classified_game_data() {
         epoch: Some(2),
         class: Some(DeliveryClass::Latest),
         key: Some(17),
+        sender_index: None,
     };
 
     assert_json(
@@ -192,6 +194,7 @@ fn golden_server_game_data_with_seq() {
         epoch: Some(3),
         class: None,
         key: None,
+        sender_index: None,
     };
     assert_json(
         &msg,
@@ -218,6 +221,7 @@ fn golden_server_game_data_with_first_seq_and_epoch() {
         epoch: Some(1),
         class: None,
         key: None,
+        sender_index: None,
     };
     assert_json(
         &msg,
@@ -243,6 +247,9 @@ fn golden_server_game_data_binary_with_seq_in_memory_repr_not_wire() {
         payload: bytes::Bytes::from_static(&[0x01, 0x02, 0x03, 0x04]),
         seq: Some(7),
         epoch: Some(3),
+        class: None,
+        key: None,
+        sender_index: None,
     };
     assert_json(
         &msg,
@@ -431,6 +438,7 @@ fn v3_game_data_seq_and_epoch_round_trip_json_and_msgpack() {
             epoch,
             class: None,
             key: None,
+            sender_index: None,
         };
 
         let json = serde_json::to_string(&msg).expect("json");
@@ -494,6 +502,7 @@ fn golden_player_reconnected_with_epoch() {
         player_id: player_a(),
         epoch: Some(2),
         player: None,
+        sender_index: None,
     };
     assert_json(
         &msg,
@@ -603,6 +612,7 @@ fn golden_player_joined_player_info_with_epoch() {
             connection_info: None,
             epoch: Some(4),
             seq: Some(0),
+            sender_index: None,
             region_id: String::new(),
         },
     };

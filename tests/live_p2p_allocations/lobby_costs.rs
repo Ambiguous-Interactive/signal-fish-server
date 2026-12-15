@@ -191,6 +191,7 @@ pub(crate) fn ready_snapshot_scales_with_ready_members() {
                             connection_info: None,
                             epoch: None,
                             seq: None,
+                            sender_index: None,
                             region_id: "test".into(),
                         }
                     )

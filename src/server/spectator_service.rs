@@ -695,6 +695,10 @@ impl SpectatorService {
                     SpectatorJoinPanicPoint::JoinAfterGenerationAdvance,
                 );
                 let recipient_is_v3 = self.connection_manager.supports_v3(player_id);
+                let recipient_is_compact = recipient_is_v3
+                    && self
+                        .connection_manager
+                        .supports_compact_game_data(player_id);
                 #[cfg(feature = "allocation-tracking")]
                 super::allocation_benchmark::record_spectator_allocation_stage("baseline_read");
                 let current_room = match self.database.get_room_by_id(&room.id).await {
@@ -770,12 +774,15 @@ impl SpectatorService {
                                         }
                                         player.epoch = None;
                                         player.seq = None;
+                                        player.sender_index = None;
                                         if !recipient_is_v3 {
                                             return Some(player);
                                         }
                                         let stamp = relay_stamp?;
                                         player.epoch = Some(stamp.epoch);
                                         player.seq = Some(stamp.seq);
+                                        player.sender_index =
+                                            recipient_is_compact.then_some(stamp.sender_index);
                                         Some(player)
                                     })
                                     .collect();

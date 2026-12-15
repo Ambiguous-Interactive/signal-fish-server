@@ -8,8 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The library has a draft codec for compact game-data frames (`protocol::compact`) and their token-binding tag (`security::token_binding`), and
-  `docs/protocol.md` gives the frame layout and its hex goldens. The server does not offer the `compact_game_data` capability yet (#2049).
+- The library has a codec for compact game-data frames (`protocol::compact`) and their token-binding tag (`security::token_binding`), and
+  `docs/protocol.md` gives the frame layout and its hex goldens (#2049).
+- The new `protocol.enable_compact_game_data` switch (off by default) lets a v3 client request `compact_game_data` and then send and receive
+  game data as compact binary frames, as `docs/protocol.md` and the AsyncAPI spec describe; other clients in the room see no change (#2049).
 
 ### Changed
 
@@ -24,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   sequence. Delivery order, deadlines and counters do not change (#2018).
 - The configuration recipes recommend `message_pack` game data to clients that can send binary frames: on a network-bound t4g.micro it gives
   6-9% more rooms than v3 JSON (#2042).
+- Library code that builds `PlayerInfo`, `ServerMessage::PlayerReconnected` or a game-data `ServerMessage` with a struct literal must set the
+  new `sender_index` field (and `class` and `key` on `GameDataBinary`); this is a 0.x minor-version break (#2049).
 
 ## [0.16.2] - 2026-12-13
 

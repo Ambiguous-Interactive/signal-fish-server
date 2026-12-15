@@ -468,6 +468,7 @@ impl ConformanceAuditor {
                 epoch,
                 class,
                 key,
+                ..
             } => {
                 self.validate_game_data_shape(receiver, *from_player, *seq, *epoch, *class, *key);
                 self.record_stamp(receiver, *from_player, *seq, *epoch);

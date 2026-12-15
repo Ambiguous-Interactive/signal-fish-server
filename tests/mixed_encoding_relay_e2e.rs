@@ -1857,6 +1857,7 @@ async fn complete_encoding_catalog_relays_across_both_protocol_versions() {
                                     epoch,
                                     class,
                                     key,
+                                    ..
                                 } => {
                                     assert!(
                                         compatible && !binary,

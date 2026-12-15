@@ -182,6 +182,7 @@ async fn held_negotiation(step: &'static str, budget: Budget, initiate: bool) {
                 epoch: None,
                 class: None,
                 key: None,
+                sender_index: None,
             },
         ] {
             server_ws
@@ -926,6 +927,7 @@ async fn live_ice_does_not_block_the_session_owner() {
                     epoch: None,
                     class: None,
                     key: None,
+                    sender_index: None,
                 },
             ] {
                 server_ws
@@ -1032,6 +1034,7 @@ async fn pending_ice_overflow_keeps_relay_and_fresh_link_recovery_live() {
                 epoch: None,
                 class: None,
                 key: None,
+                sender_index: None,
             },
         ] {
             server_ws
@@ -1424,6 +1427,7 @@ async fn pending_setup_preserves_exact_mesh_gameplay_relay_and_pong() {
                     epoch: None,
                     class: None,
                     key: None,
+                    sender_index: None,
                 },
             ] {
                 server_ws

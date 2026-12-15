@@ -66,6 +66,14 @@ pub(crate) struct ClientConnection {
     /// Negotiated framing and private delivery receipt counter for this socket.
     addressed_binary: bool,
     addressed_receipt: u64,
+    /// Whether this physical connection negotiated `compact_game_data`
+    /// (#2049). Preserved across a reconnect identity swap, like
+    /// `room_operation_ids`.
+    compact_game_data: bool,
+    /// Compact sender index of the current incarnation (#2049). The room's
+    /// counter assigns a fresh value at each new incarnation, beside
+    /// `game_data_epoch`; it is never reused while the room lives.
+    game_data_sender_index: u32,
     /// Last data-path transport state this client reported via
     /// [`ClientMessage::TransportStatus`](crate::protocol::ClientMessage::TransportStatus)
     /// (v3 only), tagged with the room/spectator membership generation in which
@@ -143,6 +151,7 @@ struct RoomAssignmentSnapshot {
     room_id: Option<RoomId>,
     game_data_seq: u64,
     game_data_epoch: u32,
+    game_data_sender_index: u32,
     membership_generation: Uuid,
     prior_membership_generation: Option<Uuid>,
     pending_room_assignment: Option<u32>,
@@ -155,6 +164,7 @@ impl RoomAssignmentSnapshot {
             room_id: client.room_id,
             game_data_seq: client.game_data_seq,
             game_data_epoch: client.game_data_epoch,
+            game_data_sender_index: client.game_data_sender_index,
             membership_generation: client.membership_generation,
             prior_membership_generation: client.prior_membership_generation,
             pending_room_assignment: client.pending_room_assignment,
@@ -463,6 +473,8 @@ impl ClientLifecycle {
 pub struct RelayStamp {
     pub seq: u64,
     pub epoch: u32,
+    /// Compact sender index of the incarnation that `epoch` names (#2049).
+    pub sender_index: u32,
 }
 
 impl ClientConnection {
@@ -508,6 +520,22 @@ pub(crate) enum ReassignmentOutcome {
     /// regressing into a silent stomp, matching the rollback sibling's
     /// `contains_key` check.
     RefusedTargetOccupied,
+    /// The room used every compact sender index (#2049), so it takes no new
+    /// incarnation. The swap was refused before any map mutation: the
+    /// transient connection keeps its identity and the reconnection record
+    /// stays spendable.
+    RefusedSenderIndexesExhausted,
+}
+
+/// Why [`ConnectionManager::prepare_client_to_room`] prepared no room
+/// transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoomPreparationRefusal {
+    /// The connection is not in the connection map.
+    ConnectionMissing,
+    /// The room used every compact sender index (#2049). The connection is
+    /// unchanged.
+    SenderIndexesExhausted,
 }
 
 /// Per-socket close reasons that must not cross a reconnect identity swap.
@@ -589,6 +617,21 @@ pub(crate) struct ConnectionManager {
     /// Per-connection inbound error-reply budget the registration arms every
     /// gate with: `(max_inbound_error_replies, time_window)`.
     error_reply_budget: (u32, tokio::time::Duration),
+    /// Compact sender indexes per room (#2049). Maintenance removes the entry
+    /// of a room that storage no longer holds.
+    sender_indexes: DashMap<RoomId, RoomSenderIndexes>,
+}
+
+/// The compact sender indexes of one room (#2049).
+#[derive(Debug, Default)]
+struct RoomSenderIndexes {
+    /// The next index to assign. A value past `u32::MAX` means that the room
+    /// used every index, so it refuses each new incarnation.
+    next: u64,
+    /// The player of each live incarnation, for addressed compact frames.
+    /// An entry can outlive its incarnation; a lookup checks the player's
+    /// current index.
+    owners: std::collections::HashMap<u32, PlayerId>,
 }
 
 /// Admission owns its budgets until the caller accepts the returned identity.
@@ -703,6 +746,7 @@ impl ConnectionManager {
             max_connections_per_ip,
             track_delivery_stats,
             error_reply_budget,
+            sender_indexes: DashMap::new(),
         }
     }
 
@@ -821,6 +865,8 @@ impl ConnectionManager {
             room_operation_ids: false,
             addressed_binary: false,
             addressed_receipt: 0,
+            compact_game_data: false,
+            game_data_sender_index: 0,
             transport_status: None,
             membership_generation: Uuid::nil(),
             prior_membership_generation: None,
@@ -975,6 +1021,8 @@ impl ConnectionManager {
             room_operation_ids: false,
             addressed_binary: false,
             addressed_receipt: 0,
+            compact_game_data: false,
+            game_data_sender_index: 0,
             transport_status: None,
             membership_generation: Uuid::nil(),
             prior_membership_generation: None,
@@ -1072,14 +1120,22 @@ impl ConnectionManager {
         &self,
         player_id: &PlayerId,
         room_id: RoomId,
-    ) -> Option<(ClientDeliveryHandle, RelayStamp)> {
-        let mut client = self.clients.get_mut(player_id)?;
+    ) -> Result<(ClientDeliveryHandle, RelayStamp), RoomPreparationRefusal> {
+        let mut client = self
+            .clients
+            .get_mut(player_id)
+            .ok_or(RoomPreparationRefusal::ConnectionMissing)?;
+        // The index comes first, so a refusal changes no client state.
+        let sender_index = self
+            .allocate_sender_index(room_id, *player_id)
+            .ok_or(RoomPreparationRefusal::SenderIndexesExhausted)?;
         // Joins publish through the coordinator's atomic initial-message path,
         // so they never retain a pending assignment marker.
         client.pending_room_assignment = None;
-        Some(Self::prepare_client_to_room_locked(
+        Ok(Self::prepare_client_to_room_locked(
             player_id,
             room_id,
+            sender_index,
             &mut client,
         ))
     }
@@ -1093,9 +1149,10 @@ impl ConnectionManager {
         room_id: RoomId,
     ) -> Option<(ClientDeliveryHandle, RelayStamp, PreparedRoomAssignment)> {
         let mut client = self.clients.get_mut(player_id)?;
+        let sender_index = self.allocate_sender_index(room_id, *player_id)?;
         let previous = RoomAssignmentSnapshot::capture(&client);
         let (delivery, stamp) =
-            Self::prepare_client_to_room_locked(player_id, room_id, &mut client);
+            Self::prepare_client_to_room_locked(player_id, room_id, sender_index, &mut client);
         client.pending_room_assignment = Some(stamp.epoch);
         let prepared = PreparedRoomAssignment {
             room_id,
@@ -1109,9 +1166,12 @@ impl ConnectionManager {
     fn prepare_client_to_room_locked(
         player_id: &PlayerId,
         room_id: RoomId,
+        sender_index: u32,
         client: &mut ClientConnection,
     ) -> (ClientDeliveryHandle, RelayStamp) {
         client.room_id = Some(room_id);
+        // A new incarnation takes a fresh compact sender index (#2049).
+        client.game_data_sender_index = sender_index;
         Self::advance_membership_generation(client);
         // Fresh room membership => fresh per-(sender, room) relay stamp stream.
         client.game_data_seq = 0;
@@ -1133,8 +1193,82 @@ impl ConnectionManager {
         let stamp = RelayStamp {
             seq: client.game_data_seq,
             epoch: client.game_data_epoch,
+            sender_index: client.game_data_sender_index,
         };
         (client.delivery_handle(), stamp)
+    }
+
+    /// Take the next compact sender index of `room_id` for `player_id`'s new
+    /// incarnation (#2049). The value is never reused while the room's entry
+    /// lives: a rolled-back incarnation does not return its index. After the
+    /// room assigns `u32::MAX`, this gives `None` and the caller refuses the
+    /// incarnation.
+    fn allocate_sender_index(&self, room_id: RoomId, player_id: PlayerId) -> Option<u32> {
+        let mut room = self.sender_indexes.entry(room_id).or_default();
+        let Ok(index) = u32::try_from(room.next) else {
+            // Unreachable in practice (2^32 incarnations in one room), but
+            // never silent.
+            tracing::error!(
+                %room_id,
+                %player_id,
+                "Compact sender indexes exhausted; the room refuses new incarnations"
+            );
+            return None;
+        };
+        room.next = u64::from(index) + 1;
+        room.owners.insert(index, player_id);
+        Some(index)
+    }
+
+    /// Set the next compact sender index of `room_id`, for exhaustion tests.
+    #[cfg(test)]
+    pub(super) fn set_next_sender_index_for_test(&self, room_id: RoomId, next: u64) {
+        self.sender_indexes.entry(room_id).or_default().next = next;
+    }
+
+    /// Forget a retired incarnation's owner entry, when it still names
+    /// `player_id`. Only addressed compact lookups read the owners.
+    fn retire_sender_index(&self, room_id: RoomId, index: u32, player_id: PlayerId) {
+        if let Some(mut room) = self.sender_indexes.get_mut(&room_id) {
+            if room.owners.get(&index) == Some(&player_id) {
+                room.owners.remove(&index);
+            }
+        }
+    }
+
+    /// The player whose current incarnation in `room_id` has compact sender
+    /// index `index` (#2049). A retired, unknown or not yet announced index
+    /// gives `None`.
+    pub(super) fn sender_index_owner(&self, room_id: &RoomId, index: u32) -> Option<PlayerId> {
+        let owner = *self.sender_indexes.get(room_id)?.owners.get(&index)?;
+        let client = self.clients.get(&owner)?;
+        (client.room_id == Some(*room_id)
+            && client.game_data_epoch != 0
+            && client.pending_room_assignment.is_none()
+            && client.game_data_sender_index == index)
+            .then_some(owner)
+    }
+
+    /// The number of owner entries `room_id` holds, for leak tests.
+    #[cfg(test)]
+    pub(super) fn sender_index_owner_count(&self, room_id: &RoomId) -> usize {
+        self.sender_indexes
+            .get(room_id)
+            .map_or(0, |room| room.owners.len())
+    }
+
+    /// Rooms that hold compact sender-index state, for the maintenance sweep.
+    pub(super) fn sender_index_room_ids(&self) -> Vec<RoomId> {
+        self.sender_indexes
+            .iter()
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
+    /// Drop the compact sender-index state of a room that storage no longer
+    /// holds. Returns whether an entry was removed.
+    pub(super) fn forget_room_sender_indexes(&self, room_id: &RoomId) -> bool {
+        self.sender_indexes.remove(room_id).is_some()
     }
 
     /// Restore the exact snapshot an uncommitted room assignment replaced.
@@ -1156,13 +1290,19 @@ impl ConnectionManager {
         {
             return false;
         }
+        let abandoned_index = client.game_data_sender_index;
         client.room_id = prepared.previous.room_id;
         client.game_data_seq = prepared.previous.game_data_seq;
         client.game_data_epoch = prepared.previous.game_data_epoch;
+        client.game_data_sender_index = prepared.previous.game_data_sender_index;
         client.membership_generation = prepared.previous.membership_generation;
         client.prior_membership_generation = prepared.previous.prior_membership_generation;
         client.pending_room_assignment = prepared.previous.pending_room_assignment;
         client.sender = prepared.previous.delivery.sender;
+        drop(client);
+        // The undone incarnation never published: retire its index. A
+        // restored index in the same room is a different key and stays.
+        self.retire_sender_index(prepared.room_id, abandoned_index, *player_id);
         true
     }
 
@@ -1214,7 +1354,11 @@ impl ConnectionManager {
         Self::rollback_membership_generation(&mut client);
         client.game_data_seq = 0;
         client.sender = client.sender.previous_generation();
-        Some(client.delivery_handle())
+        let delivery = client.delivery_handle();
+        let abandoned_index = client.game_data_sender_index;
+        drop(client);
+        self.retire_sender_index(expected_room, abandoned_index, *player_id);
+        Some(delivery)
     }
 
     pub fn set_game_data_format(&self, player_id: &PlayerId, format: GameDataEncoding) {
@@ -1267,23 +1411,41 @@ impl ConnectionManager {
             .is_some_and(|client| client.addressed_binary)
     }
 
+    /// Record the negotiated `compact_game_data` capability (#2049) on the
+    /// connection and on its outbound queue, which selects compact frames.
+    pub(super) fn set_compact_game_data(&self, player_id: &PlayerId, enabled: bool) {
+        if let Some(mut client) = self.clients.get_mut(player_id) {
+            client.compact_game_data = enabled;
+            client.sender.set_compact_game_data(enabled);
+        }
+    }
+
+    pub(super) fn supports_compact_game_data(&self, player_id: &PlayerId) -> bool {
+        self.clients
+            .get(player_id)
+            .is_some_and(|client| client.compact_game_data)
+    }
+
     /// Resolve one live addressed seat and its committed room queue.
     ///
     /// `required_format` is `Some` for a directed send and `None` for plan
     /// publication. Both callers must use the same eligibility predicate: a
     /// prepared join updates `ClientConnection` before the coordinator queue
     /// scope commits, so a room assignment alone is not a routable seat.
+    /// `required_sender_index` is `Some` for a compact target (#2049): the
+    /// returned generation then belongs to the incarnation that holds it.
     fn addressed_room_scope(
         &self,
         player_id: &PlayerId,
         room_id: &RoomId,
         required_format: Option<GameDataEncoding>,
+        required_sender_index: Option<u32>,
     ) -> Option<(GameDataEncoding, u32, Uuid)> {
         let (sender, format, epoch) = {
             let client = self.clients.get(player_id)?;
             if !client.addressed_binary
                 || client.protocol.version < 3
-                || client.game_data_format == GameDataEncoding::Json
+                || (client.game_data_format == GameDataEncoding::Json && !client.compact_game_data)
                 || client.room_id != Some(*room_id)
                 || client.game_data_epoch == 0
                 || required_format.is_some_and(|required| client.game_data_format != required)
@@ -1310,7 +1472,10 @@ impl ConnectionManager {
             && client.game_data_format == format
             && client.addressed_binary
             && client.close.requested_reason().is_none()
-            && required_format.is_none_or(|required| client.game_data_format == required))
+            && required_format.is_none_or(|required| client.game_data_format == required)
+            // Each incarnation, a prepared one too, takes a fresh index, so a
+            // match pins the incarnation the caller resolved.
+            && required_sender_index.is_none_or(|index| client.game_data_sender_index == index))
         .then_some((format, epoch, client.membership_generation))
     }
 
@@ -1319,7 +1484,7 @@ impl ConnectionManager {
         player_id: &PlayerId,
         room_id: &RoomId,
     ) -> Option<(GameDataEncoding, u32)> {
-        self.addressed_room_scope(player_id, room_id, None)
+        self.addressed_room_scope(player_id, room_id, None, None)
             .map(|(format, epoch, _)| (format, epoch))
     }
 
@@ -1329,8 +1494,24 @@ impl ConnectionManager {
         room_id: &RoomId,
         encoding: GameDataEncoding,
     ) -> Option<Uuid> {
-        self.addressed_room_scope(player_id, room_id, Some(encoding))
+        self.addressed_room_scope(player_id, room_id, Some(encoding), None)
             .map(|(_, _, generation)| generation)
+    }
+
+    /// Resolve a compact target index (#2049) to its player and the
+    /// membership generation of the incarnation that holds the index. The
+    /// index and the generation come from the same connection read, so a
+    /// rejoin after this call changes the generation and the delivery-time
+    /// recheck drops the frame.
+    pub(super) fn addressed_sender_index_target(
+        &self,
+        room_id: &RoomId,
+        index: u32,
+        encoding: GameDataEncoding,
+    ) -> Option<(PlayerId, Uuid)> {
+        let owner = self.sender_index_owner(room_id, index)?;
+        self.addressed_room_scope(&owner, room_id, Some(encoding), Some(index))
+            .map(|(_, _, generation)| (owner, generation))
     }
 
     pub(super) fn next_addressed_receipt(
@@ -1353,6 +1534,7 @@ impl ConnectionManager {
             RelayStamp {
                 seq: receipt,
                 epoch: client.game_data_epoch,
+                sender_index: client.game_data_sender_index,
             }
         })
     }
@@ -1512,14 +1694,16 @@ impl ConnectionManager {
         player_id: &PlayerId,
         expected_room: Option<&RoomId>,
     ) -> Option<(ClientDeliveryHandle, RelayStamp)> {
-        self.clients.get_mut(player_id).and_then(|mut client| {
+        let cleared = self.clients.get_mut(player_id).and_then(|mut client| {
             if expected_room.is_some_and(|expected| client.room_id != Some(*expected)) {
                 return None;
             }
             let tail = RelayStamp {
                 seq: client.game_data_seq,
                 epoch: client.game_data_epoch,
+                sender_index: client.game_data_sender_index,
             };
+            let left_room = client.room_id;
             client.room_id = None;
             client.pending_room_assignment = None;
             Self::advance_membership_generation(&mut client);
@@ -1527,8 +1711,14 @@ impl ConnectionManager {
             // fresh stamp stream (see the `game_data_seq` field doc).
             client.game_data_seq = 0;
             client.sender = client.sender.next_generation();
-            Some((client.delivery_handle(), tail))
-        })
+            Some((client.delivery_handle(), tail, left_room))
+        });
+        let (delivery, tail, left_room) = cleared?;
+        // The client lock is released: retire the left incarnation's index.
+        if let Some(room_id) = left_room {
+            self.retire_sender_index(room_id, tail.sender_index, *player_id);
+        }
+        Some((delivery, tail))
     }
 
     pub fn clear_room_assignment(&self, player_id: &PlayerId) -> Option<ClientDeliveryHandle> {
@@ -1653,6 +1843,7 @@ impl ConnectionManager {
             RelayStamp {
                 seq: next_seq,
                 epoch: client.game_data_epoch,
+                sender_index: client.game_data_sender_index,
             }
         })
     }
@@ -1673,6 +1864,7 @@ impl ConnectionManager {
         Some(RelayStamp {
             seq: client.game_data_seq,
             epoch: client.game_data_epoch,
+            sender_index: client.game_data_sender_index,
         })
     }
 
@@ -1854,12 +2046,21 @@ impl ConnectionManager {
         if self.clients.contains_key(reconnect_player_id) {
             return ReassignmentOutcome::RefusedTargetOccupied;
         }
+        // The reconnect is a new incarnation: it takes a fresh compact sender
+        // index (#2049), so old-incarnation tails keep their own index. The
+        // index comes before any map mutation, so a room that used every
+        // index refuses with the transient entry and the record intact. A
+        // later refusal retires the index; it is never reused.
+        let Some(sender_index) = self.allocate_sender_index(room_id, *reconnect_player_id) else {
+            return ReassignmentOutcome::RefusedSenderIndexesExhausted;
+        };
         // Atomically remove the old entry (no separate get-then-remove race).
         // The removal is the refusal fence: once it lands, no reaper-style
         // map lookup can pin the transient entry anymore, so the close-reason
         // inspection below is the final word for every path that resolves the
         // connection through this map.
         let Some((_, old_connection)) = self.clients.remove(current_player_id) else {
+            self.retire_sender_index(room_id, sender_index, *reconnect_player_id);
             return ReassignmentOutcome::TransientConnectionMissing;
         };
         if let Some(reason) = old_connection.close.requested_reason() {
@@ -1869,6 +2070,7 @@ impl ConnectionManager {
                 // the transient socket. A fresh UUID per connection means no
                 // other producer can race an insert under this key.
                 self.clients.insert(*current_player_id, old_connection);
+                self.retire_sender_index(room_id, sender_index, *reconnect_player_id);
                 return ReassignmentOutcome::RefusedTransientClose(reason);
             }
         }
@@ -1896,6 +2098,8 @@ impl ConnectionManager {
             room_operation_ids: old_connection.room_operation_ids,
             addressed_binary: old_connection.addressed_binary,
             addressed_receipt: old_connection.addressed_receipt,
+            compact_game_data: old_connection.compact_game_data,
+            game_data_sender_index: sender_index,
             // Preserve any roomless transient-socket status only as rollback
             // state. Advancing the membership generation below makes it
             // ineligible for reconnect deduplication, so the restored player
@@ -1952,6 +2156,9 @@ impl ConnectionManager {
         }
 
         let (_, reassigned_connection) = self.clients.remove(reconnect_player_id)?;
+        let abandoned_index = reassigned_connection
+            .room_id
+            .map(|room_id| (room_id, reassigned_connection.game_data_sender_index));
 
         let mut delivery = reassigned_connection.delivery_handle();
         delivery.sender = delivery.sender.previous_generation();
@@ -1975,6 +2182,8 @@ impl ConnectionManager {
             room_operation_ids: reassigned_connection.room_operation_ids,
             addressed_binary: reassigned_connection.addressed_binary,
             addressed_receipt: reassigned_connection.addressed_receipt,
+            compact_game_data: reassigned_connection.compact_game_data,
+            game_data_sender_index: 0,
             transport_status: reassigned_connection.transport_status,
             membership_generation,
             prior_membership_generation: None,
@@ -1985,6 +2194,10 @@ impl ConnectionManager {
         };
 
         self.clients.insert(*current_player_id, restored_client);
+        // The undone reconnect never published: retire its index.
+        if let Some((room_id, index)) = abandoned_index {
+            self.retire_sender_index(room_id, index, *reconnect_player_id);
+        }
         reassigned_connection
             .lifecycle
             .set_player_id(*current_player_id);

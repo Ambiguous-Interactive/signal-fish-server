@@ -28,6 +28,7 @@ recipient-gated v3 features such as delivery classes do not (see [the two invari
 | TLS | both | `security.transport.tls.enabled` + `security.transport.tls.certificate_path` + `security.transport.tls.private_key_path` (optional `client_ca_cert_path`, `client_auth`) | Connect over `wss://`; present a client cert if `client_auth` requires it |
 | Token binding | both | `security.transport.token_binding.enabled` (+ `required`, `subprotocol`, `scheme`); `require_client_fingerprint` additionally requires `required=true`, built-in TLS, and `tls.client_auth=optional` or `require` | Negotiate v2, derive a connection key from the server challenge, and sequence every RFC 8785 JSON or versioned MessagePack proof; certificate mode also binds reconnect credentials to the authenticated leaf SHA-256 |
 | MessagePack game data | both | `protocol.enable_message_pack_game_data` (default `true`) | `Authenticate` with `game_data_format` of `message_pack`; token-bound clients wrap exact legacy payload bytes in the signed v2 binary envelope |
+| Compact game data | v3, per connection | `protocol.enable_compact_game_data` (default `false`) | Request `compact_game_data` in `Authenticate.requested_capabilities`; after the server echoes it, read every relayed game-data message as a compact binary frame and keep a sender-index table from `sender_index` on `PlayerInfo` and `PlayerReconnected`; token-bound clients append the 16-byte compact tag. Other room members see no change |
 
 ## Notes
 

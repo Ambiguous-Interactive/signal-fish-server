@@ -67,6 +67,7 @@ fn player_info_a() -> PlayerInfo {
         // goldens below stay byte-identical.
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: String::new(),
     }
 }
@@ -84,6 +85,7 @@ fn player_info_b() -> PlayerInfo {
         }),
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: String::new(),
     }
 }
@@ -687,6 +689,7 @@ fn golden_server_game_data() {
         epoch: None,
         class: None,
         key: None,
+        sender_index: None,
     };
     assert_json(
         &msg,
@@ -717,6 +720,7 @@ fn golden_server_game_data_binary_json_fallback() {
         epoch: None,
         class: None,
         key: None,
+        sender_index: None,
     };
     assert_json(
         &fallback,
@@ -747,6 +751,9 @@ fn golden_server_game_data_binary_in_memory_repr_not_wire() {
         // repr snapshot stays byte-identical.
         seq: None,
         epoch: None,
+        class: None,
+        key: None,
+        sender_index: None,
     };
     assert_json(
         &msg,
@@ -976,6 +983,7 @@ fn golden_server_player_reconnected() {
         // v3-only epoch: `None` is skipped, so the v2 wire stays byte-identical.
         epoch: None,
         player: None,
+        sender_index: None,
     };
     assert_json(
         &msg,

@@ -1003,11 +1003,17 @@ impl DeliverySender {
         }
     }
 
-    pub(crate) fn relay_projection(&self) -> Option<(bool, crate::protocol::GameDataEncoding)> {
+    pub(crate) fn set_compact_game_data(&self, enabled: bool) {
+        if let DeliverySenderKind::Classified { sender, .. } = &self.0 {
+            sender.set_compact_game_data(enabled);
+        }
+    }
+
+    pub(crate) fn relay_projection(&self) -> Option<outbound_queue::RecipientWireProfile> {
         let DeliverySenderKind::Classified { sender, .. } = &self.0 else {
             return None;
         };
-        Some((sender.supports_v3(), sender.game_data_format()))
+        Some(sender.wire_profile())
     }
 
     /// Whether the room transition for this physical queue generation committed.
@@ -1048,8 +1054,10 @@ impl DeliverySender {
             text.class.unwrap_or_default()
         } else {
             match message {
-                ServerMessage::GameDataBinary { .. }
-                | ServerMessage::AddressedGameDataBinary { .. } => {
+                // Classes on binary payloads come only from compact frames
+                // (#2049); a legacy binary frame has none and is reliable.
+                ServerMessage::GameDataBinary { class, .. } => class.unwrap_or_default(),
+                ServerMessage::AddressedGameDataBinary { .. } => {
                     crate::protocol::DeliveryClass::Reliable
                 }
                 _ => return None,
@@ -1057,7 +1065,10 @@ impl DeliverySender {
         };
         match &self.0 {
             DeliverySenderKind::Legacy(_) => Some(crate::protocol::DeliveryClass::Reliable),
-            DeliverySenderKind::Classified { sender, .. } if !sender.delivery_classes_enabled() => {
+            DeliverySenderKind::Classified { sender, .. }
+                if !sender.delivery_classes_enabled()
+                    || sender.reads_binary_class_as_reliable(message) =>
+            {
                 Some(crate::protocol::DeliveryClass::Reliable)
             }
             DeliverySenderKind::Classified { .. } => Some(requested),
@@ -1462,8 +1473,10 @@ fn classify_outbound_data(
                 from_player,
                 seq,
                 epoch,
+                class,
+                key,
                 ..
-            } => (*from_player, *seq, *epoch, None, None),
+            } => (*from_player, *seq, *epoch, *class, *key),
             ServerMessage::AddressedGameDataBinary {
                 room_id: addressed_room,
                 ..
@@ -2923,6 +2936,7 @@ mod tests {
             epoch,
             class,
             key,
+            sender_index: None,
         })
     }
 
@@ -2933,6 +2947,9 @@ mod tests {
             payload: bytes::Bytes::from_static(b"payload"),
             seq,
             epoch,
+            class: None,
+            key: None,
+            sender_index: None,
         })
     }
 
@@ -4211,6 +4228,22 @@ mod tests {
     }
 
     #[test]
+    fn classified_sender_forwards_compact_game_data() {
+        let (sender, _receiver) = outbound_queue::channel(1, 1);
+        let sender = DeliverySender::classified(sender);
+        sender.set_protocol_version(3);
+
+        sender.set_compact_game_data(true);
+        assert!(sender
+            .relay_projection()
+            .is_some_and(|profile| profile.compact));
+        sender.set_compact_game_data(false);
+        assert!(sender
+            .relay_projection()
+            .is_some_and(|profile| !profile.compact));
+    }
+
+    #[test]
     fn outbound_classification_effective_class_respects_sender_mode() {
         for (context, protocol_version, message, expected) in [
             (
@@ -4235,6 +4268,21 @@ mod tests {
                 "v3 binary data",
                 Some(3),
                 binary_game_data_message(None, None),
+                Some(DeliveryClass::Reliable),
+            ),
+            (
+                "v3 addressed binary data",
+                Some(3),
+                Arc::new(ServerMessage::AddressedGameDataBinary {
+                    from_player: test_player(),
+                    recipient: PlayerId::from_u128(2),
+                    room_id: RoomId::from_u128(3),
+                    encoding: GameDataEncoding::MessagePack,
+                    payload: bytes::Bytes::from_static(b"payload"),
+                    receipt: 1,
+                    epoch: 1,
+                    sender_index: 0,
+                }),
                 Some(DeliveryClass::Reliable),
             ),
             ("non-data control", Some(3), test_message(), None),
@@ -5501,6 +5549,7 @@ mod tests {
                 epoch: None,
                 class,
                 key,
+                sender_index: None,
             })
         };
 
@@ -5593,6 +5642,7 @@ mod tests {
             epoch: Some(1),
             class,
             key,
+            sender_index: None,
         };
 
         assert_eq!(
@@ -5619,6 +5669,9 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"payload"),
                 seq: Some(1),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             }),
             Some(sender),
             "binary frames are always reliable-class"
@@ -6072,6 +6125,7 @@ mod tests {
                 epoch: None,
                 class: None,
                 key: None,
+                sender_index: None,
             }),
         )
         .await;

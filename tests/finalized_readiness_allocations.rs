@@ -46,6 +46,7 @@ async fn finalized_readiness_projection_copies_only_ready_identities() {
                         }),
                         epoch: Some(3),
                         seq: Some(7),
+                        sender_index: None,
                         region_id: "region".into(),
                     }
                 )

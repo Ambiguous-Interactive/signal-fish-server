@@ -785,6 +785,7 @@ async fn replayed_player_joined_trims_connection_info_for_v3_and_keeps_it_verbat
                         ),
                         epoch: Some(1),
                         seq: Some(1),
+                        sender_index: None,
                         region_id: "test".to_string(),
                     },
                 },

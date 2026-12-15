@@ -215,6 +215,7 @@ fn readiness_projection(criterion: &mut Criterion) {
                     connection_info: None,
                     epoch: None,
                     seq: None,
+                    sender_index: None,
                     region_id: String::new(),
                 })
                 .collect();

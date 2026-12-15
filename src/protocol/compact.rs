@@ -1,9 +1,9 @@
-//! Codec for compact game-data frames (#2049, draft).
+//! Codec for compact game-data frames (#2049).
 //!
 //! A compact frame is one WebSocket binary message: one header byte, a few
-//! unsigned LEB128 varints, and the opaque payload. The server does not offer
-//! the `compact_game_data` capability yet; this module only encodes and
-//! decodes the bytes. `docs/protocol.md` ("Compact game data") and
+//! unsigned LEB128 varints, and the opaque payload. The server offers the
+//! `compact_game_data` capability behind `protocol.enable_compact_game_data`.
+//! `docs/protocol.md` ("Compact game data") and
 //! `tests/v3_compact_wire_golden.rs` pin the layout.
 //!
 //! Header byte, most significant bit first:

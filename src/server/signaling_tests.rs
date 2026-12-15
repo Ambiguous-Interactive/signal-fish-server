@@ -177,6 +177,7 @@ fn player_info(id: PlayerId, name: &str) -> PlayerInfo {
         connection_info: None,
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: "region-a".to_string(),
     }
 }
@@ -4160,6 +4161,7 @@ async fn assert_reconnect_replay_snapshot_contract(recipient_supports_v3: bool) 
                 player_id: existing,
                 epoch: Some(1),
                 player: Some(Box::new(historical_reconnect_player)),
+                sender_index: None,
             },
         )
         .await;
@@ -4250,6 +4252,7 @@ async fn assert_reconnect_replay_snapshot_contract(recipient_supports_v3: bool) 
                         player_id,
                         epoch,
                         player: Some(player),
+                        ..
                     } if *player_id == existing => Some((*epoch, player)),
                     _ => None,
                 })
@@ -4764,6 +4767,7 @@ async fn missing_reconnect_publication_snapshot_preserves_open_then_terminal_ord
             player_id,
             epoch: Some(epoch),
             player: None,
+            ..
         } if *player_id == fixture.reconnecting => *epoch,
         other => panic!("incumbent expected PlayerReconnected, got {other:?}"),
     };
@@ -6093,6 +6097,106 @@ async fn reconnect_on_a_reaper_pinned_socket_is_refused_and_preserves_the_token(
         }
         other => panic!("expected Reconnected after retry, got {other:?}"),
     }
+}
+
+/// A room that used every compact sender index (#2049) refuses a reconnect
+/// with `RECONNECTION_FAILED` before the identity swap. The token stays
+/// spendable: a retry reconnects when the room has an index again.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn reconnect_into_a_room_that_used_every_sender_index_preserves_the_token() {
+    let server = create_test_server().await;
+    let (existing, _existing_rx) = register_client(&server).await;
+    let (reconnecting, _old_rx) = register_client(&server).await;
+    let (current, mut current_rx) = register_client(&server).await;
+    server.set_client_protocol(&existing, v3_webrtc());
+    server.set_client_protocol(&current, v3_webrtc());
+
+    let room_id = create_db_room(&server, existing).await;
+    let reconnecting_info = player_info(reconnecting, "reconnecting");
+    server
+        .database
+        .add_player_to_room(&room_id, reconnecting_info.clone())
+        .await
+        .expect("add reconnecting player");
+    for player_id in [existing, reconnecting] {
+        server
+            .connection_manager
+            .assign_client_to_room(&player_id, room_id)
+            .await;
+    }
+    let token = server
+        .reconnection_manager()
+        .expect("reconnection enabled")
+        .register_disconnection(reconnecting, room_id, false, Some(reconnecting_info), 0)
+        .await;
+    server
+        .database
+        .remove_player_from_room(&room_id, &reconnecting)
+        .await
+        .expect("remove reconnecting player");
+    server.connection_manager.remove_client(&reconnecting);
+    server
+        .message_coordinator
+        .unregister_local_client(&reconnecting)
+        .await
+        .expect("unroute old socket");
+
+    server
+        .connection_manager
+        .set_next_sender_index_for_test(room_id, u64::from(u32::MAX) + 1);
+    let admitted = server
+        .handle_reconnect(&current, &reconnecting, &room_id, &token)
+        .await;
+    assert!(!admitted, "an exhausted room refuses the reconnect");
+    match recv(&mut current_rx).await.as_ref() {
+        ServerMessage::ReconnectionFailed { reason, error_code } => {
+            assert_eq!(*error_code, ErrorCode::ReconnectionFailed);
+            assert!(reason.contains("sender index"), "{reason}");
+        }
+        other => panic!("expected ReconnectionFailed, got {other:?}"),
+    }
+    assert!(!server.connection_manager.has_client(&reconnecting));
+    assert!(server.connection_manager.has_client(&current));
+    assert!(
+        !server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room read")
+            .expect("room exists")
+            .players
+            .contains_key(&reconnecting),
+        "the refusal restores no membership"
+    );
+    server
+        .reconnection_manager()
+        .expect("reconnection enabled")
+        .validate_reconnection(&reconnecting, &room_id, &token)
+        .await
+        .expect("the refusal must not consume the token");
+
+    // One index left: the same token reconnects and takes it.
+    server
+        .connection_manager
+        .set_next_sender_index_for_test(room_id, u64::from(u32::MAX));
+    assert!(
+        server
+            .handle_reconnect(&current, &reconnecting, &room_id, &token)
+            .await
+    );
+    match recv(&mut current_rx).await.as_ref() {
+        ServerMessage::Reconnected(payload) => assert_eq!(payload.player_id, reconnecting),
+        other => panic!("expected Reconnected after retry, got {other:?}"),
+    }
+    assert_eq!(
+        server
+            .connection_manager
+            .current_relay_stamp_in_room(&reconnecting, &room_id)
+            .expect("restored")
+            .sender_index,
+        u32::MAX
+    );
 }
 
 #[tokio::test(start_paused = true)]

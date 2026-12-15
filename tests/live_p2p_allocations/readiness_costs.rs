@@ -46,6 +46,7 @@ pub(crate) fn readiness_reuses_membership(lobby: bool) {
                                 connection_info: None,
                                 epoch: None,
                                 seq: None,
+                                sender_index: None,
                                 region_id: "test".into(),
                             }
                         )

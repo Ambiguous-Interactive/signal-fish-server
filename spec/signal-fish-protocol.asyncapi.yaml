@@ -797,6 +797,13 @@ components:
             delivery obligation (0 means none). Subsequent delivery or exact
             gap coverage therefore starts at seq + 1. Absent together with
             epoch for pre-v3 recipients (byte-identical wire).
+        sender_index:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: >-
+            Compact recipients only (#2049): the compact sender index of this
+            member's current incarnation. Absent for every other recipient.
     SenderWatermark:
       type: object
       additionalProperties: false
@@ -2288,6 +2295,13 @@ components:
               description: >-
                 The reconnector's new incarnation epoch, announced before its
                 first post-reconnect GameData frame.
+            sender_index:
+              type: integer
+              minimum: 0
+              maximum: 4294967295
+              description: >-
+                Compact recipients only (#2049): the compact sender index of
+                the new incarnation. Absent for every other recipient.
       required: [type, data]
     SpectatorJoined:
       oneOf:

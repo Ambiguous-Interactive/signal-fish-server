@@ -8,14 +8,15 @@ use crate::coordination::{
 use crate::protocol::{
     ClientMessage, ErrorCode, GameDataEncoding, GameDataLimitPayload, PlayerId,
     PlayerNameRulesPayload, ProtocolInfoPayload, RateLimitInfo, ServerMessage,
-    ADDRESSED_BINARY_GAME_DATA_CAPABILITY, PROTOCOL_INFO_TRANSPORT_WEBSOCKET,
-    ROOM_OPERATION_IDS_CAPABILITY, SPECTATOR_RELAY_CAPABILITY,
+    ADDRESSED_BINARY_GAME_DATA_CAPABILITY, COMPACT_GAME_DATA_CAPABILITY,
+    PROTOCOL_INFO_TRANSPORT_WEBSOCKET, ROOM_OPERATION_IDS_CAPABILITY, SPECTATOR_RELAY_CAPABILITY,
 };
 #[cfg(test)]
 use crate::protocol::{Topology, Transport};
 use crate::protocol_core::{decide_handshake_version, HandshakeVersionDecision};
 use crate::server::{
-    ClientLifecycle, EnhancedGameServer, NegotiatedProtocol, RegisterClientError, SocketTaskGuard,
+    AddressedTarget, ClientLifecycle, EnhancedGameServer, NegotiatedProtocol, RegisterClientError,
+    SocketTaskGuard,
 };
 #[cfg(test)]
 use crate::session_capability::dedup_preserving_order;
@@ -38,7 +39,10 @@ use super::batching::{
 use super::sending::{
     send_immediate_server_message, write_pending_unsupported_report, ImmediateSendError,
 };
-use super::token_binding::{parse_binary_message, parse_client_text_frame, TokenBindingHandshake};
+use super::token_binding::{
+    parse_binary_message, parse_client_text_frame, parse_compact_binary_message,
+    TokenBindingHandshake,
+};
 use super::{
     complete_before_deadline, deadline_after, CONNECTION_CLOSE_WRITE_TIMEOUT as CLOSE_WRITE_TIMEOUT,
 };
@@ -1333,12 +1337,14 @@ fn protocol_info_capabilities(
     mut compatibility_capabilities: Vec<String>,
     room_operation_ids: bool,
     addressed_binary: bool,
+    compact_game_data: bool,
     protocol_version: u16,
 ) -> Vec<String> {
     compatibility_capabilities.retain(|capability| {
         capability != ROOM_OPERATION_IDS_CAPABILITY
             && capability != ADDRESSED_BINARY_GAME_DATA_CAPABILITY
             && capability != SPECTATOR_RELAY_CAPABILITY
+            && capability != COMPACT_GAME_DATA_CAPABILITY
     });
     if protocol_version >= 3 {
         compatibility_capabilities.push(SPECTATOR_RELAY_CAPABILITY.to_string());
@@ -1348,6 +1354,9 @@ fn protocol_info_capabilities(
     }
     if addressed_binary {
         compatibility_capabilities.push(ADDRESSED_BINARY_GAME_DATA_CAPABILITY.to_string());
+    }
+    if compact_game_data {
+        compatibility_capabilities.push(COMPACT_GAME_DATA_CAPABILITY.to_string());
     }
     compatibility_capabilities
 }
@@ -2815,17 +2824,33 @@ async fn handle_socket_supervised(
                                             },
                                         );
 
-                                    let addressed_binary =
-                                        server_clone.supports_addressed_game_data()
+                                    let requested = |token: &str| {
+                                        requested_capabilities.as_ref().is_some_and(
+                                            |capabilities| {
+                                                capabilities
+                                                    .iter()
+                                                    .any(|capability| capability == token)
+                                            },
+                                        )
+                                    };
+                                    // Compact frames (#2049): v3 only, behind
+                                    // the deployment switch, and only on request.
+                                    let compact_game_data =
+                                        server_clone.protocol_config().enable_compact_game_data
                                             && negotiated_version >= 3
-                                            && negotiated_format != GameDataEncoding::Json
-                                            && requested_capabilities.as_ref().is_some_and(
-                                                |capabilities| {
-                                                    capabilities.iter().any(|capability| {
-                                                capability == ADDRESSED_BINARY_GAME_DATA_CAPABILITY
-                                            })
-                                                },
-                                            );
+                                            && requested(COMPACT_GAME_DATA_CAPABILITY);
+                                    server_clone.set_client_compact_game_data(
+                                        &active_player_id,
+                                        compact_game_data,
+                                    );
+                                    // A compact connection sends binary frames
+                                    // in every format, so it can also address.
+                                    let addressed_binary = server_clone
+                                        .supports_addressed_game_data()
+                                        && negotiated_version >= 3
+                                        && (negotiated_format != GameDataEncoding::Json
+                                            || compact_game_data)
+                                        && requested(ADDRESSED_BINARY_GAME_DATA_CAPABILITY);
                                     server_clone.set_client_addressed_binary(
                                         &active_player_id,
                                         addressed_binary,
@@ -2916,6 +2941,7 @@ async fn handle_socket_supervised(
                                                 compatibility.capabilities.clone(),
                                                 room_operation_ids,
                                                 addressed_binary,
+                                                compact_game_data,
                                                 negotiated_version,
                                             ),
                                             notes: compatibility.notes.clone(),
@@ -3110,9 +3136,18 @@ async fn handle_socket_supervised(
                     }
                 }
                 Message::Binary(payload) => {
+                    // Negotiated at authentication: every later binary frame
+                    // of this connection is a compact frame (#2049).
+                    let compact = server_clone.client_supports_compact_game_data(&active_player_id);
                     let payload = if let Some(binding) = token_binding.as_ref() {
-                        match parse_binary_message(&payload, binding) {
-                            Ok(payload) => bytes::Bytes::from(payload),
+                        let verified = if compact {
+                            parse_compact_binary_message(&payload, binding)
+                                .map(|frame_len| payload.slice(..frame_len))
+                        } else {
+                            parse_binary_message(&payload, binding).map(bytes::Bytes::from)
+                        };
+                        match verified {
+                            Ok(payload) => payload,
                             Err(err) => {
                                 tracing::warn!(
                                     %active_player_id,
@@ -3154,6 +3189,21 @@ async fn handle_socket_supervised(
                     }
 
                     received_application_message = true;
+                    if compact {
+                        server_clone
+                            .handle_compact_game_data_frame_from_lifecycle(
+                                &active_player_id,
+                                payload,
+                                Arc::clone(&lifecycle_for_receive),
+                            )
+                            .await;
+                        if !server_clone.config().app_id_allowlist_enabled
+                            && !authenticate_processed
+                        {
+                            protocol_handshake_complete.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
                     let encoding = server_clone.client_game_data_format(&active_player_id);
                     if encoding == GameDataEncoding::Json {
                         tracing::warn!(
@@ -3190,7 +3240,7 @@ async fn handle_socket_supervised(
                                     encoding,
                                     payload,
                                     Arc::clone(&lifecycle_for_receive),
-                                    recipient,
+                                    AddressedTarget::Player(recipient),
                                 )
                                 .await;
                         }
@@ -4662,17 +4712,42 @@ mod tests {
             ROOM_OPERATION_IDS_CAPABILITY.to_string(),
         ];
         assert_eq!(
-            protocol_info_capabilities(compatibility.clone(), false, false, 2),
+            protocol_info_capabilities(compatibility.clone(), false, false, false, 2),
             vec!["sdk_feature"],
             "a compatibility manifest cannot pre-enable a reserved wire extension"
         );
         assert_eq!(
-            protocol_info_capabilities(compatibility, true, false, 2),
+            protocol_info_capabilities(compatibility, true, false, false, 2),
             vec![
                 "sdk_feature".to_string(),
                 ROOM_OPERATION_IDS_CAPABILITY.to_string()
             ],
             "explicit negotiation advertises the reserved token exactly once"
+        );
+    }
+
+    #[test]
+    fn compact_capability_requires_explicit_negotiation() {
+        let manifest = vec![
+            "sdk_feature".to_string(),
+            COMPACT_GAME_DATA_CAPABILITY.to_string(),
+        ];
+        assert_eq!(
+            protocol_info_capabilities(manifest.clone(), false, false, false, 3),
+            vec![
+                "sdk_feature".to_string(),
+                SPECTATOR_RELAY_CAPABILITY.to_string()
+            ],
+            "a compatibility manifest cannot pre-enable compact frames"
+        );
+        assert_eq!(
+            protocol_info_capabilities(manifest, false, false, true, 3),
+            vec![
+                "sdk_feature".to_string(),
+                SPECTATOR_RELAY_CAPABILITY.to_string(),
+                COMPACT_GAME_DATA_CAPABILITY.to_string()
+            ],
+            "negotiation echoes the token exactly once"
         );
     }
 
@@ -4685,6 +4760,7 @@ mod tests {
                     SPECTATOR_RELAY_CAPABILITY.into(),
                     SPECTATOR_RELAY_CAPABILITY.into(),
                 ],
+                false,
                 false,
                 false,
                 version,
@@ -5438,6 +5514,7 @@ mod tests {
                 epoch: Some(1),
                 class: Some(class),
                 key: None,
+                sender_index: None,
             }),
             crate::coordination::outbound_queue::DataDeliveryMetadata {
                 class,
@@ -5797,6 +5874,9 @@ mod tests {
                     payload: bytes::Bytes::from_static(&[0xc1]),
                     seq: Some(seq),
                     epoch: Some(1),
+                    class: None,
+                    key: None,
+                    sender_index: None,
                 }),
                 crate::coordination::outbound_queue::DataDeliveryMetadata {
                     class: crate::protocol::DeliveryClass::Reliable,
@@ -6381,6 +6461,7 @@ mod tests {
                 epoch: None,
                 class: None,
                 key: None,
+                sender_index: None,
             });
             assert_eq!(
                 crate::coordination::deliver_or_disconnect(
@@ -7489,6 +7570,7 @@ mod tests {
                 epoch: Some(1),
                 class: Some(class),
                 key,
+                sender_index: None,
             }),
             crate::coordination::outbound_queue::DataDeliveryMetadata {
                 class,
@@ -8090,6 +8172,7 @@ mod tests {
                 epoch: Some(1),
                 class: Some(crate::protocol::DeliveryClass::Reliable),
                 key: None,
+                sender_index: None,
             }),
             crate::coordination::outbound_queue::DataDeliveryMetadata {
                 from_player: player_id,
@@ -9448,6 +9531,7 @@ mod tests {
                 epoch: Some(1),
                 class: Some(crate::protocol::DeliveryClass::Reliable),
                 key: None,
+                sender_index: None,
             }),
             crate::coordination::outbound_queue::DataDeliveryMetadata {
                 class: crate::protocol::DeliveryClass::Reliable,

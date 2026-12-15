@@ -645,6 +645,9 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
                 payload: payload.into(),
                 seq: Some(seq),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             })
         }
         Scenario::V3JsonText => Arc::new(ServerMessage::GameData {
@@ -654,6 +657,7 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
             epoch: Some(1),
             class: Some(DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         }),
         Scenario::V3JsonRawText => Arc::new(ServerMessage::GameDataRaw {
             from_player: SENDER_ID,
@@ -663,6 +667,7 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
             epoch: Some(1),
             class: Some(DeliveryClass::Reliable),
             key: None,
+            sender_index: None,
         }),
         Scenario::V3MessagePackBinary | Scenario::MixedMessagePackSource => {
             let payload = rmp_serde::to_vec_named(&data)
@@ -673,6 +678,9 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
                 payload: payload.into(),
                 seq: Some(seq),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             })
         }
         Scenario::MixedRkyvSource => Arc::new(ServerMessage::GameDataBinary {
@@ -681,6 +689,9 @@ fn relay_message(scenario: Scenario, seq: u64) -> Arc<ServerMessage> {
             payload: Bytes::from_static(OPAQUE_RKYV_PAYLOAD),
             seq: Some(seq),
             epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
         }),
     }
 }

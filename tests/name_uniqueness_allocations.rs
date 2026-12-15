@@ -27,6 +27,7 @@ fn ascii_player_name_checks_allocate_only_the_collision_error() {
                         connection_info: None,
                         epoch: None,
                         seq: None,
+                        sender_index: None,
                         region_id: "test".into(),
                     },
                 )

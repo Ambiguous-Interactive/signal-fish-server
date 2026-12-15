@@ -697,6 +697,76 @@ async fn explicit_room_code_keeps_existing_join_semantics_without_retry() {
     assert_eq!(race.room_code_retry_operations, 0);
 }
 
+/// A room that used every compact sender index (#2049) refuses a join with
+/// `RoomJoinFailed` and `ROOM_FULL`. The room and the connection stay as they
+/// were.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_room_that_used_every_sender_index_refuses_a_join() {
+    let server = create_test_server().await;
+    let room = server
+        .database
+        .create_room(
+            "index-game".to_string(),
+            Some("IDXEND".to_string()),
+            4,
+            true,
+            PlayerId::new_v4(),
+            "udp".to_string(),
+            "region-a".to_string(),
+            None,
+        )
+        .await
+        .expect("room should be created");
+    let members = |room: Option<Room>| {
+        let mut members: Vec<PlayerId> =
+            room.expect("room exists").players.keys().copied().collect();
+        members.sort();
+        members
+    };
+    let members_before = members(server.database.get_room_by_id(&room.id).await.unwrap());
+    server
+        .connection_manager
+        .set_next_sender_index_for_test(room.id, u64::from(u32::MAX) + 1);
+
+    let (joiner, mut receiver) = register_client(&server, "127.0.0.1:48090".parse().unwrap()).await;
+    server
+        .handle_join_room(
+            &joiner,
+            "index-game".to_string(),
+            Some("IDXEND".to_string()),
+            "joiner".to_string(),
+            Some(4),
+            Some(true),
+            None,
+            None,
+            None,
+        )
+        .await;
+
+    let response = timeout(Duration::from_secs(1), receiver.recv())
+        .await
+        .expect("the join should finish")
+        .expect("the join should answer");
+    match response.as_ref() {
+        ServerMessage::RoomJoinFailed { reason, error_code } => {
+            assert_eq!(*error_code, Some(ErrorCode::RoomFull));
+            assert!(reason.contains("sender index"), "{reason}");
+        }
+        other => panic!("expected RoomJoinFailed, got {other:?}"),
+    }
+    assert_eq!(
+        members(server.database.get_room_by_id(&room.id).await.unwrap()),
+        members_before,
+        "the refused joiner is not a member"
+    );
+    assert_eq!(server.get_client_room(&joiner).await, None);
+    assert_eq!(
+        server.connection_manager.sender_index_owner_count(&room.id),
+        0
+    );
+}
+
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn join_only_admission_never_creates_and_preserves_legacy_create_on_join() {
@@ -6252,6 +6322,7 @@ async fn disconnect_queued_during_leave_does_not_arm_a_reconnect() {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -9183,6 +9254,7 @@ async fn aborting_leave_while_ack_is_backpressured_still_publishes_terminal_even
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -9279,6 +9351,7 @@ async fn aborting_reconnect_while_baseline_is_backpressured_still_restores_ident
         connection_info: None,
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: "region-a".to_string(),
     };
     server
@@ -9745,6 +9818,7 @@ async fn delayed_leave_terminal_event_commits_before_a_concurrent_join() {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -9884,6 +9958,7 @@ async fn room_join_snapshot_baselines_preexisting_relay_tail_before_player_left(
             Some(RelayStamp {
                 epoch: 1,
                 seq: expected,
+                sender_index: 0,
             })
         );
     }
@@ -10977,6 +11052,7 @@ async fn draining_unregister_removes_membership_without_roomleft_noise() {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -13413,6 +13489,7 @@ async fn draining_unregister_discards_reconnect_when_drain_starts_during_leave()
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -13545,6 +13622,7 @@ async fn draining_leave_room_skips_roomleft_when_drain_starts_inside_send() {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -13628,6 +13706,7 @@ async fn missing_terminal_tail_suppresses_incomplete_player_left() {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -13767,6 +13846,7 @@ async fn draining_leave_room_skips_playerleft_when_drain_starts_inside_broadcast
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -13875,6 +13955,7 @@ async fn draining_leave_room_cancels_backpressured_playerleft_and_replay() {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )

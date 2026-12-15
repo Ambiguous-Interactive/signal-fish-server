@@ -158,7 +158,7 @@ The valid v3 combinations are exact:
 
 A well-typed but illegal class/key pairing returns `INVALID_DELIVERY_CLASS` and is not relayed. Malformed metadata -- including an unknown class token, an out-of-range or
 non-integer key, or explicit `null` -- fails message decoding with `INVALID_INPUT`. A connection below v3 may send only the legacy form with both fields omitted. Raw client
-WebSocket binary frames have no class/key envelope and are always reliable; delivery classes apply only to JSON `GameData`.
+WebSocket binary frames have no class/key envelope and are always reliable. Only a [compact frame](#compact-game-data) adds a class to a binary payload.
 
 Like every other command surface, game data sent from a connection that is not currently seated in any room is rejected with `NOT_IN_ROOM` (both the JSON and raw-binary lanes) and
 never relayed. Other per-frame validation runs first: delivery-metadata violations answer `INVALID_DELIVERY_CLASS`, and oversized binary payloads answer `MESSAGE_TOO_LARGE`,
@@ -702,7 +702,9 @@ The browser and native reference clients require v3 for opaque modes. V2 raw byt
 application schema. Applications that use v2 opaque payloads must supply their own attribution scheme. The server preserves the frozen raw-byte contract and does not add sender
 fields to those payloads.
 
-Binary game data is always reliable. The bare binary frame has no `class` or `key`, and clients must not infer a delivery class from its contents.
+Binary game data from a legacy binary frame is always reliable. The bare binary frame has no `class` or `key`, and clients must not infer a delivery class from its contents. A
+[compact](#compact-game-data) sender can give a binary payload a class. The v3 JSON fallback then echoes `class` and `key`, and a v3 binary-map recipient in the payload's own
+format gets the payload as reliable.
 
 ### Addressed binary game data
 
@@ -737,10 +739,14 @@ Every addressed send passes current seat checks.
 Both lanes use the reliable gameplay queue. An addressed message cannot pass an earlier message from the same sender to the same recipient. Queue pressure follows the same timeout
 and recipient-close rules as broadcast.
 
-### Compact game data (draft, not yet negotiable)
+### Compact game data
 
-The server does not offer the `compact_game_data` capability yet. It does not send or accept compact frames. This section records the draft frame layout for the server work and
-the SDKs (#2049). The layout can change until a release offers the capability.
+Compact frames (#2049) carry game data in fewer bytes. The server offers the `compact_game_data` capability only when `protocol.enable_compact_game_data` is on (default
+off). A v3 client requests the token in `Authenticate.requested_capabilities`. The capability applies only after `ProtocolInfo.capabilities` echoes it. A v2 connection never gets it.
+
+After the echo, the server sends every relayed game-data message to that connection as a compact frame. The source can be a text `GameData`, a binary frame, or another compact
+frame. Every binary frame that the client sends is a compact frame. The client can still send text `GameData`. Other room members see no change: v2, v3 JSON and v3 binary-map
+recipients get their existing frames.
 
 A compact frame is one WebSocket binary message. It changes the framing of game data, not the payload encoding. Control messages stay JSON text. The header byte has the same layout
 in both directions:
@@ -767,7 +773,43 @@ class = 00 reliable | 01 latest (a key follows) | 10 volatile | 11 refused
 - `sender_index`, `key` and `target_index` are u32. `seq` and `receipt` are u64 and must be at least 1.
 - An addressed frame must use class `00`.
 - The payload is the rest of the message. It can be empty. The frame does not read the payload bytes.
-- This draft does not specify how the server assigns and announces `sender_index`.
+
+**Client frames.** The header's `enc` must be the connection's negotiated `game_data_format`. An `enc=json` payload must be one UTF-8 JSON value that passes the text relay check. A
+repeated object key is refused. The server relays it as text game data, so other recipients get it as a text `GameData` with its class. Other payloads take the binary lane with
+their class. An addressed frame needs `addressed_binary_game_data`. A compact connection can address in every format, JSON too, and an addressed `enc=json` payload passes the same
+JSON check. The target eligibility rules of addressed binary data apply. The server refuses a malformed frame, an `enc` mismatch, a refused JSON payload, and a retired or unknown
+`target_index` with an `INVALID_INPUT` error. The connection stays open.
+
+**Binary classes.** A compact binary payload keeps its class and key on every route. A v3 JSON fallback echoes `class` and `key`, as a text relay does. A v3 binary-map recipient
+in the payload's own format gets the payload as `reliable`, because its frame has no class field. Classified binary data counts in `DeliveryReport` like classified text data.
+
+**Sender indexes.** The server gives each new incarnation the next value of a per-room u32 counter. A join, a seat-fill join and a reconnect each start a new incarnation. The
+server never reuses an index while the room lives. After the room assigns index 4294967295, it refuses each new incarnation: a join gets `RoomJoinFailed` with `ROOM_FULL`, and a
+reconnect gets `ReconnectionFailed` with `RECONNECTION_FAILED` and keeps its token. A compact recipient reads the indexes from `sender_index`:
+
+- on each `PlayerInfo` in `RoomJoined`, `Reconnected` and `SpectatorJoined` `current_players`, and in `PlayerJoined.player` and `PlayerReconnected.player`;
+- on `PlayerReconnected` itself, beside `epoch`.
+
+Other recipients never get the field. `Reconnected.missed_events` never carries it.
+
+The client rules:
+
+- A snapshot replaces the whole table. `PlayerJoined` and `PlayerReconnected` add to it.
+- On `PlayerLeft`, retire an index after its frames and gaps cover `final_seq`.
+- After a reconnect, retire the old index at the first frame with the new index. Data from the old incarnation keeps its old index.
+- Clear the table on a room or spectator change, and on `Reconnected`.
+- An unknown index is a protocol violation.
+
+The server sends no frame from an incarnation before its announcement.
+
+**Mixed rooms.** The server encodes each compact frame once per message for all compact recipients of the same kind:
+
+| Source | Compact recipient gets |
+| --- | --- |
+| Text `GameData`, or a compact `enc=json` frame | `enc=json` frame with the payload as received |
+| Binary payload in the recipient's format | Frame with that `enc` and the payload bytes as received |
+| MessagePack payload, recipient format differs | `enc=json` frame with the payload decoded to JSON |
+| rkyv or protobuf payload, recipient format differs | No frame; `DeliveryReport` names the gap as `unsupported_format` |
 
 Goldens:
 
@@ -789,7 +831,8 @@ client, addressed MessagePack, target index 130, payload 81 a1 78 01:
 ```
 
 A token-bound client appends a 16-byte tag to each compact frame. The sequence is not sent: it is the next value of the connection's shared token-binding counter. In
-fingerprint mode, the fingerprint hex ends the tag input. Server-to-client frames have no tag.
+fingerprint mode, the fingerprint hex ends the tag input. Server-to-client frames have no tag. The server checks the tag in constant time. A wrong tag closes the connection, as a
+wrong JSON or binary proof does.
 
 ```text
 tag = HMAC-SHA-256(K, "signalfish.tokenbinding.v2\0compact\0" || u64be(sequence)
@@ -804,7 +847,7 @@ K = 00 01 02 ... 1f, sequence 258, frame 05 07 81 a1 78 01, no fingerprint:
 ### Delivery semantics
 
 The v2 contract and an unclassified v3 `GameData` are reliable: a full data queue applies backpressure for at most `websocket.slow_consumer_timeout_ms` (default 5000). If space
-does not become available, the recipient is closed loudly as a slow consumer. Raw binary game data is also always reliable. The capacity boundary uses the queue writer's
+does not become available, the recipient is closed loudly as a slow consumer. Legacy raw binary game data is also always reliable. The capacity boundary uses the queue writer's
 continuous-availability timestamp: capacity that becomes available strictly before the deadline and remains non-full may be claimed after a delayed producer poll, while capacity
 first available at or after the exclusive boundary remains expired.
 
@@ -1130,7 +1173,8 @@ Another player reconnected to the room.
 Successful restores include optional `player` metadata for the returning member. Replace that roster entry before the reconnect callback. Use the current name, authority and
 readiness fields; do not emit a second join callback. The metadata ID matches `player_id`. In v3, its epoch matches `epoch` and its sequence starts at zero. In v2, the metadata
 omits epoch and sequence. Old servers and terminal repair notifications can omit `player`; do not invent missing metadata. The returning client still uses its full `Reconnected`
-baseline. Process replay history before that baseline, or ignore it for roster state. Client SDKs must add support for `player` to restore observers admitted during absence.
+baseline. Process replay history before that baseline, or ignore it for roster state. Client SDKs must add support for `player` to restore observers admitted during absence. A
+recipient that negotiated [`compact_game_data`](#compact-game-data) also gets `sender_index`, here and in `player`: the new incarnation's compact sender index.
 
 ```json
 

@@ -676,6 +676,10 @@ name = "v2_wire_golden"
 path = "tests/v2_wire_golden.rs"
 
 [[test]]
+name = "v3_compact_relay_e2e"
+path = "tests/v3_compact_relay_e2e.rs"
+
+[[test]]
 name = "v3_compact_wire_golden"
 path = "tests/v3_compact_wire_golden.rs"
 

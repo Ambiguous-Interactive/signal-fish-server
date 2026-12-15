@@ -1,3 +1,4 @@
+use super::connection_manager::RoomPreparationRefusal;
 use super::{
     ClientLifecycle, EnhancedGameServer, MaxPlayersPerApplicationExceededError,
     MaxRoomsExceededError, MaxRoomsPerApplicationExceededError, MaxRoomsPerGameExceededError,
@@ -238,13 +239,13 @@ impl EnhancedGameServer {
         _room_event_guard: RoomEventMutationGuard,
     ) {
         let room_id = room.id;
-        if self
+        let Some(stamp) = self
             .connection_manager
             .current_relay_stamp_in_room(&player_id, &room_id)
-            .is_none_or(|stamp| stamp.epoch != epoch)
-        {
+            .filter(|stamp| stamp.epoch == epoch)
+        else {
             return;
-        }
+        };
         // Keep subsequent room events behind the missing opening until the
         // fallback is committed. The teardown spawned below also waits for the
         // lifecycle guard, so its PlayerLeft cannot overtake it.
@@ -252,6 +253,7 @@ impl EnhancedGameServer {
             return;
         };
         player.epoch = Some(epoch);
+        player.sender_index = Some(stamp.sender_index);
         let opening = Arc::new(ServerMessage::PlayerJoined {
             player: player.clone(),
         });
@@ -865,19 +867,40 @@ impl EnhancedGameServer {
                 let creation_lock = Arc::new(std::sync::Mutex::new(creation_lock));
                 room_join_span.record("room_code", tracing::field::display(&room.code));
                 room_join_span.record("room_id", tracing::field::display(room.id));
-                let Some((delivery, membership_stamp)) = self
+                let (delivery, membership_stamp) = match self
                     .connection_manager
                     .prepare_client_to_room(player_id, room.id)
-                else {
-                    self.rollback_unpublished_player_admission(
-                        room.id,
-                        *player_id,
-                        admission_kind,
-                        "missing_prepared_connection",
-                    )
-                    .await;
-                    self.release_join_creation_lock(&creation_lock).await;
-                    return;
+                {
+                    Ok(prepared) => prepared,
+                    Err(refusal) => {
+                        let exhausted = refusal == RoomPreparationRefusal::SenderIndexesExhausted;
+                        self.rollback_unpublished_player_admission(
+                            room.id,
+                            *player_id,
+                            admission_kind,
+                            if exhausted {
+                                "sender_indexes_exhausted"
+                            } else {
+                                "missing_prepared_connection"
+                            },
+                        )
+                        .await;
+                        self.release_join_creation_lock(&creation_lock).await;
+                        if exhausted {
+                            // The room used every compact sender index
+                            // (#2049); it takes no new member while it lives.
+                            let _ = self
+                                .send_join_failure_to_player(
+                                    player_id,
+                                    "Room cannot admit a new member: it used every sender index"
+                                        .to_string(),
+                                    Some(crate::protocol::ErrorCode::RoomFull),
+                                    operation_id,
+                                )
+                                .await;
+                        }
+                        return;
+                    }
                 };
                 *panic_recovery
                     .lock()
@@ -895,6 +918,10 @@ impl EnhancedGameServer {
                 );
 
                 let recipient_is_v3 = self.connection_manager.supports_v3(player_id);
+                let recipient_is_compact = recipient_is_v3
+                    && self
+                        .connection_manager
+                        .supports_compact_game_data(player_id);
                 let server = Arc::clone(&self);
                 let response_player_id = *player_id;
                 let response_room_id = room.id;
@@ -966,6 +993,7 @@ impl EnhancedGameServer {
                                 for player in &mut current_players {
                                     player.epoch = None;
                                     player.seq = None;
+                                    player.sender_index = None;
                                 }
                                 if recipient_is_v3 {
                                     current_players.retain_mut(|player| {
@@ -979,6 +1007,8 @@ impl EnhancedGameServer {
                                         };
                                         player.epoch = Some(stamp.epoch);
                                         player.seq = Some(stamp.seq);
+                                        player.sender_index =
+                                            recipient_is_compact.then_some(stamp.sender_index);
                                         true
                                     });
                                 }
@@ -1103,10 +1133,12 @@ impl EnhancedGameServer {
                                 connection_info: None,
                                 epoch: None,
                                 seq: None,
+                                sender_index: None,
                                 region_id: room.region_id.clone(),
                             });
                     player_snapshot.epoch = Some(membership_stamp.epoch);
                     player_snapshot.seq = Some(membership_stamp.seq);
+                    player_snapshot.sender_index = Some(membership_stamp.sender_index);
                     let opening = Arc::new(ServerMessage::PlayerJoined {
                         player: player_snapshot.clone(),
                     });
@@ -1161,12 +1193,15 @@ impl EnhancedGameServer {
                             connection_info: None,
                             epoch: None,
                             seq: None,
+                            sender_index: None,
                             region_id: self.region_id().to_string(),
                         });
                 player_info.is_authority = is_authority;
                 player_info.is_ready = false;
                 player_info.epoch = Some(membership_stamp.epoch);
                 player_info.seq = Some(membership_stamp.seq);
+                // The writer sends the index to compact recipients only.
+                player_info.sender_index = Some(membership_stamp.sender_index);
                 let (committed, repair_uncommitted) = if current_room.lobby_state
                     == LobbyState::Finalized
                 {
@@ -2562,6 +2597,7 @@ impl EnhancedGameServer {
                             // snapshot-send time, so this stays `None`.
                             epoch: None,
                             seq: None,
+                            sender_index: None,
                             region_id: room.region_id.clone(),
                         };
 

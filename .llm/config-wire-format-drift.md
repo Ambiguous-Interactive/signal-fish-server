@@ -59,3 +59,9 @@ binary game-data transport.
   `enable_protobuf_game_data` (default off keeps the pre-#627 advertisement
   byte-identical). The server never decodes opaque encodings: cross-format
   delivery reports `unsupported_format` instead of a JSON conversion.
+- Compact game data (#2049, `protocol.enable_compact_game_data`) is a
+  per-recipient wire profile (`RecipientWireProfile.compact`). The frame
+  layout lives in `protocol::compact`; do not change it without new goldens in
+  `tests/v3_compact_wire_golden.rs`. `sender_index` on `PlayerInfo` and
+  `PlayerReconnected` goes only to compact recipients; the writer strips it for
+  every other recipient, and the replay ring stores it stripped.

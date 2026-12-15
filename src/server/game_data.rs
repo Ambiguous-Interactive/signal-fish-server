@@ -1,6 +1,8 @@
 use crate::coordination::ConnectionCloseSignal;
+use crate::protocol::compact::{decode_compact_client_frame, CompactClientFrame, CompactDelivery};
+use crate::protocol::raw_relay::compact_json_payload;
 use crate::protocol::{
-    DeliveryClass, ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage,
+    ClientMessage, DeliveryClass, ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage,
 };
 use bytes::Bytes;
 use std::future::Future;
@@ -10,13 +12,15 @@ use std::sync::LazyLock;
 
 use super::signaling::canonical_json_len;
 use super::{ClientLifecycle, EnhancedGameServer};
-/// Pause a relay at a budget wait (#686) or before the close/stamp fence (#826).
+/// Pause a relay at a budget wait (#686), before the close/stamp fence (#826),
+/// or after a successful addressed target resolution (#2049).
 #[cfg(all(test, signal_fish_repository_tests))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum RelayAdmissionStage {
     BeforeSenderBudget,
     BeforeRoomBudget,
     StampBoundary,
+    AddressedTargetResolved,
 }
 
 #[cfg(all(test, signal_fish_repository_tests))]
@@ -482,7 +486,7 @@ impl EnhancedGameServer {
                     expected_epoch,
                     source_ref.as_ref(),
                 )?;
-                Some(data.into_message(*player_id, stamp.seq, stamp.epoch, class, key))
+                Some(data.into_message(*player_id, stamp, class, key))
             });
             #[cfg(all(test, signal_fish_repository_tests))]
             pause_relay_admission(player_id, RelayAdmissionStage::StampBoundary).await;
@@ -521,8 +525,15 @@ impl EnhancedGameServer {
         encoding: GameDataEncoding,
         payload: Bytes,
     ) {
-        self.handle_game_data_binary_with_lifecycle(player_id, encoding, payload, None, None)
-            .await;
+        self.handle_game_data_binary_with_lifecycle(
+            player_id,
+            encoding,
+            payload,
+            None,
+            None,
+            CompactDelivery::Reliable,
+        )
+        .await;
     }
 
     pub(crate) async fn handle_game_data_binary_from_lifecycle(
@@ -538,6 +549,134 @@ impl EnhancedGameServer {
             payload,
             Some(source_lifecycle),
             None,
+            CompactDelivery::Reliable,
+        )
+        .await;
+    }
+
+    /// Relay one compact game-data frame (#2049) from a connection that
+    /// negotiated `compact_game_data`. The token-binding tag, if any, is
+    /// already verified and removed.
+    ///
+    /// The header's `enc` must be the negotiated format. An `enc=json`
+    /// payload takes the text lane as raw JSON, after the relay payload
+    /// check (no repeated object key). Every other payload takes the binary
+    /// lane with its class. An addressed frame names its target by sender
+    /// index. Each refusal is an `INVALID_INPUT` error; the socket stays
+    /// open.
+    pub(crate) async fn handle_compact_game_data_frame_from_lifecycle(
+        self: &Arc<Self>,
+        player_id: &PlayerId,
+        frame: Bytes,
+        source_lifecycle: Arc<ClientLifecycle>,
+    ) {
+        let format = self.client_game_data_format(player_id);
+        let refusal = match decode_compact_client_frame(&frame) {
+            Err(error) => Some(format!("Invalid compact game data frame: {error}")),
+            Ok(decoded) if decoded.encoding() != format => Some(format!(
+                "Compact frame encoding {} does not match the negotiated game data format {}",
+                decoded.encoding().as_wire_str(),
+                format.as_wire_str()
+            )),
+            Ok(CompactClientFrame::Broadcast {
+                encoding: GameDataEncoding::Json,
+                delivery,
+                payload,
+            }) => match compact_json_payload(payload).map(ToOwned::to_owned) {
+                Some(data) => {
+                    let (class, key) = delivery_fields(delivery);
+                    self.handle_client_message_from_lifecycle(
+                        player_id,
+                        ClientMessage::GameDataRaw { data, class, key },
+                        Arc::clone(&source_lifecycle),
+                    )
+                    .await;
+                    None
+                }
+                None => Some(COMPACT_JSON_REFUSAL.to_string()),
+            },
+            Ok(CompactClientFrame::Broadcast {
+                encoding,
+                delivery,
+                payload,
+            }) => {
+                let payload = frame_payload(&frame, payload);
+                self.handle_compact_game_data_binary_from_lifecycle(
+                    player_id,
+                    encoding,
+                    payload,
+                    Arc::clone(&source_lifecycle),
+                    delivery,
+                )
+                .await;
+                None
+            }
+            Ok(CompactClientFrame::Addressed { .. })
+                if !self.client_supports_addressed_binary(player_id) =>
+            {
+                Some(
+                    "Addressed compact frames need the addressed_binary_game_data capability"
+                        .to_string(),
+                )
+            }
+            Ok(CompactClientFrame::Addressed {
+                encoding,
+                target_index,
+                payload,
+            }) => {
+                // An addressed JSON payload passes the same check. The relay
+                // sends the one JSON value without the whitespace around it.
+                let payload = match encoding {
+                    GameDataEncoding::Json => compact_json_payload(payload)
+                        .map(|raw| Bytes::copy_from_slice(raw.get().as_bytes())),
+                    _ => Some(frame_payload(&frame, payload)),
+                };
+                match payload {
+                    Some(payload) => {
+                        self.handle_addressed_game_data_binary_from_lifecycle(
+                            player_id,
+                            encoding,
+                            payload,
+                            Arc::clone(&source_lifecycle),
+                            AddressedTarget::SenderIndex(target_index),
+                        )
+                        .await;
+                        None
+                    }
+                    None => Some(COMPACT_JSON_REFUSAL.to_string()),
+                }
+            }
+        };
+        if let Some(message) = refusal {
+            tracing::debug!(%player_id, %message, "Refused compact game data frame");
+            let _ = self
+                .send_error_to_player_from_lifecycle(
+                    player_id,
+                    message,
+                    Some(ErrorCode::InvalidInput),
+                    source_lifecycle,
+                )
+                .await;
+        }
+    }
+
+    /// Relay the binary payload of a compact broadcast frame (#2049) with its
+    /// delivery class.
+    pub(crate) async fn handle_compact_game_data_binary_from_lifecycle(
+        &self,
+        player_id: &PlayerId,
+        encoding: GameDataEncoding,
+        payload: Bytes,
+        source_lifecycle: Arc<ClientLifecycle>,
+        delivery: CompactDelivery,
+    ) {
+        self.handle_game_data_binary_with_lifecycle(
+            player_id,
+            encoding,
+            payload,
+            Some(source_lifecycle),
+            None,
+            delivery,
         )
         .await;
     }
@@ -548,7 +687,7 @@ impl EnhancedGameServer {
         encoding: GameDataEncoding,
         payload: Bytes,
         source_lifecycle: Arc<ClientLifecycle>,
-        recipient: PlayerId,
+        recipient: AddressedTarget,
     ) {
         self.handle_game_data_binary_with_lifecycle(
             player_id,
@@ -556,6 +695,7 @@ impl EnhancedGameServer {
             payload,
             Some(source_lifecycle),
             Some(recipient),
+            CompactDelivery::Reliable,
         )
         .await;
     }
@@ -566,7 +706,8 @@ impl EnhancedGameServer {
         encoding: GameDataEncoding,
         payload: Bytes,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
-        recipient: Option<PlayerId>,
+        recipient: Option<AddressedTarget>,
+        delivery: CompactDelivery,
     ) {
         let source_lifecycle =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id));
@@ -645,14 +786,24 @@ impl EnhancedGameServer {
         if let Some(room_id) = self.get_client_room(player_id).await {
             let addressed = match recipient {
                 None => None,
-                Some(recipient) => {
-                    let generation = (recipient != *player_id)
-                        .then(|| {
-                            self.connection_manager
-                                .addressed_target_generation(&recipient, &room_id, encoding)
-                        })
-                        .flatten();
-                    let Some(generation) = generation else {
+                Some(target) => {
+                    // A compact frame names its target by sender index
+                    // (#2049): only the current incarnation resolves, and
+                    // its generation pins that incarnation for delivery.
+                    let resolved = match target {
+                        AddressedTarget::Player(recipient) => (recipient != *player_id)
+                            .then(|| {
+                                self.connection_manager
+                                    .addressed_target_generation(&recipient, &room_id, encoding)
+                            })
+                            .flatten()
+                            .map(|generation| (recipient, generation)),
+                        AddressedTarget::SenderIndex(index) => self
+                            .connection_manager
+                            .addressed_sender_index_target(&room_id, index, encoding)
+                            .filter(|(recipient, _)| recipient != player_id),
+                    };
+                    let Some((recipient, generation)) = resolved else {
                         drop(source_gate);
                         let _ = self
                             .send_error_to_player_for_source(
@@ -664,6 +815,11 @@ impl EnhancedGameServer {
                             .await;
                         return;
                     };
+                    // Only a resolved target reaches the pause, so a test that
+                    // waits for it knows that the resolution succeeded.
+                    #[cfg(all(test, signal_fish_repository_tests))]
+                    pause_relay_admission(player_id, RelayAdmissionStage::AddressedTargetResolved)
+                        .await;
                     Some((recipient, generation))
                 }
             };
@@ -744,6 +900,7 @@ impl EnhancedGameServer {
                         payload,
                         receipt: stamp.seq,
                         epoch: stamp.epoch,
+                        sender_index: stamp.sender_index,
                     });
                 }
                 let stamp = connection_manager.next_relay_stamp_at_epoch(
@@ -752,12 +909,16 @@ impl EnhancedGameServer {
                     expected_epoch,
                     source_ref.as_ref(),
                 )?;
+                let (class, key) = delivery_fields(delivery);
                 Some(ServerMessage::GameDataBinary {
                     from_player: *player_id,
                     encoding,
                     payload,
                     seq: Some(stamp.seq),
                     epoch: Some(stamp.epoch),
+                    class,
+                    key,
+                    sender_index: Some(stamp.sender_index),
                 })
             });
             #[cfg(all(test, signal_fish_repository_tests))]
@@ -1010,8 +1171,7 @@ impl TextGameDataPayload {
     fn into_message(
         self,
         from_player: PlayerId,
-        seq: u64,
-        epoch: u32,
+        stamp: super::connection_manager::RelayStamp,
         class: Option<DeliveryClass>,
         key: Option<u32>,
     ) -> ServerMessage {
@@ -1019,20 +1179,57 @@ impl TextGameDataPayload {
             Self::Value(data) => ServerMessage::GameData {
                 from_player,
                 data,
-                seq: Some(seq),
-                epoch: Some(epoch),
+                seq: Some(stamp.seq),
+                epoch: Some(stamp.epoch),
                 class,
                 key,
+                sender_index: Some(stamp.sender_index),
             },
             Self::Raw(data) => ServerMessage::GameDataRaw {
                 from_player,
                 data,
-                seq: Some(seq),
-                epoch: Some(epoch),
+                seq: Some(stamp.seq),
+                epoch: Some(stamp.epoch),
                 class,
                 key,
+                sender_index: Some(stamp.sender_index),
             },
         }
+    }
+}
+
+/// The payload of a decoded compact frame as a shared slice of the frame.
+/// The codec gives the payload as the rest of the frame, so it is the
+/// frame's suffix of the same length; no copy is made.
+fn frame_payload(frame: &Bytes, payload: &[u8]) -> Bytes {
+    frame.slice(frame.len().saturating_sub(payload.len())..)
+}
+
+/// The refusal text for a compact `enc=json` payload that fails the relay
+/// payload check (#2049).
+const COMPACT_JSON_REFUSAL: &str =
+    "Compact JSON payload must be one JSON value with no repeated object key";
+
+/// The target of an addressed binary frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressedTarget {
+    /// A legacy addressed frame names the recipient's player id.
+    Player(PlayerId),
+    /// A compact addressed frame names the recipient's current sender index
+    /// (#2049).
+    SenderIndex(u32),
+}
+
+/// The `class` and `key` fields of a relayed message for a compact delivery
+/// (#2049). A reliable compact frame omits the class, like a text frame that
+/// names no class, so its JSON fallback keeps the legacy bytes.
+pub(crate) const fn delivery_fields(
+    delivery: CompactDelivery,
+) -> (Option<DeliveryClass>, Option<u32>) {
+    match delivery {
+        CompactDelivery::Reliable => (None, None),
+        CompactDelivery::Latest { key } => (Some(DeliveryClass::Latest), Some(key)),
+        CompactDelivery::Volatile => (Some(DeliveryClass::Volatile), None),
     }
 }
 

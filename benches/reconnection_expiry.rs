@@ -89,6 +89,7 @@ fn claimed_registration(c: &mut Criterion) {
                         connection_info: None,
                         epoch: Some(7),
                         seq: Some(9),
+                        sender_index: None,
                         region_id: "test".into(),
                     }),
                     7,

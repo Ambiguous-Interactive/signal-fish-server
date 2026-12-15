@@ -4934,6 +4934,7 @@ mod session_poll_tests {
                 connection_info: None,
                 epoch: Some(1),
                 seq: (index != 1).then_some(u64::MAX - index as u64),
+                sender_index: None,
                 region_id: String::new(),
             })
             .collect();
@@ -6074,6 +6075,7 @@ mod session_poll_tests {
                 epoch: seq.map(|_| 1),
                 class: None,
                 key: None,
+                sender_index: None,
             })
             .unwrap()
         };
@@ -6138,6 +6140,7 @@ mod session_poll_tests {
                 epoch: Some(1),
                 class: None,
                 key: None,
+                sender_index: None,
             })
             .expect("frame");
             // Wire whitespace changes frame bytes, but not canonical application bytes.
@@ -6202,6 +6205,7 @@ mod session_poll_tests {
                     epoch: Some(1),
                     class: None,
                     key: None,
+                    sender_index: None,
                 },
                 ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
                     gaps: vec![DeliveryGap {
@@ -6930,6 +6934,7 @@ mod session_poll_tests {
                             epoch: Some(1),
                             class: None,
                             key: None,
+                            sender_index: None,
                         })
                         .expect("frame")
                         .into(),
@@ -7156,6 +7161,7 @@ mod session_poll_tests {
                         epoch: Some(1),
                         class: None,
                         key: None,
+                        sender_index: None,
                     })
                     .expect("inbound frame")
                     .into(),
@@ -7336,6 +7342,7 @@ mod session_poll_tests {
                             connection_info: None,
                             epoch: Some(1),
                             seq: Some(3),
+                            sender_index: None,
                             region_id: String::new(),
                         }],
                         is_authority: false,
@@ -7562,6 +7569,7 @@ mod session_poll_tests {
                     epoch: Some(1),
                     class: None,
                     key: None,
+                    sender_index: None,
                 })
                 .expect("inbound frame")
                 .into(),

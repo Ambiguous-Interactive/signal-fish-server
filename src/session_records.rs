@@ -522,6 +522,7 @@ mod tests {
                         connection_info: None,
                         epoch: None,
                         seq: None,
+                        sender_index: None,
                         region_id: "region-1".to_string(),
                     },
                 );

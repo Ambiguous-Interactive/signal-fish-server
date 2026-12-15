@@ -1943,6 +1943,7 @@ async fn setup_claimable_reconnect(
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
                 region_id: "region-a".to_string(),
             },
         )
@@ -2144,6 +2145,7 @@ async fn transport_status_unknown_routing_preserves_filtered_delivery_and_errors
                             connection_info: None,
                             epoch: None,
                             seq: None,
+                            sender_index: None,
                             region_id: "test".into(),
                         }
                     )

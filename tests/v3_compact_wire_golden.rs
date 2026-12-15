@@ -1,8 +1,8 @@
-//! GOLDEN COMPACT GAME-DATA FRAMES (#2049, draft): these lock the byte layout
+//! GOLDEN COMPACT GAME-DATA FRAMES (#2049): these lock the byte layout
 //! of the `compact_game_data` codec in `signal_fish_server::protocol::compact`.
 //!
-//! The server does not offer the capability yet. These goldens are the
-//! reference for the server wiring and for the Rust, .NET and Godot SDK
+//! The server offers the capability behind `protocol.enable_compact_game_data`.
+//! These goldens are the reference for the server and for the Rust, .NET and Godot SDK
 //! decoders, so each one is an exact hex string, not a round trip only.
 //!
 //! Header byte: `X(1) kind(3) enc(2) class(2)`, most significant bit first.

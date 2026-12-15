@@ -475,6 +475,27 @@ pub struct MissedEvents {
     pub truncated: bool,
 }
 
+/// Remove the compact sender indexes (#2049) from a replayed lifecycle
+/// event. A reconnector reads every current index from the `Reconnected`
+/// snapshot, so replay never carries one, and the replay bytes of every other
+/// recipient stay the same.
+fn strip_compact_sender_indexes(message: &mut ServerMessage) {
+    match message {
+        ServerMessage::PlayerJoined { player } => player.sender_index = None,
+        ServerMessage::PlayerReconnected {
+            sender_index,
+            player,
+            ..
+        } => {
+            *sender_index = None;
+            if let Some(player) = player {
+                player.sender_index = None;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether a server message is a room-uniform control event eligible for
 /// reconnection replay via `Reconnected.missed_events`.
 ///
@@ -1462,7 +1483,9 @@ impl ReconnectionManager {
             };
             buffer
         };
-        let evicted = buffer.push(message.into_owned(), sequence);
+        let mut message = message.into_owned();
+        strip_compact_sender_indexes(&mut message);
+        let evicted = buffer.push(message, sequence);
         drop(state);
 
         self.metrics.add_reconnection_events_buffered(1);

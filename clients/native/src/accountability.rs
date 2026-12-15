@@ -1047,6 +1047,7 @@ mod tests {
             epoch: Some(epoch),
             seq: Some(0),
             region_id: String::new(),
+            sender_index: None,
         }
     }
 

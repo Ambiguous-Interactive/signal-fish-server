@@ -46,6 +46,7 @@ async fn ready_authoritative_frames_prevent_success_from_obsolete_state() {
                         player_id: peer,
                         epoch: Some(2),
                         player: None,
+                        sender_index: None,
                     }
                 } else {
                     serde_json::from_value(json!({
@@ -431,6 +432,7 @@ async fn fresh_membership_retires_old_links_before_the_replacement_plan() {
                     player_id: peer,
                     epoch: Some(epoch),
                     player: None,
+                    sender_index: None,
                 }
             } else {
                 serde_json::from_value::<ServerMessage>(json!({
@@ -1278,6 +1280,7 @@ fn relay_receipt_frame(encoding: GameDataEncoding, peer: PlayerId, version: u16)
                 epoch: (version >= 3).then_some(1),
                 class: None,
                 key: None,
+                sender_index: None,
             })
             .unwrap()
             .into(),
@@ -1712,6 +1715,7 @@ async fn keepalive_final_poll_preserves_frame_errors_and_bounded_control_work() 
                         epoch: None,
                         class: None,
                         key: None,
+                        sender_index: None,
                     }
                 };
                 Frame::message(

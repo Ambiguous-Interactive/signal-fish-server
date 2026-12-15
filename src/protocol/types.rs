@@ -332,6 +332,14 @@ pub struct PlayerInfo {
     /// snapshots and absent from the frozen v2 representation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    /// Compact sender index of this incarnation (#2049). The server sends it
+    /// only to a recipient that negotiated `compact_game_data`, in the same
+    /// snapshots and events that carry `epoch`. A compact frame names its
+    /// sender with this index. The server never reuses an index while the
+    /// room lives. `None`, and absent from the wire, for every other
+    /// recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_index: Option<u32>,
     /// Deployment region that currently hosts this player (internal only).
     #[serde(skip_serializing, skip_deserializing, default)]
     pub region_id: String,
@@ -427,8 +435,9 @@ pub const ROOM_OPERATION_IDS_CAPABILITY: &str = "room_operation_ids";
 pub const SPECTATOR_RELAY_CAPABILITY: &str = "spectator_relay";
 /// Opt-in game-data framing for private deliveries to one current room seat.
 pub const ADDRESSED_BINARY_GAME_DATA_CAPABILITY: &str = "addressed_binary_game_data";
-/// Compact game-data frames (#2049, draft). The server does not offer this
-/// capability yet; `protocol::compact` holds the codec.
+/// Compact game-data frames (#2049). The server offers this capability on
+/// protocol v3 when `protocol.enable_compact_game_data` is on and the client
+/// requests it. `protocol::compact` holds the codec.
 pub const COMPACT_GAME_DATA_CAPABILITY: &str = "compact_game_data";
 
 /// Describes negotiated protocol capabilities for a specific SDK.
@@ -695,6 +704,7 @@ mod tests {
             connection_info,
             epoch: None,
             seq: None,
+            sender_index: None,
             region_id: "test-region".to_string(),
         }
     }

@@ -30,6 +30,7 @@ fn make_player(player_id: Uuid) -> PlayerInfo {
         connection_info: None,
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: "us-east-1".to_string(),
     }
 }
@@ -1545,6 +1546,7 @@ async fn game_data_builder_blocks_reconnect_baseline_until_recipient_snapshot_is
                     epoch: Some(1),
                     class: None,
                     key: None,
+                    sender_index: None,
                 }))
             });
             let mut build_message = move || build_once.take().and_then(|build| build());

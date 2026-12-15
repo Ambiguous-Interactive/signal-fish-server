@@ -888,6 +888,11 @@ pub enum ServerMessage {
         /// Echoed sender-defined coalescing key for `class: latest`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<u32>,
+        /// Compact sender index of the sender's incarnation (#2049), stamped
+        /// beside `epoch`. Only a compact frame carries it; the JSON wire
+        /// form never does.
+        #[serde(skip)]
+        sender_index: Option<u32>,
     },
     /// Text game data whose payload is the JSON text that the sender sent
     /// (#1929).
@@ -913,6 +918,9 @@ pub enum ServerMessage {
         /// The echoed coalescing key, as on [`ServerMessage::GameData`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<u32>,
+        /// The compact sender index, as on [`ServerMessage::GameData`].
+        #[serde(skip)]
+        sender_index: Option<u32>,
     },
     /// Binary game data payload from another player.
     ///
@@ -943,6 +951,19 @@ pub enum ServerMessage {
         /// non-zero key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u32>,
+        /// Delivery class of a binary payload (#2049). Only a compact frame
+        /// can set it; legacy binary frames are reliable. A v3 JSON fallback
+        /// echoes it like [`ServerMessage::GameData::class`]. A v3
+        /// MessagePack-map recipient gets the message as reliable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<DeliveryClass>,
+        /// Coalescing key for `class: latest`, as on
+        /// [`ServerMessage::GameData::key`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<u32>,
+        /// The compact sender index, as on [`ServerMessage::GameData`].
+        #[serde(skip)]
+        sender_index: Option<u32>,
     },
     /// Socket-only addressed game data, independent of broadcast sequence accounting.
     #[serde(skip)]
@@ -954,6 +975,8 @@ pub enum ServerMessage {
         payload: Bytes,
         receipt: u64,
         epoch: u32,
+        /// Compact sender index of the sender's incarnation (#2049).
+        sender_index: u32,
     },
     /// Authority status changed
     AuthorityChanged {
@@ -1041,6 +1064,10 @@ pub enum ServerMessage {
         player_id: PlayerId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u32>,
+        /// Compact sender index of the new incarnation (#2049). Sent only to a
+        /// recipient that negotiated `compact_game_data`, beside `epoch`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_index: Option<u32>,
         /// Current peer metadata. Older servers omit it; terminal repair events may omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         player: Option<Box<PlayerInfo>>,
@@ -1187,6 +1214,7 @@ pub(crate) struct TextGameDataFields {
     pub(crate) epoch: Option<u32>,
     pub(crate) class: Option<DeliveryClass>,
     pub(crate) key: Option<u32>,
+    pub(crate) sender_index: Option<u32>,
 }
 
 impl ServerMessage {
@@ -1199,6 +1227,7 @@ impl ServerMessage {
                 epoch,
                 class,
                 key,
+                sender_index,
                 ..
             }
             | Self::GameDataRaw {
@@ -1207,6 +1236,7 @@ impl ServerMessage {
                 epoch,
                 class,
                 key,
+                sender_index,
                 ..
             } => Some(TextGameDataFields {
                 from_player: *from_player,
@@ -1214,6 +1244,7 @@ impl ServerMessage {
                 epoch: *epoch,
                 class: *class,
                 key: *key,
+                sender_index: *sender_index,
             }),
             _ => None,
         }

@@ -1674,6 +1674,7 @@ fn player_info(id: PlayerId, name: &str, is_authority: bool) -> PlayerInfo {
         connection_info: None,
         epoch: None,
         seq: None,
+        sender_index: None,
         region_id: "region-a".to_string(),
     }
 }

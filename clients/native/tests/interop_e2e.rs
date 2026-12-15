@@ -3932,6 +3932,7 @@ async fn unsupported_format_advisory_wave(url: &str, workdir: &std::path::Path) 
                 epoch,
                 class,
                 key,
+                ..
             } => {
                 assert_eq!(from_player.to_string(), native_id);
                 assert_eq!(data, json!({"relay_msg": native_payload}));

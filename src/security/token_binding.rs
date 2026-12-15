@@ -15,7 +15,7 @@ pub const TOKEN_BINDING_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const TOKEN_BINDING_JSON_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0json\0";
 pub const TOKEN_BINDING_BINARY_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0binary\0";
 /// Domain of the trailing tag on a token-bound compact game-data frame
-/// (#2049, draft). Not negotiated yet.
+/// (#2049).
 pub const TOKEN_BINDING_COMPACT_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0compact\0";
 /// Bytes of the truncated HMAC-SHA-256 tag that ends a compact frame.
 pub const TOKEN_BINDING_COMPACT_TAG_LEN: usize = 16;
@@ -262,6 +262,39 @@ impl ActiveTokenBinding {
             .ok_or(TokenBindingError::SequenceExhausted)?;
         Ok(())
     }
+
+    /// Verify the trailing tag of a token-bound compact frame (#2049) and
+    /// return the frame bytes before the tag.
+    ///
+    /// The tag signs the next value of the sequence that JSON and binary
+    /// proofs share; the frame does not carry it. A verified frame advances
+    /// the sequence by one, and a refused frame does not. In fingerprint mode
+    /// the server's certificate fingerprint ends the tag input.
+    pub fn verify_compact<'a>(
+        &self,
+        tagged_frame: &'a [u8],
+        fingerprint: Option<&str>,
+    ) -> Result<&'a [u8], TokenBindingError> {
+        let fingerprint = if self.require_fingerprint {
+            Some(fingerprint.ok_or(TokenBindingError::MissingServerFingerprint)?)
+        } else {
+            None
+        };
+        let mut expected_sequence = self
+            .expected_sequence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let expected = u64::try_from(*expected_sequence)
+            .ok()
+            .filter(|expected| *expected <= TOKEN_BINDING_MAX_SAFE_INTEGER)
+            .ok_or(TokenBindingError::SequenceExhausted)?;
+        let frame =
+            verify_compact_token_binding_tag(self.secret(), expected, tagged_frame, fingerprint)?;
+        *expected_sequence = expected_sequence
+            .checked_add(1)
+            .ok_or(TokenBindingError::SequenceExhausted)?;
+        Ok(frame)
+    }
 }
 
 fn verify_hmac(
@@ -307,7 +340,7 @@ fn compact_tag_mac(
 }
 
 /// Compute the 16-byte tag that a client appends to a token-bound compact
-/// frame (#2049, draft).
+/// frame (#2049).
 ///
 /// `frame` is every byte before the tag. `sequence` is the next value of the
 /// connection's shared token-binding counter; it is not sent. `fingerprint`
@@ -329,7 +362,7 @@ pub fn compact_token_binding_tag(
 }
 
 /// Check the trailing tag of a token-bound compact frame in constant time
-/// and return the frame bytes before the tag (#2049, draft).
+/// and return the frame bytes before the tag (#2049).
 ///
 /// A frame shorter than the tag, or any changed bit, gives
 /// [`TokenBindingError::InvalidSignature`]. This function does not advance a

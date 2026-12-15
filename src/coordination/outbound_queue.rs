@@ -19,6 +19,28 @@ use crate::protocol::{
 };
 use crate::websocket::RelayFrameCache;
 
+/// How one recipient reads game data on the wire: the negotiated protocol
+/// version, its game-data format, and whether it negotiated compact frames
+/// (#2049). Compact implies v3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecipientWireProfile {
+    pub(crate) v3: bool,
+    pub(crate) format: GameDataEncoding,
+    pub(crate) compact: bool,
+}
+
+impl RecipientWireProfile {
+    /// A non-compact profile.
+    #[cfg(any(test, feature = "allocation-tracking"))]
+    pub(crate) const fn legacy(v3: bool, format: GameDataEncoding) -> Self {
+        Self {
+            v3,
+            format,
+            compact: false,
+        }
+    }
+}
+
 /// Delivery metadata carried beside a stamped game-data message in memory.
 ///
 /// `room_id` participates in the latest-value key but is intentionally absent
@@ -224,6 +246,29 @@ pub struct OutboundData {
 }
 
 impl OutboundData {
+    /// The same delivery on the reliable lane: no lossy class, no key. Used
+    /// for a recipient whose frame cannot carry the class (#2049), so a later
+    /// `latest` value can never supersede it.
+    fn into_reliable(self) -> Self {
+        Self {
+            delivery: self.delivery,
+            metadata: self.metadata.map(|metadata| DataDeliveryMetadata {
+                class: DeliveryClass::Reliable,
+                key: None,
+                ..metadata
+            }),
+        }
+    }
+
+    /// Put back metadata that [`Self::into_reliable`] replaced, so an item that
+    /// a failed enqueue returns is the item the caller passed.
+    fn with_metadata(self, metadata: Option<DataDeliveryMetadata>) -> Self {
+        Self {
+            delivery: self.delivery,
+            metadata,
+        }
+    }
+
     #[cfg(any(test, feature = "allocation-tracking"))]
     pub fn new(message: Arc<ServerMessage>, metadata: DataDeliveryMetadata) -> Self {
         Self {
@@ -270,8 +315,17 @@ impl OutboundData {
                     && text.epoch.is_none();
             }
             return match message {
-                ServerMessage::GameDataBinary { seq, epoch, .. } => {
-                    seq.is_none() && epoch.is_none()
+                ServerMessage::GameDataBinary {
+                    seq,
+                    epoch,
+                    class,
+                    key,
+                    ..
+                } => {
+                    seq.is_none()
+                        && epoch.is_none()
+                        && class.unwrap_or_default() == DeliveryClass::Reliable
+                        && key.is_none()
                 }
                 ServerMessage::AddressedGameDataBinary { receipt, epoch, .. } => {
                     *receipt != 0 && *epoch != 0
@@ -295,13 +349,16 @@ impl OutboundData {
                 from_player,
                 seq,
                 epoch,
+                class,
+                key,
                 ..
             } => {
                 *from_player == metadata.from_player
                     && *seq == Some(metadata.seq)
                     && *epoch == Some(metadata.epoch)
-                    && metadata.class == DeliveryClass::Reliable
-                    && metadata.key.is_none()
+                    && class.unwrap_or_default() == metadata.class
+                    && *key == metadata.key
+                    && valid_class_key(*class, *key)
             }
             _ => false,
         }
@@ -416,6 +473,19 @@ pub enum TryEnqueueError<T> {
     AccountabilityUnavailable(T),
     /// A lossy class was missing the stamp/key needed for exact accountability.
     InvalidMetadata(T),
+}
+
+impl<T> TryEnqueueError<T> {
+    fn map_item<U>(self, f: impl FnOnce(T) -> U) -> TryEnqueueError<U> {
+        match self {
+            Self::Full(item, witness) => TryEnqueueError::Full(f(item), witness),
+            Self::Closed(item) => TryEnqueueError::Closed(f(item)),
+            Self::AccountabilityUnavailable(item) => {
+                TryEnqueueError::AccountabilityUnavailable(f(item))
+            }
+            Self::InvalidMetadata(item) => TryEnqueueError::InvalidMetadata(f(item)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -888,6 +958,8 @@ struct SharedQueue {
     drop_before_item_waiter: Mutex<Option<OutboundSender>>,
     protocol_version: AtomicU16,
     game_data_format: AtomicU8,
+    /// Whether the connection negotiated `compact_game_data` (#2049).
+    compact_game_data: AtomicBool,
     /// Set once a queued payload was abandoned while a socket write owned it.
     /// See [`OutboundReceiver::record_abandoned_in_flight_write`].
     abandoned_in_flight_write: AtomicBool,
@@ -1055,6 +1127,36 @@ impl SharedQueue {
 
     fn v3(&self) -> bool {
         self.protocol_version.load(Ordering::Acquire) >= 3
+    }
+
+    /// Whether this recipient gets a classified binary payload (#2049) as
+    /// reliable: a v3 binary-map recipient in the payload's own format has
+    /// no class field on its frame. Its JSON fallback and compact frames
+    /// keep the class.
+    fn reads_binary_class_as_reliable(&self, message: &ServerMessage) -> bool {
+        let ServerMessage::GameDataBinary {
+            encoding,
+            class: Some(class),
+            ..
+        } = message
+        else {
+            return false;
+        };
+        let profile = self.wire_profile();
+        *class != DeliveryClass::Reliable
+            && profile.v3
+            && !profile.compact
+            && profile.format == *encoding
+    }
+
+    fn wire_profile(&self) -> RecipientWireProfile {
+        let v3 = self.v3();
+        RecipientWireProfile {
+            v3,
+            format: encoding_from_tag(self.game_data_format.load(Ordering::Acquire)),
+            // Compact framing is a v3 capability; a lower version never uses it.
+            compact: v3 && self.compact_game_data.load(Ordering::Acquire),
+        }
     }
 
     fn record_attempted(&self, class: DeliveryClass) {
@@ -1307,6 +1409,7 @@ fn channel_inner(
         drop_before_item_waiter: Mutex::new(None),
         protocol_version: AtomicU16::new(crate::config::SERVER_MIN_PROTOCOL_VERSION),
         game_data_format: AtomicU8::new(encoding_tag(GameDataEncoding::Json)),
+        compact_game_data: AtomicBool::new(false),
         abandoned_in_flight_write: AtomicBool::new(false),
         ambiguous_report_write: AtomicBool::new(false),
         unsupported_notices: Mutex::new(UnsupportedNoticeLimiter::default()),
@@ -1340,12 +1443,15 @@ impl OutboundSender {
         self.shared.v3()
     }
 
-    pub(crate) fn supports_v3(&self) -> bool {
-        self.shared.v3()
+    /// The recipient's game-data wire profile, read by the relay planner.
+    pub(crate) fn wire_profile(&self) -> RecipientWireProfile {
+        self.shared.wire_profile()
     }
 
-    pub(crate) fn game_data_format(&self) -> GameDataEncoding {
-        encoding_from_tag(self.shared.game_data_format.load(Ordering::Acquire))
+    /// Whether this recipient gets a classified binary payload as reliable
+    /// (#2049). See [`SharedQueue::reads_binary_class_as_reliable`].
+    pub(crate) fn reads_binary_class_as_reliable(&self, message: &ServerMessage) -> bool {
+        self.shared.reads_binary_class_as_reliable(message)
     }
 
     pub fn record_abandoned(&self, class: DeliveryClass, count: u64) {
@@ -1380,6 +1486,13 @@ impl OutboundSender {
         self.shared
             .game_data_format
             .store(encoding_tag(format), Ordering::Release);
+    }
+
+    /// Select compact game-data frames for this recipient (#2049).
+    pub fn set_compact_game_data(&self, enabled: bool) {
+        self.shared
+            .compact_game_data
+            .store(enabled, Ordering::Release);
     }
 
     pub fn same_channel(&self, other: &Self) -> bool {
@@ -1522,14 +1635,24 @@ impl OutboundSender {
         if !self.shared.v3() {
             return self.try_enqueue_legacy_data(data, expected_scope, admission);
         }
-
-        match data.class() {
-            DeliveryClass::Reliable => {
-                self.try_enqueue_reliable_data(data, expected_scope, admission)
-            }
-            DeliveryClass::Latest => self.try_enqueue_latest(data, expected_scope),
-            DeliveryClass::Volatile => self.try_enqueue_volatile(data, expected_scope),
+        if !self
+            .shared
+            .reads_binary_class_as_reliable(data.delivery.message())
+        {
+            return match data.class() {
+                DeliveryClass::Reliable => {
+                    self.try_enqueue_reliable_data(data, expected_scope, admission)
+                }
+                DeliveryClass::Latest => self.try_enqueue_latest(data, expected_scope),
+                DeliveryClass::Volatile => self.try_enqueue_volatile(data, expected_scope),
+            };
         }
+        // The recipient reads this classified binary payload as reliable
+        // (#2049). A failed attempt hands back the item as the caller passed
+        // it, so a retry passes the metadata check and is read again here.
+        let metadata = data.metadata;
+        self.try_enqueue_reliable_data(data.into_reliable(), expected_scope, admission)
+            .map_err(|error| error.map_item(|data| data.with_metadata(metadata)))
     }
 
     pub async fn enqueue_data_scoped(
@@ -2298,6 +2421,12 @@ impl OutboundReceiver {
 
     pub(crate) fn game_data_format(&self) -> GameDataEncoding {
         encoding_from_tag(self.shared.game_data_format.load(Ordering::Acquire))
+    }
+
+    /// The recipient's game-data wire profile: protocol v3, the negotiated
+    /// format, and compact framing (#2049).
+    pub(crate) fn wire_profile(&self) -> RecipientWireProfile {
+        self.shared.wire_profile()
     }
 
     /// Decide whether this recipient should receive the supplemental
@@ -3479,6 +3608,7 @@ mod tests {
                 epoch: Some(epoch),
                 class: Some(class),
                 key,
+                sender_index: None,
             }),
             DataDeliveryMetadata {
                 class,
@@ -3571,6 +3701,9 @@ mod tests {
                 payload: bytes::Bytes::from(vec![id]),
                 seq: Some(seq),
                 epoch: Some(1),
+                class: None,
+                key: None,
+                sender_index: None,
             }),
             DataDeliveryMetadata {
                 class: DeliveryClass::Reliable,
@@ -4775,6 +4908,103 @@ mod tests {
         assert_eq!(message_id(&rx.recv().await.unwrap().unwrap()), 3);
     }
 
+    fn binary_latest(seq: u64, key: u32) -> OutboundData {
+        OutboundData::new(
+            Arc::new(ServerMessage::GameDataBinary {
+                from_player: PlayerId::from_u128(1),
+                encoding: GameDataEncoding::MessagePack,
+                payload: vec![0x81, 0xa1, 0x78, 0x01].into(),
+                seq: Some(seq),
+                epoch: Some(1),
+                class: Some(DeliveryClass::Latest),
+                key: Some(key),
+                sender_index: Some(0),
+            }),
+            DataDeliveryMetadata {
+                class: DeliveryClass::Latest,
+                key: Some(key),
+                from_player: PlayerId::from_u128(1),
+                room_id: RoomId::from_u128(2),
+                epoch: 1,
+                seq,
+            },
+        )
+    }
+
+    /// #2049: a classified binary payload from a compact sender keeps its
+    /// class for a compact recipient and for a v3 JSON recipient (whose
+    /// fallback echoes the class). A v3 binary-map recipient in the payload's
+    /// format has no class field on its frame, so it gets the payload as
+    /// reliable: nothing is superseded and no gap is reported.
+    #[tokio::test]
+    async fn classified_binary_is_reliable_only_for_a_same_format_binary_map_recipient() {
+        for (format, compact, superseded) in [
+            (GameDataEncoding::MessagePack, true, true),
+            (GameDataEncoding::Json, true, true),
+            (GameDataEncoding::Json, false, true),
+            (GameDataEncoding::MessagePack, false, false),
+        ] {
+            let (tx, mut rx) = channel(4, 4);
+            tx.set_protocol_version(3);
+            tx.set_game_data_format(format);
+            tx.set_compact_game_data(compact);
+            tx.try_enqueue_data(binary_latest(1, 10)).unwrap();
+            let outcome = tx.try_enqueue_data(binary_latest(2, 10)).unwrap();
+            assert_eq!(
+                outcome.losses,
+                u64::from(superseded),
+                "format={format:?} compact={compact}"
+            );
+            if superseded {
+                let report = report(rx.recv().await.unwrap().unwrap());
+                assert_eq!(report.gaps.len(), 1);
+                assert_eq!(report.gaps[0].from_seq, 1);
+                assert_eq!(report.gaps[0].reason, DeliveryGapReason::LatestSuperseded);
+                assert_eq!(report.per_class.latest.superseded, 1);
+            } else {
+                for _ in 0..2 {
+                    let queued = rx.recv().await.unwrap().unwrap();
+                    assert_eq!(queued.delivery_class, Some(DeliveryClass::Reliable));
+                    let message = match &queued.payload {
+                        OutboundPayload::Message(message) => message.as_ref(),
+                        OutboundPayload::Data(delivery) => delivery.message(),
+                        OutboundPayload::DeliveryReport(report) => {
+                            panic!("expected data, got {report:?}")
+                        }
+                    };
+                    assert!(matches!(message, ServerMessage::GameDataBinary { .. }));
+                }
+                let next = rx.try_recv();
+                assert!(matches!(next, Err(TryReceiveError::Empty)), "no report");
+            }
+        }
+    }
+
+    /// #2049: a same-format v3 binary-map recipient reads a classified binary
+    /// payload as reliable. When its data lane is full, the item that comes
+    /// back for the retry must still pass the metadata check, so a waiting
+    /// sender can enqueue it once space frees instead of closing the recipient.
+    #[tokio::test]
+    async fn a_full_retry_of_a_binary_payload_read_as_reliable_keeps_valid_metadata() {
+        let (tx, mut rx) = channel(4, 4);
+        tx.set_protocol_version(3);
+        tx.set_game_data_format(GameDataEncoding::MessagePack);
+        tx.set_compact_game_data(false);
+        for seq in 1..=4 {
+            tx.try_enqueue_data(binary_latest(seq, 10)).unwrap();
+        }
+        let Err(TryEnqueueError::Full(returned, _witness)) =
+            tx.try_enqueue_data(binary_latest(5, 10))
+        else {
+            panic!("expected a full data lane");
+        };
+        assert!(returned.metadata_matches_message());
+        let queued = rx.recv().await.unwrap().unwrap();
+        assert_eq!(queued.delivery_class, Some(DeliveryClass::Reliable));
+        tx.try_enqueue_data(returned)
+            .expect("the returned item enqueues once space frees");
+    }
+
     /// The coalescing scan matches the full `(from_player, room_id, key)`
     /// composition: an equal application key from a different stream owner or
     /// routed through a different room is an independent value. Dropping either
@@ -5351,6 +5581,7 @@ mod tests {
                     player_id: PlayerId::from_u128(1),
                     epoch: Some(2),
                     player: None,
+                    sender_index: None,
                 }))
                 .expect("lifecycle control fits before the trailing report");
             }
@@ -5385,6 +5616,7 @@ mod tests {
                                 player_id,
                                 epoch: Some(2),
                                 player: None,
+                                ..
                             } if *player_id == PlayerId::from_u128(1)
                         )
                 ));
