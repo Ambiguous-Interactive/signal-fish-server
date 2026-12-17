@@ -453,9 +453,10 @@ binary frame, with an envelope about 31 bytes smaller on each delivery and 36 by
 (6-9% more on a t4g.micro at its sustained rate, see [games per server](development/games-per-server.md#2042-v3-messagepack-frames)). Recipients that negotiated JSON still get
 JSON. Binary game data is always `reliable` ([protocol](protocol.md#gamedatabinary)), so this applies to reliable streams.
 
-Fewest bytes per message: set `protocol.enable_compact_game_data` to `true` and let v3 clients request `compact_game_data` in `Authenticate.requested_capabilities`. That client
-then sends and receives game data as compact binary frames ([protocol](protocol.md#compact-game-data)): a header byte and a few varints instead of a JSON or MessagePack envelope.
-Compact frames keep the delivery class, also for binary payloads. Other clients in the same room see no change. The switch is off by default.
+Fewest bytes per message: let v3 clients request `compact_game_data` in `Authenticate.requested_capabilities`. The server offers it by default
+(`protocol.enable_compact_game_data` is `true`). That client then sends and receives game data as compact binary frames ([protocol](protocol.md#compact-game-data)): a header
+byte and a few varints instead of a JSON or MessagePack envelope. Compact frames keep the delivery class, also for binary payloads. Other clients in the same room see no change.
+Set the switch to `false` to refuse the capability.
 
 Size `send_queue_capacity` for burst headroom, but keep it consistent with `max_sojourn_ms`: reliable traffic closes once its oldest reliable queued or batched item cannot complete
 within 15 seconds. Control uses its own enqueue age; latest/volatile queue age is handled by the class policy and gets a 15-second write-progress budget only after selection. For a

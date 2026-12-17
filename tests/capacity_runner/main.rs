@@ -3322,17 +3322,18 @@ async fn v3_compact_churn_completes_every_stream_across_new_sender_indexes() {
     }
 }
 
-/// #2049: a server without `protocol.enable_compact_game_data` never echoes
-/// the capability. A `v3-compact` run against it fails at setup and names
-/// the switch, instead of measuring another wire. The evidence must come
+/// #2049: a server with `protocol.enable_compact_game_data` off never
+/// echoes the capability. A `v3-compact` run against it fails at setup and
+/// names the switch, instead of measuring another wire. The switch is on by
+/// default, so the server's overlay turns it off. The evidence must come
 /// from the handshake: the runner applies no overlay to an external server,
 /// so its preflight does not refuse the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn v3_compact_runs_fail_loudly_without_the_server_switch() {
-    let server =
-        websocket_test_helpers::server_process::spawn_server(RunConfig::default_server_overlay())
-            .await;
+    let mut switch_off = RunConfig::default_server_overlay();
+    switch_off["protocol"]["enable_compact_game_data"] = false.into();
+    let server = websocket_test_helpers::server_process::spawn_server(switch_off).await;
     let output = tempfile::tempdir().expect("output");
     let mut config = wire_correctness_config(Encoding::V3Compact);
     config.endpoint = Some(format!("ws://127.0.0.1:{}", server.port));

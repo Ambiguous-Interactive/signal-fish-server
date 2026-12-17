@@ -2284,8 +2284,13 @@ async fn generated_room_code_fits_create_and_join_frames() {
 #[tokio::test]
 async fn generated_room_code_fits_tight_outbound_frames_in_both_versions() {
     for (version, path) in [(2, "/ws"), (3, "/v3/ws")] {
+        /*
+           The code and the reserved 565-byte envelope fill the 756-byte cap.
+           Compact game data is on by default (#2049), so the v3 reservation
+           also counts the widest sender index (26 bytes).
+        */
         let protocol = signal_fish_server::config::ProtocolConfig {
-            room_code_length: 217,
+            room_code_length: 191,
             max_players_limit: 2,
             ..test_protocol_config()
         };
@@ -2323,7 +2328,7 @@ async fn generated_room_code_fits_tight_outbound_frames_in_both_versions() {
         let ServerMessage::RoomJoined(payload) = created else {
             panic!("expected RoomJoined: {created:?}");
         };
-        assert_eq!(payload.room_code.len(), 217);
+        assert_eq!(payload.room_code.len(), 191);
         assert_eq!(payload.current_players.len(), 1);
         assert!(!payload.supports_authority);
         assert!(!payload.is_authority);

@@ -140,8 +140,8 @@ Complete reference of all configuration options with environment variable overri
 | `SIGNAL_FISH__PROTOCOL__ENABLE_MESSAGE_PACK_GAME_DATA` | `protocol.enable_message_pack_game_data` | `true` | Enable MessagePack game-data frames |
 | `SIGNAL_FISH__PROTOCOL__ENABLE_RKYV_GAME_DATA` | `protocol.enable_rkyv_game_data` | `false` | Negotiate opaque rkyv game-data frames (issue #627) |
 | `SIGNAL_FISH__PROTOCOL__ENABLE_PROTOBUF_GAME_DATA` | `protocol.enable_protobuf_game_data` | `false` | Negotiate opaque protobuf game-data frames (issue #627) |
-| `SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA` | `protocol.enable_compact_game_data` | `false` | Offer the v3 `compact_game_data` capability: compact binary frames for game data (issue #2049) |
-| `SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS` | `protocol.enable_game_data_codecs` | `false` | Offer the `game_data_codecs` capability: compact frames with a `zstd` or `zstd_stream` body (issue #2057). Needs `protocol.enable_compact_game_data`; startup fails without it |
+| `SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA` | `protocol.enable_compact_game_data` | `true` | Offer the v3 `compact_game_data` capability: compact binary frames for game data (issue #2049). A client that does not request it sees no change |
+| `SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS` | `protocol.enable_game_data_codecs` | `false` | Offer the `game_data_codecs` capability: compact frames with a `zstd` or `zstd_stream` body (issue #2057). Needs `protocol.enable_compact_game_data`; startup fails if it is `false` |
 | `SIGNAL_FISH__PROTOCOL__MIN_PROTOCOL_VERSION` | `protocol.min_protocol_version` | `2` | Lowest accepted protocol version |
 | `SIGNAL_FISH__PROTOCOL__MAX_PROTOCOL_VERSION` | `protocol.max_protocol_version` | `3` | Highest negotiated protocol version (clamp back to `2` to disable v3 features) |
 | `SIGNAL_FISH__PROTOCOL__SDK_COMPATIBILITY__ENFORCE` | `protocol.sdk_compatibility.enforce` | `false` | Enforce SDK platform/version checks (opt-in: the default platform list would otherwise reject unregistered/custom clients) |
@@ -330,7 +330,7 @@ count across a boundary). This is distinct from the per-application handshake li
     "enable_message_pack_game_data": true,
     "enable_rkyv_game_data": false,
     "enable_protobuf_game_data": false,
-    "enable_compact_game_data": false,
+    "enable_compact_game_data": true,
     "enable_game_data_codecs": false
   }
 }
@@ -339,8 +339,9 @@ count across a boundary). This is distinct from the per-application handshake li
 
 `room_code_length` must be greater than zero. The code plus the minimum JSON join request must fit `security.max_message_size`. The code plus the reserved JSON `RoomJoined`
 envelope must fit `security.max_outbound_message_size`. The request needs at least 77 bytes beyond the ASCII code for two one-byte names and required fields. The reply bound
-includes one player, required fields, and maximum widths of mandatory timestamps, counters, capacity, booleans, and lobby state. Longer names, optional request fields, additional
-players, credentials, and ICE entries need additional space. These startup bounds reject impossible combinations; the runtime frame limits still apply to each complete message.
+includes one player, required fields, and maximum widths of mandatory timestamps, counters, capacity, booleans, and lobby state. While `enable_compact_game_data` is on, the v3
+bound also includes the widest `sender_index` (26 bytes). Longer names, optional request fields, additional players, credentials, and ICE entries need additional space. These
+startup bounds reject impossible combinations; the runtime frame limits still apply to each complete message.
 
 **Migration:** Startup and direct library construction now reject code lengths that consume required envelope space. Shorten `protocol.room_code_length` or increase the named frame
 cap. Keep additional space for your actual room contents and client request fields. The default six-character codes are unchanged. When `server.room_code_prefix` is configured,
