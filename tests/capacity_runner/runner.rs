@@ -1367,6 +1367,7 @@ pub(super) async fn run_with_capture(
                             game_data_format,
                             Some(progress),
                             false,
+                            Some(log.as_ref()),
                         ),
                     )
                     .await
@@ -2220,6 +2221,7 @@ async fn connect_and_join(
     game_data_format: Option<GameDataEncoding>,
     progress: Option<&PeerProgress>,
     retain_tails: bool,
+    retries: Option<&EventLog>,
 ) -> Result<JoinedSocket, String> {
     let name = RunConfig::peer_name(plan.room, plan.player);
     let source = dialer.source_for(plan.room, plan.player, players_per_room);
@@ -2245,6 +2247,7 @@ async fn connect_and_join(
         &name,
         players_per_room,
         progress,
+        retries,
     )
     .await?;
     // A compact session names each sender by the index its snapshot (and
@@ -2273,6 +2276,7 @@ async fn reconnect_and_join(
     plan: &SenderPlan,
     game_data_format: Option<GameDataEncoding>,
     progress: Option<&PeerProgress>,
+    retries: Option<&EventLog>,
 ) -> Result<JoinedSocket, String> {
     match tokio::time::timeout_at(
         deadline,
@@ -2286,6 +2290,7 @@ async fn reconnect_and_join(
             game_data_format,
             progress,
             true,
+            retries,
         ),
     )
     .await
@@ -2679,6 +2684,25 @@ async fn authenticate_v3(
 
 /// Join the run's room and fail loudly on any refusal. Returns the join
 /// payload (the room's member roster rides in `current_players`).
+/// The most times that a peer sends a join again after the server refused
+/// it with a busy room-join lock (#2061). Both players of a room join at
+/// once. On a loaded host, the server can stop waiting for the first join's
+/// lock and refuse the second join: the refusal is transient. Any other
+/// refusal, and a busy refusal after the last retry, fails the join.
+const MAX_JOIN_LOCK_RETRIES: u32 = 5;
+
+/// The pause before the first resend of a join; each later pause is one
+/// step longer.
+const JOIN_LOCK_RETRY_STEP: Duration = Duration::from_millis(250);
+
+/// Whether a join refusal names the server's busy room-join lock.
+fn is_busy_join_lock(reason: &str) -> bool {
+    reason.starts_with("lock busy: room_join:")
+}
+
+/// Join `room_code`, and send the join again after a busy room-join lock
+/// refused it, at most [`MAX_JOIN_LOCK_RETRIES`] times. `retries` records
+/// each resend.
 async fn join_room(
     sink: &mut WsSink,
     rx: &mut WsReceiver,
@@ -2686,6 +2710,7 @@ async fn join_room(
     player_name: &str,
     max_players: u32,
     progress: Option<&PeerProgress>,
+    retries: Option<&EventLog>,
 ) -> Result<signal_fish_server::protocol::RoomJoinedPayload, String> {
     let join = ClientMessage::JoinRoom {
         game_name: GAME_NAME.to_string(),
@@ -2699,27 +2724,38 @@ async fn join_room(
         password: None,
         join_only: None,
     };
-    if let Some(progress) = progress {
-        progress.connection_stage("join_write");
-    }
-    send_client(sink, &join).await?;
-    if let Some(progress) = progress {
-        progress.connection_stage("join_snapshot");
-    }
-    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    let mut attempt = 0_u32;
     loop {
-        let frame = match tokio::time::timeout_at(deadline, rx.next()).await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return Err("connection closed while joining".to_string()),
-            Err(_) => return Err(format!("join {room_code} timed out")),
-        };
-        match decode_server_frame(frame)? {
-            ServerMessage::RoomJoined(payload) => return Ok(*payload),
-            ServerMessage::RoomJoinFailed { reason, .. } => {
-                return Err(format!("join {room_code} refused: {reason:?}"))
-            }
-            _ => {}
+        if let Some(progress) = progress {
+            progress.connection_stage("join_write");
         }
+        send_client(sink, &join).await?;
+        if let Some(progress) = progress {
+            progress.connection_stage("join_snapshot");
+        }
+        let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+        let reason = loop {
+            let frame = match tokio::time::timeout_at(deadline, rx.next()).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Err("connection closed while joining".to_string()),
+                Err(_) => return Err(format!("join {room_code} timed out")),
+            };
+            match decode_server_frame(frame)? {
+                ServerMessage::RoomJoined(payload) => return Ok(*payload),
+                ServerMessage::RoomJoinFailed { reason, .. } => break reason,
+                _ => {}
+            }
+        };
+        if attempt >= MAX_JOIN_LOCK_RETRIES || !is_busy_join_lock(&reason) {
+            return Err(format!("join {room_code} refused: {reason:?}"));
+        }
+        attempt += 1;
+        if let Some(log) = retries {
+            log.push_join_retry(format!(
+                "{player_name}: join {room_code} refused: {reason:?}; retry {attempt}"
+            ));
+        }
+        tokio::time::sleep(JOIN_LOCK_RETRY_STEP * attempt).await;
     }
 }
 
@@ -3622,6 +3658,7 @@ async fn peer_task(
                     &plan,
                     facts.game_data_format,
                     facts.progress.as_ref(),
+                    Some(&*log),
                 )
                 .await
                 {
@@ -5544,6 +5581,101 @@ mod session_poll_tests {
         }
     }
 
+    /// #2061: a join refused with a busy room-join lock is sent again and
+    /// recorded. Any other refusal, and a busy refusal after the last retry,
+    /// fails the join.
+    #[tokio::test]
+    async fn busy_join_locks_are_sent_again_and_other_refusals_fail() {
+        use signal_fish_server::protocol::{LobbyState, RoomJoinedPayload};
+
+        const BUSY: &str = "lock busy: room_join:capacity-runner:JOIN01";
+        let busy_limit = usize::try_from(MAX_JOIN_LOCK_RETRIES).unwrap();
+        // Each script answers the joins in order: a refusal reason, or
+        // `None` for the snapshot.
+        let mut always_busy = vec![Some(BUSY); busy_limit + 1];
+        always_busy.push(None);
+        for (script, joined, retries, refused) in [
+            (vec![Some(BUSY), Some(BUSY), None], true, 2, None),
+            (
+                vec![Some("room is full"), None],
+                false,
+                0,
+                Some("room is full"),
+            ),
+            (always_busy, false, busy_limit, Some(BUSY)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let answers = script.len();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let mut joins = 0_usize;
+                for answer in script {
+                    let Some(Ok(Message::Text(request))) = socket.next().await else {
+                        return joins;
+                    };
+                    let ClientMessage::JoinRoom { room_code, .. } =
+                        serde_json::from_str(&request).unwrap()
+                    else {
+                        panic!("expected a room join");
+                    };
+                    assert_eq!(room_code.as_deref(), Some("JOIN01"));
+                    joins += 1;
+                    let reply = match answer {
+                        Some(reason) => ServerMessage::RoomJoinFailed {
+                            reason: reason.to_string(),
+                            error_code: None,
+                        },
+                        None => ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
+                            room_id: PlayerId::new_v4(),
+                            room_code: "JOIN01".to_string(),
+                            player_id: PlayerId::new_v4(),
+                            game_name: GAME_NAME.to_string(),
+                            max_players: 2,
+                            supports_authority: false,
+                            current_players: Vec::new(),
+                            is_authority: false,
+                            lobby_state: LobbyState::Lobby,
+                            ready_players: Vec::new(),
+                            relay_type: "WebSocket".to_string(),
+                            current_spectators: Vec::new(),
+                            ice_servers: Vec::new(),
+                            reconnection_token: None,
+                        })),
+                    };
+                    socket
+                        .send(Message::Text(serde_json::to_string(&reply).unwrap().into()))
+                        .await
+                        .unwrap();
+                }
+                joins
+            });
+            let stream = dial(&Dialer::plain(url), None, None, None).await.unwrap();
+            let (mut sink, mut rx) = stream.split();
+            let log = EventLog::new();
+            let result = join_room(&mut sink, &mut rx, "JOIN01", "r0p1", 2, None, Some(&log)).await;
+            assert_eq!(result.is_ok(), joined, "{result:?}");
+            if let Some(reason) = refused {
+                let error = result.expect_err("a refused join");
+                assert!(error.contains(reason), "{error}");
+            }
+            drop((sink, rx));
+            let joins = server.await.unwrap();
+            assert_eq!(joins, retries + 1);
+            assert!(joins <= answers);
+            let records = log.take_records();
+            assert_eq!(records.join_retries.len(), retries);
+            for (index, detail) in records.join_retries.iter().enumerate() {
+                assert!(detail.starts_with("r0p1: join JOIN01 refused"), "{detail}");
+                assert!(
+                    detail.ends_with(&format!("retry {}", index + 1)),
+                    "{detail}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn prepared_peers_answer_pings_while_later_rooms_join() {
         use signal_fish_server::protocol::{LobbyState, RoomJoinedPayload};
@@ -6326,6 +6458,7 @@ mod session_poll_tests {
                     None,
                     Some(&task_progress),
                     true,
+                    None,
                 )
                 .await
                 .expect("the held handshake must not finish");
@@ -6399,6 +6532,7 @@ mod session_poll_tests {
             &plan,
             None,
             Some(&progress),
+            None,
         );
         tokio::pin!(reconnect);
         assert!(
@@ -6492,6 +6626,7 @@ mod session_poll_tests {
             &plan,
             None,
             Some(&progress),
+            None,
         );
         tokio::pin!(reconnect);
         assert!(
@@ -6515,6 +6650,7 @@ mod session_poll_tests {
             &plan,
             None,
             Some(&progress),
+            None,
         );
         tokio::pin!(reconnect);
         assert!(
@@ -6573,6 +6709,7 @@ mod session_poll_tests {
             &plan,
             None,
             Some(&progress),
+            None,
         );
         tokio::pin!(reconnect);
         assert!(

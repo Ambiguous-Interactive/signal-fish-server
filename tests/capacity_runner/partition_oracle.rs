@@ -82,6 +82,7 @@ pub(super) fn evaluate_rooms(
         payload_bytes: Default::default(),
         experiment: None,
         unsupported_notices: count_u64(control.unsupported_notices.len()),
+        join_retries: count_u64(control.join_retries.len()),
         server_resources: None,
         room_rates: None,
     };
