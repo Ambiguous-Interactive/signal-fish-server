@@ -963,11 +963,12 @@ room index. Reset with a basis at or above `by`.
   codec meets the server's own size limits, as it does without codecs.
 - Apply the same limits when you send. Never codec-encode a payload or a batch whose decoded size is above the cap: send the payload without a codec. Flush a batch before it
   would pass the cap or 4,096 messages.
-- **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on a `DeliveryReport` gap from it while you hold its `zstd_stream` decoder
-  state. A gap does not tell you which frames were stream frames, and a later stream frame can depend on a missing one. In a recovery, drop the sender's decoder state, ignore
+- **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on an `unsupported_format` `DeliveryReport` gap from it while you hold its
+  `zstd_stream` decoder state. Such a gap can hide a stream frame, and a later stream frame can depend on it. The other gap reasons (`latest_superseded`, `latest_dropped_full`,
+  `volatile_dropped`) cover only `latest` and `volatile` frames, which never use `zstd_stream`, so they start no recovery. In a recovery, drop the sender's decoder state, ignore
   its `zstd_stream` frames up to its next reset frame, and send `GameDataCodecResync` for it. Keep at most one recovery for each sender incarnation. If no reset frame from the
-  sender arrives within one second, send the request again: the server drops a second request within one second. The recovery ends at the sender's next reset frame, or when
-  its incarnation ends.
+  sender arrives within one second, send the request again: the server drops a second request within one second. The recovery ends at the sender's next reset frame, or when its
+  incarnation ends.
 
 Goldens (codec body `28 b5 2f fd 00 01` is opaque):
 
