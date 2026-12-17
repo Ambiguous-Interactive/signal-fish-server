@@ -158,7 +158,7 @@ pub(super) fn evaluate_rooms(
                 &roster,
                 &records,
                 bound_us,
-                config.payload_size_rule(),
+                config.payload_rule(),
                 config.delivery_class,
                 &ChurnPlan::default(),
                 None,
@@ -274,7 +274,7 @@ pub(super) fn evaluate_rooms(
         }
     }
     let (control_payload, control_reasons) =
-        oracle::control_payload_evidence(control, config.payload_size_rule());
+        oracle::control_payload_evidence(control, config.payload_rule());
     if !raw_faults.take_control_reasons(control_reasons)
         || !merge_direction(
             &mut summary.payload_bytes.unmatched_egress,

@@ -80,6 +80,16 @@ Slice #2015 extends the capacity runner for this campaign. One cell is these
   room-second in each direction for the measured window. Each payload is
   one MessagePack `bin` value (2-5 bytes of header) that holds the frame,
   with the send sequence in the frame's first 8 bytes.
+- `CODEC` (`none`, `zstd` or `zstd_stream`; #2058): each compact frame
+  carries a codec section, and its body is the compressed payload (see
+  "Game-data codecs" in `docs/protocol.md`). Every recipient decodes every
+  body, and the oracle checks that each decoded payload has the digest of
+  its send. A spawned server gets `protocol.enable_game_data_codecs`; an
+  external one needs `SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true`.
+  `zstd_stream` needs `CLASS=reliable` and no churn. Its state is large:
+  about 1 MiB per sender for the encoder and 320 KiB per sender at each
+  recipient for a decoder, so `SENDER_PAYLOAD_BUDGET_BYTES` must cover
+  `rooms × (players × 1 MiB + players × (players − 1) × 320 KiB)`.
 
 A server that the runner spawns raises its connection, room, and
 player-count limits to the runner's own limits. An external server needs

@@ -19,6 +19,13 @@ pub(crate) const CODEC_LEVEL: i32 = 3;
 pub(crate) const STREAM_WINDOW_LOG: u32 = 17;
 /// The largest window that a decoder accepts: 1 MiB.
 const MAX_WINDOW_LOG: u32 = 20;
+/// The memory of one `zstd_stream` decoder with the 128 KiB window, rounded
+/// up: 311 KB measured on the zstd 1.6.0 that `zstd-sys` builds. A runner
+/// recipient holds one per sender, so a run's admission charges it.
+pub(crate) const STREAM_DECODER_BYTES: u64 = 320 * 1024;
+/// The memory of one `zstd_stream` encoder at level 3 with the 128 KiB
+/// window, rounded up: 990 KB measured. A runner sender holds one.
+pub(crate) const STREAM_ENCODER_BYTES: u64 = 1024 * 1024;
 /// The scratch size of one encoder or decoder step.
 const SCRATCH: usize = 16 * 1024;
 
@@ -50,21 +57,47 @@ fn read_varint(bytes: &[u8]) -> Result<(u32, usize), String> {
     Err("zstd body: truncated length varint".to_string())
 }
 
-/// Encode a `zstd` body.
+/// A reusable `zstd` body encoder: one compression context for every body
+/// of a sender, as a client keeps one.
+pub(crate) struct ZstdEncoder {
+    compressor: zstd::bulk::Compressor<'static>,
+}
+
+impl ZstdEncoder {
+    pub(crate) fn new() -> Result<Self, String> {
+        let mut compressor =
+            zstd::bulk::Compressor::new(CODEC_LEVEL).map_err(|error| format!("zstd: {error}"))?;
+        compressor
+            .context_mut()
+            .set_parameter(CParameter::ContentSizeFlag(false))
+            .map_err(|code| format!("zstd parameter: {code}"))?;
+        Ok(Self { compressor })
+    }
+
+    /// Encode one `zstd` body: the length varint and one zstd frame.
+    pub(crate) fn encode(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let frame = self
+            .compressor
+            .compress(payload)
+            .map_err(|error| format!("zstd: {error}"))?;
+        let mut body = Vec::with_capacity(5 + frame.len());
+        write_varint(&mut body, u64::try_from(payload.len()).unwrap_or(u64::MAX));
+        body.extend_from_slice(&frame);
+        Ok(body)
+    }
+}
+
+impl std::fmt::Debug for ZstdEncoder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ZstdEncoder")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Encode one `zstd` body with a new context.
 pub(crate) fn encode_zstd(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut compressor =
-        zstd::bulk::Compressor::new(CODEC_LEVEL).map_err(|error| format!("zstd: {error}"))?;
-    compressor
-        .context_mut()
-        .set_parameter(CParameter::ContentSizeFlag(false))
-        .map_err(|code| format!("zstd parameter: {code}"))?;
-    let frame = compressor
-        .compress(payload)
-        .map_err(|error| format!("zstd: {error}"))?;
-    let mut body = Vec::with_capacity(5 + frame.len());
-    write_varint(&mut body, u64::try_from(payload.len()).unwrap_or(u64::MAX));
-    body.extend_from_slice(&frame);
-    Ok(body)
+    ZstdEncoder::new()?.encode(payload)
 }
 
 /// Decode a `zstd` body. A body that claims or decodes to more than
@@ -88,8 +121,21 @@ pub(crate) fn decode_zstd(body: &[u8], max_len: usize) -> Result<Vec<u8>, String
             frame.len() - first
         ));
     }
-    let decoded = zstd::bulk::Decompressor::new()
-        .and_then(|mut decompressor| decompressor.decompress(frame, claimed))
+    // One decompressor per thread: a new one per body would allocate its
+    // context for each frame.
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let decoded = DECOMPRESSOR
+        .with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let decompressor = match slot.as_mut() {
+                Some(decompressor) => decompressor,
+                None => slot.insert(zstd::bulk::Decompressor::new()?),
+            };
+            decompressor.decompress(frame, claimed)
+        })
         .map_err(|error| format!("zstd body: {error}"))?;
     if decoded.len() != claimed {
         return Err(format!(
@@ -148,6 +194,15 @@ impl StreamEncoder {
 }
 
 /// A recipient's `zstd_stream` decoder for one sender incarnation.
+impl std::fmt::Debug for StreamDecoder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamDecoder")
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) struct StreamDecoder {
     inner: Decoder<'static>,
     scratch: Vec<u8>,
@@ -231,8 +286,11 @@ mod tests {
 
     #[test]
     fn zstd_bodies_round_trip_and_name_their_length() {
+        let mut reused = ZstdEncoder::new().expect("zstd encoder");
         for payload in payloads().iter().chain([&Vec::new()]) {
             let body = encode_zstd(payload).expect("encode");
+            // A reused context writes the same body.
+            assert_eq!(reused.encode(payload).expect("reused encode"), body);
             let (claimed, _) = read_varint(&body).expect("prefix");
             assert_eq!(claimed, u32::try_from(payload.len()).expect("fits"));
             assert_eq!(decode_zstd(&body, payload.len()).expect("decode"), *payload);

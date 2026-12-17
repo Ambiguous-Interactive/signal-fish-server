@@ -86,6 +86,11 @@ pub enum InvalidReason {
         count: u64,
         first: PayloadSizeViolation,
     },
+    /// A decoded codec receipt (#2058) holds other bytes than its send.
+    PayloadDigestMismatch {
+        count: u64,
+        first: PayloadDigestViolation,
+    },
     /// A raw byte total exceeded the summary integer range.
     PayloadByteTotalOverflow {
         count: u64,
@@ -337,6 +342,32 @@ impl From<u32> for PayloadSizeRule {
     }
 }
 
+/// How the oracle checks each event's payload: its size rule, and in a codec
+/// run (#2058) the payload digests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadRule {
+    pub size: PayloadSizeRule,
+    /// A codec run: every send and every receipt must carry a nonzero
+    /// payload digest, and each receipt's digest must equal its send's. A
+    /// codec body may be smaller than its payload.
+    pub digests: bool,
+}
+
+impl From<PayloadSizeRule> for PayloadRule {
+    fn from(size: PayloadSizeRule) -> Self {
+        Self {
+            size,
+            digests: false,
+        }
+    }
+}
+
+impl From<u32> for PayloadRule {
+    fn from(bytes: u32) -> Self {
+        PayloadSizeRule::Exact(bytes).into()
+    }
+}
+
 /// The first raw size violation, including its direction and event identity.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PayloadSizeViolation {
@@ -348,6 +379,18 @@ pub struct PayloadSizeViolation {
     pub application_bytes: u64,
     pub encoded_frame_body_bytes: u64,
     pub expected_application_bytes: u32,
+}
+
+/// The first codec event whose payload digest is missing or differs from
+/// its send's (#2058). `recipient` is `None` for a send with no digest, and
+/// `sent_digest` is `None` when a receipt has no send.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PayloadDigestViolation {
+    pub sender: String,
+    pub recipient: Option<String>,
+    pub seq: u64,
+    pub sent_digest: Option<u64>,
+    pub received_digest: u64,
 }
 
 /// Observed byte sizes. Empty populations have zero minimum and maximum.
@@ -457,13 +500,15 @@ pub struct RoomRates {
     pub egress: DirectionRate,
 }
 
-/// The rates per room-second of a payload-model run, or `None` for any
-/// other run (its summary keeps its schema).
+/// The rates per room-second of a payload-model or codec run, or `None` for
+/// any other run (its summary keeps its schema).
 pub fn room_rates_for(
     config: &crate::config::RunConfig,
     payload: &PayloadBytes,
 ) -> Option<RoomRates> {
-    config.payload_model?;
+    if config.payload_model.is_none() && config.game_data_codec.is_none() {
+        return None;
+    }
     let measured_seconds = config.duration.as_secs_f64();
     let room_seconds = f64::from(config.rooms) * measured_seconds;
     if room_seconds <= 0.0 {
@@ -2115,7 +2160,7 @@ pub(super) struct RawViolationPositions {
 fn raw_event_evidence(
     records: &RunRecords,
     sent_by_key: &SendIndex<'_>,
-    size_rule: PayloadSizeRule,
+    rule: PayloadRule,
     reasons: &mut Vec<InvalidReason>,
     foreign: Option<&ForeignReceiptTimings>,
 ) -> (PayloadBytes, RawViolationPositions) {
@@ -2128,7 +2173,8 @@ fn raw_event_evidence(
     // The expected size of one event: the rule's size, or under `AsSent`
     // the size of a receipt's own send (a send, and a receipt without a
     // send, have no reference size).
-    let expected_size = |direction: &str, sender: Option<&str>, seq: Option<u64>| match size_rule {
+    let digests = rule.digests;
+    let expected_size = |direction: &str, sender: Option<&str>, seq: Option<u64>| match rule.size {
         PayloadSizeRule::Exact(bytes) => Some(u64::from(bytes)),
         PayloadSizeRule::AsSent if direction == "egress" => sender
             .zip(seq)
@@ -2143,7 +2189,8 @@ fn raw_event_evidence(
                      application: u64,
                      encoded: u64,
                      overflow: bool,
-                     receipt_index: Option<usize>| {
+                     receipt_index: Option<usize>,
+                     compressed: bool| {
         let expected = expected_size(direction, sender, seq);
         let expected_application_bytes = expected
             .and_then(|bytes| u32::try_from(bytes).ok())
@@ -2168,9 +2215,10 @@ fn raw_event_evidence(
                 violation()
             });
         }
-        // Current formats contain the full application value in their body.
+        // Current formats contain the full application value in their body,
+        // except a codec frame (#2058), whose body is the compressed value.
         // Do not infer an envelope size: actual encoded sizes are raw evidence.
-        if encoded < application || encoded == 0 {
+        if (encoded < application && !compressed) || encoded == 0 {
             invalid_bodies.0 += 1;
             invalid_bodies.1.get_or_insert_with(|| {
                 position.body = receipt_index;
@@ -2178,6 +2226,7 @@ fn raw_event_evidence(
             });
         }
     };
+    let mut digest_mismatches = (0_u64, None);
     for sent in &records.sent {
         let phase = match sent.phase {
             Phase::Warmup => &mut evidence.warmup,
@@ -2195,7 +2244,21 @@ fn raw_event_evidence(
             sent.encoded_frame_body_bytes,
             overflow,
             None,
+            digests || sent.payload_digest != 0,
         );
+        // A codec send (#2058) records the digest of its payload.
+        if digests && sent.payload_digest == 0 {
+            digest_mismatches.0 += 1;
+            digest_mismatches
+                .1
+                .get_or_insert_with(|| PayloadDigestViolation {
+                    sender: sent.sender.to_string(),
+                    recipient: None,
+                    seq: sent.seq,
+                    sent_digest: Some(0),
+                    received_digest: 0,
+                });
+        }
     }
     for (ordinal, receipt) in records.receipts.iter().enumerate() {
         let timing = foreign
@@ -2237,7 +2300,32 @@ fn raw_event_evidence(
             receipt.encoded_frame_body_bytes,
             overflow,
             Some(ordinal),
+            digests || receipt.payload_digest != 0,
         );
+        // A decoded codec receipt (#2058) holds exactly its send's bytes. A
+        // digest on either side, or a codec run, needs both to match, and
+        // a codec run needs them nonzero: a dropped digest cannot skip the
+        // check.
+        let sent_digest = sent_by_key
+            .get(&receipt.sender, receipt.seq)
+            .map(|sent| sent.payload_digest);
+        let checked =
+            digests || receipt.payload_digest != 0 || sent_digest.is_some_and(|digest| digest != 0);
+        if checked
+            && (sent_digest != Some(receipt.payload_digest)
+                || (digests && receipt.payload_digest == 0))
+        {
+            digest_mismatches.0 += 1;
+            digest_mismatches
+                .1
+                .get_or_insert_with(|| PayloadDigestViolation {
+                    sender: receipt.sender.to_string(),
+                    recipient: Some(receipt.recipient.to_string()),
+                    seq: receipt.seq,
+                    sent_digest,
+                    received_digest: receipt.payload_digest,
+                });
+        }
     }
     // Unidentified deliveries are structured raw faults rather than fabricated
     // receipt keys. They still contribute observed bytes and size validation.
@@ -2261,6 +2349,7 @@ fn raw_event_evidence(
                 *encoded_frame_body_bytes,
                 overflow,
                 None,
+                false,
             );
         }
     }
@@ -2288,19 +2377,25 @@ fn raw_event_evidence(
             first,
         });
     }
+    if let Some(first) = digest_mismatches.1 {
+        reasons.push(InvalidReason::PayloadDigestMismatch {
+            count: digest_mismatches.0,
+            first,
+        });
+    }
     (evidence, position)
 }
 
 /// A room capture keeps unidentified GameData evidence with its controls.
 pub(super) fn control_payload_evidence(
     records: &RunRecords,
-    size_rule: PayloadSizeRule,
+    rule: PayloadRule,
 ) -> (PayloadBytes, Vec<InvalidReason>) {
     let mut reasons = Vec::new();
     let (payload, _) = raw_event_evidence(
         records,
         &SendIndex::new(&records.sent),
-        size_rule,
+        rule,
         &mut reasons,
         None,
     );
@@ -2335,7 +2430,7 @@ pub fn summarize(
     roster: &[(String, u32)],
     records: &RunRecords,
     generator_lag_bound_us: u64,
-    size_rule: impl Into<PayloadSizeRule>,
+    rule: impl Into<PayloadRule>,
     delivery_class: DeliveryClass,
     churn: &ChurnPlan,
     experiment: Option<Experiment>,
@@ -2345,7 +2440,7 @@ pub fn summarize(
         roster,
         records,
         generator_lag_bound_us,
-        size_rule.into(),
+        rule.into(),
         delivery_class,
         churn,
         experiment,
@@ -2360,7 +2455,7 @@ pub(super) fn summarize_with_foreign(
     roster: &[(String, u32)],
     records: &RunRecords,
     generator_lag_bound_us: u64,
-    size_rule: PayloadSizeRule,
+    rule: PayloadRule,
     delivery_class: DeliveryClass,
     churn: &ChurnPlan,
     experiment: Option<Experiment>,
@@ -2374,7 +2469,7 @@ pub(super) fn summarize_with_foreign(
     let members_of_room = &roster_index.members_of_room;
     let mut reasons = records.faults.clone();
     let (payload_bytes, raw_positions) =
-        raw_event_evidence(records, &sent_by_key, size_rule, &mut reasons, foreign);
+        raw_event_evidence(records, &sent_by_key, rule, &mut reasons, foreign);
     churn_evidence(churn, room_of, records, &mut reasons);
     if !records.join_failures.is_empty() {
         reasons.push(InvalidReason::JoinFailed {
@@ -8685,6 +8780,7 @@ mod coverage_tests {
                     application_bytes: 96,
                     encoded_frame_body_bytes: 150,
                     phase: send.phase,
+                    payload_digest: 0,
                 });
                 records.gaps.push(GapEvent {
                     sender: sender.clone(),

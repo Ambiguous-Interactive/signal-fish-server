@@ -2249,6 +2249,39 @@ fn external_host_evidence_env_rejects_missing_and_malformed_files() {
     }
 }
 
+/// #2058: `CAPACITY_RUNNER_CODEC` names a codec arm and gives a spawned
+/// `v3-compact` server the codec switch; `none` and an unset variable keep
+/// plain frames, and an unknown name is refused.
+#[test]
+#[serial_test::serial]
+fn codec_env_names_an_arm() {
+    let parse = |codec: Option<&str>| {
+        std::env::set_var("CAPACITY_RUNNER_ENCODING", "v3-compact");
+        if let Some(codec) = codec {
+            std::env::set_var("CAPACITY_RUNNER_CODEC", codec);
+        }
+        let result = RunConfig::from_env();
+        std::env::remove_var("CAPACITY_RUNNER_CODEC");
+        std::env::remove_var("CAPACITY_RUNNER_ENCODING");
+        result
+    };
+    for (raw, arm) in [
+        ("zstd", config::CodecArm::Zstd),
+        ("zstd_stream", config::CodecArm::ZstdStream),
+    ] {
+        let config = parse(Some(raw)).expect("codec arm");
+        assert_eq!(config.game_data_codec, Some(arm));
+        assert_eq!(config.server_overlay, RunConfig::codec_overlay());
+    }
+    for raw in [Some("none"), None] {
+        let config = parse(raw).expect("no codec");
+        assert_eq!(config.game_data_codec, None);
+        assert_eq!(config.server_overlay, RunConfig::compact_overlay());
+    }
+    let error = parse(Some("xor_zstd")).expect_err("unknown codec");
+    assert!(error.contains("CAPACITY_RUNNER_CODEC"), "{error}");
+}
+
 /// #2058: `CAPACITY_RUNNER_PAYLOAD_MODEL` names a preset; an unknown name is
 /// refused, and an unset variable keeps the ledger payloads.
 #[test]
@@ -2827,6 +2860,188 @@ async fn payload_model_cells_deliver_model_frames_and_replay() {
         );
         assert!(!fixed.valid, "{label}");
     }
+}
+
+/// #2058: a codec cell sends every payload in a codec frame. Receivers
+/// decode each body; each decoded receipt's digest equals its send's, so the
+/// receipt holds the send's exact bytes. Model payloads compress to a small
+/// share of their size, the summary reports rates per room-second, and
+/// replay reproduces it. A receipt with other bytes invalidates the replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn codec_cells_deliver_exact_decoded_payloads_and_replay() {
+    use config::CodecArm;
+    use game_model::ModelPreset;
+    for (codec, model) in [
+        (CodecArm::Zstd, None),
+        (CodecArm::ZstdStream, None),
+        (CodecArm::Zstd, Some(ModelPreset::Static)),
+        (CodecArm::ZstdStream, Some(ModelPreset::Static)),
+    ] {
+        let label = format!("{codec:?}/{model:?}");
+        let mut config = wire_correctness_config(Encoding::V3Compact);
+        config.game_data_codec = Some(codec);
+        config.server_overlay = RunConfig::codec_overlay();
+        config.payload_model = model;
+        config.payload_bytes = 1_024;
+        config.duration = Duration::from_secs(2);
+        let (outcome, output, _first_attempt) =
+            run_cell_with_host_pause_retry(config.clone()).await;
+        assert!(
+            outcome.summary.valid,
+            "{label}: {:?}",
+            outcome.summary.reasons
+        );
+        let manifest = artifacts::read_manifest(output.path()).expect("manifest");
+        assert_eq!(manifest.schema_version, 16, "{label}");
+        assert_eq!(manifest.config.game_data_codec, Some(codec));
+        let records = artifacts::read_records(output.path()).expect("raw events");
+        let fan_out = config::count_usize(config.players_per_room - 1);
+        assert_eq!(records.receipts.len(), records.sent.len() * fan_out);
+        let digests: BTreeMap<(&str, u64), u64> = records
+            .sent
+            .iter()
+            .map(|sent| ((sent.sender.as_str(), sent.seq), sent.payload_digest))
+            .collect();
+        assert!(digests.values().all(|digest| *digest != 0), "{label}");
+        for receipt in &records.receipts {
+            assert_eq!(
+                Some(&receipt.payload_digest),
+                digests.get(&(receipt.sender.as_str(), receipt.seq)),
+                "{label}: {receipt:?}"
+            );
+        }
+        let measured = &outcome.summary.payload_bytes.measured;
+        let application = measured.egress.application.total_bytes;
+        let encoded = measured.egress.encoded_frame_body.total_bytes;
+        // Padding and model frames both compress: a stream of static
+        // snapshots to a few percent, one zstd frame each to about 15%.
+        let bound = match (codec, model) {
+            (CodecArm::ZstdStream, Some(_)) => application / 10,
+            (CodecArm::Zstd, Some(_)) => application / 4,
+            (_, None) => application / 5,
+        };
+        assert!(
+            encoded < bound,
+            "{label}: {encoded} encoded of {application} bytes"
+        );
+        let rates = outcome.summary.room_rates.expect("room rates");
+        assert_eq!(rates.rooms, 1, "{label}");
+        let replay = artifacts::replay(output.path()).expect("codec replay");
+        assert_eq!(
+            serde_json::to_value(replay).expect("replay JSON"),
+            serde_json::to_value(&outcome.summary).expect("summary JSON"),
+            "{label}"
+        );
+
+        // Tamper: one receipt with other decoded bytes.
+        let tampered = tempfile::tempdir().expect("tampered run");
+        std::fs::copy(
+            output.path().join(artifacts::MANIFEST_FILE),
+            tampered.path().join(artifacts::MANIFEST_FILE),
+        )
+        .expect("copy manifest");
+        // One receipt with other bytes, one receipt whose digest is gone,
+        // and a run whose digests are all gone: each is invalid.
+        let mut other_bytes = records.clone();
+        other_bytes.receipts[0].payload_digest ^= 1;
+        let mut dropped = records.clone();
+        dropped.receipts[0].payload_digest = 0;
+        let mut stripped = records.clone();
+        for sent in &mut stripped.sent {
+            sent.payload_digest = 0;
+        }
+        for receipt in &mut stripped.receipts {
+            receipt.payload_digest = 0;
+        }
+        let events = config::count_u64(records.sent.len() + records.receipts.len());
+        for (case, changed, count) in [
+            ("other bytes", other_bytes, 1),
+            ("dropped digest", dropped, 1),
+            ("stripped digests", stripped, events),
+        ] {
+            artifacts::write_deliveries(tampered.path(), &changed).expect("tampered deliveries");
+            let replay = artifacts::replay(tampered.path()).expect("tampered replay");
+            assert!(!replay.valid, "{label}: {case}");
+            assert!(
+                replay.reasons.iter().any(|reason| matches!(
+                    reason,
+                    oracle::InvalidReason::PayloadDigestMismatch { count: found, .. }
+                        if *found == count
+                )),
+                "{label}: {case}: {:?}",
+                replay.reasons
+            );
+        }
+    }
+}
+
+/// #2058: a codec run needs `v3-compact`, the codec switch, and for
+/// `zstd_stream` the reliable class and churn none; any other setting is
+/// refused before a spawn. An external server without the switch refuses
+/// the codec in the handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn codec_mismatches_are_refused() {
+    use config::CodecArm;
+    let probe = tempfile::tempdir().expect("refusal probe");
+    let mut config = scenario_config(Encoding::V3Compact);
+    config.output_dir = probe.path().join("not-created");
+    config.game_data_codec = Some(CodecArm::ZstdStream);
+    config.server_overlay = RunConfig::codec_overlay();
+    let refuse = |mismatch: RunConfig, wanted: &'static str| async move {
+        let error = runner::run(mismatch).await.expect_err(wanted);
+        assert!(error.contains(wanted), "{error}");
+    };
+    let mut mismatch = config.clone();
+    mismatch.encoding = Encoding::V3MessagePack;
+    mismatch.server_overlay = RunConfig::default_server_overlay();
+    refuse(mismatch, "a codec run requires encoding \"v3-compact\"").await;
+    let mut mismatch = config.clone();
+    mismatch.delivery_class = DeliveryClass::Latest;
+    refuse(
+        mismatch,
+        "a zstd_stream run requires delivery class \"reliable\"",
+    )
+    .await;
+    let mut mismatch = config.clone();
+    mismatch.churn = ChurnSchedule::reconnect_burst_default();
+    refuse(mismatch, "a zstd_stream run requires churn none").await;
+    let mut mismatch = config.clone();
+    mismatch.server_overlay = RunConfig::compact_overlay();
+    refuse(mismatch, "protocol.enable_game_data_codecs").await;
+    let mut mismatch = config.clone();
+    mismatch.rooms = 200;
+    mismatch.players_per_room = 16;
+    refuse(mismatch, "zstd_stream codec state").await;
+    assert!(!probe.path().join("not-created").exists());
+
+    // The external server has compact frames but no codecs.
+    let server =
+        websocket_test_helpers::server_process::spawn_server(RunConfig::compact_overlay()).await;
+    let output = tempfile::tempdir().expect("output");
+    let mut config = wire_correctness_config(Encoding::V3Compact);
+    config.endpoint = Some(format!("ws://127.0.0.1:{}", server.port));
+    config.output_dir = output.path().to_path_buf();
+    config.game_data_codec = Some(CodecArm::Zstd);
+    let outcome = runner::run(config)
+        .await
+        .unwrap_or_else(|error| panic!("the run must reach the handshake: {error}"));
+    assert!(!outcome.summary.valid);
+    let failures = outcome
+        .summary
+        .reasons
+        .iter()
+        .find_map(|reason| match reason {
+            oracle::InvalidReason::JoinFailed { failures } => Some(failures.join("\n")),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no join failure: {:?}", outcome.summary.reasons));
+    assert!(
+        failures.contains("did not accept the requested game-data codec")
+            && failures.contains("SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true"),
+        "{failures}"
+    );
 }
 
 /// #2058: a payload-model run needs `v3-compact`, jittered sends and the
@@ -3988,6 +4203,7 @@ fn a_duplicate_delivery_invalidates_the_run_naming_the_duplicate() {
         epoch: 1,
         server_seq: 2,
         received_us: 999,
+        payload_digest: 0,
     };
     records.receipts.push(duplicate);
     let summary = oracle::summarize(
@@ -4032,6 +4248,7 @@ fn a_misrouted_cross_room_delivery_invalidates_the_run() {
         epoch: 1,
         server_seq: 1,
         received_us: 999,
+        payload_digest: 0,
     });
     let summary = oracle::summarize(
         &context.plans,
@@ -4540,6 +4757,7 @@ fn experiment_complete_records(plans: &[SenderPlan]) -> RunRecords {
                 intended_us: send.intended_us,
                 sent_us: send.intended_us + 5,
                 phase: send.phase,
+                payload_digest: 0,
             });
         }
     }
@@ -4560,6 +4778,7 @@ fn experiment_complete_records(plans: &[SenderPlan]) -> RunRecords {
                     epoch: 1,
                     server_seq: send.seq + 1,
                     received_us: send.intended_us + 8,
+                    payload_digest: 0,
                 });
             }
         }
@@ -4703,6 +4922,7 @@ fn a_payload_from_the_opaque_sender_is_the_leak_class() {
         epoch: 1,
         server_seq: 3,
         received_us: 10,
+        payload_digest: 0,
     });
     let summary = oracle::summarize(
         &context.plans,
@@ -6174,6 +6394,7 @@ fn churned_records(context: &UnitContext, churn: &ChurnPlan) -> RunRecords {
             intended_us: send.intended_us,
             sent_us: send.intended_us + 5,
             phase: send.phase,
+            payload_digest: 0,
         });
         // Every co-room peer receives every send exactly once, one after the
         // next, stamped with the sender's per-epoch stream coordinates.
@@ -6187,6 +6408,7 @@ fn churned_records(context: &UnitContext, churn: &ChurnPlan) -> RunRecords {
                 epoch,
                 server_seq: epoch_ledger + 1,
                 received_us: send.intended_us + 8,
+                payload_digest: 0,
             });
         }
     }
@@ -6250,6 +6472,7 @@ fn a_stale_epoch_delivery_after_the_senders_rejoin_is_a_misroute() {
         epoch: 1,
         server_seq: 1,
         received_us: reconnect_us + 10,
+        payload_digest: 0,
     });
     let summary = oracle::summarize(
         &context.plans,
@@ -6423,6 +6646,7 @@ fn a_below_tail_delivery_after_the_recipients_rejoin_is_a_misroute() {
         epoch: 1,
         server_seq: 2,
         received_us: 300,
+        payload_digest: 0,
     });
     let summary = oracle::summarize(
         &context.plans,
@@ -6602,6 +6826,7 @@ fn replacement_records(plans: &[SenderPlan], churn: &ChurnPlan) -> RunRecords {
             intended_us: *intended_us,
             sent_us: fanout_us,
             phase: scheduled.phase,
+            payload_digest: 0,
         });
         for recipient in plans {
             if recipient.name == plan.name {
@@ -6621,6 +6846,7 @@ fn replacement_records(plans: &[SenderPlan], churn: &ChurnPlan) -> RunRecords {
                 epoch: *epoch,
                 server_seq: *coord,
                 received_us: fanout_us + 3,
+                payload_digest: 0,
             });
         }
     }
@@ -7248,6 +7474,7 @@ fn a_member_omitted_from_the_rejoin_snapshot_is_floored_by_send_times() {
             intended_us: send.intended_us,
             sent_us: send.intended_us + 5,
             phase: send.phase,
+            payload_digest: 0,
         });
         // The viewer's seat admits only the post-rejoin sends.
         let received = if send.intended_us + 5 > 250_000 {
@@ -7271,6 +7498,7 @@ fn a_member_omitted_from_the_rejoin_snapshot_is_floored_by_send_times() {
                 epoch: 1,
                 server_seq: send.seq + 1,
                 received_us,
+                payload_digest: 0,
             });
         }
         // A frame whose recorded send time fell behind the rejoin instant
@@ -7289,6 +7517,7 @@ fn a_member_omitted_from_the_rejoin_snapshot_is_floored_by_send_times() {
                 epoch: 1,
                 server_seq: 2,
                 received_us: 305_000,
+                payload_digest: 0,
             });
         }
     }
@@ -7357,6 +7586,7 @@ fn a_member_omitted_from_the_rejoin_snapshot_is_floored_by_send_times() {
             intended_us: send.intended_us,
             sent_us: send.intended_us + 5,
             phase: send.phase,
+            payload_digest: 0,
         });
         let received = if send.seq >= 3 {
             Some(("r0p0", send.intended_us + 8))
@@ -7379,6 +7609,7 @@ fn a_member_omitted_from_the_rejoin_snapshot_is_floored_by_send_times() {
                 epoch: 1,
                 server_seq: send.seq + 1,
                 received_us,
+                payload_digest: 0,
             });
         }
         // A frame whose recorded send time fell behind the rejoin instant
@@ -7397,6 +7628,7 @@ fn a_member_omitted_from_the_rejoin_snapshot_is_floored_by_send_times() {
                 epoch: 1,
                 server_seq: 2,
                 received_us: 305_000,
+                payload_digest: 0,
             });
         }
     }
@@ -7497,6 +7729,7 @@ fn a_snapshot_tail_resolves_to_the_exact_incarnation_of_its_player_id() {
             intended_us: send.intended_us,
             sent_us: send.intended_us + 5,
             phase: send.phase,
+            payload_digest: 0,
         });
         // r0p2 stayed seated through the storm: it receives every send.
         log.push_receipt(ReceiptEvent {
@@ -7508,6 +7741,7 @@ fn a_snapshot_tail_resolves_to_the_exact_incarnation_of_its_player_id() {
             epoch,
             server_seq,
             received_us: send.intended_us + 8,
+            payload_digest: 0,
         });
         // The viewer's seat admits the second-incarnation sends fanned out
         // after it (server 2 and 3); server 1 is behind the snapshot tail.
@@ -7521,6 +7755,7 @@ fn a_snapshot_tail_resolves_to_the_exact_incarnation_of_its_player_id() {
                 epoch: 2,
                 server_seq,
                 received_us: send.intended_us + 8,
+                payload_digest: 0,
             });
         }
     }
@@ -7631,6 +7866,7 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         payload_bytes: 96,
         payload_shape: config::PayloadShape::Padding,
         payload_model: None,
+        game_data_codec: None,
         send_rate_per_sender: 20.0,
         send_alignment: config::SendAlignment::Jittered,
         delivery_class: DeliveryClass::Reliable,
@@ -7902,6 +8138,7 @@ fn complete_records_into(plans: &[SenderPlan], log: EventLog) -> RunRecords {
                 intended_us: send.intended_us,
                 sent_us: send.intended_us + 5,
                 phase: send.phase,
+                payload_digest: 0,
             });
         }
     }
@@ -7922,6 +8159,7 @@ fn complete_records_into(plans: &[SenderPlan], log: EventLog) -> RunRecords {
                     epoch: 1,
                     server_seq: send.seq + 1,
                     received_us: send.intended_us + 8,
+                    payload_digest: 0,
                 });
             }
         }

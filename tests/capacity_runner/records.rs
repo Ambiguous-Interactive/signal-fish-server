@@ -37,6 +37,11 @@ pub struct SentEvent<Name = ReceiptName> {
     /// Actual encoded WebSocket message body size, excluding WebSocket headers.
     pub encoded_frame_body_bytes: u64,
     pub phase: Phase,
+    /// A digest of the application payload in a codec run (#2058), so the
+    /// oracle can prove that each decoded receipt holds its send's exact
+    /// bytes. 0 in any other run, and then not serialized.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub payload_digest: u64,
 }
 
 /// An event identity shared within one collected or replayed run.
@@ -134,6 +139,7 @@ impl ReceiptNames {
             application_bytes: sent.application_bytes,
             encoded_frame_body_bytes: sent.encoded_frame_body_bytes,
             phase: sent.phase,
+            payload_digest: sent.payload_digest,
         }
     }
 
@@ -158,6 +164,7 @@ impl ReceiptNames {
             received_us: receipt.received_us,
             application_bytes: receipt.application_bytes,
             encoded_frame_body_bytes: receipt.encoded_frame_body_bytes,
+            payload_digest: receipt.payload_digest,
         }
     }
 }
@@ -180,6 +187,25 @@ pub struct ReceiptEvent<Name = ReceiptName> {
     pub application_bytes: u64,
     /// Actual encoded WebSocket message body size, excluding WebSocket headers.
     pub encoded_frame_body_bytes: u64,
+    /// The digest of the decoded payload in a codec run (#2058); see
+    /// [`SentEvent::payload_digest`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub payload_digest: u64,
+}
+
+// Serde passes the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// The digest of one application payload in a codec run (#2058). It is
+/// never 0, which marks a run without digests.
+pub fn payload_digest(payload: &[u8]) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write(payload);
+    hasher.finish().max(1)
 }
 
 /// One declared churn action a peer task performed: its socket closed for
@@ -2219,6 +2245,7 @@ mod tests {
                 received_us: 42,
                 application_bytes: 96,
                 encoded_frame_body_bytes: 250,
+                payload_digest: 0,
             });
         }
         for (sender, seq, epoch) in [
@@ -2236,6 +2263,7 @@ mod tests {
                 application_bytes: 96,
                 encoded_frame_body_bytes: 150,
                 phase: Phase::Measured,
+                payload_digest: 0,
             });
         }
         let collected = log.take_records();
@@ -2365,6 +2393,7 @@ mod tests {
             application_bytes: 96,
             encoded_frame_body_bytes: 150,
             phase: Phase::Measured,
+            payload_digest: 0,
         }));
         let output = tempfile::tempdir().expect("gap artifacts");
         crate::artifacts::write_deliveries(output.path(), &records).expect("write gaps");
@@ -2802,6 +2831,7 @@ mod tests {
             received_us: 10 + seq,
             application_bytes: 96,
             encoded_frame_body_bytes: 250,
+            payload_digest: 0,
         }
     }
 
