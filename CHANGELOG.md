@@ -19,7 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   sender's last reset; the server reports each withheld frame as an `unsupported_format` gap. `GameDataCodecResync` asks a sender for a new
   reset, at most once a second for each requester and sender. `PlayerInfo` and `SpectatorInfo` carry each member's codec ids and format to codec
   recipients, and a codec spectator takes a room index (a room that used every index refuses it with `ROOM_FULL`). New Prometheus counters count
-  relayed, withheld and resync traffic. With the switch off, no wire byte changes (#2057).
+  relayed, withheld and resync traffic. With the switch off, no wire byte changes (#2057). `docs/protocol.md` gives the SDK limits that the
+  server does not read: a codec body decodes to at most `ProtocolInfo.max_outbound_message_size` (8 MiB when absent), a batch holds at most
+  4,096 messages, and a sender never codec-encodes a larger payload (it can send one without a codec only within the server's own size limits).
+  A failed `zstd_stream` body starts a stream recovery, and of the gap reasons only `unsupported_format` does: the others cover only `latest`
+  and `volatile` frames, which never use `zstd_stream` (#2057).
 
 ### Changed
 
