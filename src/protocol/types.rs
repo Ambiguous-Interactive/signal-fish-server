@@ -538,6 +538,10 @@ pub struct ProtocolInfoPayload {
     /// inert and is not advertised. Absent when the deployment configures no
     /// `security.max_game_data_bytes`, which preserves both the frozen v2
     /// wire contract and the default no-knob v3 shape.
+    ///
+    /// A connection that negotiated `game_data_codecs` gets every
+    /// negotiable encoding with the ceiling the server applies: the
+    /// configured cap, else `security.max_message_size` (#2057).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_data_limits: Option<Vec<GameDataLimitPayload>>,
     /// The codec ids that the server accepts from this connection (#2057).
@@ -576,6 +580,38 @@ impl GameDataLimitPayload {
             })
             .collect();
         (!disclosed.is_empty()).then_some(disclosed)
+    }
+
+    /// The payload ceiling that the server applies to each format a
+    /// connection can negotiate, in canonical encoding order (#2057): the
+    /// configured per-encoding cap, else the frame cap
+    /// `security.max_message_size`. A connection that negotiated
+    /// `game_data_codecs` gets this full list, so a codec sender can keep
+    /// each compressed body within the limit that the server applies.
+    /// Config validation keeps every configured cap at or below the frame
+    /// cap; the entry is also clamped to it, so a config that skipped
+    /// validation never advertises more than the transport accepts.
+    #[must_use]
+    pub fn effective_for(
+        limits: Option<&crate::config::GameDataBytesLimits>,
+        max_message_size: usize,
+        supported_formats: &[GameDataEncoding],
+    ) -> Vec<Self> {
+        [
+            GameDataEncoding::Json,
+            GameDataEncoding::MessagePack,
+            GameDataEncoding::Rkyv,
+            GameDataEncoding::Protobuf,
+        ]
+        .into_iter()
+        .filter(|encoding| supported_formats.contains(encoding))
+        .map(|encoding| Self {
+            encoding,
+            max_bytes: limits
+                .and_then(|limits| limits.cap_for(encoding))
+                .map_or(max_message_size, |cap| cap.min(max_message_size)),
+        })
+        .collect()
     }
 }
 
@@ -629,6 +665,58 @@ mod tests {
     use super::*;
     use jiff::Timestamp;
     use serde_json::json;
+
+    #[test]
+    fn effective_limits_fill_every_supported_format_with_the_frame_cap() {
+        let supported = [GameDataEncoding::Json, GameDataEncoding::MessagePack];
+        let limit = |encoding, max_bytes| GameDataLimitPayload {
+            encoding,
+            max_bytes,
+        };
+        assert_eq!(
+            GameDataLimitPayload::effective_for(None, 65_536, &supported),
+            vec![
+                limit(GameDataEncoding::Json, 65_536),
+                limit(GameDataEncoding::MessagePack, 65_536),
+            ],
+        );
+        let configured = crate::config::GameDataBytesLimits {
+            message_pack: Some(2_048),
+            rkyv: Some(1_024),
+            ..Default::default()
+        };
+        // The configured cap wins for its format, the frame cap fills the
+        // rest, and a cap on an unsupported format is not listed.
+        assert_eq!(
+            GameDataLimitPayload::effective_for(Some(&configured), 32_768, &supported),
+            vec![
+                limit(GameDataEncoding::Json, 32_768),
+                limit(GameDataEncoding::MessagePack, 2_048),
+            ],
+        );
+        // A cap above the frame cap (config validation refuses it) is
+        // clamped to the frame cap.
+        let oversized = crate::config::GameDataBytesLimits {
+            json: Some(131_072),
+            ..Default::default()
+        };
+        assert_eq!(
+            GameDataLimitPayload::effective_for(Some(&oversized), 65_536, &supported),
+            vec![
+                limit(GameDataEncoding::Json, 65_536),
+                limit(GameDataEncoding::MessagePack, 65_536),
+            ],
+        );
+        // Canonical order, whatever the order of the supported list.
+        let reversed = [GameDataEncoding::Protobuf, GameDataEncoding::Json];
+        assert_eq!(
+            GameDataLimitPayload::effective_for(None, 100, &reversed),
+            vec![
+                limit(GameDataEncoding::Json, 100),
+                limit(GameDataEncoding::Protobuf, 100),
+            ],
+        );
+    }
 
     #[test]
     fn direct_endpoint_accepts_only_usable_direct_targets() {
