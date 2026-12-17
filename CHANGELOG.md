@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-17
+
 ### Added
 
 - The library has a codec for compact game-data frames (`protocol::compact`) and their token-binding tag (`security::token_binding`), and
@@ -2543,7 +2545,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Optional TLS/mTLS support via `rustls` (`tls` feature).
 - Optional legacy full-mesh mode (`legacy-fullmesh` feature).
 
-[Unreleased]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.16.2...HEAD
+[Unreleased]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.16.3...HEAD
+[0.16.3]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.16.2...v0.16.3
 [0.16.2]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.15.0...v0.16.0
