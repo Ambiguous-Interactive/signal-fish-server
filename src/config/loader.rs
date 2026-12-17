@@ -1434,6 +1434,45 @@ mod tests {
             ]
         );
     }
+
+    /// #2049: a loaded config turns compact game data on when no source sets
+    /// it, so the codec switch alone validates. An explicit `false` still
+    /// wins, and then the codec switch fails startup.
+    #[test]
+    fn codec_switch_alone_validates_because_compact_defaults_on() {
+        let loaded = config_with_env(&[]);
+        assert!(loaded.protocol.enable_compact_game_data);
+        assert!(!loaded.protocol.enable_game_data_codecs);
+
+        let from_env =
+            config_with_env(&[("SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS", "true")]);
+        let from_file =
+            finalize_with_security_doc(r#"{"protocol":{"enable_game_data_codecs":true}}"#)
+                .expect("a codec-only protocol document loads");
+        for (source, mut config) in [("env", from_env), ("file", from_file)] {
+            assert!(config.protocol.enable_compact_game_data, "{source}");
+            assert!(config.protocol.enable_game_data_codecs, "{source}");
+            config.security.require_metrics_auth = false;
+            if let Err(error) = validate_config_security(&config) {
+                panic!("{source}: the codec switch alone must validate: {error}");
+            }
+        }
+
+        let mut off = config_with_env(&[
+            ("SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA", "false"),
+            ("SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS", "true"),
+        ]);
+        assert!(!off.protocol.enable_compact_game_data);
+        off.security.require_metrics_auth = false;
+        let error = validate_config_security(&off)
+            .expect_err("codecs with compact explicitly off must fail startup");
+        assert!(
+            error.to_string().contains(
+                "protocol.enable_game_data_codecs needs protocol.enable_compact_game_data"
+            ),
+            "{error}"
+        );
+    }
     /// Write one connect-token key file with the given contents.
     fn write_key_file(contents: &str) -> tempfile::TempDir {
         let dir = tempfile::Builder::new()

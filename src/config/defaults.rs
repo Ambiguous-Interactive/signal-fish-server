@@ -162,6 +162,13 @@ pub const fn default_enable_message_pack_game_data() -> bool {
     true
 }
 
+/// Compact game data is on by default (#2049): the #2014 measurement
+/// accepted compact frames. A client that does not request
+/// `compact_game_data` gets the same frames as with the switch off.
+pub const fn default_enable_compact_game_data() -> bool {
+    true
+}
+
 /// SDK platform/version enforcement is OPT-IN (issue #136, F6): with the
 /// old `true` default, the prepopulated platform list made a default-config
 /// server reject every client that did not claim to be one of the known

@@ -1001,6 +1001,8 @@ pub(super) async fn run_with_capture(
                     .to_string(),
             );
         }
+        // The server turns compact on by default (#2049), but the overlay
+        // must still set it, so that the manifest records the switch.
         if protocol_switch("enable_compact_game_data") != Some(true) {
             return Err(
                 "encoding \"v3-compact\" requires the server overlay to enable \

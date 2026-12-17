@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- `protocol.enable_compact_game_data` now defaults to `true`: the #2049 window 15 measurement accepted compact frames by the #2014 rule. A client that does not request
+  `compact_game_data` sees no change, `protocol.enable_game_data_codecs` alone now passes startup, and the v3 startup check of `protocol.room_code_length` against
+  `security.max_outbound_message_size` reserves 26 more bytes (#2049).
+
 ## [0.16.3] - 2026-12-17
 
 ### Added

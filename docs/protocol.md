@@ -744,7 +744,7 @@ and recipient-close rules as broadcast.
 ### Compact game data
 
 Compact frames (#2049) carry game data in fewer bytes. The server offers the `compact_game_data` capability only when `protocol.enable_compact_game_data` is on (default
-off). A v3 client requests the token in `Authenticate.requested_capabilities`. The capability applies only after `ProtocolInfo.capabilities` echoes it. A v2 connection never gets it.
+on). A v3 client requests the token in `Authenticate.requested_capabilities`. The capability applies only after `ProtocolInfo.capabilities` echoes it. A v2 connection never gets it.
 
 After the echo, the server sends every relayed game-data message to that connection as a compact frame. The source can be a text `GameData`, a binary frame, or another compact
 frame. Every binary frame that the client sends is a compact frame. The client can still send text `GameData`. Other room members see no change: v2, v3 JSON and v3 binary-map
@@ -850,7 +850,7 @@ K = 00 01 02 ... 1f, sequence 258, frame 05 07 81 a1 78 01, no fingerprint:
 ### Game-data codecs
 
 Codec frames (#2057) are compact frames with a compressed body. The server offers the `game_data_codecs` capability only when `protocol.enable_game_data_codecs` is on (default
-off). The switch needs `protocol.enable_compact_game_data`. With the switch off, no byte on the wire changes.
+off). The switch needs `protocol.enable_compact_game_data` (default on). With the switch off, no byte on the wire changes.
 
 **Negotiation.** A client requests both `compact_game_data` and `game_data_codecs` in `Authenticate.requested_capabilities`. It lists the codec ids that it decodes in
 `Authenticate.game_data_codecs`. The server ignores unknown and reserved ids. When compact frames are negotiated and at least one id is known, `ProtocolInfo.capabilities` echoes

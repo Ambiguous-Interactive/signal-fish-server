@@ -667,9 +667,10 @@ impl RunConfig {
     }
 
     /// The `v3-compact` cells' spawned-server posture (#2049):
-    /// [`Self::default_server_overlay`] plus the opt-in compact game-data
-    /// switch. The runner refuses a `v3-compact` run whose overlay does not
-    /// enable it.
+    /// [`Self::default_server_overlay`] plus the compact game-data switch.
+    /// The server turns the switch on by default, but the overlay sets it so
+    /// that the manifest records it. The runner refuses a `v3-compact` run
+    /// whose overlay does not enable it.
     pub fn compact_overlay() -> Value {
         let mut overlay = Self::default_server_overlay();
         overlay["protocol"]["enable_compact_game_data"] = Value::Bool(true);
@@ -1025,7 +1026,7 @@ impl RunConfig {
     /// (`v2-json` | `v3-json` | `v3-msgpack` | `v3-compact`; a `v3-compact`
     /// run needs a server with `protocol.enable_compact_game_data` on, which
     /// the spawned server gets from [`Self::compact_overlay`] and an external
-    /// one from `SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true`),
+    /// one by default or from `SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA=true`),
     /// `PAYLOAD_BYTES`, `PAYLOAD_SHAPE` (`padding` |
     /// `float-heavy`), `PAYLOAD_MODEL` (`static` | `browser` | `active`: the
     /// game-like payload model of #2058, see `game_model.rs`; it needs
