@@ -20,8 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reset, at most once a second for each requester and sender. `PlayerInfo` and `SpectatorInfo` carry each member's codec ids and format to codec
   recipients, and a codec spectator takes a room index (a room that used every index refuses it with `ROOM_FULL`). New Prometheus counters count
   relayed, withheld and resync traffic. With the switch off, no wire byte changes (#2057). `docs/protocol.md` gives the SDK limits that the server
-  does not read: a body decodes to at most `ProtocolInfo.max_outbound_message_size` (8 MiB when absent), a batch holds at most 4,096 messages, and
-  a sender sends a larger payload without a codec (#2057).
+  does not read: a codec body decodes to at most `ProtocolInfo.max_outbound_message_size` (8 MiB when absent), a batch holds at most 4,096
+  messages, and a sender sends a larger payload without a codec (#2057).
 
 ### Changed
 

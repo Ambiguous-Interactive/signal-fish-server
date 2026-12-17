@@ -957,11 +957,12 @@ room index. Reset with a basis at or above `by`.
 - After your own join or reconnect, send a reset before the first `zstd_stream` frame. Do this before the application sees `RoomJoined` or `Reconnected`.
 - On `GameDataCodecResyncRequested`, reset with a basis at or above `by`.
 - Clear the decoder state of a sender at each reset frame from it, and at each new incarnation of it.
-- Set a cap on the decoded size of each body: `ProtocolInfo.max_outbound_message_size`, or 8 MiB when `ProtocolInfo` gives none. A body that decodes above the cap, a batch
-  body with more than 4,096 messages, and a body that does not decode are protocol violations by the sender. Drop the frame. A failed `zstd` body affects only its own frame. A
-  failed `zstd_stream` body starts a stream recovery: the next stream frames can depend on it.
-- Apply the same limits when you send. Never codec-encode a payload or a batch whose decoded size is above the cap: send the payload without a codec, where the server's own
-  size limit applies as before. Flush a batch before it would pass the cap or 4,096 messages.
+- Set a cap on the decoded size of each codec body: `ProtocolInfo.max_outbound_message_size`, or 8 MiB when `ProtocolInfo` gives none. A codec body that decodes above the
+  cap, a batch body with more than 4,096 messages, and a codec body that does not decode are protocol violations by the sender. Drop the frame. A failed `zstd` body affects
+  only its own frame. A failed `zstd_stream` body starts a stream recovery: the next stream frames can depend on it. The cap applies only to codec bodies: a payload without a
+  codec meets the server's own size limits, as it does without codecs.
+- Apply the same limits when you send. Never codec-encode a payload or a batch whose decoded size is above the cap: send the payload without a codec. Flush a batch before it
+  would pass the cap or 4,096 messages.
 - **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on a `DeliveryReport` gap from it while you hold its `zstd_stream` decoder
   state. A gap does not tell you which frames were stream frames, and a later stream frame can depend on a missing one. In a recovery, drop the sender's decoder state, ignore
   its `zstd_stream` frames up to its next reset frame, and send `GameDataCodecResync` for it. Keep at most one recovery for each sender incarnation. If no reset frame from the
