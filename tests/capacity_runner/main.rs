@@ -2995,10 +2995,29 @@ fn payload_corpus_env_loads_a_capture() {
         result
     };
     let config = parse(&capture, None).expect("corpus");
+    config
+        .validate_planned_record_budget()
+        .expect("a loaded corpus admits its schedule");
+    // A replayed manifest can record any spec: one that no capture can
+    // produce is refused before the schedule is built.
+    for (broken_track, wanted) in [(None, "has no tracks"), (Some(1), "track 1 has no frames")] {
+        let mut broken = config.clone();
+        let spec = broken.payload_corpus.as_mut().expect("corpus spec");
+        match broken_track {
+            None => spec.tracks.clear(),
+            Some(index) => spec.tracks[index].frames = 0,
+        }
+        let error = broken
+            .validate_planned_record_budget()
+            .expect_err("a broken corpus spec");
+        assert!(error.contains(wanted), "{wanted}: {error}");
+    }
+    let bytes = std::fs::read(&capture).expect("capture bytes");
     let spec = config.payload_corpus.expect("corpus spec");
     assert_eq!(spec.tracks.len(), 3);
     assert_eq!(spec.tracks[0].frames, 30);
-    assert_eq!(spec.sha256.len(), 64);
+    // The digest names the bytes that supplied the frames.
+    assert_eq!(spec.sha256, diagnostics::sha256_bytes(&bytes));
     let config = parse(&capture, Some(" EHS4 ,")).expect("corpus without EHS4");
     let spec = config.payload_corpus.expect("corpus spec");
     assert_eq!(spec.exclude_tags, vec!["EHS4".to_string()]);

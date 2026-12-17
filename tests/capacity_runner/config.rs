@@ -903,6 +903,9 @@ impl RunConfig {
     }
 
     pub fn validate_planned_record_budget(&self) -> Result<u64, String> {
+        if let Some(corpus) = &self.payload_corpus {
+            corpus.validate()?;
+        }
         if self.uses_ledger_payloads() {
             if !self.send_rate_per_sender.is_finite() || self.send_rate_per_sender <= 0.0 {
                 return Err("send rate must be finite and positive".to_string());

@@ -57,6 +57,25 @@ pub struct CorpusSpec {
 }
 
 impl CorpusSpec {
+    /// Refuse a recorded spec that no capture can produce: a replayed
+    /// manifest can hold any spec, and the schedule needs a track with
+    /// frames for every player.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tracks.is_empty() {
+            return Err(format!(
+                "payload corpus {} has no tracks",
+                self.path.display()
+            ));
+        }
+        if let Some(index) = self.tracks.iter().position(|track| track.frames == 0) {
+            return Err(format!(
+                "payload corpus {} track {index} has no frames",
+                self.path.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// The track of runner player `player`.
     pub fn track_of(&self, player: u32) -> Option<&TrackSpec> {
         let index = usize::try_from(player).ok()? % self.tracks.len().max(1);
@@ -149,8 +168,11 @@ pub fn load(path: &Path, exclude_tags: &[String]) -> Result<Corpus, String> {
             "excluded corpus tag {tag:?} is not four ASCII letters or digits"
         ));
     }
-    let (sha256, _) = crate::diagnostics::sha256_file(path)?;
-    let text = std::fs::read_to_string(path)
+    // One read: the digest names the bytes that supply the frames.
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("read corpus {}: {error}", path.display()))?;
+    let sha256 = crate::diagnostics::sha256_bytes(&bytes);
+    let text = String::from_utf8(bytes)
         .map_err(|error| format!("read corpus {}: {error}", path.display()))?;
     // Per connection: the first and last time and the frames, in order.
     let mut connections: Vec<(u64, u64, u64, Vec<Box<[u8]>>)> = Vec::new();
