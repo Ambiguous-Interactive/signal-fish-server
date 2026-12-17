@@ -891,7 +891,8 @@ reserved = 000
 
 **Batches.** With B = 1, the decoded body is one or more messages, each written as a varint byte length and then the message in the frame's `enc`. A sender can hold the
 messages that the application sends and put them into one frame, compressed together. The server reads only the bit and relays it with the frame; it never reads the sequence.
-A batch is one frame for every server rule: one `seq`, one class, one `key`, one target, one rate-limit charge and one delivery report.
+A batch is one frame for every server rule: one `seq`, one class, one `key`, one target, one rate-limit charge and one delivery report. A batch holds at most 4,096 messages,
+and its decoded body obeys the same decoded-size cap as any other body (see the SDK rules).
 
 Batching trades delay for bytes: a held message waits until the SDK flushes the batch. So batching is optional, and the SDKs make it a setting, off by default:
 
@@ -956,8 +957,11 @@ room index. Reset with a basis at or above `by`.
 - After your own join or reconnect, send a reset before the first `zstd_stream` frame. Do this before the application sees `RoomJoined` or `Reconnected`.
 - On `GameDataCodecResyncRequested`, reset with a basis at or above `by`.
 - Clear the decoder state of a sender at each reset frame from it, and at each new incarnation of it.
-- Set a cap on the decoded size of each body, for example the outbound frame cap. A body that decodes above the cap, or that does not decode, is a protocol violation by its
-  sender. Drop the frame. A failed `zstd` body affects only its own frame. A failed `zstd_stream` body starts a stream recovery: the next stream frames can depend on it.
+- Set a cap on the decoded size of each body: `ProtocolInfo.max_outbound_message_size`, or 8 MiB when `ProtocolInfo` gives none. A body that decodes above the cap, a batch
+  body with more than 4,096 messages, and a body that does not decode are protocol violations by the sender. Drop the frame. A failed `zstd` body affects only its own frame. A
+  failed `zstd_stream` body starts a stream recovery: the next stream frames can depend on it.
+- Apply the same limits when you send. Never codec-encode a payload or a batch whose decoded size is above the cap: send the payload without a codec, where the server's own
+  size limit applies as before. Flush a batch before it would pass the cap or 4,096 messages.
 - **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on a `DeliveryReport` gap from it while you hold its `zstd_stream` decoder
   state. A gap does not tell you which frames were stream frames, and a later stream frame can depend on a missing one. In a recovery, drop the sender's decoder state, ignore
   its `zstd_stream` frames up to its next reset frame, and send `GameDataCodecResync` for it. Keep at most one recovery for each sender incarnation. If no reset frame from the
