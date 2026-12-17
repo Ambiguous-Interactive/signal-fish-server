@@ -475,7 +475,8 @@ Negotiated-v3 responses also include `game_data_limits` when the deployment conf
 (`encoding` + `max_bytes`), in canonical encoding order. A client that honors the cap avoids sending payloads the server will refuse with `MESSAGE_TOO_LARGE`. For `json`, the
 cap applies to the length of the payload that the server relays, as the `GameData` section above describes. The field is absent
 when no cap is configured, when every capped encoding is disabled, and from negotiated-v2 `ProtocolInfo` (frozen wire shape). A connection that negotiated
-`game_data_codecs` always gets the field, with one entry for each encoding it can negotiate: the configured cap, else `security.max_message_size`.
+`game_data_codecs` always gets the field, with one entry for each encoding it can negotiate: the configured cap, else `security.max_message_size`. On a compact frame, an entry
+bounds the payload, or the codec body, alone: the compact header does not count against it.
 
 Every client, including browser and negotiated-v2 clients, can fetch the same version-neutral JSON before opening a socket: replace the endpoint's `/ws` suffix with
 `/client-config` (`GET /v2/client-config` or `GET /v3/client-config`). The endpoint is governed by the deployment's normal HTTP CORS policy and returns

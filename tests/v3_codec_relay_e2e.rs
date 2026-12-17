@@ -1006,6 +1006,46 @@ async fn the_batch_bit_reaches_the_recipient() {
     server.shutdown().await;
 }
 
+/// The advertised `game_data_limits` entry bounds the codec body alone: a
+/// body exactly at the entry is relayed, with the compact header on top of
+/// it, and one byte more is refused with `MESSAGE_TOO_LARGE`. The test
+/// server configures no per-encoding cap, so the entry is
+/// `security.max_message_size` (`codecs_need_the_switch_the_request_and_known_ids`
+/// pins that).
+#[tokio::test]
+async fn a_codec_body_at_the_advertised_limit_is_relayed() {
+    let server = start(true).await;
+    let addr = server.addr();
+    let profile = Profile::codec(PACK, ALL_CODECS);
+    let mut a = join(addr, profile.clone(), "CLIM", "a").await;
+    let mut b = join(addr, profile, "CLIM", "b").await;
+    a.await_joins(1).await;
+    let a_index = a.index_of(a.id);
+    let limit = test_server_config().max_message_size;
+    let section = CompactCodecSection::reset(GameDataCodec::ZstdStream, a.highest_index());
+
+    let at_limit = vec![0x5a_u8; limit];
+    a.send_codec(section, &at_limit).await;
+    assert_eq!(
+        b.next_broadcast("body at the limit").await,
+        Broadcast {
+            encoding: PACK,
+            delivery: CompactDelivery::Reliable,
+            sender_index: a_index,
+            seq: 1,
+            codec: Some(section),
+            payload: at_limit,
+        },
+    );
+
+    a.send_codec(section, &vec![0x5a_u8; limit + 1]).await;
+    let (message, code) = a.next_error("body above the limit").await;
+    assert_eq!(code, Some(ErrorCode::MessageTooLarge), "{message}");
+    b.assert_quiet("refused body").await;
+    drop((a, b));
+    server.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Spectators
 // ---------------------------------------------------------------------------
