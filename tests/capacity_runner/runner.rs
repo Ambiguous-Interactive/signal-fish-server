@@ -2706,7 +2706,7 @@ fn is_busy_lock(reason: &str) -> bool {
 
 /// Join `room_code`, and send the join again after a busy coordination lock
 /// refused it, at most [`MAX_JOIN_LOCK_RETRIES`] times. `retries` records
-/// each resend.
+/// each resend after it is written.
 async fn join_room(
     sink: &mut WsSink,
     rx: &mut WsReceiver,
@@ -2729,11 +2729,17 @@ async fn join_room(
         join_only: None,
     };
     let mut attempt = 0_u32;
+    // A resend counts only once it is written: a deadline or a failed
+    // write during the pause must not count a join that never went out.
+    let mut pending_retry: Option<String> = None;
     loop {
         if let Some(progress) = progress {
             progress.connection_stage("join_write");
         }
         send_client(sink, &join).await?;
+        if let (Some(log), Some(detail)) = (retries, pending_retry.take()) {
+            log.push_join_retry(detail);
+        }
         if let Some(progress) = progress {
             progress.connection_stage("join_snapshot");
         }
@@ -2754,11 +2760,9 @@ async fn join_room(
             return Err(format!("join {room_code} refused: {reason:?}"));
         }
         attempt += 1;
-        if let Some(log) = retries {
-            log.push_join_retry(format!(
-                "{player_name}: join {room_code} refused: {reason:?}; retry {attempt}"
-            ));
-        }
+        pending_retry = Some(format!(
+            "{player_name}: join {room_code} refused: {reason:?}; retry {attempt}"
+        ));
         tokio::time::sleep(JOIN_LOCK_RETRY_STEP * attempt).await;
     }
 }
@@ -5680,6 +5684,58 @@ mod session_poll_tests {
                 );
             }
         }
+
+        // A deadline that ends the join during the pause before a resend
+        // counts no retry: the resend never went out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (answered_tx, answered_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let Some(Ok(Message::Text(_))) = socket.next().await else {
+                panic!("expected a room join");
+            };
+            let reply = ServerMessage::RoomJoinFailed {
+                reason: BUSY.to_string(),
+                error_code: None,
+            };
+            socket
+                .send(Message::Text(serde_json::to_string(&reply).unwrap().into()))
+                .await
+                .unwrap();
+            answered_tx.send(()).unwrap();
+            // Hold the socket until the client drops it.
+            let next = socket.next().await;
+            assert!(
+                !matches!(next, Some(Ok(Message::Text(_)))),
+                "no join resend expected: {next:?}"
+            );
+        });
+        let stream = dial(&Dialer::plain(url), None, None, None).await.unwrap();
+        let (mut sink, mut rx) = stream.split();
+        let log = EventLog::new();
+        let mut join = Box::pin(join_room(
+            &mut sink,
+            &mut rx,
+            "JOIN01",
+            "r0p1",
+            2,
+            None,
+            Some(&log),
+        ));
+        tokio::select! {
+            result = &mut join => panic!("the join ended before the deadline: {result:?}"),
+            answered = answered_rx => answered.unwrap(),
+        }
+        // The client is now in, or about to start, the pause before its
+        // first resend; end the join well inside that pause.
+        let cut = tokio::time::timeout(JOIN_LOCK_RETRY_STEP / 5, &mut join).await;
+        assert!(cut.is_err(), "the join ended during the pause: {cut:?}");
+        drop(join);
+        drop((sink, rx));
+        server.await.unwrap();
+        assert!(log.take_records().join_retries.is_empty());
     }
 
     #[tokio::test]
