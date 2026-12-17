@@ -52,6 +52,7 @@ mod artifacts;
 mod attempt_artifacts;
 mod codec;
 mod config;
+mod corpus;
 mod diagnostics;
 mod game_model;
 mod oracle;
@@ -2860,6 +2861,169 @@ async fn payload_model_cells_deliver_model_frames_and_replay() {
         );
         assert!(!fixed.valid, "{label}");
     }
+}
+
+/// #2058: a corpus cell replays a captured session. Player `p` sends the
+/// frames of track `p % tracks` in order, from the start again at the end,
+/// at the track's mean rate, with and without a codec. Replay needs only the
+/// recorded config, not the capture; a run whose capture changed since its
+/// config was recorded is refused before any spawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn corpus_cells_replay_captured_frames() {
+    let capture_dir = tempfile::tempdir().expect("capture directory");
+    let capture = capture_dir.path().join("capture.jsonl");
+    // Two tracks of 12 frames, one every 100 ms: a 2-second cell wraps.
+    std::fs::write(&capture, corpus::synthetic_capture(2, 12, 100_000)).expect("capture");
+    let loaded = corpus::load(&capture, &[]).expect("load capture");
+    for codec in [None, Some(config::CodecArm::ZstdStream)] {
+        let label = format!("{codec:?}");
+        let mut config = wire_correctness_config(Encoding::V3Compact);
+        config.payload_corpus = Some(loaded.spec.clone());
+        config.duration = Duration::from_secs(2);
+        config.send_rate_per_sender = 0.0;
+        config.payload_bytes = 0;
+        if codec.is_some() {
+            config.game_data_codec = codec;
+            config.server_overlay = RunConfig::codec_overlay();
+        }
+        let (outcome, output, _first_attempt) =
+            run_cell_with_host_pause_retry(config.clone()).await;
+        assert!(
+            outcome.summary.valid,
+            "{label}: {:?}",
+            outcome.summary.reasons
+        );
+        let manifest = artifacts::read_manifest(output.path()).expect("manifest");
+        assert_eq!(manifest.schema_version, 16, "{label}");
+        assert_eq!(manifest.config.payload_corpus.as_ref(), Some(&loaded.spec));
+        let records = artifacts::read_records(output.path()).expect("raw events");
+        for player in 0..config.players_per_room {
+            assert_eq!(config.period_micros_for(player), 100_000);
+            let name = RunConfig::peer_name(0, player);
+            let track = loaded.track_of(player).expect("track");
+            let mut sends: Vec<_> = records
+                .sent
+                .iter()
+                .filter(|sent| sent.sender == name)
+                .collect();
+            sends.sort_by_key(|sent| sent.seq);
+            assert_eq!(
+                config::count_u64(sends.len()),
+                config.warmup_sends_for(player) + config.measured_sends_for(player),
+                "{label}: {name}"
+            );
+            assert!(sends.len() > track.len(), "{label}: the track must wrap");
+            let recorded = &manifest.workload.per_player[usize::try_from(player).expect("player")];
+            assert_eq!(
+                recorded.scheduled_sends,
+                config::count_u64(sends.len()),
+                "{label}: {name}"
+            );
+            // Each send is its track frame in a bin8 value (2 header bytes).
+            for sent in sends {
+                let frame = &track[usize::try_from(sent.seq).expect("seq") % track.len()];
+                assert_eq!(
+                    sent.application_bytes,
+                    config::count_u64(frame.len()) + 2,
+                    "{label}: {name} seq {}",
+                    sent.seq
+                );
+            }
+        }
+        let fan_out = config::count_usize(config.players_per_room - 1);
+        assert_eq!(records.receipts.len(), records.sent.len() * fan_out);
+        assert!(outcome.summary.room_rates.is_some(), "{label}");
+        // Replay needs no capture.
+        let moved = capture_dir.path().join("moved.jsonl");
+        std::fs::rename(&capture, &moved).expect("move capture");
+        let replay = artifacts::replay(output.path()).expect("corpus replay");
+        std::fs::rename(&moved, &capture).expect("restore capture");
+        assert_eq!(
+            serde_json::to_value(replay).expect("replay JSON"),
+            serde_json::to_value(&outcome.summary).expect("summary JSON"),
+            "{label}"
+        );
+    }
+
+    // A changed capture, or a run with both a model and a corpus, is
+    // refused before any spawn.
+    let probe = tempfile::tempdir().expect("refusal probe");
+    let mut config = scenario_config(Encoding::V3Compact);
+    config.output_dir = probe.path().join("not-created");
+    config.payload_corpus = Some(loaded.spec.clone());
+    std::fs::write(&capture, corpus::synthetic_capture(2, 13, 100_000)).expect("change capture");
+    let error = runner::run(config.clone())
+        .await
+        .expect_err("changed capture");
+    assert!(
+        error.contains("changed since the run config recorded it"),
+        "{error}"
+    );
+    let mut both = config.clone();
+    both.payload_model = Some(game_model::ModelPreset::Static);
+    let error = runner::run(both).await.expect_err("model and corpus");
+    assert!(error.contains("not both"), "{error}");
+    let mut message_pack = config;
+    message_pack.encoding = Encoding::V3MessagePack;
+    let error = runner::run(message_pack)
+        .await
+        .expect_err("corpus on MessagePack");
+    assert!(error.contains("a corpus run requires encoding"), "{error}");
+    assert!(!probe.path().join("not-created").exists());
+}
+
+/// #2058: `CAPACITY_RUNNER_PAYLOAD_CORPUS` loads a capture and records its
+/// digest and tracks; `CAPACITY_RUNNER_PAYLOAD_CORPUS_EXCLUDE_TAGS` skips
+/// tags; a missing file is refused.
+#[test]
+#[serial_test::serial]
+fn payload_corpus_env_loads_a_capture() {
+    let capture_dir = tempfile::tempdir().expect("capture directory");
+    let capture = capture_dir.path().join("capture.jsonl");
+    std::fs::write(&capture, corpus::synthetic_capture(3, 30, 50_000)).expect("capture");
+    let parse = |file: &std::path::Path, exclude: Option<&str>| {
+        std::env::set_var("CAPACITY_RUNNER_ENCODING", "v3-compact");
+        std::env::set_var("CAPACITY_RUNNER_PAYLOAD_CORPUS", file);
+        if let Some(exclude) = exclude {
+            std::env::set_var("CAPACITY_RUNNER_PAYLOAD_CORPUS_EXCLUDE_TAGS", exclude);
+        }
+        let result = RunConfig::from_env();
+        std::env::remove_var("CAPACITY_RUNNER_PAYLOAD_CORPUS_EXCLUDE_TAGS");
+        std::env::remove_var("CAPACITY_RUNNER_PAYLOAD_CORPUS");
+        std::env::remove_var("CAPACITY_RUNNER_ENCODING");
+        result
+    };
+    let config = parse(&capture, None).expect("corpus");
+    config
+        .validate_planned_record_budget()
+        .expect("a loaded corpus admits its schedule");
+    // A replayed manifest can record any spec: one that no capture can
+    // produce is refused before the schedule is built.
+    for (broken_track, wanted) in [(None, "has no tracks"), (Some(1), "track 1 has no frames")] {
+        let mut broken = config.clone();
+        let spec = broken.payload_corpus.as_mut().expect("corpus spec");
+        match broken_track {
+            None => spec.tracks.clear(),
+            Some(index) => spec.tracks[index].frames = 0,
+        }
+        let error = broken
+            .validate_planned_record_budget()
+            .expect_err("a broken corpus spec");
+        assert!(error.contains(wanted), "{wanted}: {error}");
+    }
+    let bytes = std::fs::read(&capture).expect("capture bytes");
+    let spec = config.payload_corpus.expect("corpus spec");
+    assert_eq!(spec.tracks.len(), 3);
+    assert_eq!(spec.tracks[0].frames, 30);
+    // The digest names the bytes that supplied the frames.
+    assert_eq!(spec.sha256, diagnostics::sha256_bytes(&bytes));
+    let config = parse(&capture, Some(" EHS4 ,")).expect("corpus without EHS4");
+    let spec = config.payload_corpus.expect("corpus spec");
+    assert_eq!(spec.exclude_tags, vec!["EHS4".to_string()]);
+    assert_eq!(spec.tracks[0].frames, 20);
+    let error = parse(&capture_dir.path().join("missing.jsonl"), None).expect_err("missing");
+    assert!(error.contains("CAPACITY_RUNNER_PAYLOAD_CORPUS"), "{error}");
 }
 
 /// #2058: a codec cell sends every payload in a codec frame. Receivers
@@ -7866,6 +8030,7 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         payload_bytes: 96,
         payload_shape: config::PayloadShape::Padding,
         payload_model: None,
+        payload_corpus: None,
         game_data_codec: None,
         send_rate_per_sender: 20.0,
         send_alignment: config::SendAlignment::Jittered,

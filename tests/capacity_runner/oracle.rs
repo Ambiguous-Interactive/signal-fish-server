@@ -506,7 +506,7 @@ pub fn room_rates_for(
     config: &crate::config::RunConfig,
     payload: &PayloadBytes,
 ) -> Option<RoomRates> {
-    if config.payload_model.is_none() && config.game_data_codec.is_none() {
+    if !config.uses_game_payloads() {
         return None;
     }
     let measured_seconds = config.duration.as_secs_f64();
