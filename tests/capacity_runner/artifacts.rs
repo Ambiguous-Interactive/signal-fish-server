@@ -75,7 +75,10 @@ use crate::schedule::build_run_shape;
 /// and decoded receipts record a payload digest, and the oracle checks each
 /// receipt's digest against its send. Version 17 is version 16 with
 /// room-spool capture. A run without a payload model or a codec keeps version
-/// 14 or 15.
+/// 14 or 15. Any version can hold `join_retry` events (#2061): a join that the
+/// runner sent again after a busy coordination lock refused it. The runner
+/// writes them only when that happens, and the summary counts them in
+/// `join_retries`.
 pub const SCHEMA_VERSION: u64 = 14;
 const ROOM_SPOOL_SCHEMA_VERSION: u64 = 15;
 const MODEL_SCHEMA_VERSION: u64 = 16;
@@ -927,6 +930,13 @@ fn read_delivery_event(line: &[u8], path: &Path) -> Result<DeliveryEvent<String>
                 .ok_or_else(|| "join_failure line missing detail".to_string())?
                 .to_string(),
         }),
+        "join_retry" => Ok(DeliveryEvent::JoinRetry {
+            detail: value
+                .get("detail")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "join_retry line missing detail".to_string())?
+                .to_string(),
+        }),
         "fault" => Ok(DeliveryEvent::Fault(
             serde_json::from_value(value).map_err(|error| format!("parse fault event: {error}"))?,
         )),
@@ -1077,6 +1087,7 @@ fn append_delivery_event(
             records.churn.push(event);
         }
         DeliveryEvent::JoinFailure { detail } => records.join_failures.push(detail),
+        DeliveryEvent::JoinRetry { detail } => records.join_retries.push(detail),
         DeliveryEvent::Fault(event) => records.faults.push(event),
         DeliveryEvent::Registry { senders } => records.registry = senders,
     }
@@ -2192,6 +2203,7 @@ mod tests {
             tails: BTreeMap::from([("r0p0".into(), ("id0".into(), 3))]).into(),
         });
         expected.join_failures.push("join refused".into());
+        expected.join_retries.push("join sent again".into());
         expected.faults.push(InvalidReason::ServerTerminated);
         expected.registry.insert("id0".into(), ("r0p0".into(), 1));
         let output = tempfile::tempdir().expect("output");
@@ -2221,7 +2233,8 @@ mod tests {
                     .to_string()
             })
             .collect();
-        assert_eq!(kinds.len(), 9);
+        // Every event kind, join retries (#2061) included.
+        assert_eq!(kinds.len(), 10);
         for newline in [b"\n".as_slice(), b"\r\n".as_slice()] {
             // Exactly empty lines are ignored. CR-only lines remain malformed.
             let mut raw = b"\n".to_vec();
@@ -2471,6 +2484,10 @@ mod tests {
             (
                 r#"{"event_kind":"join_failure"}"#,
                 "join_failure line missing detail",
+            ),
+            (
+                r#"{"event_kind":"join_retry"}"#,
+                "join_retry line missing detail",
             ),
             (
                 r#"{"event_kind":"registry"}"#,

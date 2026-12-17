@@ -522,6 +522,7 @@ struct EventState {
     disconnects: Vec<DisconnectEvent>,
     churn: Vec<ChurnEvent>,
     join_failures: Vec<String>,
+    join_retries: Vec<String>,
     /// Faults the runner itself observed (hook firings, send failures,
     /// malformed frames). The oracle folds these into the verdict, so a
     /// replay reproduces it exactly from the same events.
@@ -1078,6 +1079,16 @@ impl EventLog {
         });
     }
 
+    /// Record a join that the runner sent again after a transient refusal
+    /// (#2061): a server coordination lock was busy.
+    pub fn push_join_retry(&self, detail: String) {
+        let bytes = crate::runner::json_byte_count(&detail).unwrap_or(usize::MAX);
+        let mut state = self.state.lock().expect("event log poisoned");
+        self.retain_event(&mut state, "join_retry", bytes, detail, |state| {
+            &mut state.join_retries
+        });
+    }
+
     /// Record a runner-observed fault (hook firing, send failure, malformed
     /// frame, wedged generator). Declared hooks and per-sender saturation
     /// are deduplicated: repeated kills/evictions are the same fault, and
@@ -1160,6 +1171,7 @@ impl EventLog {
             disconnects: std::mem::take(&mut state.disconnects),
             churn: std::mem::take(&mut state.churn),
             join_failures: std::mem::take(&mut state.join_failures),
+            join_retries: std::mem::take(&mut state.join_retries),
             faults: std::mem::take(&mut state.faults),
             registry: std::mem::take(&mut state.registry),
         };
@@ -1187,6 +1199,7 @@ impl EventLog {
         release_unused_capacity(&mut records.disconnects);
         release_unused_capacity(&mut records.churn);
         release_unused_capacity(&mut records.join_failures);
+        release_unused_capacity(&mut records.join_retries);
         release_unused_capacity(&mut records.faults);
         sort_sent_events(&mut records.sent);
         records
@@ -1307,6 +1320,9 @@ pub struct RunRecords {
     pub disconnects: Vec<DisconnectEvent>,
     pub churn: Vec<ChurnEvent>,
     pub join_failures: Vec<String>,
+    /// Joins sent again after a busy coordination lock refused them (#2061).
+    #[serde(default)]
+    pub join_retries: Vec<String>,
     pub faults: Vec<InvalidReason>,
     /// The complete sender registry at end of run (`PlayerId` ->
     /// `(peer name, incarnation)`). Recorded as one `registry` line of
@@ -1329,6 +1345,9 @@ pub enum DeliveryEvent<Name = ReceiptName> {
     Disconnect(DisconnectEvent),
     Churn(ChurnEvent),
     JoinFailure {
+        detail: String,
+    },
+    JoinRetry {
         detail: String,
     },
     Fault(InvalidReason),
@@ -1354,6 +1373,9 @@ pub enum DeliveryEventRef<'a> {
     JoinFailure {
         detail: &'a str,
     },
+    JoinRetry {
+        detail: &'a str,
+    },
     Fault(&'a InvalidReason),
     Registry {
         senders: &'a BTreeMap<String, (String, u32)>,
@@ -1363,7 +1385,7 @@ pub enum DeliveryEventRef<'a> {
 impl RunRecords {
     /// Every event as a borrowed tagged JSONL line, in the canonical order
     /// (sends, receipts, gaps, unsupported notices, disconnects, churn,
-    /// join failures, faults, the registry).
+    /// join failures, join retries, faults, the registry).
     pub fn events(&self) -> impl Iterator<Item = DeliveryEventRef<'_>> {
         self.sent
             .iter()
@@ -1381,6 +1403,11 @@ impl RunRecords {
                 self.join_failures
                     .iter()
                     .map(|detail| DeliveryEventRef::JoinFailure { detail }),
+            )
+            .chain(
+                self.join_retries
+                    .iter()
+                    .map(|detail| DeliveryEventRef::JoinRetry { detail }),
             )
             .chain(self.faults.iter().map(DeliveryEventRef::Fault))
             .chain(std::iter::once(DeliveryEventRef::Registry {
@@ -2542,6 +2569,7 @@ mod tests {
             DeliveryEvent::Disconnect(event) => log.push_disconnect(event),
             DeliveryEvent::Churn(event) => log.push_churn(event),
             DeliveryEvent::JoinFailure { detail } => log.push_join_failure(detail),
+            DeliveryEvent::JoinRetry { detail } => log.push_join_retry(detail),
             DeliveryEvent::Fault(reason) => log.push_fault(reason),
             DeliveryEvent::Registry { .. } => unreachable!("not an event producer"),
         }
@@ -2576,6 +2604,9 @@ mod tests {
             }),
             DeliveryEvent::JoinFailure {
                 detail: "join failed".into(),
+            },
+            DeliveryEvent::JoinRetry {
+                detail: "join sent again".into(),
             },
             DeliveryEvent::Fault(InvalidReason::MalformedServerFrame {
                 recipient: "r0p1".into(),

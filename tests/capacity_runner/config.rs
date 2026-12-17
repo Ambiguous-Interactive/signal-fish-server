@@ -919,12 +919,16 @@ impl RunConfig {
             return Err("schedule duration exceeds the run clock".to_string());
         }
         // Each send is one send record and a receipt at every other member:
-        // players_per_room records per send. A payload-model run gives each
-        // role its own period, so the room's sends are a sum over players.
-        let room_sends = (0..self.players_per_room)
-            .try_fold(0_u64, |total, player| {
+        // players_per_room records per send. A payload-model or corpus run
+        // gives each role or track its own period, so the room's sends are
+        // a sum over the schedule groups.
+        let room_sends = self
+            .schedule_groups()
+            .into_iter()
+            .try_fold(0_u64, |total, (player, count)| {
                 self.warmup_sends_for(player)
                     .checked_add(self.measured_sends_for(player))
+                    .and_then(|sends| sends.checked_mul(count))
                     .and_then(|sends| total.checked_add(sends))
             })
             .ok_or_else(|| "planned record count overflows".to_string())?;
@@ -939,6 +943,42 @@ impl RunConfig {
             ));
         }
         Ok(planned)
+    }
+
+    /// The players of one room grouped by send schedule: a representative
+    /// player and the number of players with its period
+    /// ([`period_micros_for`](Self::period_micros_for)). The number of
+    /// groups follows the corpus tracks or the model roles, not
+    /// `players_per_room`, so admission stays cheap for any player count.
+    fn schedule_groups(&self) -> Vec<(u32, u64)> {
+        let players = u64::from(self.players_per_room);
+        if let Some(corpus) = self
+            .payload_corpus
+            .as_ref()
+            .filter(|corpus| !corpus.tracks.is_empty())
+        {
+            // Player p replays track p % tracks.
+            let tracks = count_u64(corpus.tracks.len());
+            return (0..corpus.tracks.len())
+                .filter_map(|track| {
+                    let player = u32::try_from(track).ok()?;
+                    let count = players / tracks + u64::from(u64::from(player) < players % tracks);
+                    (count > 0).then_some((player, count))
+                })
+                .collect();
+        }
+        if self.payload_model.is_some() {
+            // The host (player 0) has its own period.
+            return [(0, players.min(1)), (1, players.saturating_sub(1))]
+                .into_iter()
+                .filter(|&(_, count)| count > 0)
+                .collect();
+        }
+        if players == 0 {
+            Vec::new()
+        } else {
+            vec![(0, players)]
+        }
     }
 
     /// Keep the full schedule limit and charge resident event storage for one room.
@@ -1532,6 +1572,72 @@ mod receipt_timing_tests {
             serde_json::to_value(config).expect("enabled config")["receipt_timings"],
             true
         );
+    }
+}
+
+#[cfg(test)]
+mod schedule_group_tests {
+    use super::*;
+
+    fn per_player_sends(config: &RunConfig) -> u64 {
+        (0..config.players_per_room)
+            .map(|player| config.warmup_sends_for(player) + config.measured_sends_for(player))
+            .sum()
+    }
+
+    fn grouped_sends(config: &RunConfig) -> u64 {
+        config
+            .schedule_groups()
+            .into_iter()
+            .map(|(player, count)| {
+                (config.warmup_sends_for(player) + config.measured_sends_for(player)) * count
+            })
+            .sum()
+    }
+
+    /// The schedule groups count every player once with its own period, for
+    /// ledger, payload-model and corpus runs, and admission of
+    /// `u32::MAX` players no longer walks every player.
+    #[test]
+    fn schedule_groups_sum_each_players_sends() {
+        let mut ledger = crate::scenario_config(Encoding::V3Json);
+        ledger.warmup = Duration::from_secs(3);
+        ledger.duration = Duration::from_secs(7);
+        let mut model = ledger.clone();
+        model.payload_model = Some(crate::game_model::ModelPreset::Active);
+        let mut corpus = ledger.clone();
+        corpus.payload_corpus = Some(crate::corpus::CorpusSpec {
+            path: "corpus.jsonl".into(),
+            sha256: String::new(),
+            exclude_tags: Vec::new(),
+            untagged_messages: 0,
+            tracks: [16_667, 50_000, 100_000]
+                .into_iter()
+                .map(|period_us| crate::corpus::TrackSpec {
+                    frames: 1,
+                    bytes: 1,
+                    max_frame_bytes: 1,
+                    period_us,
+                })
+                .collect(),
+        });
+        for config in [&mut ledger, &mut model, &mut corpus] {
+            for players in 0..=7 {
+                config.players_per_room = players;
+                assert_eq!(
+                    grouped_sends(config),
+                    per_player_sends(config),
+                    "{players} players"
+                );
+                let groups = config.schedule_groups();
+                assert_eq!(
+                    groups.iter().map(|&(_, count)| count).sum::<u64>(),
+                    u64::from(players)
+                );
+            }
+            config.players_per_room = u32::MAX;
+            assert!(config.schedule_groups().len() <= 3);
+        }
     }
 }
 

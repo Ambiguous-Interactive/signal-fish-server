@@ -451,6 +451,10 @@ pub struct PayloadBytes {
 }
 
 /// The exact outcome of one run.
+fn is_zero_count(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OutcomeSummary {
     pub valid: bool,
@@ -469,6 +473,12 @@ pub struct OutcomeSummary {
     /// recipients (always 0 outside the unsupported-format experiment).
     #[serde(default)]
     pub unsupported_notices: u64,
+    /// Joins that the runner sent again because a server coordination lock
+    /// was busy (#2061): a transient refusal on a loaded host. Any other
+    /// refusal, and a join still refused after the last retry, is a
+    /// `JoinFailed` reason.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub join_retries: u64,
     /// Server CPU, context switches, and socket calls over the sampled run,
     /// derived from the interval samples (`None` before the runner or replay
     /// attaches them, and in old artifacts).
@@ -3116,6 +3126,7 @@ pub(super) fn summarize_with_foreign(
         payload_bytes,
         experiment: experiment.map(Experiment::label).map(str::to_string),
         unsupported_notices: count_u64(records.unsupported_notices.len()),
+        join_retries: count_u64(records.join_retries.len()),
         server_resources: None,
         room_rates: None,
     };
