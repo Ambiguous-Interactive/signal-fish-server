@@ -963,6 +963,10 @@ room index. Reset with a basis at or above `by`.
   codec meets the server's own size limits, as it does without codecs.
 - Apply the same limits when you send. Never codec-encode a payload or a batch whose decoded size is above the cap. Send such a payload without a codec only when it fits the
   server's own size limits, as it must without codecs; codecs never raise those limits. Flush a batch before it would pass the cap or 4,096 messages.
+- Keep each codec frame within the server's inbound limit: the format's `ProtocolInfo.game_data_limits` entry, else the default `security.max_message_size` of 64 KiB. A
+  compressed body can be larger than its input, and a `zstd_stream` body cannot be dropped once it is encoded: the encoder state has moved on. So check before you encode. Use
+  `zstd_stream`, or build a batch, only when the decoded size is at most `limit - (limit / 256 + 128)`. Send a larger payload with `zstd` when its body is smaller than the
+  payload, else without a codec. A frame that the server refuses as too large leaves every receiver's stream behind the sender's.
 - **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on an `unsupported_format` `DeliveryReport` gap from it while you hold its
   `zstd_stream` decoder state. Such a gap can hide a stream frame, and a later stream frame can depend on it. The other gap reasons (`latest_superseded`, `latest_dropped_full`,
   `volatile_dropped`) cover only `latest` and `volatile` frames, which never use `zstd_stream`, so they start no recovery. In a recovery, drop the sender's decoder state, ignore
