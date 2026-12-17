@@ -1080,7 +1080,7 @@ impl EventLog {
     }
 
     /// Record a join that the runner sent again after a transient refusal
-    /// (#2061): the server's room-join lock was busy.
+    /// (#2061): a server coordination lock was busy.
     pub fn push_join_retry(&self, detail: String) {
         let bytes = crate::runner::json_byte_count(&detail).unwrap_or(usize::MAX);
         let mut state = self.state.lock().expect("event log poisoned");
@@ -1320,7 +1320,7 @@ pub struct RunRecords {
     pub disconnects: Vec<DisconnectEvent>,
     pub churn: Vec<ChurnEvent>,
     pub join_failures: Vec<String>,
-    /// Joins sent again after a busy room-join lock refused them (#2061).
+    /// Joins sent again after a busy coordination lock refused them (#2061).
     #[serde(default)]
     pub join_retries: Vec<String>,
     pub faults: Vec<InvalidReason>,

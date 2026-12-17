@@ -2685,9 +2685,11 @@ async fn authenticate_v3(
 /// Join the run's room and fail loudly on any refusal. Returns the join
 /// payload (the room's member roster rides in `current_players`).
 /// The most times that a peer sends a join again after the server refused
-/// it with a busy room-join lock (#2061). Both players of a room join at
-/// once. On a loaded host, the server can stop waiting for the first join's
-/// lock and refuse the second join: the refusal is transient. Any other
+/// it with a busy coordination lock (#2061). Both players of a room join at
+/// once, and the first join of each room creates it under the game's
+/// room-cap lock. On a loaded host, the server can stop waiting for a lock
+/// that another join holds (its waiter backs off for about 7.5 s inside the
+/// 10 s lease) and refuse the join: the refusal is transient. Any other
 /// refusal, and a busy refusal after the last retry, fails the join.
 const MAX_JOIN_LOCK_RETRIES: u32 = 5;
 
@@ -2695,12 +2697,14 @@ const MAX_JOIN_LOCK_RETRIES: u32 = 5;
 /// step longer.
 const JOIN_LOCK_RETRY_STEP: Duration = Duration::from_millis(250);
 
-/// Whether a join refusal names the server's busy room-join lock.
-fn is_busy_join_lock(reason: &str) -> bool {
-    reason.starts_with("lock busy: room_join:")
+/// Whether a join refusal names a busy server coordination lock: the
+/// room's join lock (`room_join:`) or a room-cap lock (`game_room_cap:`,
+/// `server_room_cap:`, `application_room_cap:`).
+fn is_busy_lock(reason: &str) -> bool {
+    reason.starts_with("lock busy: ")
 }
 
-/// Join `room_code`, and send the join again after a busy room-join lock
+/// Join `room_code`, and send the join again after a busy coordination lock
 /// refused it, at most [`MAX_JOIN_LOCK_RETRIES`] times. `retries` records
 /// each resend.
 async fn join_room(
@@ -2746,7 +2750,7 @@ async fn join_room(
                 _ => {}
             }
         };
-        if attempt >= MAX_JOIN_LOCK_RETRIES || !is_busy_join_lock(&reason) {
+        if attempt >= MAX_JOIN_LOCK_RETRIES || !is_busy_lock(&reason) {
             return Err(format!("join {room_code} refused: {reason:?}"));
         }
         attempt += 1;
@@ -5581,21 +5585,23 @@ mod session_poll_tests {
         }
     }
 
-    /// #2061: a join refused with a busy room-join lock is sent again and
-    /// recorded. Any other refusal, and a busy refusal after the last retry,
-    /// fails the join.
+    /// #2061: a join refused with a busy coordination lock (the room's join
+    /// lock or the game's room-cap lock) is sent again and recorded. Any
+    /// other refusal, and a busy refusal after the last retry, fails the
+    /// join.
     #[tokio::test]
     async fn busy_join_locks_are_sent_again_and_other_refusals_fail() {
         use signal_fish_server::protocol::{LobbyState, RoomJoinedPayload};
 
         const BUSY: &str = "lock busy: room_join:capacity-runner:JOIN01";
+        const BUSY_CAP: &str = "lock busy: game_room_cap:capacity-runner";
         let busy_limit = usize::try_from(MAX_JOIN_LOCK_RETRIES).unwrap();
         // Each script answers the joins in order: a refusal reason, or
         // `None` for the snapshot.
         let mut always_busy = vec![Some(BUSY); busy_limit + 1];
         always_busy.push(None);
         for (script, joined, retries, refused) in [
-            (vec![Some(BUSY), Some(BUSY), None], true, 2, None),
+            (vec![Some(BUSY), Some(BUSY_CAP), None], true, 2, None),
             (
                 vec![Some("room is full"), None],
                 false,

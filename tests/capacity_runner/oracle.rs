@@ -473,7 +473,7 @@ pub struct OutcomeSummary {
     /// recipients (always 0 outside the unsupported-format experiment).
     #[serde(default)]
     pub unsupported_notices: u64,
-    /// Joins that the runner sent again because the server's room-join lock
+    /// Joins that the runner sent again because a server coordination lock
     /// was busy (#2061): a transient refusal on a loaded host. Any other
     /// refusal, and a join still refused after the last retry, is a
     /// `JoinFailed` reason.

@@ -76,7 +76,7 @@ use crate::schedule::build_run_shape;
 /// receipt's digest against its send. Version 17 is version 16 with
 /// room-spool capture. A run without a payload model or a codec keeps version
 /// 14 or 15. Any version can hold `join_retry` events (#2061): a join that the
-/// runner sent again after a busy room-join lock refused it. The runner
+/// runner sent again after a busy coordination lock refused it. The runner
 /// writes them only when that happens, and the summary counts them in
 /// `join_retries`.
 pub const SCHEMA_VERSION: u64 = 14;
