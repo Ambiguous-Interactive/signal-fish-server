@@ -15,8 +15,8 @@ use signal_fish_server::protocol::compact::{
 };
 use signal_fish_server::protocol::{
     decode_v3_binary_game_data, ClientMessage, DeliveryGapReason, ErrorCode, GameDataEncoding,
-    PlayerId, PlayerInfo, RoomId, ServerMessage, COMPACT_GAME_DATA_CAPABILITY,
-    GAME_DATA_CODECS_CAPABILITY,
+    GameDataLimitPayload, PlayerId, PlayerInfo, RoomId, ServerMessage,
+    COMPACT_GAME_DATA_CAPABILITY, GAME_DATA_CODECS_CAPABILITY,
 };
 use signal_fish_server::server::EnhancedGameServer;
 use signal_fish_server::websocket::create_router;
@@ -1373,6 +1373,27 @@ async fn codecs_need_the_switch_the_request_and_known_ids() {
                 "{context}: {text}"
             );
         }
+        // A codec connection learns the ceiling of every format, the frame
+        // cap included; any other connection keeps the old shape (the test
+        // server configures no per-encoding cap).
+        let Ok(ServerMessage::ProtocolInfo(info)) = serde_json::from_str::<ServerMessage>(&text)
+        else {
+            panic!("{context}: expected ProtocolInfo, got {text}");
+        };
+        let frame_cap = test_server_config().max_message_size;
+        let every_format: Vec<GameDataLimitPayload> = test_protocol_config()
+            .supported_game_data_formats()
+            .into_iter()
+            .map(|encoding| GameDataLimitPayload {
+                encoding,
+                max_bytes: frame_cap,
+            })
+            .collect();
+        assert_eq!(
+            info.game_data_limits,
+            expected.is_some().then_some(every_format),
+            "{context}: {text}"
+        );
         let closed = ws.close(None).await;
         assert!(closed.is_ok(), "{context}: {closed:?}");
         server.shutdown().await;

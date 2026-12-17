@@ -2957,14 +2957,24 @@ async fn handle_socket_supervised(
                                     // borrow must end before the field consumes the vec.
                                     // v2 connections keep the frozen wire shape: no
                                     // disclosure even when caps are configured.
-                                    let game_data_limits = (negotiated_version >= 3)
-                                        .then(|| {
-                                            GameDataLimitPayload::disclosure_for(
-                                                server_clone.config().max_game_data_bytes.as_ref(),
-                                                &supported_formats,
-                                            )
-                                        })
-                                        .flatten();
+                                    // A codec connection gets the ceiling of every
+                                    // format, the frame cap included, so a codec
+                                    // sender can keep each compressed body within
+                                    // the limit the server applies (#2057).
+                                    let game_data_limits = if negotiated_version < 3 {
+                                        None
+                                    } else if game_data_codecs.is_empty() {
+                                        GameDataLimitPayload::disclosure_for(
+                                            server_clone.config().max_game_data_bytes.as_ref(),
+                                            &supported_formats,
+                                        )
+                                    } else {
+                                        Some(GameDataLimitPayload::effective_for(
+                                            server_clone.config().max_game_data_bytes.as_ref(),
+                                            server_clone.config().max_message_size,
+                                            &supported_formats,
+                                        ))
+                                    };
                                     let protocol_info = ServerMessage::ProtocolInfo(Box::new(
                                         ProtocolInfoPayload {
                                             platform: compatibility.platform.clone(),

@@ -474,7 +474,8 @@ absent from negotiated-v2 `ProtocolInfo` to preserve its frozen wire shape.
 Negotiated-v3 responses also include `game_data_limits` when the deployment configures `security.max_game_data_bytes`: one entry per capped encoding the connection can negotiate
 (`encoding` + `max_bytes`), in canonical encoding order. A client that honors the cap avoids sending payloads the server will refuse with `MESSAGE_TOO_LARGE`. For `json`, the
 cap applies to the length of the payload that the server relays, as the `GameData` section above describes. The field is absent
-when no cap is configured, when every capped encoding is disabled, and from negotiated-v2 `ProtocolInfo` (frozen wire shape).
+when no cap is configured, when every capped encoding is disabled, and from negotiated-v2 `ProtocolInfo` (frozen wire shape). A connection that negotiated
+`game_data_codecs` always gets the field, with one entry for each encoding it can negotiate: the configured cap, else `security.max_message_size`.
 
 Every client, including browser and negotiated-v2 clients, can fetch the same version-neutral JSON before opening a socket: replace the endpoint's `/ws` suffix with
 `/client-config` (`GET /v2/client-config` or `GET /v3/client-config`). The endpoint is governed by the deployment's normal HTTP CORS policy and returns
@@ -963,10 +964,12 @@ room index. Reset with a basis at or above `by`.
   codec meets the server's own size limits, as it does without codecs.
 - Apply the same limits when you send. Never codec-encode a payload or a batch whose decoded size is above the cap. Send such a payload without a codec only when it fits the
   server's own size limits, as it must without codecs; codecs never raise those limits. Flush a batch before it would pass the cap or 4,096 messages.
-- Keep each codec frame within the server's inbound limit: the format's `ProtocolInfo.game_data_limits` entry, else the default `security.max_message_size` of 64 KiB. A
+- Keep each codec frame within the server's inbound limit. A codec connection's `ProtocolInfo.game_data_limits` names the limit of every format it can negotiate. A
   compressed body can be larger than its input, and a `zstd_stream` body cannot be dropped once it is encoded: the encoder state has moved on. So check before you encode. Use
-  `zstd_stream`, or build a batch, only when the decoded size is at most `limit - (limit / 256 + 128)`. Send a larger payload with `zstd` when its body is smaller than the
-  payload, else without a codec. A frame that the server refuses as too large leaves every receiver's stream behind the sender's.
+  `zstd_stream`, or build a batch, only when the decoded size is at most `limit - (limit / 256 + 128)`. When that value is not positive, use neither. Send any other payload
+  with `zstd` when its body is smaller than the payload, else without a codec. A `zstd` body has no state: when it is above the limit, the payload is too, and the server
+  refuses the frame with `MESSAGE_TOO_LARGE` as it does without codecs. The server ends the sender's stream at each refused codec frame, so a refused `zstd_stream` frame loses
+  its payload and makes the sender's next stream frame a reset.
 - **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on an `unsupported_format` `DeliveryReport` gap from it while you hold its
   `zstd_stream` decoder state. Such a gap can hide a stream frame, and a later stream frame can depend on it. The other gap reasons (`latest_superseded`, `latest_dropped_full`,
   `volatile_dropped`) cover only `latest` and `volatile` frames, which never use `zstd_stream`, so they start no recovery. In a recovery, drop the sender's decoder state, ignore
