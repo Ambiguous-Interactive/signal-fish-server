@@ -588,6 +588,9 @@ impl GameDataLimitPayload {
     /// `security.max_message_size`. A connection that negotiated
     /// `game_data_codecs` gets this full list, so a codec sender can keep
     /// each compressed body within the limit that the server applies.
+    /// Config validation keeps every configured cap at or below the frame
+    /// cap; the entry is also clamped to it, so a config that skipped
+    /// validation never advertises more than the transport accepts.
     #[must_use]
     pub fn effective_for(
         limits: Option<&crate::config::GameDataBytesLimits>,
@@ -606,7 +609,7 @@ impl GameDataLimitPayload {
             encoding,
             max_bytes: limits
                 .and_then(|limits| limits.cap_for(encoding))
-                .unwrap_or(max_message_size),
+                .map_or(max_message_size, |cap| cap.min(max_message_size)),
         })
         .collect()
     }
@@ -689,6 +692,19 @@ mod tests {
             vec![
                 limit(GameDataEncoding::Json, 32_768),
                 limit(GameDataEncoding::MessagePack, 2_048),
+            ],
+        );
+        // A cap above the frame cap (config validation refuses it) is
+        // clamped to the frame cap.
+        let oversized = crate::config::GameDataBytesLimits {
+            json: Some(131_072),
+            ..Default::default()
+        };
+        assert_eq!(
+            GameDataLimitPayload::effective_for(Some(&oversized), 65_536, &supported),
+            vec![
+                limit(GameDataEncoding::Json, 65_536),
+                limit(GameDataEncoding::MessagePack, 65_536),
             ],
         );
         // Canonical order, whatever the order of the supported list.
