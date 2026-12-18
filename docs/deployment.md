@@ -607,10 +607,20 @@ Scale based on:
 
 Measured on an AWS t4g.micro (2 vCPUs, 1 GiB):
 
-- Each WebSocket connection adds about 85 KB to the server's RSS, even when its room sends no game data. Kernel socket memory, the process's base memory and
-  the operating system come on top. On the t4g.micro (931 MB), near-idle rooms held 7,500 connections at 683 MB of server RSS plus kernel socket memory, and
-  the host ran out of memory at 7,750. So set `security.max_connections` to about 7,000 on a t4g.micro, which leaves headroom below that ceiling. The default
-  (10,000) is above what a 1 GiB host holds. On another host, measure RSS plus kernel socket memory at a known connection count before you set the cap.
+- From the release after v0.16.3, each added WebSocket connection grows the server's RSS by about 36 KB while it is open, even when its room sends no
+  game data (v0.16.3 and earlier: about 84 KB). Both figures are the growth between two connection counts. With the server's base memory, the average
+  at 7,505 open connections is 41 KB per connection (86 KB before). When connections close, the server keeps a record of each player for reconnection, which adds about 5.5 KB
+  per connection until the record expires. Kernel socket memory, the process's base memory and the operating system come on top.
+- On the t4g.micro (931 MB), near-idle rooms held 13,284 connections at 520 MB of server RSS, and 591 MB after they closed. At 14,608 connections the
+  server's RSS reached 665 MB after the close, and the host stalled. So set `security.max_connections` to about 12,000 on a t4g.micro: about 475 MB of
+  RSS with every connection open, and about 540 MB after they all close. For v0.16.3 and earlier, use about 7,000: the host ran out of memory at 7,750
+  connections. The default (10,000) is above what a 1 GiB host holds with those versions.
+- `security.max_connections` limits open connections, not reconnection records. Each player that disconnects keeps a record for
+  `server.reconnection_window` (300 s by default), and the number of records has no limit. So players who connect and disconnect again within one
+  window add about 5.5 KB each, on top of the open connections. On a t4g.micro, keep the server's RSS with the records of every disconnect in one window
+  at or below about 600 MB, the highest that held. A shorter window holds fewer records.
+- On another host, measure two things at a known connection count: the server's RSS plus kernel socket memory with the connections open, and the
+  server's RSS after they close, with the records of a full window. Set the cap so that both fit in host memory.
 - On AWS instances with the ENA network driver, fixed interrupt moderation can let a small host serve more rooms. In a replay of captured browser play with the
   `zstd_stream` codec on a t4g.micro, it gave 33% more 2-player rooms, 19% more 32-player rooms, and no more 8-player rooms. It does not change the
   memory limit of near-idle rooms. Run `ethtool -C <dev> adaptive-rx off rx-usecs 256 tx-usecs 256` at each boot. It adds at most 0.256 ms to a packet.

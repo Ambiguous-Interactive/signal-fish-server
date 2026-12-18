@@ -901,3 +901,49 @@ back.
   vCPUs.
 - signal-fish-cloud#1345 sets `irq` in the regional origin bootstrap.
   Later t4g.micro windows set it in both arms.
+
+### #2019 per-connection memory
+
+PR #2088 changes two things:
+
+- The writer's deadline and close helpers borrow the write they bound
+  instead of storing it. The send task's future falls from 37.8 KB to
+  6.2 KB.
+- The WebSocket read buffer starts at 4 KiB instead of 16 KiB. A larger
+  frame grows the buffer and still arrives whole.
+
+Window 22 swept `main` (arm A) against the PR head (arm B) by the #2014
+code-change rule. Both arms set `irq` on the t4g.micro, and GP2 ran with
+the server in a 720 MB memory cgroup.
+
+| Host | Cell | A | B |
+| --- | --- | --- | --- |
+| t4g.micro | GP2 | 3,750 | 6,640 (+77%) |
+| t4g.micro | G2 (corpus, `zstd_stream`) | 968 | 1,064 (+10%) |
+| t4g.micro | GI | 470 | 470 |
+| c7g.xlarge | G2 | 3,200 | 3,520 (+10%) |
+| c7g.xlarge | GI | 1,430 | 1,430 |
+
+- The change is accepted: more games in two t4g.micro cells, and fewer in
+  no cell on either host. Network games are equal in each t4g.micro cell,
+  so sustained games are the same as games per server. Every decoded
+  receipt matched its send's digest, and no run is void.
+- The t4g.micro's G2 gain is one sweep step, with equal CPU per delivered
+  frame (40.1 and 40.7 µs) at 1,064 rooms. GP2 alone decides the change.
+- With all 7,505 GP2 connections open, server RSS is 644 MB in A and
+  310 MB in B: 85.8 KB and 41.3 KB per connection, base included. B's
+  44.5 KB saving is close to the sum of the two changes. B grows by
+  36.4 KB per open connection from 7,505 to 13,284 connections.
+- When the connections close at the end of a run, RSS rises by about
+  5.5 KB per connection in both arms. The server keeps a record of each
+  player for reconnection. The memory rule uses this peak.
+- A trips at 4,125 rooms: the kernel ended the server in its cgroup in
+  all three runs. B holds 6,640 rooms (13,284 connections, 520 MB RSS
+  open and 591 MB after the close).
+- B trips at 7,304 rooms (14,608 connections). The first run was valid.
+  When its connections closed, RSS rose to 665 MB, below the memory
+  rule's 699 MB and the cgroup's 720 MB, but the host stalled and needed
+  a reboot. The kernel ended no process. So on a t4g.micro, the memory
+  rule's limit is too high for the host itself.
+- #2019 stays open for its other items: the ping ticker task, tasks that
+  only wait for another task, and the write buffer.
