@@ -603,6 +603,17 @@ Scale based on:
 - Active players per instance (recommend < 2000)
 - Messages per second (recommend < 10000)
 
+### Memory per Connection and Host Network Settings
+
+Measured on an AWS t4g.micro (2 vCPUs, 1 GiB):
+
+- Each WebSocket connection adds about 85 KB of server memory, even when its room sends no game data. Set `security.max_connections` so that the connections fit
+  in about 75% of the host's memory: for example, about 7,000 on a 1 GiB host. The default (10,000) needs about 850 MB.
+- On AWS instances with the ENA network driver, fixed interrupt moderation lets a small host serve more rooms: 33% more 2-player rooms on a t4g.micro. Run
+  `ethtool -C <dev> adaptive-rx off rx-usecs 256 tx-usecs 256` at each boot. It adds at most 0.256 ms to a packet. Other instance types were not measured.
+
+`docs/development/games-per-server.md` has the measurements.
+
 ## Logging
 
 Set log level:
