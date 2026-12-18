@@ -3325,7 +3325,7 @@ impl SenderCodec {
     fn new(arm: CodecArm) -> Result<Self, String> {
         let (stream, zstd) = match arm {
             CodecArm::Zstd => (None, Some(ZstdEncoder::new()?)),
-            CodecArm::ZstdStream => (Some(StreamEncoder::new()?), None),
+            CodecArm::ZstdStream => (Some(StreamEncoder::primed()?), None),
         };
         Ok(Self {
             arm,
@@ -3584,7 +3584,8 @@ async fn peer_task(
     // rejoin. It — not the server's per-connection epoch — is the stream
     // identity the sends are stamped with.
     let mut incarnation: u32 = 1;
-    registry.insert(initial.2, (receipt_recipient.clone(), incarnation));
+    let own_player = initial.2;
+    registry.insert(own_player, (receipt_recipient.clone(), incarnation));
     // The first join's snapshot tails are not recorded: every member's
     // stream is empty at the initial join (joins complete before the first
     // scheduled send), which is the oracle's default floor.
@@ -3630,6 +3631,33 @@ async fn peer_task(
         && !compact)
         .then(|| ReliableOutgoingLedger::new(&plan.name, facts.payload_bytes, facts.payload_shape));
     let mut outgoing_ledger = None;
+    if facts.dialer.codec == Some(CodecArm::ZstdStream) && !never_read && hold_reads_for.is_none() {
+        if let (Some(senders), Some((_, reader))) = (compact_senders.as_mut(), session.as_mut()) {
+            let members = usize::try_from(facts.players_per_room).unwrap_or(usize::MAX);
+            let learned = learn_roster(
+                reader,
+                senders,
+                members,
+                &receipt_recipient,
+                &registry,
+                &log,
+                facts.experiment,
+            )
+            .await;
+            if !learned {
+                return;
+            }
+            // A decoder that cannot start is a recipient fault, as in
+            // `record_compact_delivery`.
+            if let Err(detail) = senders.prime_stream_decoders(own_player) {
+                log.push_fault(InvalidReason::MalformedServerFrame {
+                    recipient: recipient.clone(),
+                    detail,
+                });
+                return;
+            }
+        }
+    }
     let epoch = match ready_for_epoch(ready, &mut start).await {
         Ok(epoch) => epoch,
         Err(error) => {
@@ -4591,6 +4619,22 @@ impl CompactSenderTable {
         self.highest_index
     }
 
+    /// The members this session knows, itself included.
+    pub(crate) fn members(&self) -> usize {
+        self.senders.len()
+    }
+
+    /// Give every other member a primed `zstd_stream` decoder before the
+    /// run (#2051 window 16): see [`StreamDecoder::primed`].
+    pub(crate) fn prime_stream_decoders(&mut self, own: PlayerId) -> Result<(), String> {
+        for (index, sender) in &self.senders {
+            if sender.player != own && !self.streams.contains_key(index) {
+                self.streams.insert(*index, StreamDecoder::primed()?);
+            }
+        }
+        Ok(())
+    }
+
     /// Decode one `zstd_stream` body from the sender at `index` (#2058).
     fn decode_stream(&mut self, index: u32, body: &[u8], reset: bool) -> Result<Vec<u8>, String> {
         if !self.senders.contains_key(&index) {
@@ -5368,6 +5412,51 @@ where
         _ => {}
     }
     event
+}
+
+/// Read a `zstd_stream` session's control frames until its table names all
+/// `members` of the room, before the run's epoch (#2051 window 16). A
+/// sender's first frame resets with the highest index that it knows, and
+/// the server cannot deliver that stream to a member with a higher index.
+/// A join that completed before the epoch can still be unread then. Only
+/// control frames arrive before the epoch, so no receipt takes its time
+/// from the provisional clock. Returns `false` when the session ended.
+async fn learn_roster<R>(
+    reader: &mut R,
+    senders: &mut CompactSenderTable,
+    members: usize,
+    recipient: &ReceiptName,
+    registry: &SenderRegistry,
+    log: &Arc<EventLog>,
+    experiment: ExperimentContext,
+) -> bool
+where
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let provisional = Instant::now();
+    while senders.members() < members {
+        let Some(frame) = reader.next().await else {
+            log.push_disconnect(DisconnectEvent {
+                recipient: recipient.to_string(),
+                observation: DisconnectObservation::StreamEnded,
+            });
+            return false;
+        };
+        let handled = handle_compact_inbound(
+            recipient,
+            frame,
+            senders,
+            registry,
+            provisional,
+            log,
+            experiment,
+        )
+        .await;
+        if !handled {
+            return false;
+        }
+    }
+    true
 }
 
 async fn ready_for_epoch(
@@ -9938,6 +10027,83 @@ mod compact_tests {
                 .0,
         );
         assert_eq!(wire[..2], [0x05, 0x07]);
+    }
+
+    /// #2051 window 16: before the epoch, a `zstd_stream` session reads its
+    /// `PlayerJoined` frames until its table names the whole room, and no
+    /// frame past that; then every other member gets a primed decoder, and
+    /// a stream that ends first is a disconnect.
+    #[tokio::test]
+    async fn a_stream_session_learns_its_roster_before_the_epoch() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(PlayerId::from_u128);
+        let joined = |id, index| {
+            let message = ServerMessage::PlayerJoined {
+                player: player(id, Some(index), None),
+            };
+            Ok(Message::Text(
+                serde_json::to_string(&message)
+                    .expect("PlayerJoined")
+                    .into(),
+            ))
+        };
+        let unread = || Ok(Message::Text("unread".into()));
+        let mut table = CompactSenderTable::from_snapshot(&[
+            player(a, Some(0), None),
+            player(b, Some(1), None),
+        ])
+        .expect("snapshot");
+        let mut frames = futures_util::stream::iter(vec![joined(c, 2), joined(d, 3), unread()]);
+        let registry: SenderRegistry = Arc::new(dashmap::DashMap::new());
+        let log = Arc::new(EventLog::new());
+        let experiment = ExperimentContext {
+            active: false,
+            opaque_sender: false,
+            message_pack: false,
+        };
+        let recipient = ReceiptName::from("r0p0");
+        assert!(
+            learn_roster(
+                &mut frames,
+                &mut table,
+                4,
+                &recipient,
+                &registry,
+                &log,
+                experiment
+            )
+            .await
+        );
+        assert_eq!(table.members(), 4);
+        assert_eq!(table.highest_index(), Some(3));
+        assert_eq!(
+            frames.next().await.map(|frame| frame.expect("frame")),
+            Some(unread().expect("frame")),
+            "the roster read stops at the last join"
+        );
+        table.prime_stream_decoders(a).expect("prime");
+        let mut primed: Vec<_> = table.streams.keys().copied().collect();
+        primed.sort_unstable();
+        assert_eq!(primed, [1, 2, 3], "no decoder for the session's own index");
+
+        // A stream that ends before the room is complete is a disconnect.
+        let mut table =
+            CompactSenderTable::from_snapshot(&[player(a, Some(0), None)]).expect("snapshot");
+        let mut frames = futures_util::stream::iter(vec![joined(b, 1)]);
+        assert!(
+            !learn_roster(
+                &mut frames,
+                &mut table,
+                3,
+                &recipient,
+                &registry,
+                &log,
+                experiment
+            )
+            .await
+        );
+        let records = log.take_records();
+        assert_eq!(records.disconnects.len(), 1);
+        assert!(records.faults.is_empty(), "{:?}", records.faults);
     }
 
     /// #2049: the sender-index table follows the documented client rules: a
