@@ -65,7 +65,7 @@ pub struct ProtocolConfig {
     /// request it (#2057).
     ///
     /// On by default (#2051). A client that does not request the capability
-    /// keeps its existing frames. Off never echoes the capability, refuses
+    /// never gets a codec frame. Off never echoes the capability, refuses
     /// every codec frame, and changes no wire byte. It needs
     /// `enable_compact_game_data`: when a loaded config does not set this
     /// switch, it takes the compact switch's value.
