@@ -732,3 +732,49 @@ Step 1, at the t4g.micro's NIC (medians of 3 runs per arm):
   wait is not in the figures. Batching stays off by default, and the SDK
   docs recommend `PerTick` for games that can take that wait.
 - #2050 has the full results.
+
+### #2052 peer-to-peer offload and datagram transport (assessment)
+
+An assessment with numbers and no code change. Window 17's byte runs
+(arm B: `v3-compact`, `zstd_stream`, no batching) split a default G2
+delivery on the t4g.micro by the server's socket counters and the NIC's
+byte and packet counters (3 runs of about 198,000 deliveries):
+
+| Part of one delivery | Bytes | Share |
+| --- | --- | --- |
+| Application frame | 21.6 | 17% |
+| WebSocket and TLS headers, and other server frames in the same writes | 32.6 | 25% |
+| Ethernet, IPv4 and TCP headers (66 B × 1.13 packets) | 74.5 | 58% |
+| Total at the NIC | 128.8 | |
+
+A datagram transport changes only the header part:
+
+| Transport | Overhead of one message alone in a packet |
+| --- | --- |
+| WebSocket in TLS 1.3 over TCP (today) | 90 B |
+| QUIC short header with one DATAGRAM frame (WebTransport) | about 72 B |
+| WebRTC data channel to the server (DTLS 1.2) | 107 B |
+
+- QUIC datagrams would cut a default G2 delivery by about 13% to 20%.
+  With SDK batching on, CPU limits G2 and G8 on the t4g.micro before the
+  network does, and G32 is at both limits. Published data puts QUIC
+  server CPU at about twice TLS over TCP. Godot has no WebTransport, and
+  Unity's Mono and IL2CPP have no `System.Net.Quic`. So the assessment
+  does not recommend a datagram transport to the server.
+- Peer-to-peer sessions already exist in protocol v3 (mesh and host
+  sessions over WebRTC, with the relay floor as the fallback per pair).
+  The server counts what clients report in `TransportStatus`:
+  `signal_fish_transport_p2p_established_total` moves when a client
+  reports a connected `direct` or `webrtc` path, and
+  `signal_fish_transport_relay_fallback_total` when a client reports a
+  disconnected path. These are client reports per player, not a server
+  measurement of each pair. Only the Godot SDK ships a data channel.
+- A model, not a measurement: with a share p of player pairs direct, a
+  t4g.micro holds 2.0× today's G2 rooms at p = 0.5 and 3.3× at p = 0.7,
+  where memory (about 100 KB per connection, 3,236 G2 rooms) becomes the
+  limit. G8 and G32 grow with 1 / (1 − p) until memory limits them.
+  Published direct shares are 70% to over 90%, and lower on mobile
+  networks. #2084 measures the server cost of a peer-to-peer room.
+- #2052 has the full assessment, the sources, and the two owner
+  decisions it needs (a default session type for small rooms, and SDK
+  data channels).
