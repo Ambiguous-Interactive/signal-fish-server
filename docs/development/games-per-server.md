@@ -851,9 +851,9 @@ plus kernel socket memory at most 75% of host memory.
   ran out of memory and stopped answering.
 - RSS grows by 83.5 KB per connection, in line with #2016's heaptrack
   split. Kernel socket memory stays at or below 18 MB.
-- A relayed G2 room on this host is CPU-bound at 968 rooms, so a
-  peer-to-peer G2 room costs about 1/3.9 of a relayed one. The #2052 model
-  put the memory cap at 3,236 rooms.
+- The host held 3.9 times as many GP2 rooms as relayed G2 rooms (968 in
+  window 18). The limits differ: memory for GP2, and CPU for relayed G2.
+  The #2052 model put the memory cap at 3,236 rooms.
 - The default `security.max_connections` (10,000) is above what a
   t4g.micro holds. signal-fish-cloud#1344 caps the origin.
 - GP8 is not measured yet: the host was down when its runs were due.
