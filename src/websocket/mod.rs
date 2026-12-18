@@ -53,13 +53,24 @@ where
 /// A configured duration can be valid while extending beyond the platform's
 /// representable `Instant` range. `None` preserves that meaning as a deadline
 /// beyond this process lifetime instead of inverting it into immediate expiry.
+///
+/// Most socket writes complete on their first poll. So the deadline is first
+/// checked against the clock, and the operation is polled once, before a
+/// timer is armed: a write that completes at once never registers and cancels
+/// a timer entry (#2020). Expiry still wins when the deadline has passed.
 pub(super) async fn complete_before_optional_deadline<F>(
     deadline: Option<Instant>,
-    operation: Pin<&mut F>,
+    mut operation: Pin<&mut F>,
 ) -> Result<F::Output, DeadlineElapsed>
 where
     F: Future,
 {
+    if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+        return Err(DeadlineElapsed);
+    }
+    if let std::task::Poll::Ready(output) = futures_util::poll!(operation.as_mut()) {
+        return Ok(output);
+    }
     let wait_for_deadline = crate::deadline::wait_until(deadline);
     tokio::pin!(wait_for_deadline);
     tokio::select! {
@@ -245,6 +256,40 @@ pub fn registered_connection_shutdown_settle_timeout() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2020: a write that is ready on its first poll completes without a
+    /// timer, and an expired deadline still wins over a write that is ready.
+    #[tokio::test(start_paused = true)]
+    async fn ready_operation_respects_the_deadline_on_its_first_poll() {
+        let live = Instant::now() + Duration::from_millis(10);
+        assert_eq!(
+            complete_before_deadline(live, std::pin::pin!(async { 7 })).await,
+            Ok(7),
+            "a ready operation before its deadline completes on the first poll"
+        );
+
+        for (advance_by, boundary) in [
+            (Duration::from_millis(10), "exact deadline"),
+            (Duration::from_millis(11), "after deadline"),
+        ] {
+            let deadline = Instant::now() + Duration::from_millis(10);
+            tokio::time::advance(advance_by).await;
+            let mut polled = false;
+            let ready = std::pin::pin!(std::future::poll_fn(|_| {
+                polled = true;
+                std::task::Poll::Ready(7)
+            }));
+            assert_eq!(
+                complete_before_deadline(deadline, ready).await,
+                Err(DeadlineElapsed),
+                "{boundary}: expiry must win over a ready operation"
+            );
+            assert!(
+                !polled,
+                "{boundary}: an expired deadline must not poll the operation"
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn exclusive_deadline_rejects_completion_ready_at_or_after_boundary() {
