@@ -65,9 +65,11 @@ binary game-data transport.
   `tests/v3_compact_wire_golden.rs`. `sender_index` on `PlayerInfo` and
   `PlayerReconnected` goes only to compact recipients; the writer strips it for
   every other recipient, and the replay ring stores it stripped.
-- Game-data codecs (#2057, `protocol.enable_game_data_codecs`, needs
-  `enable_compact_game_data`) add `RecipientWireProfile.codecs`. The codec
-  section lives in `protocol::compact` beside the frame layout, with goldens in
+- Game-data codecs (#2057, `protocol.enable_game_data_codecs`, default on
+  since #2051, needs `enable_compact_game_data`; the loader gives an unset
+  codec switch the compact switch's value) add
+  `RecipientWireProfile.codecs`. The codec section lives in
+  `protocol::compact` beside the frame layout, with goldens in
   `tests/v3_compact_wire_golden.rs`. `game_data_codecs` and `game_data_format`
   on `PlayerInfo`, and `sender_index`, `game_data_codecs` and
   `game_data_format` on `SpectatorInfo`, go only to codec recipients

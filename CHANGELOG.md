@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `protocol.enable_compact_game_data` now defaults to `true`: the #2049 window 15 measurement accepted compact frames by the #2014 rule. A client that does not request
   `compact_game_data` sees no change, `protocol.enable_game_data_codecs` alone now passes startup, and the v3 startup check of `protocol.room_code_length` against
   `security.max_outbound_message_size` reserves 26 more bytes (#2049).
+- `protocol.enable_game_data_codecs` now defaults to `true`: #2051 windows 17 and 18 accepted `zstd_stream` by the #2014 rule (2.3x the sustained G2 games on a
+  t4g.micro). A client that does not request `game_data_codecs` sees no change. When no source sets the switch, it takes the value of
+  `protocol.enable_compact_game_data`, so a config that turns compact off turns codecs off too and still starts. The v3 startup check of `protocol.room_code_length`
+  against `security.max_outbound_message_size` reserves 59 more bytes for the codec profile. Library code that builds a `ProtocolConfig` with
+  `enable_compact_game_data: false` must also set `enable_game_data_codecs: false`, or startup refuses it (#2051).
 
 ## [0.16.3] - 2026-12-17
 

@@ -2386,16 +2386,17 @@ mod tests {
     fn room_code_frame_limits_reserve_authority_disabled_and_capacity_widths() {
         let relay = RelayTypeConfig::default();
         /*
-           Compact game data is on by default (#2049), so each v3 envelope
-           also reserves the widest sender index.
+           Compact game data and codecs are on by default (#2049, #2051), so
+           each v3 envelope also reserves the widest sender index and codec
+           profile (59 bytes).
         */
         for (capacity, envelope) in [
-            (1, 565),
-            (9, 565),
-            (10, 566),
-            (99, 566),
-            (100, 567),
-            (255, 567),
+            (1, 624),
+            (9, 624),
+            (10, 625),
+            (99, 625),
+            (100, 626),
+            (255, 626),
         ] {
             let protocol = super::super::ProtocolConfig {
                 min_protocol_version: 3,
@@ -2420,14 +2421,15 @@ mod tests {
     fn room_code_frame_limits_cover_each_version_and_reconnection_policy() {
         let relay = RelayTypeConfig::default();
         /*
-           Compact game data is on by default (#2049): each v3 envelope also
-           reserves the widest sender index. V2 never carries it.
+           Compact game data and codecs are on by default (#2049, #2051): each
+           v3 envelope also reserves the widest sender index and codec
+           profile. V2 never carries them.
         */
         for (version, reconnect, envelope) in [
             (2, false, 486),
             (2, true, 486),
-            (3, false, 507),
-            (3, true, 567),
+            (3, false, 566),
+            (3, true, 626),
         ] {
             let protocol = super::super::ProtocolConfig {
                 min_protocol_version: version,
@@ -2448,6 +2450,8 @@ mod tests {
             let player = &data["current_players"][0];
             assert_eq!(player.get("connected_at").is_some(), version == 2);
             assert_eq!(player.get("sender_index").is_some(), version == 3);
+            assert_eq!(player.get("game_data_codecs").is_some(), version == 3);
+            assert_eq!(player.get("game_data_format").is_some(), version == 3);
             assert_eq!(player.get("epoch").is_some(), version == 3);
             assert_eq!(player.get("seq").is_some(), version == 3);
             assert_eq!(
@@ -2486,12 +2490,14 @@ mod tests {
         /*
            Mixed deployments must reserve both wire shapes. Without a v3
            token or compact frames, the v2 timestamp makes its mandatory
-           envelope larger. With compact frames on (the default), the v3
-           sender index makes the v3 envelope larger.
+           envelope larger. With compact frames and codecs on (the default),
+           the v3 sender index and codec profile make the v3 envelope larger.
+           Compact off turns the codec switch off too, as the loader does.
         */
         let protocol = super::super::ProtocolConfig {
             room_code_length: 10,
             enable_compact_game_data: false,
+            enable_game_data_codecs: false,
             ..Default::default()
         };
         assert!(validate_room_code_frame_limits(&protocol, 1000, 491, &relay, false).is_err());
@@ -2500,8 +2506,8 @@ mod tests {
             room_code_length: 10,
             ..Default::default()
         };
-        assert!(validate_room_code_frame_limits(&protocol, 1000, 516, &relay, false).is_err());
-        assert!(validate_room_code_frame_limits(&protocol, 1000, 517, &relay, false).is_ok());
+        assert!(validate_room_code_frame_limits(&protocol, 1000, 575, &relay, false).is_err());
+        assert!(validate_room_code_frame_limits(&protocol, 1000, 576, &relay, false).is_ok());
     }
 
     #[test]
@@ -2512,9 +2518,11 @@ mod tests {
            and keep the old size when it is off.
         */
         let relay = RelayTypeConfig::default();
+        // Codecs off: this test measures the compact switch alone.
         let base = super::super::ProtocolConfig {
             room_code_length: 6,
             min_protocol_version: 3,
+            enable_game_data_codecs: false,
             ..Default::default()
         };
         let envelope = serde_json::to_vec(&reserved_room_joined_envelope(
@@ -2565,13 +2573,14 @@ mod tests {
             .game_relay_mappings
             .insert("g".to_string(), escaped_label.to_string());
         validate_relay_labels(&relay).unwrap();
-        // The default compact switch (#2049) adds the 26-byte sender index.
-        assert!(validate_room_code_frame_limits(&protocol, 1000, 577, &relay, true).is_err());
-        assert!(validate_room_code_frame_limits(&protocol, 1000, 581, &relay, true).is_ok());
+        // The default compact and codec switches (#2049, #2051) add the
+        // 26-byte sender index and the 59-byte codec profile.
+        assert!(validate_room_code_frame_limits(&protocol, 1000, 636, &relay, true).is_err());
+        assert!(validate_room_code_frame_limits(&protocol, 1000, 640, &relay, true).is_ok());
         relay.default_relay_type = escaped_label.to_string();
         relay.game_relay_mappings.clear();
-        assert!(validate_room_code_frame_limits(&protocol, 1000, 580, &relay, true).is_err());
-        assert!(validate_room_code_frame_limits(&protocol, 1000, 581, &relay, true).is_ok());
+        assert!(validate_room_code_frame_limits(&protocol, 1000, 639, &relay, true).is_err());
+        assert!(validate_room_code_frame_limits(&protocol, 1000, 640, &relay, true).is_ok());
     }
 
     #[test]

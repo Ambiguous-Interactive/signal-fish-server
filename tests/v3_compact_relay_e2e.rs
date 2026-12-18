@@ -86,6 +86,9 @@ struct Client {
 async fn start(enable_compact: bool) -> RunningTestServer {
     let mut protocol = test_protocol_config();
     protocol.enable_compact_game_data = enable_compact;
+    // Codec frames are compact frames: codecs (on by default, #2051) go
+    // off with compact, as the loader does for an unset codec switch.
+    protocol.enable_game_data_codecs = enable_compact;
     let server = create_test_server_with_config(test_server_config(), protocol).await;
     let router = axum::Router::new().nest(
         "/v2",

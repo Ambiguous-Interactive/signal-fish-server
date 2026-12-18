@@ -265,9 +265,27 @@ pub fn effective_server_config(port: u16, overlay: &Value) -> Result<Value, Stri
     let mut config = serde_json::to_value(signal_fish_server::config::Config::default())
         .map_err(|error| format!("serialize server defaults: {error}"))?;
     merge_config(&mut config, &base_config(port));
-    merge_config(&mut config, &normalize_server_overlay(overlay)?);
+    let overlay = normalize_server_overlay(overlay)?;
+    merge_config(&mut config, &overlay);
     if !config.is_object() {
         return Err("server config overlay must be an object".to_string());
+    }
+    // As the loader does (#2051): a codec switch that the overlay does not
+    // set follows the compact switch, so a compact-off overlay starts.
+    let codecs = "enable_game_data_codecs";
+    if overlay
+        .get("protocol")
+        .and_then(|protocol| protocol.get(codecs))
+        .is_none()
+    {
+        if let Some(protocol) = config.get_mut("protocol").and_then(Value::as_object_mut) {
+            if let Some(compact) = protocol
+                .get("enable_compact_game_data")
+                .and_then(Value::as_bool)
+            {
+                protocol.insert(codecs.to_string(), Value::Bool(compact));
+            }
+        }
     }
     config["port"] = Value::from(port);
     let typed: signal_fish_server::config::Config = serde_json::from_value(config)

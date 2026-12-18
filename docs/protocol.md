@@ -850,7 +850,8 @@ K = 00 01 02 ... 1f, sequence 258, frame 05 07 81 a1 78 01, no fingerprint:
 ### Game-data codecs
 
 Codec frames (#2057) are compact frames with a compressed body. The server offers the `game_data_codecs` capability only when `protocol.enable_game_data_codecs` is on (default
-off). The switch needs `protocol.enable_compact_game_data` (default on). With the switch off, no byte on the wire changes.
+on since #2051). The switch needs `protocol.enable_compact_game_data` (default on). A client that does not request the capability sees no change, and with the switch off, no
+byte on the wire changes.
 
 **Negotiation.** A client requests both `compact_game_data` and `game_data_codecs` in `Authenticate.requested_capabilities`. It lists the codec ids that it decodes in
 `Authenticate.game_data_codecs`. The server ignores unknown and reserved ids. When compact frames are negotiated and at least one id is known, `ProtocolInfo.capabilities` echoes

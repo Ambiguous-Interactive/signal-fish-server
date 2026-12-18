@@ -96,7 +96,7 @@ Slice #2015 extends the capacity runner for this campaign. One cell is these
   "Game-data codecs" in `docs/protocol.md`). Every recipient decodes every
   body, and the oracle checks that each decoded payload has the digest of
   its send. A spawned server gets `protocol.enable_game_data_codecs`; an
-  external one needs `SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true`.
+  external one needs it on (the default since #2051).
   `zstd_stream` needs `CLASS=reliable` and no churn. Its state is large:
   about 1 MiB per sender for the encoder and 320 KiB per sender at each
   recipient for a decoder, so `SENDER_PAYLOAD_BUDGET_BYTES` must cover
@@ -646,3 +646,44 @@ client's by 36 bytes. WebSocket and TLS bytes do not change.
   voided 5 G2 runs under the registered rule. G2 493 ran 3 times, and all
   18 of its runs passed, so no decision depends on these runs. #2042 has
   the full result.
+
+### #2051 automatic SDK codecs
+
+The SDKs compress game data with `zstd_stream` when the server offers
+`game_data_codecs` (#2057). Windows 17 and 18 compared codec frames with
+plain compact frames on a capture of real browser play (`PAYLOAD_CORPUS`,
+one track per player). Both arms used `v3-compact` and the v0.16.3 server:
+arm A `CODEC=none`, arm B `CODEC=zstd_stream`.
+
+Step 1, at the t4g.micro's NIC (medians of 3 runs per arm):
+
+| Cell (rooms) | Out per room, B/s | In per room, B/s | WebSocket bytes per delivery | Network games |
+| --- | --- | --- | --- | --- |
+| G2 (400) | 20,431 → 5,290 | 20,238 → 5,121 | 376.9 → 21.6 | 390 → 1,508 |
+| G8 (32) | 509,528 → 84,939 | 98,031 → 37,284 | 377.6 → 21.6 | 15 → 93 |
+| G32 (2) | 9,028,524 → 1,088,602 | 535,869 → 277,124 | 377.6 → 21.6 | 0 → 7 |
+
+| Host | Cell | Games, A → B | Sustained games, A → B |
+| --- | --- | --- | --- |
+| t4g.micro | G2 | 800 → 880 (+10%) | 390 → 880 (+126%) |
+| t4g.micro | G8 | 92 → 111 (+21%) | 15 → 93 |
+| t4g.micro | G32 | 4 → 18 | 0 → 7 |
+| c7g.xlarge | G2 | 3,200 → 3,520 (+10%) | |
+| c7g.xlarge | G8 | 339 → 409 (+21%) | |
+| c7g.xlarge | G32 | 10 → 66 | |
+
+- By the #2014 rule, B is accepted: its sustained G2 games are 126%
+  higher, no measure is lower in any cell, and every run has exact
+  delivery. So `protocol.enable_game_data_codecs` is on by default.
+- A message of the capture is about 377 bytes on the wire, and about 22
+  bytes in a `zstd_stream` frame: the stream compresses each message
+  against the messages before it.
+- The server relays codec bodies unchanged, so its CPU per delivery
+  barely changes. The gain on a t4g.micro comes from the network: G2 and
+  G8 were network-bound in arm A and CPU-bound in arm B.
+- Each `zstd_stream` sender keeps an encoder (about 1 MB), and each
+  recipient a decoder (about 311 KB) per sender. A G32 generator room
+  took about 480 MB. Window 17's c7g.xlarge G32 trip was the generator
+  running out of memory, so window 18 reran that sweep on a generator
+  with 128 GiB (the c7g.xlarge G32 row is window 18's).
+- #2051 has the full results.

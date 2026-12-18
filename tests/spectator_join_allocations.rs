@@ -214,10 +214,24 @@ async fn measure_admission(fixture: AdmissionFixture, spectators: u128) -> stats
         panic!("expected spectator notification, got {notification:?}");
     };
     assert_eq!(joined.id, SPECTATOR);
+    /*
+       Codecs are on by default (#2051): the members' notification also
+       carries the spectator's codec profile (none here), which the writer
+       sends only to codec recipients. The spectator's own baseline entry has
+       no profile. Apart from the profile, both name the same spectator.
+    */
+    let mut joined = serde_json::to_value(joined).unwrap();
+    let profile = joined.as_object_mut().map(|entry| {
+        (
+            entry.remove("game_data_codecs"),
+            entry.remove("game_data_format"),
+        )
+    });
     assert_eq!(
-        serde_json::to_value(joined).unwrap(),
-        serde_json::to_value(admitted).unwrap()
+        profile,
+        Some((Some(serde_json::json!([])), Some(serde_json::json!("json"))))
     );
+    assert_eq!(joined, serde_json::to_value(admitted).unwrap());
     assert_eq!(
         serde_json::to_value(current_spectators).unwrap(),
         serde_json::to_value(&payload.current_spectators).unwrap()
