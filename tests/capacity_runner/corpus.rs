@@ -61,7 +61,9 @@ pub struct TrackSpec {
 /// The ticks of one track in a per-tick batch run (#2050): each tick is the
 /// consecutive messages whose capture gaps are at most the corpus's
 /// `tick_gap_us`, up to [`MAX_TICK_MESSAGES`]. A sender sends one tick per
-/// send, as one batch frame.
+/// send, as one batch frame, at the time a run without batches sends the
+/// tick's first message: so both runs send the same messages at the same
+/// times, and only the frames differ.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TickSpec {
     pub ticks: u64,
@@ -69,19 +71,62 @@ pub struct TickSpec {
     /// The largest batch body of a tick: each message as a varint length
     /// and one MessagePack `bin` value.
     pub max_tick_bytes: u64,
-    /// The mean send period: from the first tick's start to the last
-    /// tick's start, over the tick gaps.
-    pub period_us: u64,
+    /// The messages of each tick, in track order. Replay rebuilds the send
+    /// times from them without the capture.
+    pub sizes: Vec<u16>,
+}
+
+impl TickSpec {
+    /// The first message of each tick, as an index into the track.
+    pub fn starts(&self) -> Vec<u64> {
+        self.sizes
+            .iter()
+            .scan(0_u64, |start, size| {
+                let first = *start;
+                *start = start.saturating_add(u64::from(*size));
+                Some(first)
+            })
+            .collect()
+    }
+
+    /// The sends whose tick starts below message slot `slots` of a sender
+    /// that replays a track of `frames` messages from its start, cycle
+    /// after cycle.
+    pub fn sends_below(&self, frames: u64, slots: u64) -> u64 {
+        if frames == 0 {
+            return 0;
+        }
+        let rest = slots % frames;
+        let partial = self
+            .starts()
+            .iter()
+            .take_while(|start| **start < rest)
+            .count();
+        (slots / frames)
+            .saturating_mul(self.ticks)
+            .saturating_add(u64::try_from(partial).unwrap_or(u64::MAX))
+    }
+
+    /// Whether the sizes describe `frames` messages in `ticks` ticks of at
+    /// most [`MAX_TICK_MESSAGES`] and `max_tick_messages` each.
+    fn matches(&self, frames: u64) -> bool {
+        let sum = self
+            .sizes
+            .iter()
+            .try_fold(0_u64, |total, size| total.checked_add(u64::from(*size)));
+        let max = self.sizes.iter().copied().max().map(u64::from);
+        u64::try_from(self.sizes.len()).ok() == Some(self.ticks)
+            && self.ticks > 0
+            && self
+                .sizes
+                .iter()
+                .all(|size| *size > 0 && usize::from(*size) <= MAX_TICK_MESSAGES)
+            && sum == Some(frames)
+            && max == Some(self.max_tick_messages)
+    }
 }
 
 impl TrackSpec {
-    /// The send period: of a tick in a batch run, else of a frame.
-    pub fn send_period_us(&self) -> u64 {
-        self.ticks
-            .as_ref()
-            .map_or(self.period_us, |ticks| ticks.period_us)
-    }
-
     /// The largest payload of one send: a tick's batch body in a batch run,
     /// else one frame.
     pub fn max_send_bytes(&self) -> u64 {
@@ -92,7 +137,8 @@ impl TrackSpec {
 }
 
 /// The capture that a run replays, as its config records it. Replay rebuilds
-/// the schedule from the tracks' periods without the file.
+/// the schedule from the tracks' periods (and in a batch run their tick
+/// sizes) without the file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CorpusSpec {
     pub path: PathBuf,
@@ -131,7 +177,10 @@ impl CorpusSpec {
         // A batch run's tracks all have ticks, and other runs' none.
         if let Some(index) = self.tracks.iter().position(|track| {
             track.ticks.is_some() != self.tick_gap_us.is_some()
-                || track.ticks.as_ref().is_some_and(|ticks| ticks.ticks == 0)
+                || track
+                    .ticks
+                    .as_ref()
+                    .is_some_and(|ticks| !ticks.matches(track.frames))
         }) {
             return Err(format!(
                 "payload corpus {} track {index} does not match the tick gap {:?}",
@@ -429,23 +478,19 @@ fn group_ticks(
         }
         previous_us = Some(at_us);
     }
-    let tick_gaps = u64::try_from(ticks.len().saturating_sub(1)).unwrap_or(u64::MAX);
-    // The period spreads the capture span over every send, so a split tick
-    // keeps the track's mean message rate. A track whose capture is one burst
-    // has no span to spread: its period would come only from the splits.
-    if capture_ticks < 2 || tick_gaps == 0 {
+    // A track whose capture is one burst has no tick structure: only the
+    // batch limits would split it.
+    if capture_ticks < 2 {
         return Err(format!(
             "corpus connection {conn} has one tick: a batch track needs two ticks more \
              than {gap_us} us apart"
         ));
     }
-    // Times never go back (checked above), so the span is not negative.
-    let start_of = |tick: Option<&std::ops::Range<usize>>| {
-        tick.and_then(|tick| times.get(tick.start))
-            .copied()
-            .unwrap_or(0)
-    };
-    let span_us = start_of(ticks.last()).saturating_sub(start_of(ticks.first()));
+    let sizes = ticks
+        .iter()
+        .map(|tick| u16::try_from(tick.len()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| format!("corpus connection {conn}: a tick exceeds the size field"))?;
     let body_bytes = |tick: &std::ops::Range<usize>| {
         frames
             .get(tick.clone())
@@ -456,14 +501,14 @@ fn group_ticks(
             .unwrap_or(u64::MAX)
     };
     let spec = TickSpec {
-        ticks: tick_gaps + 1,
+        ticks: u64::try_from(ticks.len()).unwrap_or(u64::MAX),
         max_tick_messages: ticks
             .iter()
             .map(|tick| u64::try_from(tick.len()).unwrap_or(u64::MAX))
             .max()
             .unwrap_or(0),
         max_tick_bytes: ticks.iter().map(body_bytes).max().unwrap_or(0),
-        period_us: (span_us / tick_gaps).max(1),
+        sizes,
     };
     Ok((spec, Ticks::from(ticks)))
 }
@@ -612,9 +657,9 @@ mod tests {
 
     /// #2050: with a tick gap, each track is grouped into ticks. A message
     /// joins the tick when its capture gap is at most the gap; a larger gap
-    /// or a full batch starts the next tick, and the send period is the
-    /// span over the tick gaps. A time that goes back, or a track of one
-    /// tick, is refused only in a batch run.
+    /// or a full batch starts the next tick. The spec records each tick's
+    /// size, and the track keeps its message period. A time that goes back,
+    /// or a track of one tick, is refused only in a batch run.
     #[test]
     fn a_tick_gap_groups_each_track_into_ticks() {
         let (_directory, path) = write(&capture_at(&[0, 1_000, 2_500, 10_000, 12_001, 20_000]));
@@ -632,16 +677,24 @@ mod tests {
                 ticks: 4,
                 max_tick_messages: 3,
                 max_tick_bytes: u64::try_from(tick_bytes).expect("bytes"),
-                period_us: 20_000 / 3,
+                sizes: vec![3, 1, 1, 1],
             }
         );
-        assert_eq!(corpus.spec.tracks[0].send_period_us(), 20_000 / 3);
-        // The period runs from tick start to tick start: a last tick of
-        // several messages does not stretch it.
-        let (_last, path) = write(&capture_at(&[0, 1_500, 100_000, 101_500]));
-        let last = load(&path, &[], Some(TICK_GAP_US)).expect("load two ticks");
-        assert_eq!(&*last.ticks[0], &[0..2, 2..4]);
-        assert_eq!(last.spec.tracks[0].send_period_us(), 100_000);
+        // A tick's send goes at its first message's slot: the sends below a
+        // slot are the ticks that start below it, cycle after cycle.
+        assert_eq!(ticks.starts(), [0, 3, 4, 5]);
+        for (slots, sends) in [
+            (0, 0),
+            (1, 1),
+            (3, 1),
+            (4, 2),
+            (6, 4),
+            (7, 5),
+            (10, 6),
+            (12, 8),
+        ] {
+            assert_eq!(ticks.sends_below(6, slots), sends, "{slots} slots");
+        }
         assert_eq!(corpus.spec.tracks[0].period_us, 20_000 / 5);
         assert_eq!(corpus.spec.tracks[0].max_send_bytes(), ticks.max_tick_bytes);
         assert!(Arc::ptr_eq(
@@ -660,6 +713,22 @@ mod tests {
         let mut mixed = corpus.spec.clone();
         mixed.tick_gap_us = None;
         assert!(mixed.validate().is_err());
+        // So is a recorded spec whose tick sizes do not describe the track.
+        for sizes in [
+            vec![2, 1, 1, 1],
+            vec![3, 1, 1],
+            vec![2, 2, 1, 1],
+            vec![3, 0, 1, 1, 1],
+            vec![],
+        ] {
+            let mut wrong = corpus.spec.clone();
+            if let Some(ticks) = wrong.tracks[0].ticks.as_mut() {
+                ticks.ticks = u64::try_from(sizes.len()).expect("ticks");
+                ticks.sizes = sizes.clone();
+            }
+            assert!(wrong.validate().is_err(), "{sizes:?}");
+        }
+        corpus.spec.validate().expect("the loaded spec is valid");
         // A full batch starts the next tick.
         let mut times = vec![0; MAX_TICK_MESSAGES + 1];
         times.push(1_000_000);

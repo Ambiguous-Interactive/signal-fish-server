@@ -828,14 +828,15 @@ impl RunConfig {
     /// The send period of `player`'s sender, in microseconds: the run's
     /// period, in a payload-model run the mean period of the player's role
     /// (player 0 is the host), or in a corpus run the mean period of the
-    /// player's track (of its ticks in a batch run, #2050).
+    /// player's track. A batch run (#2050) keeps the track's message period:
+    /// each tick goes at its first message's slot.
     pub fn period_micros_for(&self, player: u32) -> u64 {
         if let Some(track) = self
             .payload_corpus
             .as_ref()
             .and_then(|corpus| corpus.track_of(player))
         {
-            return track.send_period_us().max(1);
+            return track.period_us.max(1);
         }
         match self.payload_model {
             Some(model) => model.params().mean_period_us(player == 0),
@@ -849,14 +850,40 @@ impl RunConfig {
         self.payload_model.is_some() || self.payload_corpus.is_some()
     }
 
-    /// Scheduled warm-up sends of `player`'s sender (floor).
-    pub fn warmup_sends_for(&self, player: u32) -> u64 {
+    /// Warm-up message slots of `player`'s sender (floor): one send per
+    /// slot, or in a batch run one per tick that starts in a slot.
+    pub fn warmup_slots_for(&self, player: u32) -> u64 {
         micros(self.warmup) / self.period_micros_for(player)
     }
 
-    /// Scheduled measured sends of `player`'s sender (ceil).
-    pub fn measured_sends_for(&self, player: u32) -> u64 {
+    /// Measured message slots of `player`'s sender (ceil).
+    pub fn measured_slots_for(&self, player: u32) -> u64 {
         micros(self.duration).div_ceil(self.period_micros_for(player))
+    }
+
+    /// The ticks of `player`'s track in a batch run (#2050), and the
+    /// track's messages.
+    pub fn ticks_for(&self, player: u32) -> Option<(&crate::corpus::TickSpec, u64)> {
+        let track = self.payload_corpus.as_ref()?.track_of(player)?;
+        Some((track.ticks.as_ref()?, track.frames))
+    }
+
+    /// Scheduled warm-up sends of `player`'s sender.
+    pub fn warmup_sends_for(&self, player: u32) -> u64 {
+        let slots = self.warmup_slots_for(player);
+        self.ticks_for(player)
+            .map_or(slots, |(ticks, frames)| ticks.sends_below(frames, slots))
+    }
+
+    /// Scheduled measured sends of `player`'s sender.
+    pub fn measured_sends_for(&self, player: u32) -> u64 {
+        let measured = self.measured_slots_for(player);
+        self.ticks_for(player).map_or(measured, |(ticks, frames)| {
+            let warmup = self.warmup_slots_for(player);
+            ticks
+                .sends_below(frames, warmup.saturating_add(measured))
+                .saturating_sub(ticks.sends_below(frames, warmup))
+        })
     }
 
     /// Whether senders send ledger payloads: `payload_bytes` long, at
