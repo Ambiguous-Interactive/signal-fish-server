@@ -36,8 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     holds nested copies of the same write (37.8 KB before, 6.2 KB after). The writes, their deadlines and their close reasons are unchanged.
   - The WebSocket read buffer starts at 4 KiB instead of 16 KiB, and the server zero-fills at most 4 KiB before each read. A frame larger
     than the buffer still arrives whole: the buffer grows to fit it.
-  - On a t4g.micro, each open connection now adds about 36 KB to the server's RSS instead of about 85 KB, and the host held 6,640 near-idle
-    2-player rooms instead of 3,750 (#2014 window 22).
+  - On a t4g.micro, each added open connection now grows the server's RSS by about 36 KB instead of about 84 KB, and the host held 6,640
+    near-idle 2-player rooms instead of 3,750 (#2014 window 22).
 
 ## [0.16.3] - 2026-12-17
 

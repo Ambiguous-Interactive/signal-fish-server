@@ -607,8 +607,9 @@ Scale based on:
 
 Measured on an AWS t4g.micro (2 vCPUs, 1 GiB):
 
-- From the release after v0.16.3, each WebSocket connection adds about 36 KB to the server's RSS while it is open, even when its room sends no game
-  data (v0.16.3 and earlier: about 85 KB). When connections close, the server keeps a record of each player for reconnection, which adds about 5.5 KB
+- From the release after v0.16.3, each added WebSocket connection grows the server's RSS by about 36 KB while it is open, even when its room sends no
+  game data (v0.16.3 and earlier: about 84 KB). Both figures are the growth between two connection counts. With the server's base memory, the average
+  at 7,505 open connections is 41 KB per connection (86 KB before). When connections close, the server keeps a record of each player for reconnection, which adds about 5.5 KB
   per connection until the record expires. Kernel socket memory, the process's base memory and the operating system come on top.
 - On the t4g.micro (931 MB), near-idle rooms held 13,284 connections at 520 MB of server RSS, and 591 MB after they closed. At 14,608 connections the
   server's RSS reached 665 MB after the close, and the host stalled. So set `security.max_connections` to about 12,000 on a t4g.micro: about 475 MB of
