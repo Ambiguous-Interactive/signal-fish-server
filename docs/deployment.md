@@ -607,10 +607,14 @@ Scale based on:
 
 Measured on an AWS t4g.micro (2 vCPUs, 1 GiB):
 
-- Each WebSocket connection adds about 85 KB to the server's RSS, even when its room sends no game data. Kernel socket memory, the process's base memory and
-  the operating system come on top. On the t4g.micro (931 MB), near-idle rooms held 7,500 connections at 683 MB of server RSS plus kernel socket memory, and
-  the host ran out of memory at 7,750. So set `security.max_connections` to about 7,000 on a t4g.micro, which leaves headroom below that ceiling. The default
-  (10,000) is above what a 1 GiB host holds. On another host, measure RSS plus kernel socket memory at a known connection count before you set the cap.
+- From the release after v0.16.3, each WebSocket connection adds about 36 KB to the server's RSS while it is open, even when its room sends no game
+  data (v0.16.3 and earlier: about 85 KB). When connections close, the server keeps a record of each player for reconnection, which adds about 5.5 KB
+  per connection until the record expires. Kernel socket memory, the process's base memory and the operating system come on top.
+- On the t4g.micro (931 MB), near-idle rooms held 13,284 connections at 520 MB of server RSS, and 591 MB after they closed. At 14,608 connections the
+  server's RSS reached 665 MB after the close, and the host stalled. So set `security.max_connections` to about 12,000 on a t4g.micro, and keep the
+  server's RSS after a close at or below about 600 MB, the highest that held. For v0.16.3 and earlier, use about 7,000: the host ran out of memory
+  at 7,750 connections. The default (10,000) is above what a 1 GiB host holds with those versions. On another host, measure the server's RSS at a
+  known connection count, after the connections close, before you set the cap.
 - On AWS instances with the ENA network driver, fixed interrupt moderation can let a small host serve more rooms. In a replay of captured browser play with the
   `zstd_stream` codec on a t4g.micro, it gave 33% more 2-player rooms, 19% more 32-player rooms, and no more 8-player rooms. It does not change the
   memory limit of near-idle rooms. Run `ethtool -C <dev> adaptive-rx off rx-usecs 256 tx-usecs 256` at each boot. It adds at most 0.256 ms to a packet.
