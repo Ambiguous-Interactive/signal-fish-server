@@ -695,14 +695,16 @@ enum FrameSource {
 }
 
 impl FrameSource {
-    /// The frames of the next send: one, or in a batch run a tick's.
-    fn next_send(&mut self) -> Vec<Vec<u8>> {
+    /// Append the payload of the next send to `out`, with `seq` over each
+    /// frame's prefix: one model payload, or in a batch run (#2050) the
+    /// tick's batch body. A tick's frames are read in place, never copied.
+    fn write_next(&mut self, seq: u64, out: &mut Vec<u8>) -> Result<(), String> {
         match self {
-            Self::Model(model) => vec![model.next_frame().bytes],
+            Self::Model(model) => write_model_payload(out, &model.next_frame().bytes, seq),
             Self::Track { frames, next } => {
                 let frame = frames.get(*next % frames.len().max(1));
                 *next = next.wrapping_add(1);
-                vec![frame.map(|frame| frame.to_vec()).unwrap_or_default()]
+                write_model_payload(out, frame.map_or(&[][..], |frame| frame), seq)
             }
             Self::Ticks {
                 frames,
@@ -714,12 +716,22 @@ impl FrameSource {
                     .cloned()
                     .unwrap_or_default();
                 *next = next.wrapping_add(1);
-                frames
-                    .get(tick)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|frame| frame.to_vec())
-                    .collect()
+                let tick = frames.get(tick).unwrap_or_default();
+                if tick.is_empty() {
+                    return Err("a batch send has no frames".to_string());
+                }
+                out.reserve(
+                    tick.iter()
+                        .map(|frame| batch_message_bytes(frame.len()))
+                        .sum(),
+                );
+                // Each message is a varint length and one model payload, and
+                // every message carries the send's seq.
+                for frame in tick.iter() {
+                    write_varint(out, bin_header_len(frame.len()) + frame.len())?;
+                    write_model_payload(out, frame, seq)?;
+                }
+                Ok(())
             }
         }
     }
@@ -775,27 +787,8 @@ impl ModelLedger {
                     self.next_seq
                 ));
             }
-            let frames = self.source.next_send();
-            let payload = if matches!(self.source, FrameSource::Ticks { .. }) {
-                // A batch body: each message is a varint length and one
-                // model payload, and every message carries the send's seq.
-                if frames.is_empty() {
-                    return Err("a batch send has no frames".to_string());
-                }
-                let mut body = Vec::new();
-                for frame in frames {
-                    let message = model_payload(frame, seq)?;
-                    write_varint(&mut body, message.len())?;
-                    body.extend_from_slice(&message);
-                }
-                body
-            } else {
-                let frame = frames
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| "a send has no frame".to_string())?;
-                model_payload(frame, seq)?
-            };
+            let mut payload = Vec::new();
+            self.source.write_next(seq, &mut payload)?;
             self.current = Some((seq, payload));
             self.next_seq = seq + 1;
         }
@@ -807,31 +800,35 @@ impl ModelLedger {
     }
 }
 
-/// One model payload: `frame` with `seq` written over its 8-byte prefix, in
-/// one MessagePack `bin` value.
-fn model_payload(mut frame: Vec<u8>, seq: u64) -> Result<Vec<u8>, String> {
-    if frame.len() < FRAME_HEAD_BYTES {
+/// Append one model payload to `out`: `frame` with `seq` written over its
+/// 8-byte prefix, in one MessagePack `bin` value.
+fn write_model_payload(out: &mut Vec<u8>, frame: &[u8], seq: u64) -> Result<(), String> {
+    let Some(rest) = frame.get(8..).filter(|_| frame.len() >= FRAME_HEAD_BYTES) else {
         return Err(format!("model frame of {} bytes has no head", frame.len()));
-    }
-    frame[..8].copy_from_slice(&seq.to_le_bytes());
+    };
     let len = u32::try_from(frame.len())
         .map_err(|_| format!("model frame of {} bytes exceeds a bin32", frame.len()))?;
-    let mut payload = Vec::with_capacity(frame.len() + 5);
-    rmp::encode::write_bin_len(&mut payload, len)
+    out.reserve(bin_header_len(frame.len()) + frame.len());
+    rmp::encode::write_bin_len(out, len)
         .map_err(|error| format!("encode model payload: {error}"))?;
-    payload.extend_from_slice(&frame);
-    Ok(payload)
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(rest);
+    Ok(())
+}
+
+/// The MessagePack `bin` header of a value of `len` bytes.
+fn bin_header_len(len: usize) -> usize {
+    match len {
+        0..=0xFF => 2,
+        0x100..=0xFFFF => 3,
+        _ => 5,
+    }
 }
 
 /// The bytes of one message of a batch body (#2050) for a frame of
 /// `frame_len` bytes: the varint length, the `bin` header and the frame.
 pub(crate) fn batch_message_bytes(frame_len: usize) -> usize {
-    let header = match frame_len {
-        0..=0xFF => 2,
-        0x100..=0xFFFF => 3,
-        _ => 5,
-    };
-    let message = frame_len.saturating_add(header);
+    let message = frame_len.saturating_add(bin_header_len(frame_len));
     message.saturating_add(varint_len(message))
 }
 
