@@ -38,6 +38,13 @@ pub const TICK_GAP_US: u64 = 2_000;
 /// The most messages in one batch frame (docs/protocol.md, Batches).
 pub const MAX_TICK_MESSAGES: usize = 4_096;
 
+/// The largest batch body of one tick: the server's default inbound limit
+/// (`security.max_message_size`, 64 KiB, when no game-data cap is set) less
+/// the codec margin of the SDK rules (docs/protocol.md: build a batch only
+/// when its decoded size is at most `limit - (limit / 256 + 128)`). A tick
+/// closes before it would pass that size, as an SDK flushes its batch.
+pub const MAX_TICK_BYTES: usize = 65_536 - (65_536 / 256 + 128);
+
 /// The facts of one track that the run config records.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrackSpec {
@@ -366,8 +373,10 @@ pub fn load(
 
 /// Group one connection's frames into ticks (#2050): the next frame joins
 /// the current tick when its capture gap is at most `gap_us` and the tick
-/// is not full. A time that goes back is refused: the capture order would
-/// not be the send order.
+/// has room for it: at most [`MAX_TICK_MESSAGES`] messages and
+/// [`MAX_TICK_BYTES`] of batch body. A frame that alone does not fit is
+/// refused, as is a time that goes back: the capture order would not be the
+/// send order.
 fn group_ticks(
     conn: u64,
     frames: &[Box<[u8]>],
@@ -377,7 +386,17 @@ fn group_ticks(
 ) -> Result<(TickSpec, Ticks), String> {
     let mut ticks: Vec<std::ops::Range<usize>> = Vec::new();
     let mut previous_us: Option<u64> = None;
+    let mut tick_bytes = 0_usize;
     for (index, at_us) in times.iter().copied().enumerate() {
+        let message_bytes = crate::game_model::batch_message_bytes(
+            frames.get(index).map_or(0, |frame| frame.len()),
+        );
+        if message_bytes > MAX_TICK_BYTES {
+            return Err(format!(
+                "corpus connection {conn}: message {index} needs {message_bytes} bytes in a \
+                 batch, above the {MAX_TICK_BYTES}-byte tick limit"
+            ));
+        }
         let joins = match (previous_us, ticks.last()) {
             (Some(previous), Some(tick)) => {
                 if at_us < previous {
@@ -386,13 +405,21 @@ fn group_ticks(
                          ({at_us} us after {previous} us)"
                     ));
                 }
-                at_us - previous <= gap_us && tick.len() < MAX_TICK_MESSAGES
+                at_us - previous <= gap_us
+                    && tick.len() < MAX_TICK_MESSAGES
+                    && tick_bytes + message_bytes <= MAX_TICK_BYTES
             }
             _ => false,
         };
         match ticks.last_mut() {
-            Some(tick) if joins => tick.end = index + 1,
-            _ => ticks.push(index..index + 1),
+            Some(tick) if joins => {
+                tick.end = index + 1;
+                tick_bytes += message_bytes;
+            }
+            _ => {
+                ticks.push(index..index + 1);
+                tick_bytes = message_bytes;
+            }
         }
         previous_us = Some(at_us);
     }
@@ -536,15 +563,24 @@ mod tests {
     }
 
     /// A capture of connection 2 with one tagged frame at each time (in
-    /// microseconds after 1 s); frame `i` has `i` body bytes.
+    /// microseconds after 1 s); frame `i` has `i % 300` body bytes.
     fn capture_at(times: &[u64]) -> String {
+        capture_with(times, |index| index % 300)
+    }
+
+    /// [`capture_at`] with `body` bytes after each frame's head.
+    fn capture_at_sized(times: &[u64], body: usize) -> String {
+        capture_with(times, |_| body)
+    }
+
+    fn capture_with(times: &[u64], body: impl Fn(usize) -> usize) -> String {
         times
             .iter()
             .enumerate()
             .map(|(index, at)| {
                 let mut frame = vec![1, 0, 0, 0, 0, 0, 0, 0];
                 frame.extend_from_slice(b"MVS5");
-                frame.extend(std::iter::repeat_n(b'a', index % 300));
+                frame.extend(std::iter::repeat_n(b'a', body(index)));
                 let hex: String = frame.iter().map(|byte| format!("{byte:02x}")).collect();
                 let at_us = 1_000_000 + at;
                 format!(
@@ -604,7 +640,8 @@ mod tests {
         // A full batch starts the next tick.
         let mut times = vec![0; MAX_TICK_MESSAGES + 1];
         times.push(1_000_000);
-        let (_full, path) = write(&capture_at(&times));
+        // Frames of 12 bytes (15 in a batch) fill 4,096 messages first.
+        let (_full, path) = write(&capture_at_sized(&times, 0));
         let full = load(&path, &[], Some(TICK_GAP_US)).expect("load a full tick");
         assert_eq!(
             &*full.ticks[0],
@@ -614,6 +651,28 @@ mod tests {
                 MAX_TICK_MESSAGES + 1..MAX_TICK_MESSAGES + 2
             ]
         );
+        // A tick closes before its body would pass the byte limit: frames
+        // of 312 bytes (317 in a batch) at one time fill ticks of 205.
+        let per_tick = MAX_TICK_BYTES / crate::game_model::batch_message_bytes(312);
+        let mut times = vec![0; 400];
+        times.push(1_000_000);
+        let (_bytes, path) = write(&capture_at_sized(&times, 300));
+        let sized = load(&path, &[], Some(TICK_GAP_US)).expect("load byte-limited ticks");
+        assert_eq!(per_tick, 205);
+        assert_eq!(&*sized.ticks[0], &[0..per_tick, per_tick..400, 400..401]);
+        let largest = sized.spec.tracks[0]
+            .ticks
+            .as_ref()
+            .expect("ticks")
+            .max_tick_bytes;
+        assert!(
+            largest <= u64::try_from(MAX_TICK_BYTES).expect("limit"),
+            "{largest}"
+        );
+        // A frame that alone does not fit a tick is refused.
+        let (_huge, path) = write(&capture_at_sized(&[0, 10_000], MAX_TICK_BYTES));
+        let error = load(&path, &[], Some(TICK_GAP_US)).expect_err("oversized frame");
+        assert!(error.contains("tick limit"), "{error}");
         // A time that goes back, or a single tick, is refused with a gap.
         for (times, wanted) in [
             (&[0, 5_000, 4_000, 9_000][..], "goes back in time"),

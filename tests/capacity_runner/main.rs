@@ -3175,6 +3175,9 @@ async fn batch_cells_send_each_tick_as_one_frame_and_replay() {
             outcome.summary.reasons
         );
         let manifest = artifacts::read_manifest(output.path()).expect("manifest");
+        // A batch run writes schema 18, which a runner from before #2050
+        // refuses.
+        assert_eq!(manifest.schema_version, 18, "{label}");
         assert_eq!(manifest.config.game_data_batch, Some(BatchArm::Ticks));
         assert_eq!(manifest.config.payload_corpus.as_ref(), Some(&loaded.spec));
         let records = artifacts::read_records(output.path()).expect("raw events");
@@ -3238,6 +3241,30 @@ async fn batch_cells_send_each_tick_as_one_frame_and_replay() {
             serde_json::to_value(&outcome.summary).expect("summary JSON"),
             "{label}"
         );
+        // Schema 16 with a batch config, or schema 18 without one, is
+        // refused.
+        let manifest_path = output.path().join(artifacts::MANIFEST_FILE);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest"))
+                .expect("manifest JSON");
+        let mut as_plain = written.clone();
+        as_plain["schema_version"] = 16.into();
+        let mut unbatched = written.clone();
+        unbatched["config"]
+            .as_object_mut()
+            .expect("config")
+            .remove("game_data_batch");
+        for (case, altered) in [("schema 16", as_plain), ("no batch arm", unbatched)] {
+            std::fs::write(&manifest_path, serde_json::to_vec(&altered).expect("JSON"))
+                .expect("write manifest");
+            let error = artifacts::replay(output.path()).expect_err(case);
+            assert!(
+                error.contains("unsupported artifact schema"),
+                "{case}: {error}"
+            );
+        }
+        std::fs::write(&manifest_path, serde_json::to_vec(&written).expect("JSON"))
+            .expect("restore manifest");
     }
 
     let plain = corpus::load(&capture, &[], None).expect("load without ticks");
