@@ -30,6 +30,14 @@ const MIN_FRAME_BYTES: usize = 12;
 /// client binary messages.
 const MAX_UNTAGGED_PERCENT: u64 = 1;
 
+/// The largest capture gap between two messages of one engine tick in a
+/// per-tick batch run (#2050). The #2051 corpora send 1.76 messages per
+/// 2 ms burst, which is one engine tick.
+pub const TICK_GAP_US: u64 = 2_000;
+
+/// The most messages in one batch frame (docs/protocol.md, Batches).
+pub const MAX_TICK_MESSAGES: usize = 4_096;
+
 /// The facts of one track that the run config records.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrackSpec {
@@ -38,6 +46,41 @@ pub struct TrackSpec {
     pub max_frame_bytes: u64,
     /// The mean period of the track: its span over its frame gaps.
     pub period_us: u64,
+    /// The track's ticks in a per-tick batch run (#2050); `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks: Option<TickSpec>,
+}
+
+/// The ticks of one track in a per-tick batch run (#2050): each tick is the
+/// consecutive messages whose capture gaps are at most the corpus's
+/// `tick_gap_us`, up to [`MAX_TICK_MESSAGES`]. A sender sends one tick per
+/// send, as one batch frame.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TickSpec {
+    pub ticks: u64,
+    pub max_tick_messages: u64,
+    /// The largest batch body of a tick: each message as a varint length
+    /// and one MessagePack `bin` value.
+    pub max_tick_bytes: u64,
+    /// The mean send period: the track's span over its tick gaps.
+    pub period_us: u64,
+}
+
+impl TrackSpec {
+    /// The send period: of a tick in a batch run, else of a frame.
+    pub fn send_period_us(&self) -> u64 {
+        self.ticks
+            .as_ref()
+            .map_or(self.period_us, |ticks| ticks.period_us)
+    }
+
+    /// The largest payload of one send: a tick's batch body in a batch run,
+    /// else one frame.
+    pub fn max_send_bytes(&self) -> u64 {
+        self.ticks
+            .as_ref()
+            .map_or(self.max_frame_bytes, |ticks| ticks.max_tick_bytes)
+    }
 }
 
 /// The capture that a run replays, as its config records it. Replay rebuilds
@@ -53,6 +96,10 @@ pub struct CorpusSpec {
     /// no frame tag.
     #[serde(default)]
     pub untagged_messages: u64,
+    /// The tick gap of a per-tick batch run (#2050, [`TICK_GAP_US`]); `None`
+    /// when each message is its own send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_gap_us: Option<u64>,
     pub tracks: Vec<TrackSpec>,
 }
 
@@ -73,6 +120,17 @@ impl CorpusSpec {
                 self.path.display()
             ));
         }
+        // A batch run's tracks all have ticks, and other runs' none.
+        if let Some(index) = self.tracks.iter().position(|track| {
+            track.ticks.is_some() != self.tick_gap_us.is_some()
+                || track.ticks.as_ref().is_some_and(|ticks| ticks.ticks == 0)
+        }) {
+            return Err(format!(
+                "payload corpus {} track {index} does not match the tick gap {:?}",
+                self.path.display(),
+                self.tick_gap_us
+            ));
+        }
         Ok(())
     }
 
@@ -83,11 +141,11 @@ impl CorpusSpec {
     }
 
     /// The payload memory of one room of `players` for the run's admission
-    /// check: each sender holds one frame of its track. The tracks
-    /// themselves are loaded once per run.
+    /// check: each sender holds one send of its track (a frame, or in a
+    /// batch run a tick). The tracks themselves are loaded once per run.
     pub fn room_payload_bytes(&self, players: u32) -> Option<u64> {
         (0..players).try_fold(0_u64, |total, player| {
-            total.checked_add(self.track_of(player)?.max_frame_bytes)
+            total.checked_add(self.track_of(player)?.max_send_bytes())
         })
     }
 
@@ -102,11 +160,17 @@ impl CorpusSpec {
 /// The frames of one track, shared by every sender that replays it.
 pub type Track = Arc<[Box<[u8]>]>;
 
+/// The ticks of one track in a batch run (#2050): for each tick, the range
+/// of its frames in the track.
+pub type Ticks = Arc<[std::ops::Range<usize>]>;
+
 /// A loaded capture.
 #[derive(Clone)]
 pub struct Corpus {
     pub spec: CorpusSpec,
     pub tracks: Vec<Track>,
+    /// Each track's ticks in a batch run; empty otherwise.
+    pub ticks: Vec<Ticks>,
 }
 
 impl std::fmt::Debug for Corpus {
@@ -123,6 +187,12 @@ impl Corpus {
     pub fn track_of(&self, player: u32) -> Option<Track> {
         let index = usize::try_from(player).ok()? % self.tracks.len().max(1);
         self.tracks.get(index).cloned()
+    }
+
+    /// The ticks of runner player `player`'s track in a batch run.
+    pub fn ticks_of(&self, player: u32) -> Option<Ticks> {
+        let index = usize::try_from(player).ok()? % self.tracks.len().max(1);
+        self.ticks.get(index).cloned()
     }
 }
 
@@ -158,8 +228,14 @@ fn micros_of(seconds: f64) -> Option<u64> {
 }
 
 /// Load the capture at `path`, without the messages whose tag is in
-/// `exclude_tags`.
-pub fn load(path: &Path, exclude_tags: &[String]) -> Result<Corpus, String> {
+/// `exclude_tags`. With `tick_gap_us` (a per-tick batch run, #2050), group
+/// each track into ticks: a capture gap above `tick_gap_us`, or a full
+/// batch, starts the next tick.
+pub fn load(
+    path: &Path,
+    exclude_tags: &[String],
+    tick_gap_us: Option<u64>,
+) -> Result<Corpus, String> {
     if let Some(tag) = exclude_tags
         .iter()
         .find(|tag| !crate::game_model::is_frame_tag(tag.as_bytes()))
@@ -174,8 +250,10 @@ pub fn load(path: &Path, exclude_tags: &[String]) -> Result<Corpus, String> {
     let sha256 = crate::diagnostics::sha256_bytes(&bytes);
     let text = String::from_utf8(bytes)
         .map_err(|error| format!("read corpus {}: {error}", path.display()))?;
-    // Per connection: the first and last time and the frames, in order.
-    let mut connections: Vec<(u64, u64, u64, Vec<Box<[u8]>>)> = Vec::new();
+    // Per connection: the first and last time, the frames in order, and
+    // each frame's time.
+    #[allow(clippy::type_complexity)]
+    let mut connections: Vec<(u64, u64, u64, Vec<Box<[u8]>>, Vec<u64>)> = Vec::new();
     let (mut messages, mut untagged) = (0_u64, 0_u64);
     for (number, raw) in text.lines().enumerate() {
         if raw.trim().is_empty() {
@@ -211,8 +289,15 @@ pub fn load(path: &Path, exclude_tags: &[String]) -> Result<Corpus, String> {
             Some(entry) => {
                 entry.2 = entry.2.max(at_us);
                 entry.3.push(frame.into_boxed_slice());
+                entry.4.push(at_us);
             }
-            None => connections.push((line.conn, at_us, at_us, vec![frame.into_boxed_slice()])),
+            None => connections.push((
+                line.conn,
+                at_us,
+                at_us,
+                vec![frame.into_boxed_slice()],
+                vec![at_us],
+            )),
         }
     }
     if untagged.saturating_mul(100) > messages.saturating_mul(MAX_UNTAGGED_PERCENT) {
@@ -231,7 +316,8 @@ pub fn load(path: &Path, exclude_tags: &[String]) -> Result<Corpus, String> {
     connections.sort_by_key(|entry| entry.1);
     let mut specs = Vec::with_capacity(connections.len());
     let mut tracks = Vec::with_capacity(connections.len());
-    for (conn, first_us, last_us, frames) in connections {
+    let mut all_ticks = Vec::new();
+    for (conn, first_us, last_us, frames, times) in connections {
         let gaps = u64::try_from(frames.len() - 1).unwrap_or(u64::MAX);
         if gaps == 0 || last_us == first_us {
             return Err(format!(
@@ -247,11 +333,20 @@ pub fn load(path: &Path, exclude_tags: &[String]) -> Result<Corpus, String> {
             .map(|frame| u64::try_from(frame.len()).unwrap_or(u64::MAX))
             .max()
             .unwrap_or(0);
+        let ticks = match tick_gap_us {
+            Some(gap_us) => {
+                let (spec, ticks) = group_ticks(conn, &frames, &times, gap_us, last_us - first_us)?;
+                all_ticks.push(ticks);
+                Some(spec)
+            }
+            None => None,
+        };
         specs.push(TrackSpec {
             frames: gaps + 1,
             bytes,
             max_frame_bytes,
             period_us: ((last_us - first_us) / gaps).max(1),
+            ticks,
         });
         tracks.push(Track::from(frames));
     }
@@ -261,16 +356,78 @@ pub fn load(path: &Path, exclude_tags: &[String]) -> Result<Corpus, String> {
             sha256,
             exclude_tags: exclude_tags.to_vec(),
             untagged_messages: untagged,
+            tick_gap_us,
             tracks: specs,
         },
         tracks,
+        ticks: all_ticks,
     })
+}
+
+/// Group one connection's frames into ticks (#2050): the next frame joins
+/// the current tick when its capture gap is at most `gap_us` and the tick
+/// is not full. A time that goes back is refused: the capture order would
+/// not be the send order.
+fn group_ticks(
+    conn: u64,
+    frames: &[Box<[u8]>],
+    times: &[u64],
+    gap_us: u64,
+    span_us: u64,
+) -> Result<(TickSpec, Ticks), String> {
+    let mut ticks: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut previous_us: Option<u64> = None;
+    for (index, at_us) in times.iter().copied().enumerate() {
+        let joins = match (previous_us, ticks.last()) {
+            (Some(previous), Some(tick)) => {
+                if at_us < previous {
+                    return Err(format!(
+                        "corpus connection {conn}: message {index} goes back in time \
+                         ({at_us} us after {previous} us)"
+                    ));
+                }
+                at_us - previous <= gap_us && tick.len() < MAX_TICK_MESSAGES
+            }
+            _ => false,
+        };
+        match ticks.last_mut() {
+            Some(tick) if joins => tick.end = index + 1,
+            _ => ticks.push(index..index + 1),
+        }
+        previous_us = Some(at_us);
+    }
+    let tick_gaps = u64::try_from(ticks.len().saturating_sub(1)).unwrap_or(u64::MAX);
+    if tick_gaps == 0 {
+        return Err(format!(
+            "corpus connection {conn} has one tick: a batch track needs two ticks"
+        ));
+    }
+    let body_bytes = |tick: &std::ops::Range<usize>| {
+        frames
+            .get(tick.clone())
+            .unwrap_or_default()
+            .iter()
+            .map(|frame| u64::try_from(crate::game_model::batch_message_bytes(frame.len())))
+            .try_fold(0_u64, |total, bytes| total.checked_add(bytes.ok()?))
+            .unwrap_or(u64::MAX)
+    };
+    let spec = TickSpec {
+        ticks: tick_gaps + 1,
+        max_tick_messages: ticks
+            .iter()
+            .map(|tick| u64::try_from(tick.len()).unwrap_or(u64::MAX))
+            .max()
+            .unwrap_or(0),
+        max_tick_bytes: ticks.iter().map(body_bytes).max().unwrap_or(0),
+        period_us: (span_us / tick_gaps).max(1),
+    };
+    Ok((spec, Ticks::from(ticks)))
 }
 
 /// Load the capture that `spec` names, and refuse a file that changed since
 /// the config recorded it.
 pub fn load_spec(spec: &CorpusSpec) -> Result<Corpus, String> {
-    let corpus = load(&spec.path, &spec.exclude_tags)?;
+    let corpus = load(&spec.path, &spec.exclude_tags, spec.tick_gap_us)?;
     if corpus.spec != *spec {
         return Err(format!(
             "corpus {} changed since the run config recorded it (sha256 {} now, {} recorded)",
@@ -286,18 +443,32 @@ pub fn load_spec(spec: &CorpusSpec) -> Result<Corpus, String> {
 /// `frames` frames, one every `period_us`, with tags and sizes that vary.
 #[cfg(test)]
 pub(crate) fn synthetic_capture(connections: u64, frames: u64, period_us: u64) -> String {
+    synthetic_tick_capture(connections, frames, 1, period_us)
+}
+
+/// A synthetic capture of ticks (#2050): `connections` connections that
+/// each send `ticks` ticks of `per_tick` frames, one tick every
+/// `period_us`, with the frames of a tick 500 us apart.
+#[cfg(test)]
+pub(crate) fn synthetic_tick_capture(
+    connections: u64,
+    ticks: u64,
+    per_tick: u64,
+    period_us: u64,
+) -> String {
     let mut lines = vec![
         r#"{"t":0.5,"conn":9,"dir":"c2s","op":"text","len":2,"ws_header":6,"text":"{}"}"#
             .to_string(),
     ];
-    for index in 0..frames {
+    for index in 0..ticks * per_tick {
+        let (tick, within) = (index / per_tick, index % per_tick);
         for conn in 0..connections {
             let mut frame = vec![1, 0, 0, 0, 0, 0, 0, 0];
             frame.extend_from_slice(if index % 3 == 0 { b"EHS4" } else { b"MVS5" });
             let body = 4 + (index * 7 + conn * 13) % 90;
             frame.extend((0..body).map(|byte| b'a' + u8::try_from(byte % 7).unwrap_or(0)));
             let hex: String = frame.iter().map(|byte| format!("{byte:02x}")).collect();
-            let at_us = 1_000_000 + conn * 1_000 + index * period_us;
+            let at_us = 1_000_000 + conn * 1_000 + tick * period_us + within * 500;
             let seconds = format!("{}.{:06}", at_us / 1_000_000, at_us % 1_000_000);
             for dir in ["c2s", "s2c"] {
                 lines.push(format!(
@@ -325,7 +496,7 @@ mod tests {
     #[test]
     fn a_capture_loads_one_track_per_connection() {
         let (_directory, path) = write(&synthetic_capture(2, 50, 100_000));
-        let corpus = load(&path, &[]).expect("load");
+        let corpus = load(&path, &[], None).expect("load");
         assert_eq!(corpus.tracks.len(), 2);
         assert_eq!(corpus.spec.tracks.len(), 2);
         for (spec, track) in corpus.spec.tracks.iter().zip(&corpus.tracks) {
@@ -352,16 +523,107 @@ mod tests {
             corpus.spec
         );
         // An excluded tag drops its messages: every third frame is EHS4.
-        let without = load(&path, &["EHS4".to_string()]).expect("load without EHS4");
+        let without = load(&path, &["EHS4".to_string()], None).expect("load without EHS4");
         assert_eq!(without.spec.tracks[0].frames, 33);
         assert!(without.tracks[0]
             .iter()
             .all(|frame| &frame[8..12] == b"MVS5"));
-        assert!(load(&path, &["EH".to_string()]).is_err());
+        assert!(load(&path, &["EH".to_string()], None).is_err());
         // A changed file is refused.
         std::fs::write(&path, synthetic_capture(2, 51, 100_000)).expect("rewrite");
         let error = load_spec(&corpus.spec).expect_err("changed capture");
         assert!(error.contains("changed since"), "{error}");
+    }
+
+    /// A capture of connection 2 with one tagged frame at each time (in
+    /// microseconds after 1 s); frame `i` has `i` body bytes.
+    fn capture_at(times: &[u64]) -> String {
+        times
+            .iter()
+            .enumerate()
+            .map(|(index, at)| {
+                let mut frame = vec![1, 0, 0, 0, 0, 0, 0, 0];
+                frame.extend_from_slice(b"MVS5");
+                frame.extend(std::iter::repeat_n(b'a', index % 300));
+                let hex: String = frame.iter().map(|byte| format!("{byte:02x}")).collect();
+                let at_us = 1_000_000 + at;
+                format!(
+                    r#"{{"t":{}.{:06},"conn":2,"dir":"c2s","op":"binary","hex":"{hex}"}}"#,
+                    at_us / 1_000_000,
+                    at_us % 1_000_000
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// #2050: with a tick gap, each track is grouped into ticks. A message
+    /// joins the tick when its capture gap is at most the gap; a larger gap
+    /// or a full batch starts the next tick, and the send period is the
+    /// span over the tick gaps. A time that goes back, or a track of one
+    /// tick, is refused only in a batch run.
+    #[test]
+    fn a_tick_gap_groups_each_track_into_ticks() {
+        let (_directory, path) = write(&capture_at(&[0, 1_000, 2_500, 10_000, 12_001, 20_000]));
+        let corpus = load(&path, &[], Some(TICK_GAP_US)).expect("load with ticks");
+        assert_eq!(corpus.spec.tick_gap_us, Some(TICK_GAP_US));
+        assert_eq!(&*corpus.ticks[0], &[0..3, 3..4, 4..5, 5..6]);
+        let ticks = corpus.spec.tracks[0].ticks.clone().expect("tick spec");
+        let tick_bytes: usize = corpus.tracks[0][0..3]
+            .iter()
+            .map(|frame| crate::game_model::batch_message_bytes(frame.len()))
+            .sum();
+        assert_eq!(
+            ticks,
+            TickSpec {
+                ticks: 4,
+                max_tick_messages: 3,
+                max_tick_bytes: u64::try_from(tick_bytes).expect("bytes"),
+                period_us: 20_000 / 3,
+            }
+        );
+        assert_eq!(corpus.spec.tracks[0].send_period_us(), 20_000 / 3);
+        assert_eq!(corpus.spec.tracks[0].period_us, 20_000 / 5);
+        assert_eq!(corpus.spec.tracks[0].max_send_bytes(), ticks.max_tick_bytes);
+        assert!(Arc::ptr_eq(
+            &corpus.ticks_of(1).expect("ticks"),
+            &corpus.ticks[0]
+        ));
+        corpus.spec.validate().expect("valid batch spec");
+        assert_eq!(
+            load_spec(&corpus.spec).expect("same file").spec,
+            corpus.spec
+        );
+        // The same file without a gap has no ticks.
+        let plain = load(&path, &[], None).expect("load without ticks");
+        assert!(plain.ticks.is_empty() && plain.spec.tracks[0].ticks.is_none());
+        // A spec whose tracks and gap disagree is refused.
+        let mut mixed = corpus.spec.clone();
+        mixed.tick_gap_us = None;
+        assert!(mixed.validate().is_err());
+        // A full batch starts the next tick.
+        let mut times = vec![0; MAX_TICK_MESSAGES + 1];
+        times.push(1_000_000);
+        let (_full, path) = write(&capture_at(&times));
+        let full = load(&path, &[], Some(TICK_GAP_US)).expect("load a full tick");
+        assert_eq!(
+            &*full.ticks[0],
+            &[
+                0..MAX_TICK_MESSAGES,
+                MAX_TICK_MESSAGES..MAX_TICK_MESSAGES + 1,
+                MAX_TICK_MESSAGES + 1..MAX_TICK_MESSAGES + 2
+            ]
+        );
+        // A time that goes back, or a single tick, is refused with a gap.
+        for (times, wanted) in [
+            (&[0, 5_000, 4_000, 9_000][..], "goes back in time"),
+            (&[0, 1_000, 2_000][..], "has one tick"),
+        ] {
+            let (_bad, path) = write(&capture_at(times));
+            let error = load(&path, &[], Some(TICK_GAP_US)).expect_err(wanted);
+            assert!(error.contains(wanted), "{error}");
+            load(&path, &[], None).expect("no gap, no refusal");
+        }
     }
 
     #[test]
@@ -372,7 +634,7 @@ mod tests {
             r#"{"t":9.0,"conn":2,"dir":"c2s","op":"binary","hex":"4c444f3105626c616465056165676973"}"#,
         );
         let (_directory, path) = write(&text);
-        let corpus = load(&path, &[]).expect("load");
+        let corpus = load(&path, &[], None).expect("load");
         assert_eq!(corpus.spec.untagged_messages, 1);
         assert_eq!(corpus.spec.tracks[0].frames, 100);
         // Three of 203 is more than 1%.
@@ -382,7 +644,7 @@ mod tests {
             );
         }
         let (_directory, path) = write(&text);
-        let error = load(&path, &[]).expect_err("too many untagged");
+        let error = load(&path, &[], None).expect_err("too many untagged");
         assert!(error.contains("3 of 203 client binary messages"), "{error}");
     }
 
@@ -409,7 +671,7 @@ mod tests {
             ("{".to_string(), "corpus line 1"),
         ] {
             let (_directory, path) = write(&text);
-            let error = load(&path, &[]).expect_err(wanted);
+            let error = load(&path, &[], None).expect_err(wanted);
             assert!(error.contains(wanted), "{wanted}: {error}");
         }
     }

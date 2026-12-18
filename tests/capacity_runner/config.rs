@@ -189,6 +189,31 @@ impl CodecArm {
     }
 }
 
+/// A game-data batch arm (#2050): each send is several messages in one
+/// batch frame (the codec section's B bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchArm {
+    /// Per-tick batching: a corpus sender sends each tick of its track (the
+    /// messages whose capture gaps are at most
+    /// [`crate::corpus::TICK_GAP_US`]) as one batch frame.
+    Ticks,
+}
+
+impl BatchArm {
+    /// The arm of `CAPACITY_RUNNER_BATCH`; `none` is no arm.
+    fn parse(raw: &str) -> Result<Option<Self>, String> {
+        match raw {
+            "none" => Ok(None),
+            "ticks" => Ok(Some(Self::Ticks)),
+            other => Err(format!(
+                "CAPACITY_RUNNER_BATCH: unsupported batch arm {other:?} (expected \"none\" or \
+                 \"ticks\")"
+            )),
+        }
+    }
+}
+
 /// A labeled contract experiment: a run whose validation contract differs
 /// from the plain delivery-class semantics. Experiments are separate,
 /// labeled contract cells — their numbers are never read as capacity
@@ -397,6 +422,11 @@ pub struct RunConfig {
     /// server with `protocol.enable_game_data_codecs` on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_data_codec: Option<CodecArm>,
+    /// The game-data batch arm (#2050). `Some` sends each tick of a corpus
+    /// track as one batch frame; the corpus records the ticks. Needs a codec
+    /// arm (the batch bit is in the codec section) and a payload corpus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_batch: Option<BatchArm>,
     /// Messages per second per sender.
     pub send_rate_per_sender: f64,
     /// How the senders of one room place their sends inside each period.
@@ -798,14 +828,14 @@ impl RunConfig {
     /// The send period of `player`'s sender, in microseconds: the run's
     /// period, in a payload-model run the mean period of the player's role
     /// (player 0 is the host), or in a corpus run the mean period of the
-    /// player's track.
+    /// player's track (of its ticks in a batch run, #2050).
     pub fn period_micros_for(&self, player: u32) -> u64 {
         if let Some(track) = self
             .payload_corpus
             .as_ref()
             .and_then(|corpus| corpus.track_of(player))
         {
-            return track.period_us.max(1);
+            return track.send_period_us().max(1);
         }
         match self.payload_model {
             Some(model) => model.params().mean_period_us(player == 0),
@@ -1039,6 +1069,9 @@ impl RunConfig {
     /// #2058 on `v3-compact`; `zstd_stream` needs class `reliable` and churn
     /// `none`; a spawned server gets [`Self::codec_overlay`], an external
     /// one needs `SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true`),
+    /// `BATCH` (`none` | `ticks`: the batch arm of #2050; it needs a codec
+    /// arm and `PAYLOAD_CORPUS`, and sends each tick of a track as one
+    /// batch frame),
     /// `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
     /// `tick-aligned`), `CLASS`
     /// (`reliable` | `latest` | `volatile`), `EXPERIMENT`
@@ -1109,6 +1142,10 @@ impl RunConfig {
                 })
             })
             .transpose()?;
+        let game_data_batch = match var("BATCH")? {
+            Some(raw) => BatchArm::parse(raw.trim())?,
+            None => None,
+        };
         let payload_corpus = match var("PAYLOAD_CORPUS")? {
             Some(raw) => {
                 let exclude_tags: Vec<String> = var("PAYLOAD_CORPUS_EXCLUDE_TAGS")?
@@ -1120,7 +1157,8 @@ impl RunConfig {
                             .collect()
                     })
                     .unwrap_or_default();
-                let corpus = crate::corpus::load(Path::new(raw.trim()), &exclude_tags)
+                let tick_gap_us = game_data_batch.map(|BatchArm::Ticks| crate::corpus::TICK_GAP_US);
+                let corpus = crate::corpus::load(Path::new(raw.trim()), &exclude_tags, tick_gap_us)
                     .map_err(|error| format!("CAPACITY_RUNNER_PAYLOAD_CORPUS: {error}"))?;
                 Some(corpus.spec)
             }
@@ -1269,6 +1307,7 @@ impl RunConfig {
             payload_model,
             payload_corpus,
             game_data_codec,
+            game_data_batch,
             send_rate_per_sender: rate.unwrap_or(20.0),
             send_alignment,
             delivery_class: delivery_class.unwrap_or(DeliveryClass::Reliable),
@@ -1612,6 +1651,7 @@ mod schedule_group_tests {
             sha256: String::new(),
             exclude_tags: Vec::new(),
             untagged_messages: 0,
+            tick_gap_us: None,
             tracks: [16_667, 50_000, 100_000]
                 .into_iter()
                 .map(|period_us| crate::corpus::TrackSpec {
@@ -1619,6 +1659,7 @@ mod schedule_group_tests {
                     bytes: 1,
                     max_frame_bytes: 1,
                     period_us,
+                    ticks: None,
                 })
                 .collect(),
         });
