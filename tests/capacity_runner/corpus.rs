@@ -387,6 +387,8 @@ fn group_ticks(
     let mut ticks: Vec<std::ops::Range<usize>> = Vec::new();
     let mut previous_us: Option<u64> = None;
     let mut tick_bytes = 0_usize;
+    // Ticks that start after a capture gap, not after a batch limit.
+    let mut capture_ticks = 0_u64;
     for (index, at_us) in times.iter().copied().enumerate() {
         let message_bytes = crate::game_model::batch_message_bytes(
             frames.get(index).map_or(0, |frame| frame.len()),
@@ -397,7 +399,7 @@ fn group_ticks(
                  batch, above the {MAX_TICK_BYTES}-byte tick limit"
             ));
         }
-        let joins = match (previous_us, ticks.last()) {
+        let (joins, after_gap) = match (previous_us, ticks.last()) {
             (Some(previous), Some(tick)) => {
                 if at_us < previous {
                     return Err(format!(
@@ -405,12 +407,16 @@ fn group_ticks(
                          ({at_us} us after {previous} us)"
                     ));
                 }
-                at_us - previous <= gap_us
-                    && tick.len() < MAX_TICK_MESSAGES
-                    && tick_bytes + message_bytes <= MAX_TICK_BYTES
+                let within = at_us - previous <= gap_us;
+                let fits =
+                    tick.len() < MAX_TICK_MESSAGES && tick_bytes + message_bytes <= MAX_TICK_BYTES;
+                (within && fits, !within)
             }
-            _ => false,
+            _ => (false, true),
         };
+        if after_gap {
+            capture_ticks += 1;
+        }
         match ticks.last_mut() {
             Some(tick) if joins => {
                 tick.end = index + 1;
@@ -424,9 +430,13 @@ fn group_ticks(
         previous_us = Some(at_us);
     }
     let tick_gaps = u64::try_from(ticks.len().saturating_sub(1)).unwrap_or(u64::MAX);
-    if tick_gaps == 0 {
+    // The period spreads the capture span over every send, so a split tick
+    // keeps the track's mean message rate. A track whose capture is one burst
+    // has no span to spread: its period would come only from the splits.
+    if capture_ticks < 2 || tick_gaps == 0 {
         return Err(format!(
-            "corpus connection {conn} has one tick: a batch track needs two ticks"
+            "corpus connection {conn} has one tick: a batch track needs two ticks more \
+             than {gap_us} us apart"
         ));
     }
     // Times never go back (checked above), so the span is not negative.
@@ -686,6 +696,12 @@ mod tests {
         let (_huge, path) = write(&capture_at_sized(&[0, 10_000], MAX_TICK_BYTES));
         let error = load(&path, &[], Some(TICK_GAP_US)).expect_err("oversized frame");
         assert!(error.contains("tick limit"), "{error}");
+        // One burst that the batch limits split is still one tick.
+        let mut burst = vec![0; MAX_TICK_MESSAGES];
+        burst.push(1);
+        let (_burst, path) = write(&capture_at_sized(&burst, 0));
+        let error = load(&path, &[], Some(TICK_GAP_US)).expect_err("one burst");
+        assert!(error.contains("has one tick"), "{error}");
         // A time that goes back, or a single tick, is refused with a gap.
         for (times, wanted) in [
             (&[0, 5_000, 4_000, 9_000][..], "goes back in time"),
