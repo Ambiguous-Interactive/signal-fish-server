@@ -607,10 +607,14 @@ Scale based on:
 
 Measured on an AWS t4g.micro (2 vCPUs, 1 GiB):
 
-- Each WebSocket connection adds about 85 KB of server memory, even when its room sends no game data. Set `security.max_connections` so that the connections fit
-  in about 75% of the host's memory: for example, about 7,000 on a 1 GiB host. The default (10,000) needs about 850 MB.
-- On AWS instances with the ENA network driver, fixed interrupt moderation lets a small host serve more rooms: 33% more 2-player rooms on a t4g.micro. Run
-  `ethtool -C <dev> adaptive-rx off rx-usecs 256 tx-usecs 256` at each boot. It adds at most 0.256 ms to a packet. Other instance types were not measured.
+- Each WebSocket connection adds about 85 KB to the server's RSS, even when its room sends no game data. Kernel socket memory, the process's base memory and
+  the operating system come on top. On the t4g.micro (931 MB), near-idle rooms held 7,500 connections at 683 MB of server RSS plus kernel socket memory, and
+  the host ran out of memory at 7,750. So set `security.max_connections` to about 7,000 on a t4g.micro, which leaves headroom below that ceiling. The default
+  (10,000) is above what a 1 GiB host holds. On another host, measure RSS plus kernel socket memory at a known connection count before you set the cap.
+- On AWS instances with the ENA network driver, fixed interrupt moderation can let a small host serve more rooms. In a replay of captured browser play with the
+  `zstd_stream` codec on a t4g.micro, it gave 33% more 2-player rooms, 19% more 32-player rooms, and no more 8-player rooms. It does not change the
+  memory limit of near-idle rooms. Run `ethtool -C <dev> adaptive-rx off rx-usecs 256 tx-usecs 256` at each boot. It adds at most 0.256 ms to a packet.
+  Other instance types were not measured.
 
 `docs/development/games-per-server.md` has the measurements.
 

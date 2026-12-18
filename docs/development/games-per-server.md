@@ -858,10 +858,12 @@ plus kernel socket memory at most 75% of host memory.
 - The default `security.max_connections` (10,000) is above what a
   t4g.micro holds. signal-fish-cloud#1344 caps the origin.
 - GP8 holds at least 950 rooms (7,600 connections), the registered
-  ceiling, with the server in a 720 MB memory cgroup (window 21). RSS
-  plus kernel socket memory was 685 to 688 MB, against the rule's 699 MB,
-  and RSS grew by 83 KB per connection, as in GP2. p99 rose from 4.3 ms
-  at 250 rooms to 31 to 58 ms at 950 rooms, at 0.05 vCPU.
+  ceiling, with the server in a 720 MB memory cgroup (window 21). Two of
+  the three runs at 950 rooms passed, with p99 31.0 and 36.3 ms. The third
+  tripped at 58.0 ms. RSS plus kernel socket memory was 685 to 688 MB,
+  against the rule's 699 MB, and RSS grew by 83 KB per connection, as in
+  GP2. p99 rose from 4.3 ms at 250 rooms to 31 to 58 ms at 950 rooms, at
+  0.05 vCPU.
 - So near-idle rooms stop at about 7,500 connections on a t4g.micro,
   whatever the room size, and #2019 (memory per connection) moves up the
   lever order.
