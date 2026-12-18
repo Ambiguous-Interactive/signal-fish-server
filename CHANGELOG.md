@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `protocol.enable_compact_game_data`, so a config that turns compact off turns codecs off too and still starts. The v3 startup check of `protocol.room_code_length` against
   `security.max_outbound_message_size` reserves 59 more bytes for the codec profile. Library code that builds a `ProtocolConfig` with `enable_compact_game_data: false` must
   also set `enable_game_data_codecs: false`, or startup refuses it (#2051).
+- Docs recommend SDK per-tick game-data batching for games that can let a message wait until the end of the tick: in #2050, a benchmark that replayed captured browser play,
+  it cut the bytes that the server sends per room by 41% to 53% and doubled the sustained G32 games on a t4g.micro. `docs/development/games-per-server.md` has the results.
+  Batching stays a client setting, off by default (#2050).
 
 ## [0.16.3] - 2026-12-17
 

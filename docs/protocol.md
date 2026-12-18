@@ -908,6 +908,10 @@ Batching trades delay for bytes: a held message waits until the SDK flushes the 
 
 A send can also ask for an immediate flush, for a message that must not wait.
 
+Use per-tick batching if your game can let a message wait until the end of its tick. In #2050, a benchmark that replayed captured browser play, per-tick batches cut the
+bytes that the server sends per room by 41% to 53%, and doubled the sustained G32 games on a t4g.micro. No measured cell had fewer games (see
+[#2050 per-tick batching](development/games-per-server.md#2050-per-tick-batching)).
+
 - Batch only messages that have the same class, `key` and target.
 - Deliver the messages of a batch in order, each with the frame's sender and `seq`.
 - A batch that does not decode is an error of that frame. With `zstd_stream`, it starts a stream recovery (see the SDK rules).

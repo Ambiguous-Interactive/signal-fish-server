@@ -458,10 +458,12 @@ Fewest bytes per message: let v3 clients request `compact_game_data` in `Authent
 byte and a few varints instead of a JSON or MessagePack envelope. Compact frames keep the delivery class, also for binary payloads. Other clients in the same room see no change.
 Set the switch to `false` to refuse the capability.
 
-Fewer bytes still: compact clients can also request `game_data_codecs` and compress each game-data body with `zstd` or `zstd_stream` ([protocol](protocol.md#game-data-codecs)).
-The server offers it by default (`protocol.enable_game_data_codecs` is `true`), and the SDKs request it and compress automatically. On real browser play, `zstd_stream` cut the
-bytes per room-second by about 4x and gave 2.3x the sustained games of a G2 room on a t4g.micro ([games per server](development/games-per-server.md#2051-automatic-sdk-codecs)).
-The server relays codec bodies unchanged. Set the switch to `false` to refuse the capability; when no source sets it, it follows `protocol.enable_compact_game_data`.
+Fewer bytes still: compact clients can also request `game_data_codecs` and compress each game-data body with `zstd` or `zstd_stream` ([protocol](protocol.md#game-data-codecs)). The
+server offers it by default (`protocol.enable_game_data_codecs` is `true`), and the SDKs request it and compress automatically. In a benchmark that replayed captured browser play,
+`zstd_stream` cut the bytes per room-second by about 4x and gave 2.3x the sustained games of a G2 room on a t4g.micro ([games per
+server](development/games-per-server.md#2051-automatic-sdk-codecs)). The server relays codec bodies unchanged. Set the switch to `false` to refuse the capability; when no source
+sets it, it follows `protocol.enable_compact_game_data`. The SDKs can also batch the messages of each engine tick into one codec frame (a client setting, off by default). In the
+same benchmark, per-tick batches cut the bytes that the server sends per room by another 41% to 53% ([games per server](development/games-per-server.md#2050-per-tick-batching)).
 
 Size `send_queue_capacity` for burst headroom, but keep it consistent with `max_sojourn_ms`: reliable traffic closes once its oldest reliable queued or batched item cannot complete
 within 15 seconds. Control uses its own enqueue age; latest/volatile queue age is handled by the class policy and gets a 15-second write-progress budget only after selection. For a

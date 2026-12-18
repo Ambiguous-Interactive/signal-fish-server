@@ -687,3 +687,48 @@ Step 1, at the t4g.micro's NIC (medians of 3 runs per arm):
   running out of memory, so window 18 reran that sweep on a generator
   with 128 GiB (the c7g.xlarge G32 row is window 18's).
 - #2051 has the full results.
+
+### #2050 per-tick batching
+
+A codec frame can carry a batch: the messages of one engine tick in one
+frame and one compressed body (the B bit, see "Game-data codecs" in
+`docs/protocol.md`). The SDKs make batching a setting, off by default.
+Window 18 compared per-tick batches with one frame per message. The
+capacity runner replayed the same capture of browser play as #2051. Both
+arms used `v3-compact`, `zstd_stream` and the v0.16.3 server: arm A
+`BATCH=none`, arm B `BATCH=ticks`. The runner groups each track into ticks
+by capture gaps of at most 2 ms (1.6 and 1.9 messages per tick), and sends
+each tick when arm A sends its first message, so both arms send the same
+messages at the same times.
+
+Step 1, at the t4g.micro's NIC (medians of 3 runs per arm):
+
+| Cell (rooms) | Out per room, B/s | In per room, B/s | WebSocket bytes per delivered frame | Network games |
+| --- | --- | --- | --- | --- |
+| G2 (440) | 5,257 → 3,083 | 5,100 → 2,920 | 21.6 → 33.7 | 1,517 → 2,588 |
+| G8 (55) | 76,507 → 35,762 | 33,931 → 18,752 | 21.7 → 33.7 | 104 → 223 |
+| G32 (9) | 736,655 → 381,573 | 155,681 → 84,580 | 24.1 → 39.9 | 10 → 20 |
+
+| Host | Cell | Games, A → B | Sustained games, A → B |
+| --- | --- | --- | --- |
+| t4g.micro | G2 | 968 → 968 | 968 → 968 |
+| t4g.micro | G8 | 111 → 122 (+10%) | 104 → 122 (+17%) |
+| t4g.micro | G32 | 19 → 20 | 10 → 20 |
+| c7g.xlarge | G2 | 3,520 → 3,872 (+10%) | |
+| c7g.xlarge | G8 | 409 → 449 (+10%) | |
+| c7g.xlarge | G32 | 66 → 72 (+9%) | |
+
+- By the #2014 rule, B is accepted: its sustained games are 17% higher in
+  G8 and twice A's in G32, no measure is lower in any cell, and every run
+  has exact delivery.
+- Batching cuts the bytes the server sends per room by 41% to 53%, and
+  the bytes it receives by 43% to 46%: a batch frame removes the frame
+  and WebSocket overhead of all but one message of its tick, and its
+  messages compress together.
+- G2 on a t4g.micro gains no games: there, CPU limits both arms before the
+  network does.
+- A batched message waits for the end of its tick, at most one engine
+  frame. The runner measures latency from the tick's send time, so this
+  wait is not in the figures. Batching stays off by default, and the SDK
+  docs recommend `PerTick` for games that can take that wait.
+- #2050 has the full results.
