@@ -778,3 +778,82 @@ A datagram transport changes only the header part:
 - #2052 has the full assessment, the sources, and the two owner
   decisions it needs (a default session type for small rooms, and SDK
   data channels).
+
+### Window 19 re-profile (compact frames and codecs)
+
+Attribution only, by the method registered on #2014. One profile run per
+cell with the `profiling` build of `main` at `be896c4c` (no PGO), at the
+window 18 counts, with the corpus payload, `v3-compact` and `zstd_stream`.
+Unlike #2016, perf sampled the kernel as well as user space. Shares are of
+all server samples in the measured phase (handshakes excluded).
+
+| Bucket (% of server CPU) | t4g.micro G2 / G8 / G32 / G8 per tick | c7g.xlarge G2 / G8 / G32 / G8 per tick |
+| --- | --- | --- |
+| Kernel: network per packet (softirq, interrupts, ENA driver) | 26.4 / 28.0 / 25.3 / 29.2 | 17.5 / 15.7 / 14.1 / 17.7 |
+| Kernel: TCP stack under send and recv | 12.8 / 13.9 / 12.2 / 14.1 | 11.6 / 12.7 / 11.1 / 13.5 |
+| Syscall boundary (entry and exit, epoll, futex, user-space socket I/O) | 6.0 / 3.5 / 2.5 / 3.2 | 6.9 / 4.6 / 3.3 / 4.6 |
+| Kernel: SELinux hooks | 1.9 / 1.9 / 1.8 / 2.0 | 2.7 / 3.1 / 2.3 / 3.2 |
+| Locks and atomics | 12.5 / 13.0 / 14.9 / 12.9 | 20.2 / 21.7 / 26.0 / 20.4 |
+| tokio scheduler and timers | 6.9 / 5.7 / 5.0 / 6.3 | 10.0 / 8.8 / 6.8 / 8.9 |
+| tungstenite framing and copies | 7.7 / 7.8 / 8.3 / 7.6 | 7.0 / 8.5 / 9.2 / 8.3 |
+| Other user code (relay, writer, TLS record crypto, codec) | 23.7 / 23.5 / 27.3 / 22.3 | 21.2 / 21.3 / 24.0 / 20.3 |
+| TLS (stack) | 7.2 / 5.8 / 4.9 / 5.7 | 6.9 / 6.4 / 5.2 / 6.9 |
+
+- The rows not shown (kernel scheduler and memory, allocation, clock
+  reads, tracing, serde_json) bring each cell to 100%. TLS (stack) counts
+  samples whose stack contains rustls or ring, so it overlaps the buckets.
+- On the t4g.micro, the kernel is 41% to 47% of server CPU, and the
+  largest part is per-packet work outside any syscall. Syscall entry and
+  exit, epoll and futex are only 2.5% to 6%.
+- With per-tick batches, G8 on the t4g.micro uses 0.87 vCPU at 122 rooms,
+  against 1.83 vCPU at 111 rooms without them: 57% less CPU per room.
+- tungstenite zeroes its 16 KiB input buffer before each read. This
+  `memset` is 1.9% of t4g.micro G2 CPU.
+- New lever order by t4g.micro share: #2040 (host network tuning), #2020
+  (fan-out: the writer's own code, atomics and queue are 19.1% of G32),
+  #2021 (locks and atomics), #2019 (tokio scheduler and timers, and memory
+  per connection), #2023 (TLS), #2022 (syscall boundary). No lever is below
+  5% in every cell, so none goes through the gate rule. #2014 has the full
+  tables.
+
+### #2041 aws-lc-rs (experiment)
+
+With #2083, one build selects the rustls crypto provider at startup. Window
+20 swept ring (arm A) against aws-lc-rs (arm B) by the #2014 rule, with the
+same build and certificate, and the server log of every run showed its
+arm's provider.
+
+| Host | Cell | A: ring | B: aws-lc-rs |
+| --- | --- | --- | --- |
+| t4g.micro | G2 (corpus, `zstd_stream`) | 968 | 880 |
+| t4g.micro | G32 (corpus, `zstd_stream`) | 19 | 19 |
+| t4g.micro | GI | 470 | 428 |
+| c7g.xlarge | G2 | 3,200 | 3,200 |
+| c7g.xlarge | G32 | 66 | 66 |
+| c7g.xlarge | GI | 1,430 | 1,430 |
+
+- All 87 sweep runs are valid. B is lower in two t4g.micro cells and 15%
+  higher in none, so aws-lc-rs is not accepted. ring stays the default, and
+  the `tls-aws-lc-rs` feature stays an opt-in experiment.
+- Full handshakes cost 24% less server CPU with aws-lc-rs on the
+  t4g.micro (445 → 338 µs) and 3% less on the c7g.xlarge. No #2014 cell
+  measures handshakes. #2041 has the reopen condition.
+
+### #2084 near-idle rooms (peer to peer)
+
+Attribution only. Rooms whose players stay connected but send one 256 B
+message about every 50 s: the server cost of a room whose game data goes
+peer to peer. The pass rule is valid, p99 at most 50 ms, and server RSS
+plus kernel socket memory at most 75% of host memory.
+
+- GP2 on the t4g.micro holds 3,750 rooms (7,500 connections) with p99
+  under 5 ms and 0.05 vCPU. Memory is the limit: at 3,875 rooms the host
+  ran out of memory and stopped answering.
+- RSS grows by 83.5 KB per connection, in line with #2016's heaptrack
+  split. Kernel socket memory stays at or below 18 MB.
+- The host held 3.9 times as many GP2 rooms as relayed G2 rooms (968 in
+  window 18). The limits differ: memory for GP2, and CPU for relayed G2.
+  The #2052 model put the memory cap at 3,236 rooms.
+- The default `security.max_connections` (10,000) is above what a
+  t4g.micro holds. signal-fish-cloud#1344 caps the origin.
+- GP8 is not measured yet: the host was down when its runs were due.
