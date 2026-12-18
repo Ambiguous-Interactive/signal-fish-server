@@ -243,6 +243,83 @@ async fn game_data_burst_is_relayed_completely_and_in_order() {
     running_server.shutdown().await;
 }
 
+/// The server reads each connection through a 4 KiB WebSocket read buffer
+/// (#2019). Client frames just under, at, and well over that size, sent back
+/// to back so that they span read boundaries, must each reach the peer whole
+/// and unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn frames_larger_than_the_read_buffer_are_relayed_whole() {
+    // Padding lengths around the 4 KiB buffer, and up to just under the
+    // default 64 KiB message limit once the JSON envelope is added.
+    const PADDING_LENGTHS: [usize; 7] = [1, 4_000, 4_096, 4_200, 8_193, 12_288, 60_000];
+
+    let server = create_test_server().await;
+    let running_server = start_server(server).await;
+    let addr = running_server.addr();
+    let (mut sender_sink, mut sender_rx) = connect(addr).await;
+    let (mut receiver_sink, mut receiver_rx) = connect(addr).await;
+    join_room(&mut sender_sink, &mut sender_rx, "LargeSender").await;
+    join_room(&mut receiver_sink, &mut receiver_rx, "LargeReceiver").await;
+
+    // A different fill byte per message, so a frame assembled from the wrong
+    // bytes cannot match its expected payload.
+    let expected: Vec<serde_json::Value> = PADDING_LENGTHS
+        .iter()
+        .zip(b'a'..)
+        .enumerate()
+        .map(|(seq, (&length, fill))| {
+            let padding = String::from(char::from(fill)).repeat(length);
+            serde_json::json!({ "seq": seq as u64, "padding": padding })
+        })
+        .collect();
+    for data in &expected {
+        let message = ClientMessage::GameData {
+            class: None,
+            key: None,
+            data: data.clone(),
+        };
+        let json = serde_json::to_string(&message).expect("serialize GameData");
+        sender_sink
+            .send(Message::Text(json.into()))
+            .await
+            .expect("send a large GameData frame");
+    }
+
+    let mut received = Vec::with_capacity(expected.len());
+    tokio::time::timeout(tokio::time::Duration::from_secs(30), async {
+        while received.len() < expected.len() {
+            let frame = receiver_rx
+                .next()
+                .await
+                .expect("connection closed while receiving large frames")
+                .expect("websocket error while receiving large frames");
+            let Message::Text(text) = frame else {
+                continue;
+            };
+            match serde_json::from_str(&text).expect("valid ServerMessage") {
+                ServerMessage::GameData { data, .. } => received.push(data),
+                ServerMessage::Error {
+                    message,
+                    error_code,
+                } => panic!("server error while relaying large frames: {message} ({error_code:?})"),
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("large frames were not relayed in time");
+
+    for (seq, (got, want)) in received.iter().zip(&expected).enumerate() {
+        assert!(
+            got == want,
+            "message {seq} ({} B of padding) must arrive unchanged",
+            PADDING_LENGTHS[seq]
+        );
+    }
+    running_server.shutdown().await;
+}
+
 /// A recipient that stops draining its socket entirely must be disconnected
 /// as a slow consumer — loudly (metrics, close) — while the rest of the room
 /// keeps flowing and the sender is never wedged behind the dead connection.
