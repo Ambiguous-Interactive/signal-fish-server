@@ -78,11 +78,17 @@ use crate::schedule::build_run_shape;
 /// 14 or 15. Any version can hold `join_retry` events (#2061): a join that the
 /// runner sent again after a busy coordination lock refused it. The runner
 /// writes them only when that happens, and the summary counts them in
-/// `join_retries`.
+/// `join_retries`. Version 18 is a batch run (#2050): version 16 whose config
+/// records the batch arm and the corpus ticks, and whose sends are one tick
+/// each. Version 19 is version 18 with room-spool capture. A runner from
+/// before #2050 refuses both, so it never replays a batch run as a plain
+/// corpus run.
 pub const SCHEMA_VERSION: u64 = 14;
 const ROOM_SPOOL_SCHEMA_VERSION: u64 = 15;
 const MODEL_SCHEMA_VERSION: u64 = 16;
 const MODEL_ROOM_SPOOL_SCHEMA_VERSION: u64 = 17;
+const BATCH_SCHEMA_VERSION: u64 = 18;
+const BATCH_ROOM_SPOOL_SCHEMA_VERSION: u64 = 19;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DELIVERIES_FILE: &str = "deliveries.jsonl";
@@ -630,11 +636,17 @@ pub fn write_manifest(
     room_spool_budget_bytes: Option<u64>,
 ) -> Result<(), String> {
     let manifest = Manifest {
-        schema_version: match (room_spool_budget_bytes, config.uses_game_payloads()) {
-            (Some(_), false) => ROOM_SPOOL_SCHEMA_VERSION,
-            (None, false) => SCHEMA_VERSION,
-            (Some(_), true) => MODEL_ROOM_SPOOL_SCHEMA_VERSION,
-            (None, true) => MODEL_SCHEMA_VERSION,
+        schema_version: match (
+            room_spool_budget_bytes,
+            config.uses_game_payloads(),
+            config.game_data_batch.is_some(),
+        ) {
+            (Some(_), _, true) => BATCH_ROOM_SPOOL_SCHEMA_VERSION,
+            (None, _, true) => BATCH_SCHEMA_VERSION,
+            (Some(_), false, false) => ROOM_SPOOL_SCHEMA_VERSION,
+            (None, false, false) => SCHEMA_VERSION,
+            (Some(_), true, false) => MODEL_ROOM_SPOOL_SCHEMA_VERSION,
+            (None, true, false) => MODEL_SCHEMA_VERSION,
         },
         run_id: run_id.to_string(),
         created_at_rfc3339: jiff::Timestamp::now()
@@ -1153,15 +1165,19 @@ pub fn replay(output_dir: &Path) -> Result<OutcomeSummary, String> {
 fn replay_with_limits(output_dir: &Path, limits: ReplayLimits) -> Result<OutcomeSummary, String> {
     let manifest = read_manifest_with_limits(&output_dir.join(MANIFEST_FILE), limits)?;
     let model = manifest.config.uses_game_payloads();
+    let batch = manifest.config.game_data_batch.is_some();
     match (
         manifest.schema_version,
         manifest.room_spool_budget_bytes,
         model,
+        batch,
     ) {
-        (SCHEMA_VERSION, None, false)
-        | (ROOM_SPOOL_SCHEMA_VERSION, Some(1..), false)
-        | (MODEL_SCHEMA_VERSION, None, true)
-        | (MODEL_ROOM_SPOOL_SCHEMA_VERSION, Some(1..), true) => {}
+        (SCHEMA_VERSION, None, false, false)
+        | (ROOM_SPOOL_SCHEMA_VERSION, Some(1..), false, false)
+        | (MODEL_SCHEMA_VERSION, None, true, false)
+        | (MODEL_ROOM_SPOOL_SCHEMA_VERSION, Some(1..), true, false)
+        | (BATCH_SCHEMA_VERSION, None, true, true)
+        | (BATCH_ROOM_SPOOL_SCHEMA_VERSION, Some(1..), true, true) => {}
         _ => {
             return Err(format!(
                 "unsupported artifact schema {} (expected {SCHEMA_VERSION})",

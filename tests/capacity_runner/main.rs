@@ -2875,7 +2875,7 @@ async fn corpus_cells_replay_captured_frames() {
     let capture = capture_dir.path().join("capture.jsonl");
     // Two tracks of 12 frames, one every 100 ms: a 2-second cell wraps.
     std::fs::write(&capture, corpus::synthetic_capture(2, 12, 100_000)).expect("capture");
-    let loaded = corpus::load(&capture, &[]).expect("load capture");
+    let loaded = corpus::load(&capture, &[], None).expect("load capture");
     for codec in [None, Some(config::CodecArm::ZstdStream)] {
         let label = format!("{codec:?}");
         let mut config = wire_correctness_config(Encoding::V3Compact);
@@ -3138,6 +3138,169 @@ async fn codec_cells_deliver_exact_decoded_payloads_and_replay() {
             );
         }
     }
+}
+
+/// #2050: a batch cell sends each tick of a corpus track as one batch
+/// frame, with both codecs. Each send is one tick: its payload is the
+/// tick's batch body, the frame sets the batch bit (a recipient refuses a
+/// frame without it), each receipt holds the send's exact bytes, and the
+/// send period is the track's tick period. Replay reproduces the summary.
+/// A batch run without a codec or without ticks, and ticks without a batch
+/// run, are refused before any spawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn batch_cells_send_each_tick_as_one_frame_and_replay() {
+    use config::{BatchArm, CodecArm};
+    let capture_dir = tempfile::tempdir().expect("capture directory");
+    let capture = capture_dir.path().join("capture.jsonl");
+    // Two tracks of 8 ticks of 3 frames, one tick every 100 ms: a 2-second
+    // cell wraps.
+    std::fs::write(&capture, corpus::synthetic_tick_capture(2, 8, 3, 100_000)).expect("capture");
+    let loaded = corpus::load(&capture, &[], Some(corpus::TICK_GAP_US)).expect("load ticks");
+    for codec in [CodecArm::Zstd, CodecArm::ZstdStream] {
+        let label = format!("{codec:?}");
+        let mut config = wire_correctness_config(Encoding::V3Compact);
+        config.payload_corpus = Some(loaded.spec.clone());
+        config.duration = Duration::from_secs(2);
+        config.send_rate_per_sender = 0.0;
+        config.payload_bytes = 0;
+        config.game_data_codec = Some(codec);
+        config.game_data_batch = Some(BatchArm::Ticks);
+        config.server_overlay = RunConfig::codec_overlay();
+        let (outcome, output, _first_attempt) =
+            run_cell_with_host_pause_retry(config.clone()).await;
+        assert!(
+            outcome.summary.valid,
+            "{label}: {:?}",
+            outcome.summary.reasons
+        );
+        let manifest = artifacts::read_manifest(output.path()).expect("manifest");
+        // A batch run writes schema 18, which a runner from before #2050
+        // refuses.
+        assert_eq!(manifest.schema_version, 18, "{label}");
+        assert_eq!(manifest.config.game_data_batch, Some(BatchArm::Ticks));
+        assert_eq!(manifest.config.payload_corpus.as_ref(), Some(&loaded.spec));
+        let records = artifacts::read_records(output.path()).expect("raw events");
+        for player in 0..config.players_per_room {
+            let spec = loaded.spec.track_of(player).expect("track spec");
+            let ticks = spec.ticks.as_ref().expect("ticks");
+            // Ticks go on the track's message grid (#2050).
+            assert_eq!(config.period_micros_for(player), spec.period_us);
+            assert_eq!(ticks.sizes, [3; 8]);
+            let name = RunConfig::peer_name(0, player);
+            let track = loaded.track_of(player).expect("track");
+            let tick_ranges = loaded.ticks_of(player).expect("tick ranges");
+            let mut sends: Vec<_> = records
+                .sent
+                .iter()
+                .filter(|sent| sent.sender == name)
+                .collect();
+            sends.sort_by_key(|sent| sent.seq);
+            assert_eq!(
+                config::count_u64(sends.len()),
+                config.warmup_sends_for(player) + config.measured_sends_for(player),
+                "{label}: {name}"
+            );
+            assert!(
+                sends.len() > tick_ranges.len(),
+                "{label}: the ticks must wrap"
+            );
+            // Each send is its tick's batch body.
+            for sent in sends {
+                let tick =
+                    &tick_ranges[usize::try_from(sent.seq).expect("seq") % tick_ranges.len()];
+                let body: usize = track[tick.clone()]
+                    .iter()
+                    .map(|frame| game_model::batch_message_bytes(frame.len()))
+                    .sum();
+                assert_eq!(
+                    sent.application_bytes,
+                    config::count_u64(body),
+                    "{label}: {name} seq {}",
+                    sent.seq
+                );
+            }
+        }
+        let fan_out = config::count_usize(config.players_per_room - 1);
+        assert_eq!(records.receipts.len(), records.sent.len() * fan_out);
+        let digests: BTreeMap<(&str, u64), u64> = records
+            .sent
+            .iter()
+            .map(|sent| ((sent.sender.as_str(), sent.seq), sent.payload_digest))
+            .collect();
+        assert!(digests.values().all(|digest| *digest != 0), "{label}");
+        for receipt in &records.receipts {
+            assert_eq!(
+                Some(&receipt.payload_digest),
+                digests.get(&(receipt.sender.as_str(), receipt.seq)),
+                "{label}: {receipt:?}"
+            );
+        }
+        let replay = artifacts::replay(output.path()).expect("batch replay");
+        assert_eq!(
+            serde_json::to_value(replay).expect("replay JSON"),
+            serde_json::to_value(&outcome.summary).expect("summary JSON"),
+            "{label}"
+        );
+        // Schema 16 with a batch config, or schema 18 without one, is
+        // refused.
+        let manifest_path = output.path().join(artifacts::MANIFEST_FILE);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest"))
+                .expect("manifest JSON");
+        let mut as_plain = written.clone();
+        as_plain["schema_version"] = 16.into();
+        let mut unbatched = written.clone();
+        unbatched["config"]
+            .as_object_mut()
+            .expect("config")
+            .remove("game_data_batch");
+        for (case, altered) in [("schema 16", as_plain), ("no batch arm", unbatched)] {
+            std::fs::write(&manifest_path, serde_json::to_vec(&altered).expect("JSON"))
+                .expect("write manifest");
+            let error = artifacts::replay(output.path()).expect_err(case);
+            assert!(
+                error.contains("unsupported artifact schema"),
+                "{case}: {error}"
+            );
+        }
+        std::fs::write(&manifest_path, serde_json::to_vec(&written).expect("JSON"))
+            .expect("restore manifest");
+    }
+
+    let plain = corpus::load(&capture, &[], None).expect("load without ticks");
+    let probe = tempfile::tempdir().expect("refusal probe");
+    let mut batch = scenario_config(Encoding::V3Compact);
+    batch.output_dir = probe.path().join("not-created");
+    batch.send_rate_per_sender = 0.0;
+    batch.payload_bytes = 0;
+    batch.server_overlay = RunConfig::codec_overlay();
+    batch.game_data_codec = Some(CodecArm::ZstdStream);
+    batch.game_data_batch = Some(BatchArm::Ticks);
+    batch.payload_corpus = Some(loaded.spec.clone());
+    let mut no_codec = batch.clone();
+    no_codec.game_data_codec = None;
+    let mut no_ticks = batch.clone();
+    no_ticks.payload_corpus = Some(plain.spec.clone());
+    let mut no_batch = batch.clone();
+    no_batch.game_data_batch = None;
+    for (case, config, wanted) in [
+        ("no codec", no_codec, "a batch run requires a codec arm"),
+        (
+            "no ticks",
+            no_ticks,
+            "a batch run requires a payload corpus with ticks",
+        ),
+        (
+            "no batch",
+            no_batch,
+            "a payload corpus with ticks requires a batch run",
+        ),
+    ] {
+        let error = runner::run(config).await.expect_err(case);
+        assert!(error.contains(wanted), "{case}: {error}");
+    }
+    assert!(!probe.path().join("not-created").exists());
 }
 
 /// #2058: a codec run needs `v3-compact`, the codec switch, and for
@@ -8033,6 +8196,7 @@ fn scenario_config(encoding: Encoding) -> RunConfig {
         payload_model: None,
         payload_corpus: None,
         game_data_codec: None,
+        game_data_batch: None,
         send_rate_per_sender: 20.0,
         send_alignment: config::SendAlignment::Jittered,
         delivery_class: DeliveryClass::Reliable,

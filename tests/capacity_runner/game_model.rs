@@ -679,23 +679,59 @@ pub(crate) struct ModelLedger {
 }
 
 /// Where a ledger gets its frames: a sender model, or a captured track that
-/// it replays in order and from the start again at its end (#2058).
+/// it replays in order and from the start again at its end (#2058), one
+/// frame per send or in a batch run (#2050) one tick per send.
 enum FrameSource {
     Model(Box<SenderModel>),
     Track {
         frames: crate::corpus::Track,
         next: usize,
     },
+    Ticks {
+        frames: crate::corpus::Track,
+        ticks: crate::corpus::Ticks,
+        next: usize,
+    },
 }
 
 impl FrameSource {
-    fn next_frame(&mut self) -> Vec<u8> {
+    /// Append the payload of the next send to `out`, with `seq` over each
+    /// frame's prefix: one model payload, or in a batch run (#2050) the
+    /// tick's batch body. A tick's frames are read in place, never copied.
+    fn write_next(&mut self, seq: u64, out: &mut Vec<u8>) -> Result<(), String> {
         match self {
-            Self::Model(model) => model.next_frame().bytes,
+            Self::Model(model) => write_model_payload(out, &model.next_frame().bytes, seq),
             Self::Track { frames, next } => {
                 let frame = frames.get(*next % frames.len().max(1));
                 *next = next.wrapping_add(1);
-                frame.map(|frame| frame.to_vec()).unwrap_or_default()
+                write_model_payload(out, frame.map_or(&[][..], |frame| frame), seq)
+            }
+            Self::Ticks {
+                frames,
+                ticks,
+                next,
+            } => {
+                let tick = ticks
+                    .get(*next % ticks.len().max(1))
+                    .cloned()
+                    .unwrap_or_default();
+                *next = next.wrapping_add(1);
+                let tick = frames.get(tick).unwrap_or_default();
+                if tick.is_empty() {
+                    return Err("a batch send has no frames".to_string());
+                }
+                out.reserve(
+                    tick.iter()
+                        .map(|frame| batch_message_bytes(frame.len()))
+                        .sum(),
+                );
+                // Each message is a varint length and one model payload, and
+                // every message carries the send's seq.
+                for frame in tick.iter() {
+                    write_varint(out, bin_header_len(frame.len()) + frame.len())?;
+                    write_model_payload(out, frame, seq)?;
+                }
+                Ok(())
             }
         }
     }
@@ -725,6 +761,20 @@ impl ModelLedger {
         }
     }
 
+    /// The ledger that replays a captured track one tick per send, each
+    /// payload a batch body (#2050, [`decode_model_batch`]).
+    pub(crate) fn from_ticks(frames: crate::corpus::Track, ticks: crate::corpus::Ticks) -> Self {
+        Self {
+            source: FrameSource::Ticks {
+                frames,
+                ticks,
+                next: 0,
+            },
+            next_seq: 0,
+            current: None,
+        }
+    }
+
     /// The MessagePack payload of send `seq`. Sends go in sequence order. A
     /// send that is prepared again (a session that ends before the write)
     /// gets the same bytes.
@@ -737,17 +787,8 @@ impl ModelLedger {
                     self.next_seq
                 ));
             }
-            let mut frame = self.source.next_frame();
-            if frame.len() < FRAME_HEAD_BYTES {
-                return Err(format!("model frame of {} bytes has no head", frame.len()));
-            }
-            frame[..8].copy_from_slice(&seq.to_le_bytes());
-            let len = u32::try_from(frame.len())
-                .map_err(|_| format!("model frame of {} bytes exceeds a bin32", frame.len()))?;
-            let mut payload = Vec::with_capacity(frame.len() + 5);
-            rmp::encode::write_bin_len(&mut payload, len)
-                .map_err(|error| format!("encode model payload: {error}"))?;
-            payload.extend_from_slice(&frame);
+            let mut payload = Vec::new();
+            self.source.write_next(seq, &mut payload)?;
             self.current = Some((seq, payload));
             self.next_seq = seq + 1;
         }
@@ -757,6 +798,96 @@ impl ModelLedger {
             .map(|(_, payload)| payload.as_slice())
             .unwrap_or_default())
     }
+}
+
+/// Append one model payload to `out`: `frame` with `seq` written over its
+/// 8-byte prefix, in one MessagePack `bin` value.
+fn write_model_payload(out: &mut Vec<u8>, frame: &[u8], seq: u64) -> Result<(), String> {
+    let Some(rest) = frame.get(8..).filter(|_| frame.len() >= FRAME_HEAD_BYTES) else {
+        return Err(format!("model frame of {} bytes has no head", frame.len()));
+    };
+    let len = u32::try_from(frame.len())
+        .map_err(|_| format!("model frame of {} bytes exceeds a bin32", frame.len()))?;
+    out.reserve(bin_header_len(frame.len()) + frame.len());
+    rmp::encode::write_bin_len(out, len)
+        .map_err(|error| format!("encode model payload: {error}"))?;
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(rest);
+    Ok(())
+}
+
+/// The MessagePack `bin` header of a value of `len` bytes.
+fn bin_header_len(len: usize) -> usize {
+    match len {
+        0..=0xFF => 2,
+        0x100..=0xFFFF => 3,
+        _ => 5,
+    }
+}
+
+/// The bytes of one message of a batch body (#2050) for a frame of
+/// `frame_len` bytes: the varint length, the `bin` header and the frame.
+pub(crate) fn batch_message_bytes(frame_len: usize) -> usize {
+    let message = frame_len.saturating_add(bin_header_len(frame_len));
+    message.saturating_add(varint_len(message))
+}
+
+/// The length of `value` as a LEB128 varint.
+fn varint_len(value: usize) -> usize {
+    let bits = usize::BITS - value.max(1).leading_zeros();
+    usize::try_from(bits.div_ceil(7)).unwrap_or(usize::MAX)
+}
+
+/// Append `value` (at most `u32::MAX`) as a LEB128 varint.
+fn write_varint(out: &mut Vec<u8>, value: usize) -> Result<(), String> {
+    let mut rest = u32::try_from(value)
+        .map_err(|_| format!("batch message of {value} bytes exceeds a u32 varint"))?;
+    loop {
+        let byte = u8::try_from(rest & 0x7F).unwrap_or(0);
+        rest >>= 7;
+        if rest == 0 {
+            out.push(byte);
+            return Ok(());
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Read one LEB128 varint of at most 5 bytes that fits a `u32`.
+fn read_varint(input: &mut &[u8]) -> Option<u32> {
+    let mut value = 0_u64;
+    for (index, byte) in input.iter().copied().enumerate().take(5) {
+        value |= u64::from(byte & 0x7F) << (7 * index);
+        if byte & 0x80 == 0 {
+            *input = input.get(index + 1..)?;
+            return u32::try_from(value).ok();
+        }
+    }
+    None
+}
+
+/// The send sequence and message count of a batch body (#2050): one or
+/// more messages, each a varint length and one model payload
+/// ([`decode_model_ledger`]), every message with the same sequence, at most
+/// [`crate::corpus::MAX_TICK_MESSAGES`], and nothing after the last. Any
+/// other body is `None`.
+pub(crate) fn decode_model_batch(body: &[u8]) -> Option<(u64, u64)> {
+    let mut rest = body;
+    let (mut seq, mut messages) = (None, 0_usize);
+    while !rest.is_empty() {
+        let len = usize::try_from(read_varint(&mut rest)?).ok()?;
+        let message = rest.get(..len)?;
+        rest = rest.get(len..)?;
+        let message_seq = decode_model_ledger(message)?;
+        if *seq.get_or_insert(message_seq) != message_seq {
+            return None;
+        }
+        messages += 1;
+        if messages > crate::corpus::MAX_TICK_MESSAGES {
+            return None;
+        }
+    }
+    Some((seq?, u64::try_from(messages).ok()?))
 }
 
 /// Whether `tag` can name a frame: four ASCII letters or digits. Model tags
@@ -1111,5 +1242,97 @@ mod tests {
         let mut text = Vec::new();
         rmp::encode::write_str(&mut text, "0123456789abcdef").expect("str");
         assert_eq!(decode_model_ledger(&text), None);
+    }
+
+    /// #2050: a tick ledger sends each tick as one batch body. Each message
+    /// is a varint length and a model payload with the send's seq, in the
+    /// track's order, and the ticks repeat at the track's end.
+    #[test]
+    fn a_tick_ledger_sends_each_tick_as_one_batch_body() {
+        let long = [b"\x03\0\0\0\0\0\0\0LONG".as_slice(), &[b'x'; 300]].concat();
+        let frames: crate::corpus::Track = vec![
+            b"\x01\0\0\0\0\0\0\0ABC1one".to_vec().into_boxed_slice(),
+            b"\x02\0\0\0\0\0\0\0XYZ9second".to_vec().into_boxed_slice(),
+            long.clone().into_boxed_slice(),
+        ]
+        .into();
+        let ticks: crate::corpus::Ticks = vec![0..2, 2..3].into();
+        let mut ledger = ModelLedger::from_ticks(frames.clone(), ticks);
+        for seq in 0..4_u64 {
+            let body = ledger.payload(seq).expect("batch").to_vec();
+            let tick: &[usize] = if seq % 2 == 0 { &[0, 1] } else { &[2] };
+            assert_eq!(
+                decode_model_batch(&body),
+                Some((seq, count_u64(tick.len()))),
+                "seq {seq}"
+            );
+            assert_eq!(
+                body.len(),
+                tick.iter()
+                    .map(|&index| batch_message_bytes(frames[index].len()))
+                    .sum::<usize>(),
+                "seq {seq}"
+            );
+            let mut rest = body.as_slice();
+            for &index in tick {
+                let len = usize::try_from(read_varint(&mut rest).expect("varint")).expect("len");
+                let message = &rest[..len];
+                rest = &rest[len..];
+                assert_eq!(decode_model_ledger(message), Some(seq));
+                let mut frame = message;
+                rmp::decode::read_bin_len(&mut frame).expect("bin");
+                assert_eq!(&frame[8..], &frames[index][8..], "seq {seq}");
+            }
+            assert!(rest.is_empty());
+        }
+        // A 300-byte frame needs a bin16 header and a 2-byte varint.
+        assert_eq!(batch_message_bytes(long.len()), long.len() + 3 + 2);
+        assert_eq!(batch_message_bytes(20), 20 + 2 + 1);
+    }
+
+    /// #2050: a batch body with messages of two seqs, bytes after its last
+    /// message, a cut message, no message, or a plain payload is refused.
+    #[test]
+    fn the_batch_decoder_refuses_other_bodies() {
+        let frames: crate::corpus::Track = vec![
+            b"\x01\0\0\0\0\0\0\0ABC1one".to_vec().into_boxed_slice(),
+            b"\x02\0\0\0\0\0\0\0XYZ9second".to_vec().into_boxed_slice(),
+        ]
+        .into();
+        let one_tick: crate::corpus::Ticks = std::iter::once(0..2).collect();
+        let mut ledger = ModelLedger::from_ticks(frames.clone(), one_tick);
+        let first = ledger.payload(0).expect("batch").to_vec();
+        let second = ledger.payload(1).expect("batch").to_vec();
+        assert_eq!(decode_model_batch(&first), Some((0, 2)));
+        let split = {
+            let mut rest = first.as_slice();
+            let len = usize::try_from(read_varint(&mut rest).expect("varint")).expect("len");
+            first.len() - rest.len() + len
+        };
+        let mixed = [&first[..split], &second[split..]].concat();
+        assert_eq!(decode_model_batch(&mixed), None, "two seqs");
+        let mut trailing = first.clone();
+        trailing.push(0);
+        assert_eq!(decode_model_batch(&trailing), None, "trailing byte");
+        assert_eq!(decode_model_batch(&first[..first.len() - 1]), None, "cut");
+        assert_eq!(decode_model_batch(&[]), None, "empty");
+        let plain = ModelLedger::from_track(frames)
+            .payload(0)
+            .expect("plain")
+            .to_vec();
+        assert_eq!(decode_model_batch(&plain), None, "plain payload");
+        // A varint of six bytes, or one above u32, is refused.
+        assert_eq!(
+            read_varint(&mut [0x80, 0x80, 0x80, 0x80, 0x80, 0x01].as_slice()),
+            None
+        );
+        assert_eq!(
+            read_varint(&mut [0xFF, 0xFF, 0xFF, 0xFF, 0x1F].as_slice()),
+            None
+        );
+        let mut out = Vec::new();
+        write_varint(&mut out, 300).expect("varint");
+        assert_eq!(out, [0xAC, 0x02]);
+        assert_eq!(read_varint(&mut out.as_slice()), Some(300));
     }
 }

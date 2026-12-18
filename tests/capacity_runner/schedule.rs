@@ -47,11 +47,36 @@ pub struct SendSchedule {
     warmup_count: u64,
     count: usize,
     warmup_us: u64,
+    /// The warm-up message slots: `warmup_count`, or in a batch run the
+    /// slots that the warm-up ticks start in.
+    warmup_slots: u64,
+    /// A batch sender's ticks (#2050); `None` sends one message per slot.
+    ticks: Option<TickSlots>,
     period_us: u64,
     initial_state: u64,
     /// Tick-aligned room phase. `Some` replaces the per-send jitter.
     room_phase_us: Option<u64>,
     shifts: Vec<(u64, u64)>,
+}
+
+/// The ticks of a batch sender (#2050): the slot of each tick's first message
+/// in one cycle of its track, and the track's messages per cycle. Send `seq`
+/// goes at the slot of tick `seq` (cycle after cycle), the time that a sender
+/// without batches sends that message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TickSlots {
+    starts: std::sync::Arc<[u64]>,
+    frames: u64,
+}
+
+impl TickSlots {
+    fn slot(&self, seq: u64) -> Option<u64> {
+        let ticks = u64::try_from(self.starts.len())
+            .ok()
+            .filter(|ticks| *ticks > 0)?;
+        let start = self.starts.get(usize::try_from(seq % ticks).ok()?)?;
+        (seq / ticks).checked_mul(self.frames)?.checked_add(*start)
+    }
 }
 
 impl SendSchedule {
@@ -95,14 +120,20 @@ impl SendSchedule {
                 .wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seq));
             splitmix64(&mut state) % jitter_bound_micros(self.period_us)
         });
-        let (base, phase) = if seq < self.warmup_count {
+        let slot = match &self.ticks {
+            Some(ticks) => ticks.slot(seq)?,
+            None => seq,
+        };
+        // A batch schedule counts its warm-up sends from the same slots, so
+        // the slot and the send agree on the phase.
+        let (base, phase) = if slot < self.warmup_slots {
             (
-                (self.warmup_us / (self.warmup_count + 1)) * (seq + 1),
+                (self.warmup_us / (self.warmup_slots + 1)) * (slot + 1),
                 Phase::Warmup,
             )
         } else {
             (
-                self.warmup_us + self.period_us * (seq - self.warmup_count + 1),
+                self.warmup_us + self.period_us * (slot - self.warmup_slots + 1),
                 Phase::Measured,
             )
         };
@@ -635,7 +666,9 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 struct SenderTiming {
     period_us: u64,
     warmup_sends: u64,
+    warmup_slots: u64,
     count: usize,
+    ticks: Option<TickSlots>,
 }
 
 /// Check that `player`'s schedule fits the run clock and this host.
@@ -647,18 +680,22 @@ fn sender_timing(
     let period = config.period_micros_for(player);
     let warmup_sends = config.warmup_sends_for(player);
     let measured_sends = config.measured_sends_for(player);
+    let warmup_slots = config.warmup_slots_for(player);
+    // The last send's slot is below the measured slots' end, so the run
+    // clock check covers every measured slot.
+    let measured_slots = config.measured_slots_for(player);
     let jitter_bound = jitter_bound_micros(period);
     let total = warmup_sends
         .checked_add(measured_sends)
         .ok_or_else(|| "scheduled send count overflows".to_string())?;
     let count =
         usize::try_from(total).map_err(|_| "scheduled send count exceeds this host".to_string())?;
-    warmup_sends
+    warmup_slots
         .checked_add(1)
         .ok_or_else(|| "warmup send count overflows".to_string())?;
     if measured_sends > 0 {
         period
-            .checked_mul(measured_sends)
+            .checked_mul(measured_slots)
             .and_then(|span| warmup_micros.checked_add(span))
             .and_then(|last| last.checked_add(jitter_bound - 1))
             .ok_or_else(|| "scheduled send time overflows the run clock".to_string())?;
@@ -667,10 +704,16 @@ fn sender_timing(
             .checked_add(jitter_bound - 1)
             .ok_or_else(|| "warmup send time overflows the run clock".to_string())?;
     }
+    let ticks = config.ticks_for(player).map(|(ticks, frames)| TickSlots {
+        starts: ticks.starts().into(),
+        frames,
+    });
     Ok(SenderTiming {
         period_us: period,
         warmup_sends,
+        warmup_slots,
         count,
+        ticks,
     })
 }
 
@@ -754,6 +797,8 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
                 warmup_count: timing.warmup_sends,
                 count: timing.count,
                 warmup_us: warmup_micros,
+                warmup_slots: timing.warmup_slots,
+                ticks: timing.ticks.clone(),
                 period_us: timing.period_us,
                 initial_state: state,
                 room_phase_us,
@@ -773,6 +818,84 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2050: a batch sender sends tick `j` at the slot of the tick's first
+    /// message, so it sends each message when a sender without batches does
+    /// (within the jitter), in the same phase, cycle after cycle. Only the
+    /// frames differ.
+    #[test]
+    fn a_batch_sender_sends_each_tick_at_its_first_message_slot() {
+        let directory = tempfile::tempdir().expect("capture directory");
+        let capture = directory.path().join("capture.jsonl");
+        // Ticks of 3, 1 and 2 frames; each frame is a head and "aaa".
+        let times = [0_u64, 500, 1_000, 100_000, 200_000, 200_500];
+        let lines: Vec<String> = times
+            .iter()
+            .map(|at| {
+                let at_us = 1_000_000 + at;
+                format!(
+                    r#"{{"t":{}.{:06},"conn":2,"dir":"c2s","op":"binary","hex":"01000000000000004d565335616161"}}"#,
+                    at_us / 1_000_000,
+                    at_us % 1_000_000
+                )
+            })
+            .collect();
+        std::fs::write(&capture, lines.join("\n")).expect("capture");
+        let batch = crate::corpus::load(&capture, &[], Some(crate::corpus::TICK_GAP_US))
+            .expect("load ticks");
+        let plain = crate::corpus::load(&capture, &[], None).expect("load without ticks");
+        let sizes = &batch.spec.tracks[0].ticks.as_ref().expect("ticks").sizes;
+        assert_eq!(sizes, &[3, 1, 2]);
+        let starts = [0_u64, 3, 4];
+        let mut config = crate::scenario_config(crate::config::Encoding::V3Compact);
+        config.rooms = 2;
+        config.players_per_room = 2;
+        config.warmup = Duration::from_millis(500);
+        config.duration = Duration::from_secs(2);
+        config.payload_corpus = Some(plain.spec.clone());
+        let unbatched = build_plans(&config).expect("plans");
+        config.payload_corpus = Some(batch.spec.clone());
+        let batched = build_plans(&config).expect("batch plans");
+        let period = config.period_micros_for(0);
+        assert_eq!(period, 200_500 / 5);
+        for (with, without) in batched.iter().zip(&unbatched) {
+            let sends: Vec<_> = with.sends.iter().collect();
+            let plain_sends: Vec<_> = without.sends.iter().collect();
+            // One send per tick whose first message the plain sender sends.
+            let firsts = plain_sends
+                .iter()
+                .filter(|send| starts.contains(&(send.seq % 6)))
+                .count();
+            assert_eq!(sends.len(), firsts, "{}", with.name);
+            assert!(sends.len() > 3, "the ticks must wrap");
+            let warmup = sends
+                .iter()
+                .filter(|send| send.phase == Phase::Warmup)
+                .count();
+            assert_eq!(
+                crate::config::count_u64(warmup),
+                config.warmup_sends_for(with.player)
+            );
+            assert_eq!(
+                crate::config::count_u64(sends.len()),
+                config.warmup_sends_for(with.player) + config.measured_sends_for(with.player)
+            );
+            for send in &sends {
+                let tick = usize::try_from(send.seq % 3).expect("tick");
+                let slot = send.seq / 3 * 6 + starts[tick];
+                let first = plain_sends[usize::try_from(slot).expect("slot")];
+                assert_eq!(send.phase, first.phase, "{} seq {}", with.name, send.seq);
+                assert!(
+                    send.intended_us.abs_diff(first.intended_us) < jitter_bound_micros(period),
+                    "{} seq {}: {} against {}",
+                    with.name,
+                    send.seq,
+                    send.intended_us,
+                    first.intended_us
+                );
+            }
+        }
+    }
 
     #[test]
     fn indexed_churn_shifts_match_cycle_scans_with_repeated_and_missing_peers() {

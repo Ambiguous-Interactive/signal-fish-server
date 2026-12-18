@@ -49,7 +49,7 @@ use crate::config::{
     Encoding, Experiment, PayloadShape, RunConfig, SendPause,
 };
 use crate::diagnostics;
-use crate::game_model::{decode_model_ledger, ModelLedger, ModelPreset};
+use crate::game_model::{decode_model_batch, decode_model_ledger, ModelLedger, ModelPreset};
 use crate::oracle::{self, InvalidReason, OutcomeSummary};
 use crate::records::{
     payload_digest, ChurnEvent, ChurnPhase, DisconnectEvent, DisconnectObservation, EventLog,
@@ -985,6 +985,31 @@ pub(super) async fn run_with_capture(
                  needs SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS=true)"
                 .to_string());
         }
+    }
+    // A batch run (#2050) sends each tick of a corpus track as one batch
+    // frame: the batch bit is in the codec section, and the corpus records
+    // the ticks. A corpus with ticks belongs to a batch run only.
+    let tick_gap_us = config
+        .payload_corpus
+        .as_ref()
+        .and_then(|corpus| corpus.tick_gap_us);
+    match (config.game_data_batch, tick_gap_us) {
+        (Some(_), _) if config.game_data_codec.is_none() => {
+            return Err(
+                "a batch run requires a codec arm: the batch bit is in the codec section"
+                    .to_string(),
+            )
+        }
+        (Some(_), None) => {
+            return Err(
+                "a batch run requires a payload corpus with ticks (CAPACITY_RUNNER_PAYLOAD_CORPUS)"
+                    .to_string(),
+            )
+        }
+        (None, Some(_)) => {
+            return Err("a payload corpus with ticks requires a batch run".to_string())
+        }
+        _ => {}
     }
     if config.encoding == Encoding::V3Compact && config.endpoint.is_none() {
         let protocol_switch = |name: &str| {
@@ -3303,8 +3328,17 @@ impl PayloadFrames {
     fn ledger(&self, room: u32, player: u32) -> Option<ModelLedger> {
         match self {
             Self::Model(model, seed) => Some(ModelLedger::new(*model, *seed, room, player)),
+            Self::Corpus(corpus) if self.batched() => Some(ModelLedger::from_ticks(
+                corpus.track_of(player)?,
+                corpus.ticks_of(player)?,
+            )),
             Self::Corpus(corpus) => corpus.track_of(player).map(ModelLedger::from_track),
         }
+    }
+
+    /// Whether each send is one tick in a batch frame (#2050).
+    fn batched(&self) -> bool {
+        matches!(self, Self::Corpus(corpus) if corpus.spec.tick_gap_us.is_some())
     }
 }
 
@@ -3319,10 +3353,12 @@ struct SenderCodec {
     /// The next `zstd_stream` frame must reset: true at the start of each
     /// session (a new incarnation has no stream on the server).
     reset_needed: bool,
+    /// Every frame is a batch (#2050): its section sets the batch bit.
+    batch: bool,
 }
 
 impl SenderCodec {
-    fn new(arm: CodecArm) -> Result<Self, String> {
+    fn new(arm: CodecArm, batch: bool) -> Result<Self, String> {
         let (stream, zstd) = match arm {
             CodecArm::Zstd => (None, Some(ZstdEncoder::new()?)),
             CodecArm::ZstdStream => (Some(StreamEncoder::primed()?), None),
@@ -3332,6 +3368,7 @@ impl SenderCodec {
             stream,
             zstd,
             reset_needed: true,
+            batch,
         })
     }
 }
@@ -3339,7 +3376,8 @@ impl SenderCodec {
 /// The compact client frame of one payload, its application bytes, and its
 /// digest (0 without a codec). With a codec, the body is the compressed
 /// payload. A `zstd_stream` reset names `basis`, the highest room index that
-/// the sender knows.
+/// the sender knows. In a batch run (#2050), the payload is a batch body and
+/// the section sets the batch bit.
 fn encode_compact_send(
     payload: &[u8],
     delivery: CompactDelivery,
@@ -3374,6 +3412,11 @@ fn encode_compact_send(
                 .ok_or_else(|| "the zstd encoder is gone".to_string())?
                 .encode(payload)?,
         ),
+    };
+    let section = if codec.batch {
+        section.batched()
+    } else {
+        section
     };
     let mut frame = Vec::with_capacity(COMPACT_CLIENT_ENVELOPE_MAX_LEN + 6 + body.len());
     encode_compact_client_frame(
@@ -3598,7 +3641,13 @@ async fn peer_task(
     let expected_delivery =
         ExpectedCompactDelivery::new(facts.delivery_class, facts.latest_keys_per_sender)
             .with_model_payload(facts.payload_frames.is_some())
-            .with_codec(facts.dialer.codec);
+            .with_codec(facts.dialer.codec)
+            .with_batch(
+                facts
+                    .payload_frames
+                    .as_ref()
+                    .is_some_and(PayloadFrames::batched),
+            );
     let mut compact_senders = initial.4.map(|table| table.expecting(expected_delivery));
     let mut sends = plan.sends.iter().peekable();
     let mut churn_cursor = 0usize;
@@ -3623,7 +3672,13 @@ async fn peer_task(
         .dialer
         .codec
         .filter(|_| !plan.sends.is_empty() && compact)
-        .map(SenderCodec::new);
+        .map(|arm| {
+            let batch = facts
+                .payload_frames
+                .as_ref()
+                .is_some_and(PayloadFrames::batched);
+            SenderCodec::new(arm, batch)
+        });
     let reliable_ledger = (!plan.sends.is_empty()
         && facts.delivery_class == DeliveryClass::Reliable
         && !facts.experiment.opaque_sender
@@ -4490,6 +4545,8 @@ pub(crate) struct ExpectedCompactDelivery {
     model_payload: bool,
     /// The codec of every frame in a codec run (#2058).
     codec: Option<CodecArm>,
+    /// Every frame is a batch of model payloads (#2050).
+    batch: bool,
 }
 
 impl ExpectedCompactDelivery {
@@ -4499,7 +4556,14 @@ impl ExpectedCompactDelivery {
             latest_keys_per_sender,
             model_payload: false,
             codec: None,
+            batch: false,
         }
+    }
+
+    /// Expect a batch of model payloads in every frame (#2050).
+    pub(crate) fn with_batch(mut self, batch: bool) -> Self {
+        self.batch = batch;
+        self
     }
 
     /// Expect a codec section with `codec` on every frame (#2058).
@@ -4803,6 +4867,7 @@ fn record_compact_delivery(
         false
     };
     let codec_run = senders.expected.and_then(|expected| expected.codec);
+    let batch_run = senders.expected.is_some_and(|expected| expected.batch);
     let (sender_index, seq, delivery, codec, body) = match decode_compact_server_frame(wire) {
         // A run without a codec arm never negotiates game-data codecs
         // (#2057), so a codec frame is a server fault, never plain data.
@@ -4855,8 +4920,10 @@ fn record_compact_delivery(
     let decoded = match (codec_run, codec) {
         (None, _) => std::borrow::Cow::Borrowed(body),
         (Some(arm), None) => return fault(format!("plain compact frame in a {arm:?} codec run")),
-        (Some(arm), Some(section)) if section.codec != arm.wire() || section.batch => {
-            return fault(format!("codec section {section:?} in a {arm:?} codec run"))
+        (Some(arm), Some(section)) if section.codec != arm.wire() || section.batch != batch_run => {
+            return fault(format!(
+                "codec section {section:?} in a {arm:?} codec run (batch {batch_run})"
+            ))
         }
         (Some(CodecArm::Zstd), Some(section)) => {
             if section.reset_basis.is_some() {
@@ -4881,7 +4948,11 @@ fn record_compact_delivery(
     let message_pack_ledger = (!expected.model_payload)
         .then(|| decode_message_pack_ledger(payload))
         .flatten();
-    let ledger_seq = if expected.model_payload {
+    // A batch body (#2050) holds one tick; all its messages carry the
+    // send's seq, so the frame stays one send and one receipt.
+    let ledger_seq = if expected.batch {
+        decode_model_batch(payload).map(|(seq, _messages)| seq)
+    } else if expected.model_payload {
         decode_model_ledger(payload)
     } else {
         message_pack_ledger.map(|(_, ledger_seq)| ledger_seq)
