@@ -763,10 +763,12 @@ A datagram transport changes only the header part:
   does not recommend a datagram transport to the server.
 - Peer-to-peer sessions already exist in protocol v3 (mesh and host
   sessions over WebRTC, with the relay floor as the fallback per pair).
-  The server counts the outcome
-  (`signal_fish_transport_p2p_established_total` and
-  `signal_fish_transport_relay_fallback_total`). Only the Godot SDK ships
-  a data channel.
+  The server counts what clients report in `TransportStatus`:
+  `signal_fish_transport_p2p_established_total` moves when a client
+  reports a connected `direct` or `webrtc` path, and
+  `signal_fish_transport_relay_fallback_total` when a client reports a
+  disconnected path. These are client reports per player, not a server
+  measurement of each pair. Only the Godot SDK ships a data channel.
 - A model, not a measurement: with a share p of player pairs direct, a
   t4g.micro holds 2.0× today's G2 rooms at p = 0.5 and 3.3× at p = 0.7,
   where memory (about 100 KB per connection, 3,236 G2 rooms) becomes the
