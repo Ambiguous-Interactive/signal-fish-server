@@ -27,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Docs recommend SDK per-tick game-data batching for games that can let a message wait until the end of the tick: in #2050, a benchmark that replayed captured browser play,
   it cut the bytes that the server sends per room by 41% to 53% and doubled the sustained G32 games on a t4g.micro. `docs/development/games-per-server.md` has the results.
   Batching stays a client setting, off by default (#2050).
+- `docs/deployment.md` now gives the measured memory per connection and connection ceiling on a t4g.micro (cap `security.max_connections` at about
+  7,000 there), and an ENA interrupt moderation setting that gave a t4g.micro 33% more 2-player rooms in a replay of captured browser play with
+  `zstd_stream` (#2040, #2084).
 
 ## [0.16.3] - 2026-12-17
 

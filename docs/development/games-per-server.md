@@ -769,12 +769,13 @@ A datagram transport changes only the header part:
   `signal_fish_transport_relay_fallback_total` when a client reports a
   disconnected path. These are client reports per player, not a server
   measurement of each pair. Only the Godot SDK ships a data channel.
-- A model, not a measurement: with a share p of player pairs direct, a
-  t4g.micro holds 2.0× today's G2 rooms at p = 0.5 and 3.3× at p = 0.7,
-  where memory (about 100 KB per connection, 3,236 G2 rooms) becomes the
-  limit. G8 and G32 grow with 1 / (1 − p) until memory limits them.
-  Published direct shares are 70% to over 90%, and lower on mobile
-  networks. #2084 measures the server cost of a peer-to-peer room.
+- A model for the CPU part: with a share p of player pairs direct, a
+  t4g.micro holds 2.0× today's G2 rooms at p = 0.5 and 3.3× at p = 0.7.
+  #2084 measured the memory part. Memory becomes the limit at about
+  7,500 connections whatever the room size, which is 3,750 G2 rooms, or
+  3.9× the 968 relayed G2 rooms of window 18 (p of about 0.74). G8 and
+  G32 grow with 1 / (1 − p) until memory limits them. Published direct
+  shares are 70% to over 90%, and lower on mobile networks.
 - #2052 has the full assessment, the sources, and the two owner
   decisions it needs (a default session type for small rooms, and SDK
   data channels).
@@ -856,4 +857,47 @@ plus kernel socket memory at most 75% of host memory.
   The #2052 model put the memory cap at 3,236 rooms.
 - The default `security.max_connections` (10,000) is above what a
   t4g.micro holds. signal-fish-cloud#1344 caps the origin.
-- GP8 is not measured yet: the host was down when its runs were due.
+- GP8 holds at least 950 rooms (7,600 connections), the registered
+  ceiling, with the server in a 720 MB memory cgroup (window 21). Two of
+  the three runs at 950 rooms passed, with p99 31.0 and 36.3 ms. The third
+  tripped at 58.0 ms. RSS plus kernel socket memory was 685 to 688 MB,
+  against the rule's 699 MB, and RSS grew by 83 KB per connection, as in
+  GP2. p99 rose from 4.3 ms at 250 rooms to 31 to 58 ms at 950 rooms, at
+  0.05 vCPU.
+- So near-idle rooms stop at about 7,500 connections on a t4g.micro,
+  whatever the room size, and #2019 (memory per connection) moves up the
+  lever order.
+
+### #2040 host network settings (experiment)
+
+Window 21 tested four host settings on the t4g.micro with one server
+build (window 20's). Each setting had its own pair of hosts and was
+compared with that host's own settings (arm A). Before each run, a script
+restored the host's settings, applied the run's arm, and read the state
+back.
+
+| Arm B | G2 (corpus, `zstd_stream`) | G8 | G32 |
+| --- | --- | --- | --- |
+| Fixed interrupt moderation (`irq`) | 800 → 1,064 (+33%) | 111 → 111 | 16 → 19 (+19%) |
+| `net.core.busy_poll` and `busy_read` at 50 | 880 → 880 | 101 → 101 | 17 → 18 (+6%) |
+| GRO off | 880 → 880 | 111 → 111 | 18 → 19 (+6%) |
+| One CPU per TX queue (XPS) | 880 → 968 (+10%) | 101 → 111 (+10%) | 17 → 18 (+6%) |
+
+- `irq` is `ethtool -C <dev> adaptive-rx off rx-usecs 256 tx-usecs 256`.
+  By the #2014 experiment rule it is accepted: 33% more G2 games, 19%
+  more G32 games, and fewer in no cell. The other three settings gain
+  less than 15% in every cell.
+- With the fixed 256 µs timer, one ENA interrupt serves about four times
+  as many packets (0.073 against 0.287 interrupts per received packet at
+  968 G2 rooms). Server CPU per delivered frame falls by 17% in G2, 9% in
+  G32 and 3% in G8. The timer adds at most 0.256 ms to a packet in each
+  direction.
+- 160 of the 162 runs are valid, and every decoded receipt matched its
+  send's digest. The two invalid runs, one in each arm, have the same
+  signature: the server process used about 1 vCPU instead of 1.7, and
+  deliveries were still queued at the end. The cause is not measured. No
+  run is void.
+- RPS has nothing to spread on the t4g.micro: it has 2 ENA queues for 2
+  vCPUs.
+- signal-fish-cloud#1345 sets `irq` in the regional origin bootstrap.
+  Later t4g.micro windows set it in both arms.
