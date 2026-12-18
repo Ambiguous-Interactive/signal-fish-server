@@ -39,6 +39,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and polls the write once before it arms the timer. Deadlines and their close reasons are unchanged (#2020).
 - The per-frame write and read paths borrow the server metrics instead of cloning their shared `Arc`, so connections on different cores no longer
   write one reference count for every frame. The recorded metrics are unchanged (#2020).
+- Before each frame, the writer reads a flag instead of locking its outbound queue to learn whether an unsupported-format report is pending.
+  The flag changes under the queue lock with the pending ranges, and only the writer changes those ranges, so reports are written as before (#2020).
 
 ## [0.16.3] - 2026-12-17
 

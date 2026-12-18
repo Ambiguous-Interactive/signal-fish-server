@@ -1033,6 +1033,11 @@ struct SharedQueue {
     abandoned_in_flight_write: AtomicBool,
     /// A report may be retained by the sink without a confirmed ledger commit.
     ambiguous_report_write: AtomicBool,
+    /// Whether `QueueState::pending_unsupported` holds a range. Written under
+    /// the state lock after each change to those ranges, so the writer can
+    /// skip that lock before each frame in the common case of no pending
+    /// report (#2020). Only the receiver changes the ranges.
+    pending_unsupported_present: AtomicBool,
     unsupported_notices: Mutex<UnsupportedNoticeLimiter>,
     data_capacity: usize,
     control_capacity: usize,
@@ -1148,6 +1153,18 @@ impl SharedQueue {
     /// lock. A waiter counts itself before it registers and before it takes
     /// the queue lock to find the queue full; this caller took the same lock
     /// after it, so this load sees the count.
+    /// Record whether unsupported-format ranges are pending. Called with the
+    /// state lock held, after each change to those ranges.
+    fn publish_pending_unsupported(&self, state: &QueueState) {
+        self.pending_unsupported_present
+            .store(!state.pending_unsupported.is_empty(), Ordering::Release);
+    }
+
+    /// Whether unsupported-format ranges are pending, without the state lock.
+    fn pending_unsupported_present(&self) -> bool {
+        self.pending_unsupported_present.load(Ordering::Acquire)
+    }
+
     fn notify_capacity(&self) {
         if self.capacity_waiters.load(Ordering::SeqCst) > 0 {
             #[cfg(test)]
@@ -1483,6 +1500,7 @@ fn channel_inner(
         member_indexes: Mutex::new(MemberIndexes::default()),
         abandoned_in_flight_write: AtomicBool::new(false),
         ambiguous_report_write: AtomicBool::new(false),
+        pending_unsupported_present: AtomicBool::new(false),
         unsupported_notices: Mutex::new(UnsupportedNoticeLimiter::default()),
         data_capacity,
         control_capacity,
@@ -3025,7 +3043,9 @@ impl OutboundReceiver {
             return true;
         }
         let gap = metadata.gap(DeliveryGapReason::UnsupportedFormat);
-        state.pending_unsupported.append(&gap, metadata.class)
+        let merged = state.pending_unsupported.append(&gap, metadata.class);
+        self.shared.publish_pending_unsupported(&state);
+        merged
     }
 
     /// Hold an already-counted omission whose range could not be coalesced
@@ -3040,14 +3060,16 @@ impl OutboundReceiver {
         }
         let gap = metadata.gap(DeliveryGapReason::UnsupportedFormat);
         let mut state = self.shared.state();
-        state.pending_unsupported.append(&gap, metadata.class)
+        let held = state.pending_unsupported.append(&gap, metadata.class);
+        self.shared.publish_pending_unsupported(&state);
+        held
     }
 
     /// Whether unsupported-format ranges are waiting for their report. That
     /// report goes before any other frame, so the coalesced writer leaves
     /// such a write to the single-item path.
     pub(crate) fn has_pending_unsupported_report(&self) -> bool {
-        !self.shared.state().pending_unsupported.is_empty()
+        self.shared.pending_unsupported_present()
     }
 
     /// The coalesced unsupported-format report to write before any other frame,
@@ -3093,6 +3115,7 @@ impl OutboundReceiver {
     pub fn commit_pending_unsupported_report(&self, report: &DeliveryReportPayload) {
         let mut state = self.shared.state();
         state.pending_unsupported.commit(report);
+        self.shared.publish_pending_unsupported(&state);
         state.wire_counters = max_counters(state.wire_counters, report.per_class);
     }
 
@@ -3106,7 +3129,7 @@ impl OutboundReceiver {
     /// will never meet (pending ranges can only exist on a queue that
     /// negotiated v3 — see `write_pending_unsupported_report`).
     pub fn pending_unsupported_flush_deadline(&self) -> Option<Instant> {
-        if !self.supports_v3() {
+        if !self.supports_v3() || !self.shared.pending_unsupported_present() {
             return None;
         }
         self.shared.state().pending_unsupported.flush_deadline()
@@ -6547,6 +6570,43 @@ mod tests {
         assert!(
             rx.pending_unsupported_report().is_none(),
             "a committed report leaves nothing pending"
+        );
+    }
+
+    /// #2020: the writer reads the pending-report flag instead of taking the
+    /// state lock before each frame, so the flag must follow every append and
+    /// commit, and a pre-v3 queue never sets it.
+    #[test]
+    fn pending_unsupported_flag_follows_the_ranges() {
+        let (tx, rx) = channel(1, 1);
+        tx.set_protocol_version(3);
+        assert!(!rx.has_pending_unsupported_report());
+        assert_eq!(rx.pending_unsupported_flush_deadline(), None);
+
+        assert!(rx.record_unsupported_format(unsupported_metadata(DeliveryClass::Reliable, 4, 1)));
+        assert!(rx.has_pending_unsupported_report());
+        assert!(rx.pending_unsupported_flush_deadline().is_some());
+
+        let report = rx.pending_unsupported_report().expect("pending report");
+        rx.commit_pending_unsupported_report(&report);
+        assert!(
+            !rx.has_pending_unsupported_report(),
+            "a committed report clears the flag"
+        );
+        assert_eq!(rx.pending_unsupported_flush_deadline(), None);
+
+        assert!(rx.hold_unsupported_format(unsupported_metadata(DeliveryClass::Volatile, 4, 2)));
+        assert!(
+            rx.has_pending_unsupported_report(),
+            "a held omission sets the flag"
+        );
+
+        let (tx, rx) = channel(1, 1);
+        tx.set_protocol_version(2);
+        assert!(rx.record_unsupported_format(unsupported_metadata(DeliveryClass::Reliable, 4, 1)));
+        assert!(
+            !rx.has_pending_unsupported_report(),
+            "a pre-v3 queue holds no report"
         );
     }
 
