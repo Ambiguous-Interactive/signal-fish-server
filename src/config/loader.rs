@@ -47,9 +47,7 @@ pub fn load() -> anyhow::Result<Config> {
     use std::io::Read;
     use std::path::PathBuf;
 
-    let defaults = Config::default();
-    let mut merged =
-        serde_json::to_value(&defaults).unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+    let mut merged = defaults_document();
 
     let inline_source = match env::var("SIGNAL_FISH_CONFIG_JSON") {
         Ok(json) => parse_json_document(&json, "SIGNAL_FISH_CONFIG_JSON")?,
@@ -102,6 +100,41 @@ pub fn load() -> anyhow::Result<Config> {
     apply_env_overrides(&mut merged)?;
 
     finalize_config(merged)
+}
+
+/// The compiled defaults as the lowest source of the merge, without the codec
+/// switch: [`deserialize_merged_config`] gives an unset codec switch the
+/// compact switch's value (#2051).
+fn defaults_document() -> Value {
+    let mut defaults = serde_json::to_value(Config::default())
+        .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+    if let Some(protocol) = defaults.get_mut("protocol").and_then(Value::as_object_mut) {
+        protocol.remove(CODECS_KEY);
+    }
+    defaults
+}
+
+/// The codec switch's key in the `protocol` object.
+const CODECS_KEY: &str = "enable_game_data_codecs";
+
+/// Give an unset codec switch the compact switch's value (#2051): codec
+/// frames are compact frames, so a config that turns compact off and does
+/// not name the codec switch turns codecs off too. A source that sets the
+/// codec switch keeps its value, and then validation refuses codecs on with
+/// compact off.
+fn default_codecs_to_compact(merged: &mut Value) {
+    let Some(protocol) = merged.get_mut("protocol").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if protocol.contains_key(CODECS_KEY) {
+        return;
+    }
+    if let Some(compact) = protocol
+        .get("enable_compact_game_data")
+        .and_then(Value::as_bool)
+    {
+        protocol.insert(CODECS_KEY.to_string(), Value::Bool(compact));
+    }
 }
 
 /// Post-merge pipeline shared by the production loader and tests: deserialize
@@ -242,7 +275,8 @@ fn parse_app_auth_file(contents: &str) -> anyhow::Result<Vec<AppRegistrationEntr
     Ok(file.apps)
 }
 
-fn deserialize_merged_config(merged: Value) -> anyhow::Result<Config> {
+fn deserialize_merged_config(mut merged: Value) -> anyhow::Result<Config> {
+    default_codecs_to_compact(&mut merged);
     // The knob path comes from serde_path_to_error; the contributing source
     // cannot be named here because the JSON document is already merged
     // (defaults + files + stdin + inline + env overrides). Source attribution
@@ -617,8 +651,7 @@ mod tests {
     use crate::config::logging::LogFormat;
 
     fn config_with_env(vars: &[(&str, &str)]) -> Config {
-        let mut merged =
-            serde_json::to_value(Config::default()).expect("default config serializes");
+        let mut merged = defaults_document();
         apply_env_overrides_from_iter(&mut merged, vars.iter().copied())
             .expect("env overrides apply cleanly");
         deserialize_merged_config(merged).expect("env overrides deserialize as Config")
@@ -629,7 +662,7 @@ mod tests {
     /// a security-subtree JSON document over compiled defaults. No process
     /// globals are touched, so the tests are parallel-safe.
     fn finalize_with_security_doc(security_json: &str) -> anyhow::Result<Config> {
-        let defaults = serde_json::to_value(Config::default()).expect("defaults serialize");
+        let defaults = defaults_document();
         let parsed = parse_json_document(security_json, "test source")
             .expect("source parses as JSON")
             .expect("parsed source is present");
@@ -1435,37 +1468,58 @@ mod tests {
         );
     }
 
-    /// #2049: a loaded config turns compact game data on when no source sets
-    /// it, so the codec switch alone validates. An explicit `false` still
-    /// wins, and then the codec switch fails startup.
+    /// #2049 and #2051: a loaded config turns compact game data and codecs
+    /// on when no source sets them. An unset codec switch follows the
+    /// compact switch, so turning compact off alone (env or file) turns
+    /// codecs off and still validates. An explicit codec value wins, and
+    /// codecs explicitly on with compact off fail startup.
     #[test]
-    fn codec_switch_alone_validates_because_compact_defaults_on() {
-        let loaded = config_with_env(&[]);
+    fn codec_switch_follows_compact_unless_set() {
+        let mut loaded = config_with_env(&[]);
         assert!(loaded.protocol.enable_compact_game_data);
-        assert!(!loaded.protocol.enable_game_data_codecs);
+        assert!(loaded.protocol.enable_game_data_codecs);
+        loaded.security.require_metrics_auth = false;
+        if let Err(error) = validate_config_security(&loaded) {
+            panic!("the default switches must validate: {error}");
+        }
 
         let from_env =
-            config_with_env(&[("SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS", "true")]);
+            config_with_env(&[("SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA", "false")]);
         let from_file =
-            finalize_with_security_doc(r#"{"protocol":{"enable_game_data_codecs":true}}"#)
-                .expect("a codec-only protocol document loads");
+            finalize_with_security_doc(r#"{"protocol":{"enable_compact_game_data":false}}"#)
+                .expect("a compact-off protocol document loads");
         for (source, mut config) in [("env", from_env), ("file", from_file)] {
-            assert!(config.protocol.enable_compact_game_data, "{source}");
-            assert!(config.protocol.enable_game_data_codecs, "{source}");
+            assert!(!config.protocol.enable_compact_game_data, "{source}");
+            assert!(
+                !config.protocol.enable_game_data_codecs,
+                "{source}: an unset codec switch follows compact off"
+            );
             config.security.require_metrics_auth = false;
             if let Err(error) = validate_config_security(&config) {
-                panic!("{source}: the codec switch alone must validate: {error}");
+                panic!("{source}: compact off alone must validate: {error}");
             }
         }
+
+        let codecs_off =
+            config_with_env(&[("SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS", "false")]);
+        assert!(codecs_off.protocol.enable_compact_game_data);
+        assert!(
+            !codecs_off.protocol.enable_game_data_codecs,
+            "an explicit false wins"
+        );
 
         let mut off = config_with_env(&[
             ("SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA", "false"),
             ("SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS", "true"),
         ]);
         assert!(!off.protocol.enable_compact_game_data);
+        assert!(
+            off.protocol.enable_game_data_codecs,
+            "an explicit true wins"
+        );
         off.security.require_metrics_auth = false;
         let error = validate_config_security(&off)
-            .expect_err("codecs with compact explicitly off must fail startup");
+            .expect_err("codecs explicitly on with compact off must fail startup");
         assert!(
             error.to_string().contains(
                 "protocol.enable_game_data_codecs needs protocol.enable_compact_game_data"
@@ -1473,6 +1527,7 @@ mod tests {
             "{error}"
         );
     }
+
     /// Write one connect-token key file with the given contents.
     fn write_key_file(contents: &str) -> tempfile::TempDir {
         let dir = tempfile::Builder::new()

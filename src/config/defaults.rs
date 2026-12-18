@@ -169,6 +169,15 @@ pub const fn default_enable_compact_game_data() -> bool {
     true
 }
 
+/// Game-data codecs are on by default (#2051): the #2014 experiment rule
+/// accepted `zstd_stream` in #2051's windows 17 and 18. A client that does
+/// not request `game_data_codecs` never gets a codec frame. The loader
+/// gives an unset codec switch the compact switch's value, so a config
+/// that turns compact off turns codecs off with it.
+pub const fn default_enable_game_data_codecs() -> bool {
+    true
+}
+
 /// SDK platform/version enforcement is OPT-IN (issue #136, F6): with the
 /// old `true` default, the prepopulated platform list made a default-config
 /// server reject every client that did not claim to be one of the known

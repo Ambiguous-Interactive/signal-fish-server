@@ -3,10 +3,10 @@
 use super::defaults::{
     default_allow_leading_trailing_whitespace, default_allow_spaces_in_player_names,
     default_allow_unicode_player_names, default_allowed_player_name_symbols,
-    default_enable_compact_game_data, default_enable_message_pack_game_data,
-    default_max_game_name_length, default_max_player_name_length, default_max_players_limit,
-    default_max_protocol_version, default_min_protocol_version, default_room_code_length,
-    default_sdk_enforce,
+    default_enable_compact_game_data, default_enable_game_data_codecs,
+    default_enable_message_pack_game_data, default_max_game_name_length,
+    default_max_player_name_length, default_max_players_limit, default_max_protocol_version,
+    default_min_protocol_version, default_room_code_length, default_sdk_enforce,
 };
 use crate::protocol::GameDataEncoding;
 use crate::protocol_core::{validate_protocol_version_bounds, ProtocolBoundsDecision};
@@ -64,10 +64,12 @@ pub struct ProtocolConfig {
     /// Offer the `game_data_codecs` capability to compact clients that
     /// request it (#2057).
     ///
-    /// Opt-in: the default (off) never echoes the capability, refuses every
-    /// codec frame, and changes no wire byte. It needs
-    /// `enable_compact_game_data` (on by default).
-    #[serde(default)]
+    /// On by default (#2051). A client that does not request the capability
+    /// never gets a codec frame. Off never echoes the capability, refuses
+    /// every codec frame, and changes no wire byte. It needs
+    /// `enable_compact_game_data`: when a loaded config does not set this
+    /// switch, it takes the compact switch's value.
+    #[serde(default = "default_enable_game_data_codecs")]
     pub enable_game_data_codecs: bool,
     /// Lowest protocol version this deployment accepts (the v2 floor; default 2).
     #[serde(default = "default_min_protocol_version")]
@@ -94,7 +96,7 @@ impl Default for ProtocolConfig {
             enable_rkyv_game_data: false,
             enable_protobuf_game_data: false,
             enable_compact_game_data: default_enable_compact_game_data(),
-            enable_game_data_codecs: false,
+            enable_game_data_codecs: default_enable_game_data_codecs(),
             min_protocol_version: default_min_protocol_version(),
             max_protocol_version: default_max_protocol_version(),
             sdk_compatibility: SdkCompatibilityConfig::default(),
@@ -788,15 +790,15 @@ mod protocol_version_tests {
         assert!(cfg.validate().is_err());
     }
 
-    /// #2049: the #2014 measurement accepted compact frames, so the compact
-    /// switch is on by default. The codec switch stays off by default. The
-    /// `Default` impl and the serde field default must agree: a document
-    /// without the field gets the same value.
+    /// #2049 and #2051: the #2014 experiment rule accepted compact frames
+    /// and then `zstd_stream`, so both switches are on by default. The
+    /// `Default` impl and the serde field defaults must agree: a document
+    /// without the fields gets the same values.
     #[test]
-    fn compact_game_data_defaults_on_and_codecs_default_off() {
+    fn compact_game_data_and_codecs_default_on() {
         let cfg = ProtocolConfig::default();
         assert!(cfg.enable_compact_game_data, "compact defaults on");
-        assert!(!cfg.enable_game_data_codecs, "codecs default off");
+        assert!(cfg.enable_game_data_codecs, "codecs default on");
 
         let parsed: ProtocolConfig =
             serde_json::from_str("{}").expect("an empty protocol object uses defaults");
@@ -805,8 +807,8 @@ mod protocol_version_tests {
             "a document without the field turns compact on"
         );
         assert!(
-            !parsed.enable_game_data_codecs,
-            "a document without the field keeps codecs off"
+            parsed.enable_game_data_codecs,
+            "a document without the field turns codecs on"
         );
 
         let off: ProtocolConfig = serde_json::from_str(r#"{"enable_compact_game_data":false}"#)

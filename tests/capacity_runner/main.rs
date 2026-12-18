@@ -3343,9 +3343,11 @@ async fn codec_mismatches_are_refused() {
     refuse(mismatch, "zstd_stream codec state").await;
     assert!(!probe.path().join("not-created").exists());
 
-    // The external server has compact frames but no codecs.
-    let server =
-        websocket_test_helpers::server_process::spawn_server(RunConfig::compact_overlay()).await;
+    // The external server has compact frames but no codecs (on by default
+    // since #2051, so the overlay turns them off).
+    let mut no_codecs = RunConfig::compact_overlay();
+    no_codecs["protocol"]["enable_game_data_codecs"] = false.into();
+    let server = websocket_test_helpers::server_process::spawn_server(no_codecs).await;
     let output = tempfile::tempdir().expect("output");
     let mut config = wire_correctness_config(Encoding::V3Compact);
     config.endpoint = Some(format!("ws://127.0.0.1:{}", server.port));
