@@ -3185,6 +3185,8 @@ async fn batch_cells_send_each_tick_as_one_frame_and_replay() {
             let spec = loaded.spec.track_of(player).expect("track spec");
             let ticks = spec.ticks.as_ref().expect("ticks");
             assert_eq!(config.period_micros_for(player), ticks.period_us);
+            // One tick every 100 ms, from tick start to tick start.
+            assert_eq!(ticks.period_us, 100_000);
             assert_eq!(ticks.ticks, 8);
             let name = RunConfig::peer_name(0, player);
             let track = loaded.track_of(player).expect("track");

@@ -69,7 +69,8 @@ pub struct TickSpec {
     /// The largest batch body of a tick: each message as a varint length
     /// and one MessagePack `bin` value.
     pub max_tick_bytes: u64,
-    /// The mean send period: the track's span over its tick gaps.
+    /// The mean send period: from the first tick's start to the last
+    /// tick's start, over the tick gaps.
     pub period_us: u64,
 }
 
@@ -342,7 +343,7 @@ pub fn load(
             .unwrap_or(0);
         let ticks = match tick_gap_us {
             Some(gap_us) => {
-                let (spec, ticks) = group_ticks(conn, &frames, &times, gap_us, last_us - first_us)?;
+                let (spec, ticks) = group_ticks(conn, &frames, &times, gap_us)?;
                 all_ticks.push(ticks);
                 Some(spec)
             }
@@ -382,7 +383,6 @@ fn group_ticks(
     frames: &[Box<[u8]>],
     times: &[u64],
     gap_us: u64,
-    span_us: u64,
 ) -> Result<(TickSpec, Ticks), String> {
     let mut ticks: Vec<std::ops::Range<usize>> = Vec::new();
     let mut previous_us: Option<u64> = None;
@@ -429,6 +429,13 @@ fn group_ticks(
             "corpus connection {conn} has one tick: a batch track needs two ticks"
         ));
     }
+    // Times never go back (checked above), so the span is not negative.
+    let start_of = |tick: Option<&std::ops::Range<usize>>| {
+        tick.and_then(|tick| times.get(tick.start))
+            .copied()
+            .unwrap_or(0)
+    };
+    let span_us = start_of(ticks.last()).saturating_sub(start_of(ticks.first()));
     let body_bytes = |tick: &std::ops::Range<usize>| {
         frames
             .get(tick.clone())
@@ -619,6 +626,12 @@ mod tests {
             }
         );
         assert_eq!(corpus.spec.tracks[0].send_period_us(), 20_000 / 3);
+        // The period runs from tick start to tick start: a last tick of
+        // several messages does not stretch it.
+        let (_last, path) = write(&capture_at(&[0, 1_500, 100_000, 101_500]));
+        let last = load(&path, &[], Some(TICK_GAP_US)).expect("load two ticks");
+        assert_eq!(&*last.ticks[0], &[0..2, 2..4]);
+        assert_eq!(last.spec.tracks[0].send_period_us(), 100_000);
         assert_eq!(corpus.spec.tracks[0].period_us, 20_000 / 5);
         assert_eq!(corpus.spec.tracks[0].max_send_bytes(), ticks.max_tick_bytes);
         assert!(Arc::ptr_eq(
