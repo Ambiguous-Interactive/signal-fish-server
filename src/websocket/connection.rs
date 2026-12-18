@@ -904,7 +904,7 @@ async fn write_idle_unsupported_report(
         rx,
         player_id,
         server.config().max_outbound_message_size,
-        &metrics,
+        metrics,
     );
     let result = if max_sojourn.is_zero() {
         write.await
@@ -1042,7 +1042,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics_ref(),
+                server.metrics_ref(),
             )
             .await;
             // `send_batch` pops messages one at a time, so a cancelled
@@ -1076,7 +1076,7 @@ async fn finalize_closed_connection(
                     sender,
                     &farewell,
                     server.config().max_outbound_message_size,
-                    &server.metrics_ref(),
+                    server.metrics_ref(),
                 ),
             )
             .await
@@ -1114,7 +1114,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics_ref(),
+                server.metrics_ref(),
             )
             .await;
         }
@@ -1148,7 +1148,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics_ref(),
+                server.metrics_ref(),
             )
             .await;
         }
@@ -1251,7 +1251,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics_ref(),
+                server.metrics_ref(),
             )
             .await
             {
@@ -1627,7 +1627,7 @@ async fn handle_socket_supervised(
                 addr,
                 err.to_string(),
                 server.config().max_outbound_message_size,
-                &server.metrics_ref(),
+                server.metrics_ref(),
             )
             .await;
             return;
@@ -1749,7 +1749,7 @@ async fn handle_socket_supervised(
                 &mut sender,
                 &error,
                 server.config().max_outbound_message_size,
-                &server.metrics_ref(),
+                server.metrics_ref(),
             ),
         )
         .await;

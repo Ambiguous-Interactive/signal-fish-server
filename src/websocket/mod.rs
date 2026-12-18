@@ -54,10 +54,11 @@ where
 /// representable `Instant` range. `None` preserves that meaning as a deadline
 /// beyond this process lifetime instead of inverting it into immediate expiry.
 ///
-/// Most socket writes complete on their first poll. So the deadline is first
-/// checked against the clock, and the operation is polled once, before a
-/// timer is armed: a write that completes at once never registers and cancels
-/// a timer entry (#2020). Expiry still wins when the deadline has passed.
+/// Most socket writes complete on their first poll. While the clock is still
+/// before the deadline, the deadline's timer cannot have fired, so the
+/// operation is polled once before a timer is armed: a write that completes
+/// at once never registers and cancels a timer entry (#2020). Once the clock
+/// reaches the deadline, the timer decides as before.
 pub(super) async fn complete_before_optional_deadline<F>(
     deadline: Option<Instant>,
     mut operation: Pin<&mut F>,
@@ -65,11 +66,10 @@ pub(super) async fn complete_before_optional_deadline<F>(
 where
     F: Future,
 {
-    if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-        return Err(DeadlineElapsed);
-    }
-    if let std::task::Poll::Ready(output) = futures_util::poll!(operation.as_mut()) {
-        return Ok(output);
+    if deadline.is_none_or(|deadline| Instant::now() < deadline) {
+        if let std::task::Poll::Ready(output) = futures_util::poll!(operation.as_mut()) {
+            return Ok(output);
+        }
     }
     let wait_for_deadline = crate::deadline::wait_until(deadline);
     tokio::pin!(wait_for_deadline);
@@ -258,7 +258,8 @@ mod tests {
     use super::*;
 
     /// #2020: a write that is ready on its first poll completes without a
-    /// timer, and an expired deadline still wins over a write that is ready.
+    /// timer, and once the deadline has passed and its timer has fired, expiry
+    /// still wins over a write that is ready.
     #[tokio::test(start_paused = true)]
     async fn ready_operation_respects_the_deadline_on_its_first_poll() {
         let live = Instant::now() + Duration::from_millis(10);

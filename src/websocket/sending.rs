@@ -1293,7 +1293,7 @@ pub(super) async fn send_single_message_ref(
                 frame,
                 player_id,
                 max_outbound_message_size,
-                &accounting.server.metrics_ref(),
+                accounting.server.metrics_ref(),
             )
             .await?;
             Ok(SendDisposition::Written)
@@ -2738,7 +2738,7 @@ async fn notify_on_undeliverable(
             accounting.receiver,
             player_id,
             accounting.server.config().max_outbound_message_size,
-            &metrics,
+            metrics,
         )
         .await?
         {
@@ -2767,7 +2767,7 @@ async fn notify_on_undeliverable(
             accounting.receiver,
             player_id,
             accounting.server.config().max_outbound_message_size,
-            &metrics,
+            metrics,
         )
         .await?
         {
@@ -2791,7 +2791,7 @@ async fn notify_on_undeliverable(
             &notice,
             player_id,
             accounting.server.config().max_outbound_message_size,
-            &metrics,
+            metrics,
         )
         .await?;
         accounting.record_outbound_progress();

@@ -35,8 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     holds nested copies of the same write (37.8 KB before, 6.2 KB after). The writes, their deadlines and their close reasons are unchanged.
   - The WebSocket read buffer starts at 4 KiB instead of 16 KiB, and the server zero-fills at most 4 KiB before each read. A frame larger
     than the buffer still arrives whole: the buffer grows to fit it.
-- A socket write that completes on its first poll no longer arms and cancels a deadline timer: the writer checks the deadline against the clock
-  and polls the write once before it arms the timer. Deadlines and their close reasons are unchanged (#2020).
+- A socket write that completes on its first poll no longer arms and cancels a deadline timer: while the clock is before the write's deadline, the
+  writer polls the write once before it arms the timer. Deadlines and their close reasons are unchanged (#2020).
 - The per-frame write and read paths borrow the server metrics instead of cloning their shared `Arc`, so connections on different cores no longer
   write one reference count for every frame. The recorded metrics are unchanged (#2020).
 - Before each frame, the writer reads a flag instead of locking its outbound queue to learn whether an unsupported-format report is pending.

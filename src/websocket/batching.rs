@@ -583,7 +583,7 @@ pub(super) async fn send_coalesced(
     let frames = batch.len();
     batcher.note_live_write(frames);
     let payload_bytes = batch.complete_written();
-    charge_egress_bytes(&server.metrics_ref(), Some(payload_bytes));
+    charge_egress_bytes(server.metrics_ref(), Some(payload_bytes));
     server.metrics_ref().record_websocket_flush_frames(frames);
     record_outbound_probe_activity(ping_probe_state, Instant::now());
     #[cfg(feature = "trace-validation")]
@@ -853,7 +853,7 @@ pub(super) async fn send_queued(
                 receiver,
                 player_id,
                 max_outbound_message_size,
-                &server.metrics_ref(),
+                server.metrics_ref(),
             )
             .await?
         {
@@ -909,7 +909,7 @@ pub(super) async fn send_queued(
                     receiver,
                     player_id,
                     max_outbound_message_size,
-                    &server.metrics_ref(),
+                    server.metrics_ref(),
                 )
                 .await?
                 {
