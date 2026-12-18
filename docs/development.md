@@ -202,6 +202,10 @@ builds generic artifacts.
 # TLS support
 cargo build --features tls
 
+# TLS with the aws-lc-rs crypto provider compiled in (experiment #2041; needs a
+# C compiler). Select it with security.transport.tls.crypto_provider=aws-lc-rs.
+cargo build --features tls-aws-lc-rs
+
 # Legacy full-mesh mode (UNAUTHENTICATED, unguarded; local interop testing only,
 # never expose to the public internet)
 cargo build --features legacy-fullmesh

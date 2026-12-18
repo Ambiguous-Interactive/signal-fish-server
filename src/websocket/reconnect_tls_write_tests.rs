@@ -296,6 +296,7 @@ mod tls_write_history {
                     private_key_path: Some(fixture("server-key.pem")),
                     client_ca_cert_path: Some(fixture("cert.pem")),
                     client_auth: crate::config::ClientAuthMode::Require,
+                    crypto_provider: crate::config::TlsCryptoProvider::Ring,
                 },
                 token_binding: crate::config::TokenBindingConfig {
                     enabled: true,

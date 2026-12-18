@@ -13,6 +13,7 @@ binary game-data transport.
 - `logging.format` values are `json` and `text`.
 - `security.transport.tls.client_auth` values are `none`, `optional`, and
   `require`.
+- `security.transport.tls.crypto_provider` values are `ring` and `aws-lc-rs`.
 - Token binding scheme values use `sec_websocket_key_sha256`.
 - `metrics.dashboard_cache_history_fields` values are `active_rooms`,
   `rooms_by_game`, `player_percentiles`, `game_percentiles`,

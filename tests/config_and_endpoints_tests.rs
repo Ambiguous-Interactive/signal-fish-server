@@ -495,6 +495,11 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("none"),
     },
     ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__TRANSPORT__TLS__CRYPTO_PROVIDER",
+        path: "security.transport.tls.crypto_provider",
+        default: Some("ring"),
+    },
+    ConfigReferenceRow {
         env: "SIGNAL_FISH__SECURITY__TRANSPORT__TOKEN_BINDING__ENABLED",
         path: "security.transport.token_binding.enabled",
         default: Some("false"),
@@ -894,6 +899,10 @@ fn collect_config_enum_token_violations(
         (
             "/security/transport/tls/client_auth",
             &["none", "optional", "require"][..],
+        ),
+        (
+            "/security/transport/tls/crypto_provider",
+            &["ring", "aws-lc-rs"][..],
         ),
         (
             "/security/transport/token_binding/scheme",

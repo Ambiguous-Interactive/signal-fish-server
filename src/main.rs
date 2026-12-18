@@ -340,10 +340,13 @@ async fn main() -> anyhow::Result<()> {
     // certificate (#1975). A failure still stops startup before any bind.
     #[cfg(feature = "tls")]
     let tls_config = if cfg.security.transport.tls.enabled {
-        Some(
-            signal_fish_server::security::build_rustls_config(&cfg.security.transport.tls)
-                .map_err(|err| anyhow::anyhow!("failed to initialize TLS configuration: {err}"))?,
-        )
+        let built = signal_fish_server::security::build_rustls_config(&cfg.security.transport.tls)
+            .map_err(|err| anyhow::anyhow!("failed to initialize TLS configuration: {err}"))?;
+        tracing::info!(
+            crypto_provider = %cfg.security.transport.tls.crypto_provider,
+            "Built-in TLS configured"
+        );
+        Some(built)
     } else {
         None
     };

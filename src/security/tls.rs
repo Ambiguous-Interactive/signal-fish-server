@@ -26,7 +26,7 @@ use rustls::{
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 
 #[cfg(feature = "tls")]
-use crate::config::{ClientAuthMode, TlsServerConfig};
+use crate::config::{ClientAuthMode, TlsCryptoProvider, TlsServerConfig};
 
 #[cfg(feature = "tls")]
 use sha2::{Digest, Sha256};
@@ -161,7 +161,7 @@ fn build_server_config(tls: &TlsServerConfig) -> Result<RustlsServerConfig> {
     // Select our provider explicitly. Dev dependencies and downstream
     // embedders may enable another rustls provider in the unified graph; the
     // implicit builder panics when it cannot infer one global default.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crypto_provider(tls.crypto_provider)?);
     let verifier = build_client_verifier(tls, Arc::clone(&provider))?;
 
     let mut config = RustlsServerConfig::builder_with_provider(provider)
@@ -175,6 +175,63 @@ fn build_server_config(tls: &TlsServerConfig) -> Result<RustlsServerConfig> {
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(config)
+}
+
+/// The rustls crypto provider that the configuration selects (#2041).
+#[cfg(feature = "tls")]
+fn crypto_provider(choice: TlsCryptoProvider) -> Result<CryptoProvider> {
+    match choice {
+        TlsCryptoProvider::Ring => Ok(rustls::crypto::ring::default_provider()),
+        TlsCryptoProvider::AwsLcRs => aws_lc_rs_provider(),
+    }
+}
+
+/// aws-lc-rs with ring's cipher suites and key exchange groups, in ring's
+/// order. #2041 compares the providers' code, not the negotiated parameters:
+/// the aws-lc-rs defaults would also offer X25519MLKEM768 key exchange.
+#[cfg(feature = "tls-aws-lc-rs")]
+fn aws_lc_rs_provider() -> Result<CryptoProvider> {
+    let ring = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    let cipher_suites = ring
+        .cipher_suites
+        .iter()
+        .map(|wanted| {
+            provider
+                .cipher_suites
+                .iter()
+                .find(|suite| suite.suite() == wanted.suite())
+                .copied()
+                .ok_or_else(|| anyhow!("aws-lc-rs lacks the cipher suite {:?}", wanted.suite()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let kx_groups = ring
+        .kx_groups
+        .iter()
+        .map(|wanted| {
+            provider
+                .kx_groups
+                .iter()
+                .find(|group| group.name() == wanted.name())
+                .copied()
+                .ok_or_else(|| {
+                    anyhow!("aws-lc-rs lacks the key exchange group {:?}", wanted.name())
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    provider.cipher_suites = cipher_suites;
+    provider.kx_groups = kx_groups;
+    Ok(provider)
+}
+
+/// Validation refuses this configuration at startup; a direct caller of
+/// [`build_rustls_config`] gets the same error.
+#[cfg(all(feature = "tls", not(feature = "tls-aws-lc-rs")))]
+fn aws_lc_rs_provider() -> Result<CryptoProvider> {
+    Err(anyhow!(
+        "security.transport.tls.crypto_provider=\"aws-lc-rs\" requires a binary compiled with \
+         the `tls-aws-lc-rs` Cargo feature (rebuild with `--features tls-aws-lc-rs`)"
+    ))
 }
 
 #[cfg(feature = "tls")]
@@ -264,6 +321,30 @@ fn build_client_verifier(
 mod tests {
     use super::client_certificate_fingerprint;
     use rustls_pki_types::CertificateDer;
+
+    #[cfg(feature = "tls-aws-lc-rs")]
+    #[test]
+    fn aws_lc_rs_offers_ring_suites_and_groups_in_ring_order() {
+        let ring = rustls::crypto::ring::default_provider();
+        let aws = super::aws_lc_rs_provider().expect("aws-lc-rs has every ring parameter");
+        let suites = |provider: &rustls::crypto::CryptoProvider| {
+            provider
+                .cipher_suites
+                .iter()
+                .map(|suite| suite.suite())
+                .collect::<Vec<_>>()
+        };
+        let groups = |provider: &rustls::crypto::CryptoProvider| {
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(suites(&aws), suites(&ring));
+        assert_eq!(groups(&aws), groups(&ring));
+        assert!(!suites(&ring).is_empty() && !groups(&ring).is_empty());
+    }
 
     #[test]
     fn certificate_fingerprint_is_lowercase_sha256_of_exact_der() {

@@ -459,6 +459,10 @@ pub struct TlsServerConfig {
     /// Whether client certificates are required.
     #[serde(default = "default_client_auth_mode")]
     pub client_auth: ClientAuthMode,
+    /// The rustls crypto provider (#2041). `aws-lc-rs` needs a binary built
+    /// with the `tls-aws-lc-rs` Cargo feature.
+    #[serde(default)]
+    pub crypto_provider: TlsCryptoProvider,
 }
 
 impl Default for TlsServerConfig {
@@ -469,7 +473,59 @@ impl Default for TlsServerConfig {
             private_key_path: None,
             client_ca_cert_path: None,
             client_auth: default_client_auth_mode(),
+            crypto_provider: TlsCryptoProvider::default(),
         }
+    }
+}
+
+/// The rustls crypto provider for built-in TLS (#2041).
+///
+/// Both providers offer the same cipher suites and key exchange groups, in
+/// the same order, so a client negotiates the same parameters with either.
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsCryptoProvider {
+    /// ring, in every build with the `tls` feature.
+    #[default]
+    #[serde(rename = "ring")]
+    Ring,
+    /// aws-lc-rs, an experiment. It needs the `tls-aws-lc-rs` Cargo feature.
+    #[serde(rename = "aws-lc-rs")]
+    AwsLcRs,
+}
+
+impl TlsCryptoProvider {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::AwsLcRs => "aws-lc-rs",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TlsCryptoProvider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let token = raw.trim();
+
+        if token.eq_ignore_ascii_case("ring") {
+            Ok(Self::Ring)
+        } else if token.eq_ignore_ascii_case("aws-lc-rs") {
+            Ok(Self::AwsLcRs)
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "invalid TLS crypto provider '{raw}', expected one of: ring, aws-lc-rs"
+            )))
+        }
+    }
+}
+
+impl fmt::Display for TlsCryptoProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -630,9 +686,37 @@ pub(crate) struct AppAuthFile {
 
 #[cfg(test)]
 mod tests {
-    use super::SecurityConfig;
+    use super::{SecurityConfig, TlsCryptoProvider};
     use syn::visit::Visit;
     use syn::ItemStruct;
+
+    #[test]
+    fn tls_crypto_provider_tokens_round_trip() {
+        for (provider, token) in [
+            (TlsCryptoProvider::Ring, "ring"),
+            (TlsCryptoProvider::AwsLcRs, "aws-lc-rs"),
+        ] {
+            assert_eq!(provider.as_str(), token);
+            assert_eq!(provider.to_string(), token);
+            assert_eq!(
+                serde_json::to_value(provider).expect("serialize the provider"),
+                serde_json::Value::String(token.to_string())
+            );
+            let padded = format!(" {} ", token.to_uppercase());
+            let parsed: TlsCryptoProvider =
+                serde_json::from_value(serde_json::Value::String(padded))
+                    .expect("tokens are trimmed and case-insensitive");
+            assert_eq!(parsed, provider);
+        }
+        assert_eq!(TlsCryptoProvider::default(), TlsCryptoProvider::Ring);
+        let error = serde_json::from_value::<TlsCryptoProvider>(serde_json::Value::String(
+            "openssl".to_string(),
+        ))
+        .expect_err("an unknown provider is refused");
+        assert!(error
+            .to_string()
+            .contains("expected one of: ring, aws-lc-rs"));
+    }
 
     /// Structural pin for #510: every config struct in this file carries
     /// `#[serde(deny_unknown_fields)]`. The security subtree is
