@@ -1,6 +1,6 @@
 //! Configuration validation functions.
 
-use super::security::{ClientAuthMode, GameDataBytesLimits};
+use super::security::{ClientAuthMode, GameDataBytesLimits, TlsCryptoProvider};
 use super::{Config, RelayTypeConfig};
 use std::path::Path;
 use std::time::Duration;
@@ -1019,6 +1019,11 @@ pub fn validate_config_security(config: &Config) -> anyhow::Result<()> {
             );
         }
         let tls = &config.security.transport.tls;
+        if let Some(error) =
+            crypto_provider_error(tls.crypto_provider, cfg!(feature = "tls-aws-lc-rs"))
+        {
+            anyhow::bail!(error);
+        }
         // The TLS loader reads each configured path verbatim, so admission
         // must check the exact file the server would load, not its trimmed
         // view; a padded path would pass the existence check below and then
@@ -1199,6 +1204,21 @@ fn should_warn_unauthenticated_token_binding_with(
 
 fn built_in_tls_active(config: &Config, tls_feature_compiled: bool) -> bool {
     config.security.transport.tls.enabled && tls_feature_compiled
+}
+
+/// The startup error for a crypto provider that this binary lacks (#2041),
+/// with the compile flag made explicit so tests cover both build modes.
+fn crypto_provider_error(
+    provider: TlsCryptoProvider,
+    aws_lc_rs_compiled: bool,
+) -> Option<&'static str> {
+    match provider {
+        TlsCryptoProvider::AwsLcRs if !aws_lc_rs_compiled => Some(
+            "security.transport.tls.crypto_provider=\"aws-lc-rs\" requires a binary compiled \
+             with the `tls-aws-lc-rs` Cargo feature (rebuild with `--features tls-aws-lc-rs`)",
+        ),
+        TlsCryptoProvider::Ring | TlsCryptoProvider::AwsLcRs => None,
+    }
 }
 
 /// Whether every independent liveness mechanism is disabled at once.
@@ -1838,6 +1858,37 @@ mod tests {
                 .contains("must not carry leading or trailing whitespace"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn aws_lc_rs_needs_its_cargo_feature_and_ring_never_does() {
+        // #2041: the predicate itself, in both build modes.
+        assert_eq!(crypto_provider_error(TlsCryptoProvider::Ring, false), None);
+        assert_eq!(crypto_provider_error(TlsCryptoProvider::Ring, true), None);
+        assert_eq!(
+            crypto_provider_error(TlsCryptoProvider::AwsLcRs, true),
+            None
+        );
+        let error = crypto_provider_error(TlsCryptoProvider::AwsLcRs, false)
+            .expect("aws-lc-rs without its feature must be refused");
+        assert!(error.contains("`tls-aws-lc-rs` Cargo feature"), "{error}");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn startup_refuses_aws_lc_rs_only_when_the_binary_lacks_it() {
+        let mut config = base_tls_config();
+        config.security.transport.tls.crypto_provider = TlsCryptoProvider::AwsLcRs;
+        let result = validate_config_security(&config);
+        if cfg!(feature = "tls-aws-lc-rs") {
+            assert!(result.is_ok(), "aws-lc-rs is compiled in: {result:?}");
+        } else {
+            let error = result.expect_err("aws-lc-rs is not compiled in");
+            assert!(
+                error.to_string().contains("`tls-aws-lc-rs` Cargo feature"),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     #[cfg(feature = "tls")]

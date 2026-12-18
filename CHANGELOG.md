@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The experimental `tls-aws-lc-rs` Cargo feature compiles in the rustls aws-lc-rs crypto provider, and the new
+  `security.transport.tls.crypto_provider` setting (`ring` by default, or `aws-lc-rs`) selects the provider at startup. With `aws-lc-rs`, the
+  server offers the same cipher suites and key exchange groups as with ring. A binary without the feature refuses `aws-lc-rs` at startup.
+  Release artifacts do not enable the feature (#2041).
+
 ### Changed
 
 - `protocol.enable_compact_game_data` now defaults to `true`: the #2049 window 15 measurement accepted compact frames by the #2014 rule. A client that does not request
