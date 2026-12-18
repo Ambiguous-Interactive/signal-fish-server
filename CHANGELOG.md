@@ -29,7 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Batching stays a client setting, off by default (#2050).
 - `docs/deployment.md` now gives the measured memory per connection and connection ceiling on a t4g.micro (cap `security.max_connections` at about
   12,000 there with this release, and about 7,000 with v0.16.3 and earlier), and an ENA interrupt moderation setting that gave a t4g.micro 33%
-  more 2-player rooms in a replay of captured browser play with `zstd_stream` (#2040, #2084).
+  more 2-player rooms in a replay of captured browser play with `zstd_stream` (#2040, #2084). It also says that reconnection records, about 5.5 KB
+  for each disconnect within `server.reconnection_window`, add to the server's memory beyond the connection cap (#2019).
 - Each connection holds less memory (#2019):
   - The writer's deadline and close helpers now borrow the write they bound instead of storing it, so the send task's future no longer
     holds nested copies of the same write (37.8 KB before, 6.2 KB after). The writes, their deadlines and their close reasons are unchanged.
