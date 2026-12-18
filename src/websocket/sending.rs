@@ -1293,7 +1293,7 @@ pub(super) async fn send_single_message_ref(
                 frame,
                 player_id,
                 max_outbound_message_size,
-                &accounting.server.metrics(),
+                &accounting.server.metrics_ref(),
             )
             .await?;
             Ok(SendDisposition::Written)
@@ -2574,7 +2574,7 @@ impl Drop for SendAccounting<'_> {
 
 /// Count one dropped payload in the server and per-connection metrics.
 fn record_accounted_drop(server: &EnhancedGameServer, player_id: &PlayerId) {
-    let metrics = server.metrics();
+    let metrics = server.metrics_ref();
     metrics.increment_websocket_messages_dropped();
     if let Some(stats) = metrics.connection_delivery_stats(player_id) {
         stats
@@ -2717,7 +2717,7 @@ async fn notify_on_undeliverable(
     accounting: &mut SendAccounting<'_>,
 ) -> Result<SendDisposition, SendMessageError> {
     let coalesced = accounting.complete_unsupported(metadata);
-    let metrics = accounting.server.metrics();
+    let metrics = accounting.server.metrics_ref();
     if recipient_supports_v3 && metadata.is_none() {
         tracing::error!(
             %player_id,

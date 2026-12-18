@@ -37,6 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     than the buffer still arrives whole: the buffer grows to fit it.
 - A socket write that completes on its first poll no longer arms and cancels a deadline timer: the writer checks the deadline against the clock
   and polls the write once before it arms the timer. Deadlines and their close reasons are unchanged (#2020).
+- The per-frame write and read paths borrow the server metrics instead of cloning their shared `Arc`, so connections on different cores no longer
+  write one reference count for every frame. The recorded metrics are unchanged (#2020).
 
 ## [0.16.3] - 2026-12-17
 

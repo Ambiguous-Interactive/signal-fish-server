@@ -192,7 +192,7 @@ pub(super) async fn send_batch(
                     );
                     if close_signal.request_close(CloseReason::SlowConsumer) {
                         server
-                            .metrics()
+                            .metrics_ref()
                             .increment_websocket_slow_consumer_disconnects();
                     }
                     return Err(QueueWriteError::AccountabilityFailed);
@@ -583,8 +583,8 @@ pub(super) async fn send_coalesced(
     let frames = batch.len();
     batcher.note_live_write(frames);
     let payload_bytes = batch.complete_written();
-    charge_egress_bytes(&server.metrics(), Some(payload_bytes));
-    server.metrics().record_websocket_flush_frames(frames);
+    charge_egress_bytes(&server.metrics_ref(), Some(payload_bytes));
+    server.metrics_ref().record_websocket_flush_frames(frames);
     record_outbound_probe_activity(ping_probe_state, Instant::now());
     #[cfg(feature = "trace-validation")]
     for delivery_id in trace_writes {
@@ -710,7 +710,7 @@ fn request_sojourn_close(
     let initiated_close = close_signal.request_close(CloseReason::SlowConsumer);
     if initiated_close {
         server
-            .metrics()
+            .metrics_ref()
             .increment_websocket_slow_consumer_disconnects();
     }
     tracing::warn!(
@@ -821,7 +821,7 @@ pub(super) async fn send_queued(
     // Every queued item reaches this path once, so each withheld codec
     // delivery counts once (#2057).
     if let Some(reason) = codec_withheld {
-        server.metrics().increment_codec_frames_withheld(reason);
+        server.metrics_ref().increment_codec_frames_withheld(reason);
     }
     let deadline = queued_write_deadline(
         &queued,
@@ -853,7 +853,7 @@ pub(super) async fn send_queued(
                 receiver,
                 player_id,
                 max_outbound_message_size,
-                &server.metrics(),
+                &server.metrics_ref(),
             )
             .await?
         {
@@ -909,7 +909,7 @@ pub(super) async fn send_queued(
                     receiver,
                     player_id,
                     max_outbound_message_size,
-                    &server.metrics(),
+                    &server.metrics_ref(),
                 )
                 .await?
                 {
@@ -946,7 +946,7 @@ pub(super) async fn send_queued(
     };
     if disposition == SendDisposition::Written && write_phase == WritePhase::Live {
         // A single-item live write flushes one frame (#1928).
-        server.metrics().record_websocket_flush_frames(1);
+        server.metrics_ref().record_websocket_flush_frames(1);
     }
     finish_send_accounting(
         disposition,

@@ -2645,6 +2645,17 @@ impl EnhancedGameServer {
         self.metrics.clone()
     }
 
+    /// Borrow the server metrics without cloning their `Arc`.
+    ///
+    /// Every connection's writer and reader records metrics on each frame.
+    /// A clone and drop of the one shared `Arc` per record makes every core
+    /// write the same reference count (#2020), so the per-frame paths borrow
+    /// instead. Use [`Self::metrics`] only where an owned handle must outlive
+    /// the borrow of the server.
+    pub(crate) fn metrics_ref(&self) -> &crate::metrics::ServerMetrics {
+        &self.metrics
+    }
+
     /// Server-wide outbound-queue posture for the metrics scrape: total
     /// queued items and the oldest resident item's enqueue instant, walked
     /// over live connections at scrape time (never maintained on the write

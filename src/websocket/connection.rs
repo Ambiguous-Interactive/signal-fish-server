@@ -593,7 +593,7 @@ where
                 && timeout_reason == CloseReason::SlowConsumer
             {
                 server
-                    .metrics()
+                    .metrics_ref()
                     .increment_websocket_slow_consumer_disconnects();
             }
             Err(PingWriteFailure::Socket(error))
@@ -604,7 +604,7 @@ where
                 && timeout_reason == CloseReason::SlowConsumer
             {
                 server
-                    .metrics()
+                    .metrics_ref()
                     .increment_websocket_slow_consumer_disconnects();
             }
             Err(PingWriteFailure::DeadlineElapsed)
@@ -898,7 +898,7 @@ async fn write_idle_unsupported_report(
     close_signal: &ConnectionCloseSignal,
     max_sojourn: Duration,
 ) -> Result<bool, QueueWriteError> {
-    let metrics = server.metrics();
+    let metrics = server.metrics_ref();
     let write = write_pending_unsupported_report(
         sender,
         rx,
@@ -1042,7 +1042,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics(),
+                &server.metrics_ref(),
             )
             .await;
             // `send_batch` pops messages one at a time, so a cancelled
@@ -1053,7 +1053,7 @@ async fn finalize_closed_connection(
             let abandoned = rx.len().saturating_add(batcher.len());
             record_abandoned_by_class(rx, batcher);
             server
-                .metrics()
+                .metrics_ref()
                 .add_websocket_messages_dropped(abandoned as u64);
             tracing::warn!(
                 %player_id,
@@ -1076,7 +1076,7 @@ async fn finalize_closed_connection(
                     sender,
                     &farewell,
                     server.config().max_outbound_message_size,
-                    &server.metrics(),
+                    &server.metrics_ref(),
                 ),
             )
             .await
@@ -1097,7 +1097,7 @@ async fn finalize_closed_connection(
             let abandoned = rx.len().saturating_add(batcher.len());
             record_abandoned_by_class(rx, batcher);
             server
-                .metrics()
+                .metrics_ref()
                 .add_websocket_messages_dropped(abandoned as u64);
             tracing::warn!(
                 %player_id,
@@ -1114,7 +1114,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics(),
+                &server.metrics_ref(),
             )
             .await;
         }
@@ -1131,7 +1131,7 @@ async fn finalize_closed_connection(
             let abandoned = rx.len().saturating_add(batcher.len());
             record_abandoned_by_class(rx, batcher);
             server
-                .metrics()
+                .metrics_ref()
                 .add_websocket_messages_dropped(abandoned as u64);
             tracing::debug!(
                 %player_id,
@@ -1148,7 +1148,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics(),
+                &server.metrics_ref(),
             )
             .await;
         }
@@ -1232,7 +1232,7 @@ async fn finalize_closed_connection(
                     let abandoned = rx.len().saturating_add(batcher.len());
                     record_abandoned_by_class(rx, batcher);
                     server
-                        .metrics()
+                        .metrics_ref()
                         .add_websocket_messages_dropped(abandoned as u64);
                     tracing::debug!(
                         %player_id,
@@ -1251,7 +1251,7 @@ async fn finalize_closed_connection(
                 rx,
                 player_id,
                 server.config().max_outbound_message_size,
-                &server.metrics(),
+                &server.metrics_ref(),
             )
             .await
             {
@@ -1278,7 +1278,9 @@ async fn finalize_closed_connection(
         // the counter observes exactly the teardowns that close 4000 (issue
         // #727). The drain close request count stays in the shutdown log;
         // this counter counts the closes themselves.
-        server.metrics().increment_websocket_shutdown_disconnects();
+        server
+            .metrics_ref()
+            .increment_websocket_shutdown_disconnects();
     }
     let close_frame = Message::Close(Some(axum::extract::ws::CloseFrame {
         code: reason.websocket_close_code(),
@@ -1625,7 +1627,7 @@ async fn handle_socket_supervised(
                 addr,
                 err.to_string(),
                 server.config().max_outbound_message_size,
-                &server.metrics(),
+                &server.metrics_ref(),
             )
             .await;
             return;
@@ -1747,7 +1749,7 @@ async fn handle_socket_supervised(
                 &mut sender,
                 &error,
                 server.config().max_outbound_message_size,
-                &server.metrics(),
+                &server.metrics_ref(),
             ),
         )
         .await;
@@ -1836,7 +1838,7 @@ async fn handle_socket_supervised(
                     consumed_generation = observed_generation;
                     consumed_outbound_generation = observed_outbound_generation;
                     server_for_ping
-                        .metrics()
+                        .metrics_ref()
                         .increment_websocket_ping_probes_skipped_activity();
                     continue;
                 }
@@ -1882,7 +1884,7 @@ async fn handle_socket_supervised(
                         consumed_outbound_generation = outbound_generation;
                         probe_states.borrow_and_update();
                         server_for_ping
-                            .metrics()
+                            .metrics_ref()
                             .increment_websocket_ping_probes_skipped_activity();
                         continue;
                     }
@@ -1898,7 +1900,7 @@ async fn handle_socket_supervised(
                     consumed_outbound_generation = write_timing.outbound_generation;
                     probe_states.borrow_and_update();
                     server_for_ping
-                        .metrics()
+                        .metrics_ref()
                         .increment_websocket_ping_probes_cancelled_activity();
                     continue;
                 }
@@ -1936,20 +1938,20 @@ async fn handle_socket_supervised(
                 match resolution {
                     PingProbeResolution::MatchingPong(rtt) => {
                         server_for_ping
-                            .metrics()
+                            .metrics_ref()
                             .record_websocket_ping_rtt(rtt)
                             .await;
                     }
                     PingProbeResolution::InboundActivity { generation } => {
                         consumed_generation = generation;
                         server_for_ping
-                            .metrics()
+                            .metrics_ref()
                             .increment_websocket_ping_probes_cancelled_activity();
                     }
                     PingProbeResolution::OutboundActivity { generation } => {
                         consumed_outbound_generation = generation;
                         server_for_ping
-                            .metrics()
+                            .metrics_ref()
                             .increment_websocket_ping_probes_cancelled_activity();
                     }
                     PingProbeResolution::TimedOut => {
@@ -1961,7 +1963,7 @@ async fn handle_socket_supervised(
                                 "WebSocket Pong timeout - closing connection"
                             );
                             server_for_ping
-                                .metrics()
+                                .metrics_ref()
                                 .increment_websocket_ping_timeouts();
                         }
                         return;
@@ -2012,7 +2014,7 @@ async fn handle_socket_supervised(
                             continue;
                         }
                         let Some(stats) = server_for_stats
-                            .metrics()
+                            .metrics_ref()
                             .connection_delivery_stats(&current_player_id)
                         else {
                             continue;
@@ -2257,7 +2259,7 @@ async fn handle_socket_supervised(
                             Err(TryReceiveError::AccountabilityFailed) => {
                                 if send_task_close_signal.request_close(CloseReason::SlowConsumer) {
                                     server_clone
-                                        .metrics()
+                                        .metrics_ref()
                                         .increment_websocket_slow_consumer_disconnects();
                                 }
                                 break;
@@ -2407,7 +2409,7 @@ async fn handle_socket_supervised(
                     }
                     if received_frames == 0 {
                         server_clone
-                            .metrics()
+                            .metrics_ref()
                             .increment_websocket_zero_frame_timeout_disconnects();
                     }
                     // Timeout farewells use this connection's own outbound
