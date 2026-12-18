@@ -43,6 +43,18 @@ pub const WEBSOCKET_PROBE_ATTEMPT_ID_HEADER: &str = "x-signal-fish-probe-attempt
 /// The longest probe attempt ID that the upgrade log records.
 const PROBE_ATTEMPT_ID_MAX_LEN: usize = 64;
 
+/// Initial capacity and per-read limit of each connection's WebSocket read
+/// buffer.
+///
+/// tungstenite allocates this much for each connection at the upgrade, and it
+/// zero-fills up to this much before every read attempt, including one that
+/// finds no data. Most client frames are small: in the captured browser play
+/// of the #2014 cells, 93% are under 400 B. For a larger frame, tungstenite
+/// grows the buffer to fit it and reads it in more than one call. So 4 KiB
+/// holds 12 KiB less per idle connection than 16 KiB did, and zero-fills a
+/// quarter as much per read (#2019).
+const CONNECTION_READ_BUFFER_BYTES: usize = 4 * 1024;
+
 /// The probe attempt ID of a request, when it carries exactly one valid one:
 /// 1 to 64 ASCII letters, digits or hyphens. Any other value is not logged,
 /// so a client cannot write free text into the log.
@@ -304,8 +316,7 @@ async fn websocket_handler_with_default(
     // surviving connection); only grossly oversized frames die here.
     let transport_cap = server.config().max_message_size.saturating_mul(2);
     let ws = ws
-        // Reduce the initial read allocation for each connection.
-        .read_buffer_size(16 * 1024)
+        .read_buffer_size(CONNECTION_READ_BUFFER_BYTES)
         .max_frame_size(transport_cap)
         .max_message_size(transport_cap);
 

@@ -13,7 +13,7 @@
 // - prometheus: Prometheus metrics rendering
 // - socket_io: Socket read and write counters for accepted connections
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, pin::Pin, time::Duration};
 use tokio::time::Instant;
 
 mod batching;
@@ -40,7 +40,7 @@ pub(crate) use socket_io::{SocketIoSample, ACCEPTED_SOCKET_IO};
 /// expiry wins.
 pub(super) async fn complete_before_deadline<F>(
     deadline: Instant,
-    operation: F,
+    operation: Pin<&mut F>,
 ) -> Result<F::Output, DeadlineElapsed>
 where
     F: Future,
@@ -55,18 +55,17 @@ where
 /// beyond this process lifetime instead of inverting it into immediate expiry.
 pub(super) async fn complete_before_optional_deadline<F>(
     deadline: Option<Instant>,
-    operation: F,
+    operation: Pin<&mut F>,
 ) -> Result<F::Output, DeadlineElapsed>
 where
     F: Future,
 {
     let wait_for_deadline = crate::deadline::wait_until(deadline);
-    tokio::pin!(operation);
     tokio::pin!(wait_for_deadline);
     tokio::select! {
         biased;
         _ = &mut wait_for_deadline => Err(DeadlineElapsed),
-        output = &mut operation => Ok(output),
+        output = operation => Ok(output),
     }
 }
 
@@ -255,6 +254,7 @@ mod tests {
         ] {
             let (release, operation) = tokio::sync::oneshot::channel();
             let deadline = Instant::now() + Duration::from_millis(10);
+            let operation = std::pin::pin!(operation);
             let mut bounded = Box::pin(complete_before_deadline(deadline, operation));
 
             assert!(
@@ -276,6 +276,7 @@ mod tests {
     async fn exclusive_deadline_accepts_completion_before_boundary() {
         let (release, operation) = tokio::sync::oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(10);
+        let operation = std::pin::pin!(operation);
         let mut bounded = Box::pin(complete_before_deadline(deadline, operation));
 
         assert!(
@@ -300,7 +301,7 @@ mod tests {
             "the extreme valid duration must exercise the overflow boundary"
         );
         assert_eq!(
-            complete_before_optional_deadline(deadline, async { 7 }).await,
+            complete_before_optional_deadline(deadline, std::pin::pin!(async { 7 })).await,
             Ok(7),
             "deadline overflow must mean later than the process can represent"
         );

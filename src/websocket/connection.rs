@@ -436,16 +436,15 @@ where
 
 async fn run_until_close<F>(
     close: &mut ConnectionCloseListener,
-    operation: F,
+    operation: std::pin::Pin<&mut F>,
 ) -> Option<Option<CloseReason>>
 where
     F: Future<Output = ()>,
 {
-    tokio::pin!(operation);
     tokio::select! {
         biased;
         reason = close.closed() => Some(reason),
-        () = &mut operation => None,
+        () = operation => None,
     }
 }
 
@@ -582,6 +581,7 @@ async fn complete_ping_write<F, E>(
 where
     F: Future<Output = Result<(), E>>,
 {
+    let write = std::pin::pin!(write);
     match complete_before_deadline(checked_deadline(write_started_at, timeout), write).await {
         Ok(Ok(())) => Ok(PingWriteTiming {
             completed_at: Instant::now(),
@@ -879,7 +879,7 @@ fn close_frame_reason_for_server(
 
 async fn registered_close_write_timeout<F, T>(
     _step: RegisteredConnectionCloseStep,
-    operation: F,
+    operation: std::pin::Pin<&mut F>,
 ) -> Result<T, tokio::time::error::Elapsed>
 where
     F: std::future::Future<Output = T>,
@@ -911,7 +911,7 @@ async fn write_idle_unsupported_report(
     } else {
         complete_selected_write(
             deadline_after(Instant::now(), max_sojourn),
-            write,
+            std::pin::pin!(write),
             player_id,
             server,
             close_signal,
@@ -958,12 +958,12 @@ async fn flush_pending_unsupported_report(
     let report_write = rx.begin_report_write();
     match registered_close_write_timeout(
         RegisteredConnectionCloseStep::FinalDeliveryReport,
-        send_immediate_server_message(
+        std::pin::pin!(send_immediate_server_message(
             sender,
             &ServerMessage::DeliveryReport(Box::new(report.clone())),
             max_outbound_message_size,
             metrics,
-        ),
+        )),
     )
     .await
     {
@@ -1173,7 +1173,7 @@ async fn finalize_closed_connection(
             // buffer is empty — also a completed flush.
             let flush = registered_close_write_timeout(
                 RegisteredConnectionCloseStep::FlushQueuedMessages,
-                async {
+                std::pin::pin!(async {
                     if !batcher.is_empty() {
                         send_batch(
                             sender,
@@ -1215,7 +1215,7 @@ async fn finalize_closed_connection(
                         }
                     }
                     Ok(())
-                },
+                }),
             )
             .await;
             let flush_timed_out = flush.is_err();
@@ -1286,7 +1286,7 @@ async fn finalize_closed_connection(
     }));
     match registered_close_write_timeout(
         RegisteredConnectionCloseStep::SemanticCloseFrame,
-        sender.send(close_frame),
+        std::pin::pin!(sender.send(close_frame)),
     )
     .await
     {
@@ -1299,8 +1299,11 @@ async fn finalize_closed_connection(
         }
     }
 
-    match registered_close_write_timeout(RegisteredConnectionCloseStep::SinkClose, sender.close())
-        .await
+    match registered_close_write_timeout(
+        RegisteredConnectionCloseStep::SinkClose,
+        std::pin::pin!(sender.close()),
+    )
+    .await
     {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -1451,7 +1454,7 @@ where
     S: futures_util::Stream<Item = Result<Message, E>> + Unpin,
 {
     while Instant::now() < deadline {
-        match complete_before_deadline(deadline, receiver.next()).await {
+        match complete_before_deadline(deadline, std::pin::pin!(receiver.next())).await {
             Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) | Err(_) => return,
             Ok(Some(Ok(_))) => tokio::task::consume_budget().await,
         }
@@ -2088,15 +2091,16 @@ async fn handle_socket_supervised(
         // arm would only observe it BETWEEN writes, and a wedged write never
         // finishes; the sink half would then never drop and the connection
         // would linger as a zombie socket.
-        let close_request =
-            run_until_close(&mut send_task_close, async {
+        let close_request = run_until_close(
+            &mut send_task_close,
+            std::pin::pin!(async {
                 // Reliable admission can happen while a Ping, report, or batch
                 // wait already owns the writer. Watch the queue independently of
                 // those operations and preserve the selected write's own deadline.
                 let reliable_expiry = rx.reliable_sojourn_expired(max_sojourn);
                 let _ = guard_reliable_sojourn(
                 reliable_expiry,
-                async {
+                std::pin::pin!(async {
                     let batch_interval = Duration::from_millis(batch_interval_ms.max(1));
                     loop {
                         #[cfg(all(test, signal_fish_repository_tests))]
@@ -2261,15 +2265,16 @@ async fn handle_socket_supervised(
                             Err(TryReceiveError::Empty | TryReceiveError::Disconnected) => break,
                         }
                     }
-                },
+                }),
                 &player_id,
                 &server_clone,
                 &send_task_close_signal,
                 max_sojourn,
             )
             .await;
-            })
-            .await;
+            }),
+        )
+        .await;
 
         // A close was requested (slow consumer, unregistration): the write
         // loop above was cancelled wherever it was; run the bounded farewell/
@@ -4214,6 +4219,70 @@ mod tests {
         ));
     }
 
+    /// #2019: the writer's deadline and close helpers must lend their
+    /// operation, not own it. An `async fn` keeps its parameters in its future
+    /// beside its locals, so a helper that takes a future by value and pins it
+    /// stores that future twice, and each nesting level doubles it again. Before
+    /// this guard, that made each connection's send task about 37.8 KB.
+    #[tokio::test]
+    async fn writer_helpers_hold_their_operation_by_reference() {
+        const OPERATION_BYTES: usize = 8192;
+        const HELPER_CEILING: usize = 1024;
+        let server = test_server().await;
+        let player_id = PlayerId::from_u128(1);
+        let (signal, mut close) = ConnectionCloseSignal::channel();
+        let mut operation = std::pin::pin!(async {
+            let held = [0_u8; OPERATION_BYTES];
+            std::future::pending::<()>().await;
+            std::hint::black_box(held);
+        });
+        assert!(
+            std::mem::size_of_val(&*operation) >= OPERATION_BYTES,
+            "the operation must hold its buffer across the await"
+        );
+
+        // One statement per helper: each future and its borrow end there.
+        let run_until_close_size =
+            std::mem::size_of_val(&run_until_close(&mut close, operation.as_mut()));
+        let guard_size = std::mem::size_of_val(&guard_reliable_sojourn(
+            std::future::pending::<()>(),
+            operation.as_mut(),
+            &player_id,
+            &server,
+            &signal,
+            Duration::from_secs(1),
+        ));
+        let selected_write_size = std::mem::size_of_val(&complete_selected_write(
+            None,
+            operation.as_mut(),
+            &player_id,
+            &server,
+            &signal,
+            Duration::from_secs(1),
+        ));
+        let deadline_size = std::mem::size_of_val(
+            &super::super::complete_before_optional_deadline(None, operation.as_mut()),
+        );
+        let close_write_size = std::mem::size_of_val(&registered_close_write_timeout(
+            RegisteredConnectionCloseStep::SinkClose,
+            operation.as_mut(),
+        ));
+        let sizes = [
+            ("run_until_close", run_until_close_size),
+            ("guard_reliable_sojourn", guard_size),
+            ("complete_selected_write", selected_write_size),
+            ("complete_before_optional_deadline", deadline_size),
+            ("registered_close_write_timeout", close_write_size),
+        ];
+        for (helper, size) in sizes {
+            assert!(
+                size <= HELPER_CEILING,
+                "{helper} future is {size} bytes with an {OPERATION_BYTES}-byte operation: \
+                 it must hold the operation by pinned reference"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn send_loop_close_request_precedes_ready_socket_work() {
         let (signal, mut close) = ConnectionCloseSignal::channel();
@@ -4224,6 +4293,7 @@ mod tests {
             gate.await.expect("send-loop gate released");
             completed_by_operation.store(true, Ordering::Release);
         };
+        let operation = std::pin::pin!(operation);
         let mut send_loop = Box::pin(run_until_close(&mut close, operation));
 
         assert!(
@@ -8658,9 +8728,11 @@ mod tests {
         tx.try_enqueue_data(ledger_data(2))
             .expect("queue reliable behind latest");
         {
+            let expired = rx.reliable_sojourn_expired(budget);
+            let operation = std::pin::pin!(rx.recv_batched(4, Duration::from_secs(3600)));
             let guarded = guard_reliable_sojourn(
-                rx.reliable_sojourn_expired(budget),
-                rx.recv_batched(4, Duration::from_secs(3600)),
+                expired,
+                operation,
                 &player_id,
                 &server,
                 &close_signal,
@@ -8761,6 +8833,7 @@ mod tests {
                             .map_err(|_| ())
                     }
                 };
+                let operation = std::pin::pin!(operation);
                 let guarded = guard_reliable_sojourn(
                     rx.reliable_sojourn_expired(budget),
                     operation,
