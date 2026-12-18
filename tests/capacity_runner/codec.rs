@@ -28,6 +28,36 @@ pub(crate) const STREAM_DECODER_BYTES: u64 = 320 * 1024;
 pub(crate) const STREAM_ENCODER_BYTES: u64 = 1024 * 1024;
 /// The scratch size of one encoder or decoder step.
 const SCRATCH: usize = 16 * 1024;
+/// The bytes that prime one `zstd_stream` context: three windows, more than
+/// its window and block buffers hold, so every page of them is written once.
+const PRIME_BYTES: usize = 3 << STREAM_WINDOW_LOG;
+
+/// Incompressible bytes that prime a `zstd_stream` context: raw blocks pass
+/// through every buffer of the encoder and the decoder.
+fn prime_payload() -> &'static [u8] {
+    static PAYLOAD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PAYLOAD.get_or_init(|| {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..PRIME_BYTES)
+            .map(|_| {
+                // xorshift64: fixed bytes that zstd cannot compress.
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    })
+}
+
+/// One `zstd_stream` reset body of [`prime_payload`], made once.
+fn prime_frame() -> Result<&'static [u8], String> {
+    static FRAME: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
+    FRAME
+        .get_or_init(|| StreamEncoder::new()?.encode(prime_payload(), true))
+        .as_deref()
+        .map_err(Clone::clone)
+}
 
 fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -166,6 +196,29 @@ impl StreamEncoder {
         })
     }
 
+    /// An encoder whose context is allocated and written through before the
+    /// run (#2051 window 16). zstd allocates a context's memory at its first
+    /// frame, and the first pass through its buffers faults in each page:
+    /// about 1 MB for each sender at once when the sends start, which held
+    /// the generator's workers for up to 250 ms. The stream it leaves is
+    /// never sent: a session's first frame resets.
+    pub(crate) fn primed() -> Result<Self, String> {
+        let mut encoder = Self::new()?;
+        let error = |error: std::io::Error| format!("zstd_stream prime: {error}");
+        let payload = prime_payload();
+        let mut input = InBuffer::around(payload);
+        while input.pos() < payload.len() {
+            let mut output = OutBuffer::around(encoder.scratch.as_mut_slice());
+            encoder.inner.run(&mut input, &mut output).map_err(error)?;
+        }
+        loop {
+            let mut output = OutBuffer::around(encoder.scratch.as_mut_slice());
+            if encoder.inner.flush(&mut output).map_err(error)? == 0 {
+                return Ok(encoder);
+            }
+        }
+    }
+
     /// The body of the next frame. A reset starts a new zstd frame, so a
     /// recipient can decode from it without the earlier bodies.
     pub(crate) fn encode(&mut self, payload: &[u8], reset: bool) -> Result<Vec<u8>, String> {
@@ -222,6 +275,35 @@ impl StreamDecoder {
             scratch: vec![0; SCRATCH],
             active: false,
         })
+    }
+
+    /// A decoder whose buffers are allocated and written through before the
+    /// run, as [`StreamEncoder::primed`] does for an encoder: it decodes one
+    /// stream of [`prime_payload`] and drops it. It holds no stream after,
+    /// so the sender's first frame must still be a reset.
+    pub(crate) fn primed() -> Result<Self, String> {
+        let mut decoder = Self::new()?;
+        let frame = prime_frame()?;
+        let mut input = InBuffer::around(frame);
+        let mut decoded = 0usize;
+        loop {
+            let mut output = OutBuffer::around(decoder.scratch.as_mut_slice());
+            decoder
+                .inner
+                .run(&mut input, &mut output)
+                .map_err(|error| format!("zstd_stream prime: {error}"))?;
+            let written = output.pos();
+            decoded += written;
+            if input.pos() == frame.len() && written < decoder.scratch.len() {
+                break;
+            }
+        }
+        if decoded != PRIME_BYTES {
+            return Err(format!(
+                "zstd_stream prime: decoded {decoded} bytes, not {PRIME_BYTES}"
+            ));
+        }
+        Ok(decoder)
     }
 
     /// Decode the body of the next frame. A frame that is not a reset needs
@@ -378,6 +460,49 @@ mod tests {
                 .expect("decode");
             assert_eq!(decoded, *payload, "frame {index}");
         }
+    }
+
+    #[test]
+    fn primed_contexts_write_and_read_the_same_streams() {
+        let payloads = payloads();
+        let resets = [0, 25];
+        let bodies = |mut encoder: StreamEncoder| -> Vec<Vec<u8>> {
+            payloads
+                .iter()
+                .enumerate()
+                .map(|(index, payload)| {
+                    encoder
+                        .encode(payload, resets.contains(&index))
+                        .expect("encode")
+                })
+                .collect()
+        };
+        // Priming leaves no trace on the wire: the first frame resets.
+        let fresh = bodies(StreamEncoder::new().expect("encoder"));
+        assert_eq!(bodies(StreamEncoder::primed().expect("primed")), fresh);
+
+        // A primed decoder holds no stream: it still waits for a reset.
+        let mut decoder = StreamDecoder::primed().expect("primed decoder");
+        let error = decoder
+            .decode(&fresh[1], false, 4096)
+            .expect_err("no stream");
+        assert!(error.contains("before the stream's reset"), "{error}");
+        for (index, (body, payload)) in fresh.iter().zip(&payloads).enumerate() {
+            let decoded = decoder
+                .decode(body, resets.contains(&index), 4096)
+                .expect("decode");
+            assert_eq!(decoded, *payload, "frame {index}");
+        }
+    }
+
+    #[test]
+    fn the_prime_frame_is_one_reset_of_three_windows() {
+        let frame = prime_frame().expect("prime frame");
+        // The prime bytes do not compress, so they pass through raw blocks.
+        assert!(frame.len() > PRIME_BYTES, "{} bytes", frame.len());
+        let mut decoder = StreamDecoder::new().expect("decoder");
+        let decoded = decoder.decode(frame, true, PRIME_BYTES).expect("decode");
+        assert_eq!(decoded, prime_payload());
     }
 
     #[test]
