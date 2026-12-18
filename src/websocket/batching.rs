@@ -571,7 +571,7 @@ pub(super) async fn send_coalesced(
     } else {
         complete_selected_write(
             deadline,
-            write,
+            std::pin::pin!(write),
             player_id,
             server,
             close_signal,
@@ -674,7 +674,7 @@ fn queued_write_deadline(
 /// cannot let a competing heartbeat claim a different close reason.
 pub(super) async fn guard_reliable_sojourn<F, G>(
     expired: G,
-    operation: F,
+    operation: std::pin::Pin<&mut F>,
     player_id: &PlayerId,
     server: &EnhancedGameServer,
     close_signal: &ConnectionCloseSignal,
@@ -685,14 +685,13 @@ where
     G: Future<Output = ()>,
 {
     tokio::pin!(expired);
-    tokio::pin!(operation);
     tokio::select! {
         biased;
         () = &mut expired => {
             request_sojourn_close(player_id, server, close_signal, max_sojourn);
             Err(QueueWriteError::SojournExpired)
         },
-        result = &mut operation => Ok(result),
+        result = operation => Ok(result),
     }
 }
 
@@ -725,7 +724,7 @@ fn request_sojourn_close(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn complete_selected_write<F>(
     deadline: Option<Instant>,
-    write: F,
+    write: std::pin::Pin<&mut F>,
     player_id: &PlayerId,
     server: &EnhancedGameServer,
     close_signal: &ConnectionCloseSignal,
@@ -928,7 +927,7 @@ pub(super) async fn send_queued(
     } else {
         complete_selected_write(
             deadline,
-            write,
+            std::pin::pin!(write),
             player_id,
             server,
             close_signal,
@@ -1185,6 +1184,7 @@ mod tests {
                 completed_by_write.store(true, Ordering::Release);
             };
             let deadline = Instant::now() + Duration::from_millis(10);
+            let write = std::pin::pin!(write);
             let mut selected = Box::pin(complete_selected_write(
                 Some(deadline),
                 write,
@@ -1233,6 +1233,7 @@ mod tests {
         let (close, close_listener) = ConnectionCloseSignal::channel();
         let (release, gate) = tokio::sync::oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(10);
+        let gate = std::pin::pin!(gate);
         let mut selected = Box::pin(complete_selected_write(
             Some(deadline),
             gate,
@@ -1273,7 +1274,7 @@ mod tests {
         assert_eq!(
             complete_selected_write(
                 None,
-                async { 7 },
+                std::pin::pin!(async { 7 }),
                 &player_id,
                 &server,
                 &close,

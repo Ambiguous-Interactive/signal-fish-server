@@ -30,6 +30,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `docs/deployment.md` now gives the measured memory per connection and connection ceiling on a t4g.micro (cap `security.max_connections` at about
   7,000 there), and an ENA interrupt moderation setting that gave a t4g.micro 33% more 2-player rooms in a replay of captured browser play with
   `zstd_stream` (#2040, #2084).
+- Each connection's send task uses about 31 KB less memory: the writer's deadline and close helpers now borrow the write they bound
+  instead of storing it, so its future no longer holds nested copies of the same write (37.8 KB before, 6.2 KB after). The writes,
+  their deadlines and their close reasons are unchanged (#2019).
 
 ## [0.16.3] - 2026-12-17
 
