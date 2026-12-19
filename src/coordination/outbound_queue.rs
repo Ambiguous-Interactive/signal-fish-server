@@ -389,11 +389,16 @@ impl OutboundData {
 
 /// Queue payload. Delivery reports are represented directly until the socket
 /// writer materializes the corresponding `ServerMessage` frame.
+///
+/// A report is boxed: it is 120 bytes and rare, and inline it would make every
+/// queued row 208 bytes instead of 112. Each lane and the writer's staging
+/// queue keep at least four rows of capacity once they have held data, for
+/// the connection's life (#2019).
 #[derive(Debug, Clone)]
 pub enum OutboundPayload {
     Message(Arc<ServerMessage>),
     Data(DeliveryMessage),
-    DeliveryReport(DeliveryReportPayload),
+    DeliveryReport(Box<DeliveryReportPayload>),
 }
 
 /// One dequeued outbound item with its original enqueue timestamp.
@@ -3546,10 +3551,10 @@ fn gaps_merge(left: &DeliveryGap, right: &DeliveryGap) -> bool {
 
 fn enqueue_delivery_report(state: &mut QueueState, gaps: Vec<DeliveryGap>) {
     state.control.push_back(QueuedOutbound {
-        payload: OutboundPayload::DeliveryReport(DeliveryReportPayload {
+        payload: OutboundPayload::DeliveryReport(Box::new(DeliveryReportPayload {
             per_class: state.counters,
             gaps,
-        }),
+        })),
         delivery_class: None,
         metadata: None,
         enqueued_at: Instant::now(),
@@ -3772,7 +3777,7 @@ mod tests {
 
     fn report(queued: QueuedOutbound) -> DeliveryReportPayload {
         match queued.payload {
-            OutboundPayload::DeliveryReport(report) => report,
+            OutboundPayload::DeliveryReport(report) => *report,
             other => panic!("expected report, got {other:?}"),
         }
     }

@@ -891,7 +891,7 @@ pub(super) async fn send_queued(
                 .await?
             }
             OutboundPayload::DeliveryReport(report) => {
-                let disposition = write_queued_report(receiver, report, |message| {
+                let disposition = write_queued_report(receiver, *report, |message| {
                     send_single_message(
                         sender,
                         message,
@@ -1448,7 +1448,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         let control = QueuedOutbound::test_control(Arc::new(ServerMessage::RoomLeft));
         let mut report = control.clone();
-        report.payload = OutboundPayload::DeliveryReport(DeliveryReportPayload::default());
+        report.payload = OutboundPayload::DeliveryReport(Box::default());
         let mut selected = vec![("control", control, false), ("report", report, false)];
         let (selected_tx, mut selected_rx) = channel(4, 4);
         selected_tx.set_protocol_version(3);
