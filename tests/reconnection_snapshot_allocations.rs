@@ -48,9 +48,9 @@ async fn room_player_projection_preserves_metadata_without_copying_other_members
                         is_authority: false,
                         is_ready: true,
                         connected_at: Some(jiff::Timestamp::now()),
-                        connection_info: Some(ConnectionInfo::Custom {
+                        connection_info: Some(Box::new(ConnectionInfo::Custom {
                             data: serde_json::json!({"nested": ["payload".repeat(1024)]}),
-                        }),
+                        })),
                         epoch: Some(7),
                         seq: Some(23),
                         sender_index: None,

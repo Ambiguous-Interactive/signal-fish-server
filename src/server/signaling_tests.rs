@@ -2559,7 +2559,10 @@ async fn assert_peer_metadata_admission_observes_close(block_routing: bool, clos
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(snapshot.players[&player].connection_info, Some(update));
+        assert_eq!(
+            snapshot.players[&player].connection_info,
+            Some(Box::new(update))
+        );
     }
     let tail = receiver.try_recv();
     assert!(matches!(
@@ -2635,7 +2638,7 @@ async fn peer_metadata_waiting_for_lifecycle_stops_on_sender_close() {
             .unwrap();
         assert_eq!(
             stored.players[&player].connection_info,
-            (!close_source).then_some(update)
+            (!close_source).then_some(Box::new(update))
         );
         server.unregister_client(&player).await;
     }
@@ -2910,7 +2913,7 @@ async fn real_socket_close_releases_metadata_refusal_before_reconnect() {
         .unwrap();
     assert_eq!(
         room.players[&joined.player_id].connection_info,
-        Some(endpoint)
+        Some(Box::new(endpoint))
     );
     serve.abort();
     assert!(serve.await.unwrap_err().is_cancelled());
@@ -5081,10 +5084,10 @@ async fn reconnect_preserves_join_time_but_clears_old_peer_endpoint() {
             - jiff::SignedDuration::from_hours(1),
     );
     let original_connected_at = reconnecting_info.connected_at;
-    reconnecting_info.connection_info = Some(ConnectionInfo::Direct {
+    reconnecting_info.connection_info = Some(Box::new(ConnectionInfo::Direct {
         host: "old-network.example".to_string(),
         port: 7777,
-    });
+    }));
     server
         .database
         .add_player_to_room(&room_id, reconnecting_info.clone())
@@ -9116,7 +9119,7 @@ async fn reconnect_publication_preserves_validated_direct_host_endpoints() {
             .player
             .unwrap();
         assert!(
-            matches!(stored.connection_info, Some(ConnectionInfo::Direct {host, port}) if host == host_address && port == 7777)
+            matches!(stored.connection_info.as_deref(), Some(ConnectionInfo::Direct {host, port}) if *host == host_address && *port == 7777)
         );
     }
 }

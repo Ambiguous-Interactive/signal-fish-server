@@ -138,7 +138,7 @@ impl SessionMember {
                 .then(|| {
                     player
                         .connection_info
-                        .as_ref()
+                        .as_deref()
                         .and_then(DirectEndpoint::from_connection_info)
                 })
                 .flatten(),
@@ -715,7 +715,7 @@ impl EnhancedGameServer {
                         .filter_map(|(member, player)| {
                             player
                                 .connection_info
-                                .as_ref()
+                                .as_deref()
                                 .and_then(DirectEndpoint::validated_parts)
                                 .map(|_| member)
                         }),
@@ -727,7 +727,7 @@ impl EnhancedGameServer {
                 {
                     member.direct_endpoint = player
                         .connection_info
-                        .as_ref()
+                        .as_deref()
                         .and_then(DirectEndpoint::from_connection_info);
                 }
             }

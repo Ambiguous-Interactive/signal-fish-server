@@ -129,7 +129,7 @@ pub(crate) fn transport_status_fallback_skips_player_metadata() {
                     .unwrap();
                 for member in stored.players.values() {
                     assert!(
-                        matches!(&member.connection_info, Some(ConnectionInfo::Custom { data }) if *data == metadata)
+                        matches!(member.connection_info.as_deref(), Some(ConnectionInfo::Custom { data }) if *data == metadata)
                     );
                 }
                 // A missing room has no stored status recipients.

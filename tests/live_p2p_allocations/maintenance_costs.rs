@@ -93,8 +93,10 @@ pub(crate) fn abandoned_room_discovery_skips_member_metadata() {
             assert_eq!(stored.game_name, room.game_name);
             assert_eq!(stored.code, room.code);
             assert_eq!(stored.players.len(), 1);
-            assert!(matches!(&stored.players[&creator].connection_info,
-                Some(ConnectionInfo::Custom { data }) if *data == metadata));
+            assert!(
+                matches!(stored.players[&creator].connection_info.as_deref(),
+                Some(ConnectionInfo::Custom { data }) if *data == metadata)
+            );
             assert_eq!(
                 server.database().pending_room_ids().await.unwrap(),
                 vec![room.id]

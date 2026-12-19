@@ -341,7 +341,10 @@ pub(crate) fn webrtc_reconnect_skips_unused_direct_endpoints() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(stored.players[&host].connection_info, endpoint);
+            assert_eq!(
+                stored.players[&host].connection_info,
+                endpoint.map(Box::new)
+            );
             assert!(stored.players[&guest].connection_info.is_none());
             if cycle >= 3 {
                 profiles.push(stats);

@@ -123,10 +123,10 @@ pub(crate) fn finalized_fallback_copies_only_required_endpoints() {
                     .enumerate()
                 {
                     room.players.get_mut(&host).unwrap().connection_info =
-                        Some(ConnectionInfo::Direct {
+                        Some(Box::new(ConnectionInfo::Direct {
                             host: hostname.clone(),
                             port: 7777,
-                        });
+                        }));
                     let baseline = Arc::new(room.clone());
                     let region = stats_alloc::Region::new(ALLOCATOR);
                     assert!(
@@ -294,7 +294,7 @@ pub(crate) fn finalized_fallback_copies_only_required_endpoints() {
                         let endpoint = if transport == Transport::Direct && !reset {
                             match room.players[&saved_host.unwrap()]
                                 .connection_info
-                                .as_ref()
+                                .as_deref()
                                 .unwrap()
                             {
                                 ConnectionInfo::Direct { host, port } => {

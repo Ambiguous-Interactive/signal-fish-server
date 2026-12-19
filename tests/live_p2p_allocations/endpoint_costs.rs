@@ -98,9 +98,11 @@ pub(crate) fn disabled_direct_start_skips_endpoints() {
                     Some(long_host.as_str()),
                 ] {
                     for player in &mut players {
-                        player.connection_info = host.map(|host| ConnectionInfo::Direct {
-                            host: host.into(),
-                            port: 7777,
+                        player.connection_info = host.map(|host| {
+                            Box::new(ConnectionInfo::Direct {
+                                host: host.into(),
+                                port: 7777,
+                            })
                         });
                     }
                     let finalized = FinalizedRoom {

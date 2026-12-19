@@ -250,7 +250,7 @@ pub(super) fn live_host_operation_does_not_copy_legacy_metadata(
             );
             if direct {
                 assert!(
-                    matches!(&stored.players[&host].connection_info, Some(ConnectionInfo::Direct { host, port }) if host == "192.0.2.9" && *port == 9999)
+                    matches!(stored.players[&host].connection_info.as_deref(), Some(ConnectionInfo::Direct { host, port }) if host == "192.0.2.9" && *port == 9999)
                 );
             } else {
                 assert!(!stored.players.contains_key(&host));

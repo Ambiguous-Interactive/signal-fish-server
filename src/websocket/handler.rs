@@ -293,7 +293,10 @@ async fn websocket_handler_with_default(
         &headers,
         client_fingerprint.as_ref(),
     ) {
-        Ok(session) => session,
+        // Boxed: a connection's tasks keep the handshake for the connection's
+        // life, and token binding is off by default, so a connection without it
+        // stores 8 bytes (#2019).
+        Ok(session) => session.map(Box::new),
         Err(response) => {
             let outcome = negotiation_outcome_for(response.status());
             return finish_upgrade_response(
