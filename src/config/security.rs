@@ -4,7 +4,7 @@ use super::defaults::{
     default_client_auth_mode, default_cors_origins, default_max_connection_info_bytes,
     default_max_connections, default_max_connections_per_ip, default_max_message_size,
     default_max_outbound_message_size, default_max_signal_bytes, default_origin_gate_header,
-    default_require_auth, default_token_binding_subprotocol,
+    default_require_auth, default_tls_lean_buffers, default_token_binding_subprotocol,
 };
 use crate::protocol::GameDataEncoding;
 use crate::security::token_binding::TokenBindingScheme;
@@ -463,6 +463,12 @@ pub struct TlsServerConfig {
     /// with the `tls-aws-lc-rs` Cargo feature.
     #[serde(default)]
     pub crypto_provider: TlsCryptoProvider,
+    /// Hold no TLS buffer while a connection waits (#2019): the listener
+    /// drives rustls's unbuffered API and frees each buffer when it drains.
+    /// `false` uses tokio-rustls's buffered stream, which keeps a 4 KiB read
+    /// buffer for each connection's whole life.
+    #[serde(default = "default_tls_lean_buffers")]
+    pub lean_buffers: bool,
 }
 
 impl Default for TlsServerConfig {
@@ -474,6 +480,7 @@ impl Default for TlsServerConfig {
             client_ca_cert_path: None,
             client_auth: default_client_auth_mode(),
             crypto_provider: TlsCryptoProvider::default(),
+            lean_buffers: default_tls_lean_buffers(),
         }
     }
 }

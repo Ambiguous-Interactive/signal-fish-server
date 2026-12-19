@@ -38,6 +38,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     than the buffer still arrives whole: the buffer grows to fit it.
   - On a t4g.micro, each added open connection now grows the server's RSS by about 36 KB instead of about 84 KB, and the host held 6,640
     near-idle 2-player rooms instead of 3,750 (#2014 window 22).
+- The built-in TLS listener holds no TLS buffer while a connection waits. It now drives rustls's unbuffered API and frees each buffer when it
+  drains, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. In a local heap profile of 2,000 open connections,
+  each held 35.8 KB instead of 39.8 KB, and server CPU in a local replay of captured browser play was the same. The bytes on the wire do not
+  change. The new `security.transport.tls.lean_buffers` setting (`true` by default) turns it off. `TlsServerConfig` has the new
+  `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
 
 ## [0.16.3] - 2026-12-17
 

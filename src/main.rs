@@ -558,12 +558,11 @@ async fn main() -> anyhow::Result<()> {
         )?;
         let mut server = axum_server::Server::from_listener(listener)
             // Disable Nagle on the raw TCP stream before the TLS handshake (#197).
-            .acceptor(
-                signal_fish_server::security::VerifiedClientCertificateAcceptor::new(
-                    axum_server::tls_rustls::RustlsAcceptor::new(tls_config)
-                        .acceptor(websocket::ConfiguredAcceptor),
-                ),
-            )
+            .acceptor(signal_fish_server::security::BuiltInTlsAcceptor::new(
+                websocket::ConfiguredAcceptor,
+                tls_config,
+                cfg.security.transport.tls.lean_buffers,
+            ))
             .handle(tls_handle);
         // Arm the pre-upgrade header-read deadline on the TLS path too:
         // axum-server also leaves hyper's Timer unset, so its header-read

@@ -500,6 +500,11 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("ring"),
     },
     ConfigReferenceRow {
+        env: "SIGNAL_FISH__SECURITY__TRANSPORT__TLS__LEAN_BUFFERS",
+        path: "security.transport.tls.lean_buffers",
+        default: Some("true"),
+    },
+    ConfigReferenceRow {
         env: "SIGNAL_FISH__SECURITY__TRANSPORT__TOKEN_BINDING__ENABLED",
         path: "security.transport.token_binding.enabled",
         default: Some("false"),
