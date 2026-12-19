@@ -672,8 +672,12 @@ fn queued_write_deadline(
 /// Bound the whole live writer, including waits and writes that bypass queued
 /// selection. Request the close before dropping the operation so cancellation
 /// cannot let a competing heartbeat claim a different close reason.
+///
+/// The caller pins `expired`: a future taken by value would be stored twice,
+/// once as the argument and once where it is pinned, for as long as the
+/// writer lives (#2019).
 pub(super) async fn guard_reliable_sojourn<F, G>(
-    expired: G,
+    expired: std::pin::Pin<&mut G>,
     operation: std::pin::Pin<&mut F>,
     player_id: &PlayerId,
     server: &EnhancedGameServer,
@@ -684,10 +688,9 @@ where
     F: Future,
     G: Future<Output = ()>,
 {
-    tokio::pin!(expired);
     tokio::select! {
         biased;
-        () = &mut expired => {
+        () = expired => {
             request_sojourn_close(player_id, server, close_signal, max_sojourn);
             Err(QueueWriteError::SojournExpired)
         },
