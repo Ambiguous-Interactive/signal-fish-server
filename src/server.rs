@@ -2279,14 +2279,16 @@ impl EnhancedGameServer {
                 .request_close_for(player_id, CloseReason::Shutdown);
             self.discard_pre_issued_reconnection_token(player_id).await;
         } else if let Some((room_id, was_authority, player_info)) = reconnect_snapshot {
-            registered_reconnect = self
-                .register_disconnection_for_reconnect(
-                    player_id,
-                    room_id,
-                    was_authority,
-                    player_info,
-                )
-                .await;
+            // Boxed, like the room departure below: each closing connection
+            // keeps its unregister task until cleanup ends, so a large inline
+            // step would be held by every connection of a mass disconnect (#2019).
+            registered_reconnect = Box::pin(self.register_disconnection_for_reconnect(
+                player_id,
+                room_id,
+                was_authority,
+                player_info,
+            ))
+            .await;
         } else if room_id_opt.is_none() {
             // No room to reconnect into: any token pre-issued at an earlier
             // join must not outlive the connection (bounded-map contract).
@@ -2321,8 +2323,7 @@ impl EnhancedGameServer {
             if let Some(progress) = &departure {
                 let room_id = progress.room_id;
                 tracing::info!(%player_id, %room_id, draining = false, "Removing player from room during unregister");
-                self.leave_room_for_unregister(player_id, Arc::clone(progress))
-                    .await;
+                Box::pin(self.leave_room_for_unregister(player_id, Arc::clone(progress))).await;
                 if !self.is_draining() && !progress.finished() {
                     return;
                 }
@@ -2372,10 +2373,17 @@ impl EnhancedGameServer {
         }
 
         // Remove client connection (also requests the socket tasks to close).
+        // Nothing below uses the removed entry. Dropping it here keeps it out of
+        // the rare shutdown await, where it would add two 520-byte copies to every
+        // unregister future (#2019).
         let removed = self
             .connection_manager
-            .remove_client_for_unregistration(player_id, || self.is_draining());
-        if let Some((_connection, close_reason)) = removed {
+            .remove_client_for_unregistration(player_id, || self.is_draining())
+            .map(|(connection, close_reason)| {
+                drop(connection);
+                close_reason
+            });
+        if let Some(close_reason) = removed {
             if close_reason == CloseReason::Shutdown && registered_reconnect {
                 self.discard_pending_reconnection_for_shutdown_drain(player_id)
                     .await;
