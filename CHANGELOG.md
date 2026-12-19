@@ -39,8 +39,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - On a t4g.micro, with the first change and a 4 KiB read buffer, each added open connection grew the server's RSS by about 36 KB instead
     of about 84 KB, and the host held 6,640 near-idle 2-player rooms instead of 3,750 (#2014 window 22).
   - A connection's supervisor, send and receive tasks now box the awaits that are large but brief (the write path, the message handlers,
-    the close sequence and the setup steps), so a waiting connection no longer reserves their state. Their futures fall from 2,720, 6,192
-    and 4,128 bytes to 2,192, 1,784 and 2,512 bytes in a release build. Each write and each inbound message now makes one more short-lived
+    the close sequence and the setup steps), so a waiting connection no longer reserves their state. Their futures fall from 2,720, 6,512
+    and 4,472 bytes to 2,192, 2,032 and 2,768 bytes in a release build. Each write and each inbound message now makes one more short-lived
     allocation.
   - A connection's Ping ticker hands each probe to its writer through a one-slot mailbox instead of a tokio channel, which allocated a
     32-slot block for each connection. The probes, their deadlines and their close reasons are unchanged.
