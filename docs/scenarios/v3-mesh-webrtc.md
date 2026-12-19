@@ -4,6 +4,9 @@ This scenario shows two protocol v3 clients negotiating a full-mesh WebRTC sessi
 per-recipient `SessionPlan`, they exchange WebRTC offers/answers and trickle ICE through the server, the data channel opens, and both report `TransportStatus{webrtc, true}`. It
 ends by showing the relay-floor fallback when the peer-to-peer path dies.
 
+To decide whether your game should use a mesh session, see
+[Choose a Session Topology](../concepts/choosing-a-topology.md).
+
 Throughout this page:
 
 - Alice, id `00000000-0000-0000-0000-00000000000a` (the **lesser** UUID).
