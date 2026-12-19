@@ -60,6 +60,13 @@ impl MessageBatcher {
 
     /// Queue a message for batching
     pub(super) fn queue(&mut self, message: impl Into<QueuedOutbound>) {
+        // Without timer batching the writer stages one row at a time, and
+        // this queue keeps its capacity for the connection's life: the first
+        // allocation holds one row, not the four a `VecDeque` would take
+        // (#2019). A second row grows it as before.
+        if self.pending.capacity() == 0 {
+            self.pending.reserve_exact(1);
+        }
         self.pending.push_back(message.into());
     }
 

@@ -3387,7 +3387,7 @@ fn push_message(
         transition_barrier: false,
     };
     match lane {
-        Lane::Legacy => state.legacy.push_back(queued),
+        Lane::Legacy => push_data_row(&mut state.legacy, queued),
         Lane::Control => {
             let trailing_current_report = state.control.back().is_some_and(|trailing| {
                 trailing.generation == state.enqueue_generation
@@ -3403,9 +3403,21 @@ fn push_message(
                 state.control.push_back(queued);
             }
         }
-        Lane::Data => state.data.push_back(queued),
+        Lane::Data => push_data_row(&mut state.data, queued),
     }
     state.refresh_capacity_availability(lane);
+}
+
+/// Append a row to a data or legacy lane. A lane keeps its capacity for the
+/// connection's life, and a `VecDeque`'s first allocation would hold four
+/// rows; most connections never queue a second row before the writer takes
+/// the first, so the first allocation holds one (#2019). A second row grows
+/// the lane as before.
+fn push_data_row(lane: &mut VecDeque<QueuedOutbound>, row: QueuedOutbound) {
+    if lane.capacity() == 0 {
+        lane.reserve_exact(1);
+    }
+    lane.push_back(row);
 }
 
 fn push_data(
@@ -3457,11 +3469,11 @@ fn push_data_arrived_at(
     }
     let capacity_lane = match lane {
         DataLane::Legacy => {
-            state.legacy.push_back(queued);
+            push_data_row(&mut state.legacy, queued);
             Lane::Legacy
         }
         DataLane::Classified => {
-            state.data.push_back(queued);
+            push_data_row(&mut state.data, queued);
             Lane::Data
         }
     };

@@ -64,11 +64,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     settings and the Pong timeout where a rare step uses them, and the supervisor keeps only a panic flag after its wait. In a release
     build the supervisor, send, receive and Ping cells fall from 1,152, 1,664, 896 and 512 bytes to 1,024, 1,536, 768 and 384 bytes
     (512 bytes per connection). The local heap profile now holds 19.8 KB per connection.
-  - A queued delivery report is boxed, so each queued row is 112 bytes instead of 208. The data lane and the writer's staging queue each
-    keep at least four rows of capacity once a connection has received data, so an active connection holds about 790 bytes less, and
-    the writer's task cell falls from 1,536 to 1,280 bytes. A delivery report makes one more allocation. In a local heap profile, a
-    connection holds 19.5 KB while idle and 21.4 KB during a replay of captured browser play (from 22.4 KB), and server CPU in the
-    replay was about 1.5% lower.
+  - A queued delivery report is boxed, so each queued row is 112 bytes instead of 208, and the data lanes and the writer's staging queue
+    first allocate one row instead of the four that a `VecDeque` takes. They keep their capacity for the connection's life, so an
+    active connection holds about 1.5 KB less, and the writer's task cell falls from 1,536 to 1,280 bytes. A delivery report makes one
+    more allocation, and so does a lane's first burst of two rows. In a local heap profile, a connection holds 19.5 KB while idle and
+    20.7 KB during a replay of captured browser play (from 22.4 KB), and server CPU in the replay was about 1.5% lower.
 
 ## [0.16.3] - 2026-12-17
 
