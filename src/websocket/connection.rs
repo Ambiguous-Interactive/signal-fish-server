@@ -1440,7 +1440,7 @@ async fn handle_socket(
     socket: WebSocket,
     socket_task: SocketTaskGuard,
     addr: SocketAddr,
-    token_binding: Option<TokenBindingHandshake>,
+    token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
     request_id: String,
 ) {
@@ -1468,7 +1468,7 @@ pub(super) fn spawn_socket_supervisor(
     socket: WebSocket,
     socket_task: SocketTaskGuard,
     addr: SocketAddr,
-    token_binding: Option<TokenBindingHandshake>,
+    token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
     request_id: String,
 ) -> tokio::task::JoinHandle<()> {
@@ -1543,7 +1543,7 @@ where
 struct SocketArgs {
     socket: WebSocket,
     addr: SocketAddr,
-    token_binding: Option<TokenBindingHandshake>,
+    token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
     request_id: String,
 }
@@ -1717,7 +1717,7 @@ async fn handle_socket_supervised(
             // refusal text for both admission refusals.
             Box::pin(refuse_websocket_registration(
                 &mut sender,
-                token_binding.as_ref(),
+                token_binding.as_deref(),
                 addr,
                 err.to_string(),
                 server.config().max_outbound_message_size,
@@ -1744,7 +1744,15 @@ async fn handle_socket_supervised(
                 code,
                 reason: reason.into(),
             }));
-            match tokio::time::timeout(CLOSE_WRITE_TIMEOUT, sender.send(close_frame)).await {
+            // Boxed, as are the supervisor's other once-per-connection steps
+            // below whose state is larger than its wait for the socket tasks:
+            // the wait must not reserve it (#2019).
+            match Box::pin(tokio::time::timeout(
+                CLOSE_WRITE_TIMEOUT,
+                sender.send(close_frame),
+            ))
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     tracing::debug!(
@@ -1804,13 +1812,13 @@ async fn handle_socket_supervised(
     // still receives the challenge before every application message or error.
     if !Box::pin(send_token_binding_challenge(
         &mut sender,
-        token_binding.as_ref(),
+        token_binding.as_deref(),
         addr,
         server.config().max_outbound_message_size,
     ))
     .await
     {
-        server.unregister_client(&player_id).await;
+        Box::pin(server.unregister_client(&player_id)).await;
         return;
     }
     let reconnection_identity = token_binding
@@ -1837,7 +1845,7 @@ async fn handle_socket_supervised(
             ),
             error_code: ErrorCode::UnsupportedProtocolVersion,
         };
-        let send_result = tokio::time::timeout(
+        let send_result = Box::pin(tokio::time::timeout(
             CLOSE_WRITE_TIMEOUT,
             send_immediate_server_message(
                 &mut sender,
@@ -1845,13 +1853,13 @@ async fn handle_socket_supervised(
                 server.config().max_outbound_message_size,
                 &server.metrics(),
             ),
-        )
+        ))
         .await;
         if let Ok(Err(error)) = &send_result {
-            handle_immediate_send_error(&mut sender, error).await;
+            Box::pin(handle_immediate_send_error(&mut sender, error)).await;
         }
         let _ = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, sender.close()).await;
-        server.unregister_client(&player_id).await;
+        Box::pin(server.unregister_client(&player_id)).await;
         return;
     }
 
@@ -2311,7 +2319,12 @@ async fn handle_socket_supervised(
                             // cancel-safe, so losing this race costs nothing.
                             () = async {
                                 match pending_flush_deadline {
-                                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                    // Boxed: a deadline waits only while a report
+                                    // does, so an idle connection's task must not
+                                    // reserve a timer for it (#2019).
+                                    Some(deadline) => {
+                                        Box::pin(tokio::time::sleep_until(deadline)).await;
+                                    }
                                     None => std::future::pending().await,
                                 }
                             } => {
@@ -2342,7 +2355,10 @@ async fn handle_socket_supervised(
                             }
                             received = async {
                                 if batching_enabled {
-                                    rx.recv_batched(batch_size, batch_interval).await
+                                    // Boxed: batching is off by default, and its
+                                    // receive holds a batch timer that a connection
+                                    // without batching must not reserve (#2019).
+                                    Box::pin(rx.recv_batched(batch_size, batch_interval)).await
                                 } else {
                                     rx.recv().await
                                 }
@@ -2448,7 +2464,7 @@ async fn handle_socket_supervised(
     supervision.socket_tasks[0] = Some(send_task);
 
     // Handle incoming messages
-    let token_binding_for_receive = token_binding.clone();
+    let token_binding_for_receive = token_binding;
     let server_clone = server.clone();
     let effective_player_id_for_receive = Arc::clone(&effective_player_id);
     let lifecycle_for_receive = Arc::clone(&connection_lifecycle);
@@ -2616,7 +2632,7 @@ async fn handle_socket_supervised(
                         }
 
                         let client_message =
-                            match parse_client_text_frame(&text, token_binding_for_receive.as_ref()) {
+                            match parse_client_text_frame(&text, token_binding_for_receive.as_deref()) {
                                 Ok(message) => message,
                                 Err(err) => {
                                     tracing::warn!(
@@ -3587,9 +3603,7 @@ async fn handle_socket_supervised(
 
     // Keep the supervisor alive through the other half's bounded teardown.
     // The wrapper joins that half and the optional tickers.
-    server
-        .unregister_client_with_lifecycle(connection_lifecycle)
-        .await;
+    Box::pin(server.unregister_client_with_lifecycle(connection_lifecycle)).await;
 }
 
 #[cfg(test)]
@@ -5210,27 +5224,29 @@ mod tests {
     /// for everything it awaits inline, and an `async fn` for its arguments, so
     /// these tasks box their large, brief awaits (the write path, the Ping
     /// write, the handling of each received frame, the Authenticate step, the
-    /// close sequence, the setup steps and each Ping probe), the supervisor
-    /// takes its arguments in a box, and the writer's sojourn guard takes its
-    /// timer pinned (#2019). The receive task boxes a whole frame, not each
-    /// handler: a frame's own locals live across its handler's awaits, and a
-    /// box per handler would leave them in the task's state.
+    /// close sequence, the setup and teardown steps, each Ping probe, and the
+    /// batch receive and report flush timer that most connections never use),
+    /// the supervisor takes its arguments in a box, the token-binding
+    /// handshake is boxed, and the writer's sojourn guard takes its timer
+    /// pinned (#2019). The receive task boxes a whole frame, not each handler:
+    /// a frame's own locals live across its handler's awaits, and a box per
+    /// handler would leave them in the task's state.
     ///
     /// The ceilings are for test builds, which make larger futures than release
     /// builds. With every await inline, a test build made the supervisor, send
     /// and receive futures 14,200, 6,648 and 4,736 bytes, with the first boxes
     /// 7,216, 2,128 and 2,800 bytes, and with a box per handler 4,832, 1,928
-    /// and 1,648 bytes. Now they are 3,904, 1,752 and 896 bytes, and the Ping
-    /// task's is 360 bytes. A release build makes them about 1,160, 1,448, 768
-    /// and 352 bytes.
+    /// and 1,648 bytes. Now they are 3,368, 1,544 and 800 bytes, and the Ping
+    /// task's is 360 bytes. A release build with the pinned toolchain makes
+    /// them 928, 1,448, 672 and 352 bytes.
     #[tokio::test(flavor = "multi_thread")]
     #[cfg(signal_fish_repository_tests)]
     #[cfg_attr(miri, ignore)]
     async fn long_lived_connection_task_futures_stay_small() {
         const CEILINGS: [(LongLivedTask, usize); 4] = [
-            (LongLivedTask::Supervisor, 4_500),
-            (LongLivedTask::Send, 2_000),
-            (LongLivedTask::Receive, 1_050),
+            (LongLivedTask::Supervisor, 3_900),
+            (LongLivedTask::Send, 1_800),
+            (LongLivedTask::Receive, 920),
             (LongLivedTask::Ping, 420),
         ];
         tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
