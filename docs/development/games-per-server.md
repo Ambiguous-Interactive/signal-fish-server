@@ -52,6 +52,11 @@ Slice #2015 extends the capacity runner for this campaign. One cell is these
 - `ROOMS`, `PLAYERS`, `RATE_PER_SENDER`, `PAYLOAD_BYTES=256`,
   `PAYLOAD_SHAPE` (`float-heavy` for G4, else `padding`),
   `SEND_ALIGNMENT=tick-aligned`, `ENCODING=v3-json`, `CLASS=reliable`.
+- `SEND_ALIGNMENT=tick-spread` (#2016) keeps the senders of a room on one
+  tick, as `tick-aligned` does, but draws each room's phase below the whole
+  period instead of below a tenth of it. At 1 Hz, the GI rooms' ticks then
+  cover each second instead of its first 100 ms, as lobbies that start at
+  independent times do. The registered GI cell keeps `tick-aligned`.
 - `ROOMS` goes up to 34,696. Rooms from 1,000 use room codes that start
   with a letter. Room-replacement churn still needs 999 rooms or fewer.
 - `PREPARE_ROOMS`: rooms that connect and join at the same time before the

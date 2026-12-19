@@ -607,6 +607,16 @@ fn jitter_bound_micros(period_micros: u64) -> u64 {
     (period_micros / 10).max(1)
 }
 
+/// The bound of every send offset of one alignment. A room phase is one
+/// offset for each send of the room, so it never reorders a sender's own
+/// schedule: `TickSpread` draws it below the whole period.
+fn offset_bound_micros(alignment: SendAlignment, period_micros: u64) -> u64 {
+    match alignment {
+        SendAlignment::TickSpread => period_micros.max(1),
+        SendAlignment::Jittered | SendAlignment::TickAligned => jitter_bound_micros(period_micros),
+    }
+}
+
 /// Seed salt for the tick-aligned room phase stream. It is distinct from the
 /// sender and churn salts, so no two streams share draws.
 const ROOM_PHASE_SALT: u64 = 0x7A11_C0DE_0000_0001;
@@ -684,7 +694,7 @@ fn sender_timing(
     // The last send's slot is below the measured slots' end, so the run
     // clock check covers every measured slot.
     let measured_slots = config.measured_slots_for(player);
-    let jitter_bound = jitter_bound_micros(period);
+    let offset_bound = offset_bound_micros(config.send_alignment, period);
     let total = warmup_sends
         .checked_add(measured_sends)
         .ok_or_else(|| "scheduled send count overflows".to_string())?;
@@ -697,11 +707,11 @@ fn sender_timing(
         period
             .checked_mul(measured_slots)
             .and_then(|span| warmup_micros.checked_add(span))
-            .and_then(|last| last.checked_add(jitter_bound - 1))
+            .and_then(|last| last.checked_add(offset_bound - 1))
             .ok_or_else(|| "scheduled send time overflows the run clock".to_string())?;
     } else {
         warmup_micros
-            .checked_add(jitter_bound - 1)
+            .checked_add(offset_bound - 1)
             .ok_or_else(|| "warmup send time overflows the run clock".to_string())?;
     }
     let ticks = config.ticks_for(player).map(|(ticks, frames)| TickSlots {
@@ -735,7 +745,7 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     if config.players_per_room < 2 {
         return Err("schedule needs at least two players per room".to_string());
     }
-    let tick_aligned = config.send_alignment == SendAlignment::TickAligned;
+    let tick_aligned = config.send_alignment.is_tick();
     if tick_aligned && config.churn != ChurnSchedule::None {
         return Err(
             "tick-aligned sends need churn none: a churn shift moves a victim off its room tick"
@@ -757,25 +767,30 @@ pub fn build_plans(config: &RunConfig) -> Result<Vec<SenderPlan>, String> {
     let warmup_micros = micros(config.warmup);
     // One timing per player index: every sender has the run's period, or in
     // a payload-model run the period of its role. Jitter and room phase both
-    // stay below the jitter bound, so the overflow checks cover the largest
-    // offset of either alignment.
+    // stay below the alignment's offset bound, so the overflow checks cover
+    // the largest offset of each alignment.
     let timings = (0..config.players_per_room)
         .map(|player| sender_timing(config, player, warmup_micros))
         .collect::<Result<Vec<_>, String>>()?;
-    let jitter_bound = timings
-        .first()
-        .map_or(1, |timing| jitter_bound_micros(timing.period_us));
-    if tick_aligned && config.rooms > 1 && jitter_bound < 2 {
+    let phase_bound = timings.first().map_or(1, |timing| {
+        offset_bound_micros(config.send_alignment, timing.period_us)
+    });
+    if tick_aligned && config.rooms > 1 && phase_bound < 2 {
         let period = config.period_micros();
+        let least = if config.send_alignment == SendAlignment::TickSpread {
+            2
+        } else {
+            20
+        };
         return Err(format!(
-            "tick-aligned rooms need a send period of at least 20 µs (got {period} µs): a \
+            "tick-aligned rooms need a send period of at least {least} µs (got {period} µs): a \
              shorter period leaves one room phase, so every room shares one tick"
         ));
     }
     let capacity = usize::try_from(u64::from(config.rooms) * u64::from(config.players_per_room))
         .map_err(|_| "peer count exceeds this host".to_string())?;
 
-    let room_phases = RoomPhases::new(config.seed, jitter_bound);
+    let room_phases = RoomPhases::new(config.seed, phase_bound);
     let mut plans = Vec::with_capacity(capacity);
     for room in 0..config.rooms {
         let room_phase_us = tick_aligned.then(|| room_phases.phase(room));
@@ -1317,6 +1332,90 @@ mod tests {
                     .map(|send| send.intended_us)
             };
             assert_ne!(first(0), first(1), "seed {seed}: rooms share one tick");
+        }
+    }
+
+    /// #2016: `TickSpread` keeps the senders of a room on one tick, and draws
+    /// the room phases below the whole period. At 1 Hz the rooms' ticks then
+    /// cover the second instead of its first 100 ms. `TickAligned` keeps its
+    /// phases below a tenth of the period.
+    #[test]
+    fn tick_spread_room_phases_span_the_whole_period() {
+        use crate::config::SendAlignment;
+        let mut config = crate::scenario_config(crate::config::Encoding::V3Json);
+        config.rooms = 40;
+        config.players_per_room = 8;
+        config.send_rate_per_sender = 1.0;
+        config.warmup = Duration::from_secs(2);
+        config.duration = Duration::from_secs(3);
+        let period = config.period_micros();
+        let warmup_sends = config.warmup_sends_per_sender();
+        let warmup_us = micros(config.warmup);
+        let base_us = |seq: u64| {
+            if seq < warmup_sends {
+                warmup_us / (warmup_sends + 1) * (seq + 1)
+            } else {
+                warmup_us + period * (seq - warmup_sends + 1)
+            }
+        };
+        let phases_of = |config: &RunConfig| -> Vec<u64> {
+            let plans = build_plans(config).expect("tick plans");
+            (0..config.rooms)
+                .map(|room| {
+                    let members: Vec<_> = plans.iter().filter(|plan| plan.room == room).collect();
+                    let leader: Vec<_> = members[0].sends.iter().collect();
+                    assert!(crate::config::count_u64(leader.len()) > warmup_sends);
+                    for member in &members[1..] {
+                        assert_eq!(member.sends.iter().collect::<Vec<_>>(), leader);
+                    }
+                    let phase = leader[0].intended_us - base_us(0);
+                    for send in &leader {
+                        assert_eq!(send.intended_us, base_us(send.seq) + phase, "{send:?}");
+                    }
+                    phase
+                })
+                .collect()
+        };
+        for seed in 0..8 {
+            config.seed = seed;
+            config.send_alignment = SendAlignment::TickAligned;
+            assert!(phases_of(&config).iter().all(|&phase| phase < period / 10));
+            config.send_alignment = SendAlignment::TickSpread;
+            let mut phases = phases_of(&config);
+            phases.sort_unstable();
+            phases.dedup();
+            assert_eq!(phases.len(), 40, "seed {seed}: rooms share a tick");
+            let (first, last) = (phases[0], phases[phases.len() - 1]);
+            assert!(last < period, "seed {seed}: phase {last} µs");
+            // Golden-ratio steps leave no gap wider than about 2.6 / rooms of
+            // the period (the three-gap theorem).
+            let widest = phases
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .chain([period - last + first])
+                .max()
+                .expect("40 phases");
+            assert!(
+                widest * 40 <= period * 3,
+                "seed {seed}: widest gap {widest} µs"
+            );
+        }
+        config.churn = ChurnSchedule::reconnect_burst_default();
+        assert!(build_run_shape(&config)
+            .expect_err("a churn shift would move a victim off its room tick")
+            .contains("tick-aligned"));
+        // A 1 µs period leaves one phase; 2 µs leaves two.
+        config.churn = ChurnSchedule::None;
+        config.warmup = Duration::ZERO;
+        config.duration = Duration::from_millis(1);
+        config.rooms = 2;
+        for (rate, accepted) in [(1_000_000.0, false), (500_000.0, true)] {
+            config.send_rate_per_sender = rate;
+            let result = build_plans(&config);
+            assert_eq!(result.is_ok(), accepted, "{rate} Hz");
+            if let Err(error) = result {
+                assert!(error.contains("at least 2 µs"), "{error}");
+            }
         }
     }
 

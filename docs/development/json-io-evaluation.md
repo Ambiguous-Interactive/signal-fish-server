@@ -305,6 +305,8 @@ and send float-heavy payloads. #1926 and #1928 use the cells below.
   old per-send jitter and the old timeline. A tick-aligned run refuses churn, because a churn shift moves
   a victim off its room tick. With more than one room it also needs a period
   of at least 20 us, so that rooms can get different phases.
+  `tick-spread` (#2016) is the same with a bound of the whole period, so it
+  needs a period of at least 2 us.
 - `CAPACITY_RUNNER_PAYLOAD_SHAPE=float-heavy`: an `entities` array of
   `{"x","y","z"}` objects fills the payload, and the `padding` string takes the
   remaining bytes. Each value is a whole number of ten-thousandths, so the
