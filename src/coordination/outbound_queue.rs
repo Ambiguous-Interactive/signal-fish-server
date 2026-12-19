@@ -877,6 +877,9 @@ impl QueueState {
     }
 
     fn refresh_capacity_availability(&mut self, lane: Lane) {
+        if lane == Lane::Control {
+            self.release_drained_control_lanes();
+        }
         let capacity = match lane {
             Lane::Legacy | Lane::Data => self.data_capacity,
             Lane::Control => self.control_capacity,
@@ -892,6 +895,19 @@ impl QueueState {
             }
         } else {
             *available_since = None;
+        }
+    }
+
+    /// Control replies and generation barriers are rare, so a lane of them
+    /// that has drained gives its capacity back: four 208-byte rows each,
+    /// which a connection would otherwise hold for its whole life. The data
+    /// and legacy lanes keep theirs, as they refill with each delivery
+    /// (#2019).
+    fn release_drained_control_lanes(&mut self) {
+        for lane in [&mut self.control, &mut self.barriers] {
+            if lane.is_empty() && lane.capacity() > 0 {
+                *lane = VecDeque::new();
+            }
         }
     }
 
@@ -4180,6 +4196,60 @@ mod tests {
             OutboundPayload::Message(message) if matches!(message.as_ref(), ServerMessage::RoomLeft)
         ));
         assert_eq!(message_id(&rx.recv().await.unwrap().unwrap()), 2);
+    }
+
+    #[tokio::test]
+    async fn drained_control_lanes_release_their_capacity() {
+        let (tx, mut rx) = channel(4, 4);
+        tx.set_protocol_version(3);
+        tx.try_enqueue_data(data(1, DeliveryClass::Reliable, None, 1))
+            .unwrap();
+        tx.try_enqueue_transition(Arc::new(ServerMessage::RoomLeft), 1)
+            .unwrap();
+        tx.try_enqueue_control_scoped(message(2), None, 1).unwrap();
+        {
+            let state = rx.shared.state();
+            assert!(state.barriers.capacity() > 0, "the transition is queued");
+            assert!(state.control.capacity() > 0, "the control is queued");
+        }
+        // The barrier lane releases its capacity when the barrier is
+        // received, not when a later control row drains.
+        let mut barrier_received = false;
+        for _ in 0..3 {
+            let item = rx.recv().await.unwrap().unwrap();
+            if matches!(
+                &item.payload,
+                OutboundPayload::Message(message) if matches!(message.as_ref(), ServerMessage::RoomLeft)
+            ) {
+                let state = rx.shared.state();
+                assert_eq!(
+                    state.barriers.capacity(),
+                    0,
+                    "a drained barrier lane keeps capacity"
+                );
+                assert_eq!(state.control.len(), 1, "the control is still queued");
+                barrier_received = true;
+            }
+        }
+        assert!(barrier_received, "the transition was received");
+        {
+            let state = rx.shared.state();
+            assert_eq!(
+                state.control.capacity(),
+                0,
+                "a drained control lane keeps capacity"
+            );
+            assert!(
+                state.data.capacity() > 0,
+                "the data lane keeps its capacity for the next delivery"
+            );
+        }
+
+        // The control-only receive path releases the lane too.
+        tx.try_enqueue_control(message(3)).unwrap();
+        assert!(rx.shared.state().control.capacity() > 0);
+        assert_eq!(message_id(&rx.try_recv_control().unwrap().unwrap()), 3);
+        assert_eq!(rx.shared.state().control.capacity(), 0);
     }
 
     #[tokio::test]

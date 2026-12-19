@@ -43,12 +43,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     of about 84 KB, and the host held 6,640 near-idle 2-player rooms instead of 3,750 (#2014 window 22).
   - A connection's supervisor, send and receive tasks now box the awaits that are large but brief (the write path, the message handlers,
     the close sequence and the setup steps), so a waiting connection no longer reserves their state. Their futures fall from 2,720, 6,512
-    and 4,472 bytes to 2,192, 2,032 and 2,768 bytes in a release build. Each write and each inbound message now makes one more short-lived
-    allocation.
+    and 4,472 bytes to 2,192, 2,032 and 2,768 bytes in a release build. Each boxed handler or write makes one more short-lived allocation
+    when it runs.
   - A connection's Ping ticker hands each probe to its writer through a one-slot mailbox instead of a tokio channel, which allocated a
     32-slot block for each connection. The probes, their deadlines and their close reasons are unchanged.
   - In a local heap profile of 2,000 open connections, the boxed awaits, the 1 KiB read buffer and the mailbox together hold 27.9 KB per
     connection instead of 39.8 KB with a 4 KiB read buffer (32.9 KB with the boxed awaits alone).
+  - axum's upgrade task now ends when it starts the connection's supervisor instead of waiting for it. The supervisor takes its arguments
+    in a box that it frees before its first await, the receive task boxes its Authenticate step and its close sequence, and the writer's
+    sojourn guard no longer stores its timer twice. A queue lane of control replies or generation barriers gives back its capacity when it
+    drains; the data lanes keep theirs. The local heap profile now holds 22.7 KB per connection.
 
 ## [0.16.3] - 2026-12-17
 
