@@ -905,6 +905,50 @@ async fn tick_aligned_float_heavy_run_keeps_exact_bytes_and_replays() {
     );
 }
 
+/// #2016: tick-spread rooms relay through a real server, with room phases
+/// across the whole period. The manifest records the alignment, and replay
+/// rebuilds the spread schedule from it: a manifest edited to
+/// `TickAligned` puts the rooms on other instants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn tick_spread_run_stays_valid_and_replays_its_alignment() {
+    let config = RunConfig {
+        rooms: 3,
+        payload_bytes: 256,
+        send_alignment: config::SendAlignment::TickSpread,
+        ..wire_correctness_config(Encoding::V3Json)
+    };
+    let (outcome, output, _first_attempt) = run_cell_with_host_pause_retry(config).await;
+    let summary = &outcome.summary;
+    assert!(summary.valid, "reasons: {:?}", summary.reasons);
+    assert_eq!(summary.totals.scheduled, summary.totals.sent);
+    assert_eq!(summary.totals.outstanding, 0);
+    let manifest = artifacts::read_manifest(output.path()).expect("read manifest");
+    let recorded = serde_json::to_value(&manifest).expect("manifest JSON");
+    assert_eq!(recorded["config"]["send_alignment"], "TickSpread");
+    let replayed = artifacts::replay(output.path()).expect("replay spread run");
+    assert_eq!(
+        serde_json::to_value(&replayed).expect("replay JSON"),
+        serde_json::to_value(summary).expect("summary JSON")
+    );
+    let mut aligned = recorded.clone();
+    aligned["config"]["send_alignment"] = "TickAligned".into();
+    let manifest_path = output.path().join(artifacts::MANIFEST_FILE);
+    artifacts::write_json(&manifest_path, &aligned).expect("write aligned manifest");
+    let replayed = artifacts::replay(output.path()).expect("replay as tick-aligned");
+    assert!(
+        !replayed.valid,
+        "replay must rebuild the recorded alignment"
+    );
+    assert!(
+        serde_json::to_string(&replayed.reasons)
+            .expect("reasons JSON")
+            .contains("intended_time"),
+        "{:?}",
+        replayed.reasons
+    );
+}
+
 /// A paused generator shows up as scheduled-send latency — the pause lands
 /// in the send lag, not as reduced offered load: every scheduled message is
 /// still emitted, and the run stays valid.

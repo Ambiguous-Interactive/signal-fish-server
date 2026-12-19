@@ -116,6 +116,10 @@ pub enum SendAlignment {
     /// instant. Each room has its own seed-derived phase below a tenth of the
     /// period, so rooms do not share one global tick.
     TickAligned,
+    /// Tick-aligned sends whose room phases span the whole period (#2016),
+    /// as rooms that start at independent times do. At 1 Hz, `TickAligned`
+    /// puts every room's tick in the first 100 ms of each second.
+    TickSpread,
 }
 
 impl SendAlignment {
@@ -123,10 +127,17 @@ impl SendAlignment {
         match raw {
             "jittered" => Ok(SendAlignment::Jittered),
             "tick-aligned" => Ok(SendAlignment::TickAligned),
+            "tick-spread" => Ok(SendAlignment::TickSpread),
             other => Err(format!(
-                "unsupported send alignment {other:?} (expected \"jittered\" or \"tick-aligned\")"
+                "unsupported send alignment {other:?} (expected \"jittered\", \"tick-aligned\" \
+                 or \"tick-spread\")"
             )),
         }
+    }
+
+    /// Whether the senders of a room share each send instant.
+    pub fn is_tick(self) -> bool {
+        matches!(self, SendAlignment::TickAligned | SendAlignment::TickSpread)
     }
 }
 
@@ -1100,7 +1111,7 @@ impl RunConfig {
     /// arm and `PAYLOAD_CORPUS`, and sends each tick of a track as one
     /// batch frame),
     /// `RATE_PER_SENDER`, `SEND_ALIGNMENT` (`jittered` |
-    /// `tick-aligned`), `CLASS`
+    /// `tick-aligned` | `tick-spread`), `CLASS`
     /// (`reliable` | `latest` | `volatile`), `EXPERIMENT`
     /// (`unsupported-format`), `LATEST_KEYS`, `WARMUP_SECS`,
     /// `DURATION_SECS`, `CHURN` (`none` | `reconnect-burst` |
@@ -1580,15 +1591,28 @@ mod receipt_timing_tests {
             SendAlignment::parse("tick-aligned"),
             Ok(SendAlignment::TickAligned)
         );
+        assert_eq!(
+            SendAlignment::parse("tick-spread"),
+            Ok(SendAlignment::TickSpread)
+        );
+        assert!(!SendAlignment::Jittered.is_tick());
+        assert!(SendAlignment::TickAligned.is_tick());
+        assert!(SendAlignment::TickSpread.is_tick());
         assert_eq!(PayloadShape::parse("padding"), Ok(PayloadShape::Padding));
         assert_eq!(
             PayloadShape::parse("float-heavy"),
             Ok(PayloadShape::FloatHeavy)
         );
-        for raw in ["", "tick_aligned", "TickAligned"] {
+        for raw in [
+            "",
+            "tick_aligned",
+            "TickAligned",
+            "tick_spread",
+            "TickSpread",
+        ] {
             assert!(SendAlignment::parse(raw)
                 .unwrap_err()
-                .contains("\"tick-aligned\""));
+                .contains("\"tick-spread\""));
         }
         for raw in ["", "float_heavy", "FloatHeavy"] {
             assert!(PayloadShape::parse(raw)
