@@ -129,15 +129,18 @@ enum LongLivedTask {
     Ping,
 }
 
-/// The size of each long-lived task's future, recorded where it is spawned.
+/// The size of each long-lived task's future, recorded where it is spawned,
+/// for each connection by its peer address. One test process can run several
+/// connections at once, so a test reads only its own connection's sizes.
 #[cfg(all(test, signal_fish_repository_tests))]
-static LONG_LIVED_TASK_FUTURE_BYTES: [std::sync::atomic::AtomicUsize; 4] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<dashmap::DashMap<SocketAddr, [usize; 4]>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
 
 #[cfg(all(test, signal_fish_repository_tests))]
-fn record_long_lived_task_future<F>(task: LongLivedTask, future: &F) {
-    LONG_LIVED_TASK_FUTURE_BYTES[task as usize]
-        .fetch_max(std::mem::size_of_val(future), Ordering::Relaxed);
+fn record_long_lived_task_future<F>(addr: SocketAddr, task: LongLivedTask, future: &F) {
+    let mut sizes = LONG_LIVED_TASK_FUTURE_BYTES.entry(addr).or_default();
+    let size = &mut sizes[task as usize];
+    *size = (*size).max(std::mem::size_of_val(future));
 }
 
 #[cfg(all(test, signal_fish_repository_tests))]
@@ -1497,7 +1500,7 @@ pub(super) fn spawn_socket_supervisor(
             }
         });
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(LongLivedTask::Supervisor, &supervisor);
+    record_long_lived_task_future(addr, LongLivedTask::Supervisor, &supervisor);
     tokio::spawn(supervisor)
 }
 
@@ -1930,8 +1933,9 @@ async fn handle_socket_supervised(
             let initial_state = *probe_states.borrow();
             let mut consumed_generation = initial_state.inbound_generation;
             let mut consumed_outbound_generation = initial_state.outbound_generation;
-            // Start probing after one full configured interval.
-            ticker.tick().await;
+            // Start probing one full interval after this task first runs. The
+            // supervisor made the ticker, and this task can first run late.
+            ticker.restart();
             loop {
                 tokio::select! {
                     reason = ping_task_close.closed() => {
@@ -2097,7 +2101,7 @@ async fn handle_socket_supervised(
             }
         };
         #[cfg(all(test, signal_fish_repository_tests))]
-        record_long_lived_task_future(LongLivedTask::Ping, &ping_future);
+        record_long_lived_task_future(addr, LongLivedTask::Ping, &ping_future);
         supervision.background_tasks[0] = Some(tokio::spawn(ping_future));
     } else {
         drop(ping_task_close);
@@ -2486,7 +2490,7 @@ async fn handle_socket_supervised(
         }
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(LongLivedTask::Send, &send_future);
+    record_long_lived_task_future(addr, LongLivedTask::Send, &send_future);
     let send_task = tokio::spawn(send_future);
 
     supervision.socket_tasks[0] = Some(send_task);
@@ -3568,7 +3572,7 @@ async fn handle_socket_supervised(
         .await;
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(LongLivedTask::Receive, &receive_future);
+    record_long_lived_task_future(addr, LongLivedTask::Receive, &receive_future);
     let receive_task = tokio::spawn(receive_future);
 
     supervision.socket_tasks[1] = Some(receive_task);
@@ -5255,7 +5259,7 @@ mod tests {
         .await;
 
         match test_result {
-            Ok(Ok(())) => {} // Test completed successfully
+            Ok(Ok(_)) => {} // Test completed successfully
             // A failed setup/exchange MUST fail the test loudly — never a silent
             // `return` that lets CI pass while the server never became reachable.
             Ok(Err(error)) => panic!("websocket connection test failed: {error:#}"),
@@ -5305,12 +5309,16 @@ mod tests {
             (LongLivedTask::Receive, 800),
             (LongLivedTask::Ping, 320),
         ];
-        tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
-            .await
-            .expect("connection test timed out after 30 s")
-            .expect("connection test failed");
+        let client_addr =
+            tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
+                .await
+                .expect("connection test timed out after 30 s")
+                .expect("connection test failed");
+        let sizes = *LONG_LIVED_TASK_FUTURE_BYTES
+            .get(&client_addr)
+            .expect("the connection recorded its tasks");
         for (task, ceiling) in CEILINGS {
-            let size = LONG_LIVED_TASK_FUTURE_BYTES[task as usize].load(Ordering::Relaxed);
+            let size = sizes[task as usize];
             assert!(size > 0, "the connection did not spawn its {task:?} task");
             assert!(
                 size <= ceiling,
@@ -5448,7 +5456,9 @@ mod tests {
     // test (the wrapper panics on `Err`). A bare `return` here would let a broken
     // server silently pass CI — the exact regression this shape prevents (and the
     // `tests/loud_test_failures_scan.rs` guard enforces repo-wide).
-    async fn test_websocket_connection_impl() -> anyhow::Result<()> {
+    /// Returns the client socket's address, which the server sees as the
+    /// connection's peer address.
+    async fn test_websocket_connection_impl() -> anyhow::Result<SocketAddr> {
         use anyhow::Context as _;
 
         // Start test server
@@ -5505,7 +5515,7 @@ mod tests {
 
         // Every `?` below must still reach the teardown, so the exchange runs
         // inside its own future and its result is returned after the abort.
-        let exchange: anyhow::Result<()> = async {
+        let exchange: anyhow::Result<SocketAddr> = async {
             // Poll the server until it accepts a WebSocket connection, rather than a
             // fixed startup sleep (zero-flakiness policy, .llm/context-testing.md): a
             // fixed sleep flakes when an oversubscribed runner has not bound the
@@ -5528,6 +5538,10 @@ mod tests {
                     }
                 }
             };
+            let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = ws_stream.get_ref() else {
+                anyhow::bail!("expected a plain TCP test connection");
+            };
+            let client_addr = tcp.local_addr().context("read the client address")?;
             let (mut ws_sender, mut ws_receiver) = ws_stream.split();
 
             // Send join room message
@@ -5564,7 +5578,7 @@ mod tests {
             let server_message: ServerMessage =
                 serde_json::from_str(&text).context("deserialize server message")?;
             match server_message {
-                ServerMessage::RoomJoined(_) => Ok(()),
+                ServerMessage::RoomJoined(_) => Ok(client_addr),
                 ServerMessage::RoomJoinFailed { reason, .. } => {
                     anyhow::bail!("room join failed: {reason}")
                 }

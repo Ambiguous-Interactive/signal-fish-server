@@ -66,7 +66,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     step. The close wait, the watch wait and the Ping tick now keep their receiver once instead of twice, the tasks read the batch
     settings and the Pong timeout where a rare step uses them, and the supervisor keeps only a panic flag after its wait. In a release
     build the supervisor, send, receive and Ping cells fall from 1,152, 1,664, 896 and 512 bytes to 1,024, 1,536, 768 and 384 bytes
-    (512 bytes per connection). The local heap profile now holds 19.8 KB per connection.
+    (512 bytes per connection). The local heap profile now holds 19.8 KB per connection. The supervisor makes the Ping timer, and the
+    Ping task restarts it when it first runs, so the first probe still waits one full interval after the task starts.
   - A queued delivery report is boxed, so each queued row is 112 bytes instead of 208, and the data lanes and the writer's staging queue
     first allocate one row instead of the four that a `VecDeque` takes. They keep their capacity for the connection's life, so an
     active connection holds about 1.5 KB less, and the writer's task cell falls from 1,536 to 1,280 bytes. A delivery report makes one

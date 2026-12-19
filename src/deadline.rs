@@ -29,6 +29,16 @@ impl Interval {
         self.missed_tick_behavior = behavior;
     }
 
+    /// Count the period from now: the next tick is one period after this
+    /// call, not after the timer was made. A period beyond the clock range
+    /// leaves the timer pending.
+    pub(crate) fn restart(&mut self) {
+        self.next = Instant::now().checked_add(self.period);
+        if let Some(next) = self.next {
+            self.delay.as_mut().reset(next);
+        }
+    }
+
     /// Wait for the next tick. Cancel-safe: a canceled wait does not
     /// consume a tick.
     ///
@@ -225,6 +235,28 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// #2019: a connection's Ping task gets its timer from the supervisor and
+    /// can first run late, so it restarts the timer there. The first tick is
+    /// then a full period after the restart, not the rest of a period that
+    /// began when the timer was made.
+    #[tokio::test(start_paused = true)]
+    async fn restart_counts_the_period_from_the_restart() {
+        let mut timer = interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        tokio::time::advance(Duration::from_millis(950)).await;
+        let restarted = Instant::now();
+        timer.restart();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(900), timer.tick())
+                .await
+                .is_err()
+        );
+        assert_eq!(timer.tick().await, restarted + Duration::from_secs(1));
+        let mut overflow = interval(Duration::MAX);
+        overflow.restart();
+        assert!(overflow.next.is_none());
     }
 
     #[tokio::test(start_paused = true)]
