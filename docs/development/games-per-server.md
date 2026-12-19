@@ -947,3 +947,73 @@ the server in a 720 MB memory cgroup.
   rule's limit is too high for the host itself.
 - #2019 stays open for its other items: the ping ticker task, tasks that
   only wait for another task, and the write buffer.
+
+### #2020 writer per-frame work
+
+PR #2090 removed work that the writer did for each frame:
+
+- It polled each write once before it armed the write's deadline timer,
+  while the clock was still before the deadline.
+- It borrowed the server metrics instead of cloning their shared `Arc`.
+- It read a flag instead of taking the queue lock to learn whether an
+  unsupported-format report was pending.
+
+Window 23 swept `main` (arm A) against the PR head (arm B) by the #2014
+code-change rule, in the slice's cells. G32 is the corpus cell with
+`zstd_stream`. G64 and G128 use 256 B padding at 10 Hz with a shared tick,
+in v3-compact without a codec, because `zstd_stream` state for 64 to 128
+players exceeds the generators' memory. Both arms set `irq` on the
+t4g.micro.
+
+| Host | Cell | A | B |
+| --- | --- | --- | --- |
+| t4g.micro | G32 (corpus, `zstd_stream`) | 22 | 20 (−9%) |
+| t4g.micro | G64 | 9 | 9 |
+| t4g.micro | G128 | 2 | 2 |
+| c7g.xlarge | G32 (corpus, `zstd_stream`) | 66 | 72 (+9%) |
+| c7g.xlarge | G64 | 24 | 26 (+8%) |
+| c7g.xlarge | G128 | 5 | 5 |
+
+- The change is not accepted: B is lower in the t4g.micro G32 cell. At 22
+  rooms A passed 3 of 3 runs and B 1 of 3. At 20 rooms B's p99 was 1 to
+  3 ms higher than A's in each pair of runs. The cause is not measured.
+  PR #2090 closed without a merge.
+- Development checks before the window gave B 3.0% to 6.3% less CPU per
+  delivered frame on the c7g.xlarge, with every B run below every A run,
+  and no clear change on the t4g.micro.
+- Network games on the t4g.micro: 10 G32 rooms (about 745 kB per room-second
+  out), and no G64 or G128 room, because one room needs more than 64 Mbit/s
+  out. Without per-tick batching (#2050), the t4g.micro's G32 cell is
+  network-bound below its CPU limit.
+- All 93 runs are valid, every decoded receipt matched its send's digest,
+  and no run is void.
+- A profile of the t4g.micro G32 cell with the `irq` setting puts network
+  per-packet work at 15% of server samples, against 25% in window 19
+  without it. The producer's enqueue for each recipient is 7.7%: the
+  global attempted counter, which it increments under the queue lock, is
+  2.7%, and the queue lock is 1.5%.
+
+### #2021 room-per-core comparison (development)
+
+Development check only, on the window 23 hosts with `main`. It compared
+one server process (A) with one server process per vCPU (B). Each B
+process was pinned to its own CPU, had one tokio worker and its own port,
+and served an equal share of the rooms through its own runner. B's
+processes share no user-space state, so B shows what removing that
+sharing gives. It is not a strict upper bound for a design in one
+process: separate processes also have costs that one process does not
+have, such as a runtime and a listener each.
+
+- t4g.micro G2: no gain. Server CPU was within 1% at 1,064 to 1,288
+  rooms, and B held no more rooms than A.
+- t4g.micro G32: 6% to 13% less server CPU at 18 to 22 rooms. Both arms
+  held 22 rooms, the highest count tested, so the check did not find
+  B's limit.
+- c7g.xlarge G32 at 64 rooms: 17% less server CPU, and p99 32 to 33 ms
+  against 42 to 44 ms.
+- So on the t4g.micro this check gives no sign that room-per-core can
+  reach the #2021 experiment threshold (15% more games in a t4g.micro
+  cell) in G2. In G32 the CPU saving is smaller than that threshold, but
+  the check did not measure B's room limit. #2021 has the proposal to
+  park it for the t4g.micro and to reopen it for hosts with 4 or more
+  vCPUs.
