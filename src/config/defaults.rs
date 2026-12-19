@@ -388,6 +388,12 @@ pub const fn default_max_connections() -> usize {
     10_000
 }
 
+/// The built-in TLS listener holds no TLS buffer while a connection waits
+/// (#2019). `false` uses tokio-rustls's buffered stream.
+pub const fn default_tls_lean_buffers() -> bool {
+    true
+}
+
 pub const fn default_client_auth_mode() -> ClientAuthMode {
     ClientAuthMode::None
 }
