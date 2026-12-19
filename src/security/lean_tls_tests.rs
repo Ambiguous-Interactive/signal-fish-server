@@ -647,4 +647,40 @@ async fn a_slow_reader_keeps_the_output_buffer_bounded() {
         largest <= 4 * 64 * 1024,
         "the output buffer grew to {largest} bytes"
     );
+    // Each byte moves to the front at most once for each byte sent before
+    // it, so the copying stays linear in the bytes written. (The ciphertext
+    // is a little larger than the data; copying for each write would move
+    // about 64 KiB each time.)
+    assert!(
+        server.moved_output <= 2 * total,
+        "the stream moved {} bytes to send {total}",
+        server.moved_output
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn key_update_requests_while_the_server_only_reads_queue_nothing() {
+    let (mut server, mut client) = connected().await;
+    // rustls keeps one KeyUpdate answer until the server writes, so the
+    // requests that come while it only reads add nothing to the output. The
+    // data between them keeps rustls's limit on requests from ending the
+    // connection.
+    for round in 0..200_u16 {
+        client.get_mut().1.refresh_traffic_keys().unwrap();
+        let sent = pattern(10, u8::try_from(round % 250).unwrap());
+        client.write_all(&sent).await.unwrap();
+        client.flush().await.unwrap();
+        let mut received = [0_u8; 10];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received.to_vec(), sent);
+        assert_eq!(server.unsent_len(), 0, "round {round}");
+    }
+    assert_eq!(server.buffered_capacity(), 0);
+    // The one answer goes out ahead of the next data.
+    server.write_all(b"after").await.unwrap();
+    server.flush().await.unwrap();
+    let mut echoed = [0_u8; 5];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"after");
 }

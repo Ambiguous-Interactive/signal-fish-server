@@ -75,6 +75,10 @@ pub struct LeanTlsStream<IO> {
     close_notify_queued: bool,
     /// rustls failed: the stream no longer drives it.
     failed: bool,
+    /// Bytes that [`Self::drop_sent_output`] moved, for the tests' bound on
+    /// the copying.
+    #[cfg(test)]
+    moved_output: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +154,10 @@ impl<IO> LeanTlsStream<IO> {
             self.outgoing.copy_within(sent..len, 0);
             self.outgoing.truncate(len.saturating_sub(sent));
             self.outgoing_sent = 0;
+            #[cfg(test)]
+            {
+                self.moved_output = self.moved_output.saturating_add(len.saturating_sub(sent));
+            }
         }
     }
 
@@ -329,6 +337,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> LeanTlsStream<IO> {
             read_state: ReadState::Open,
             close_notify_queued: false,
             failed: false,
+            #[cfg(test)]
+            moved_output: 0,
         };
         std::future::poll_fn(|cx| stream.poll_handshake(cx)).await?;
         stream.release_idle_input();
