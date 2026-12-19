@@ -1,3 +1,4 @@
+use crate::coordination::lite_watch;
 use crate::coordination::outbound_queue::{
     DataDeliveryMetadata, OutboundReceiver, RecipientWireProfile, WRITTEN_CLASS_ORDER,
 };
@@ -20,7 +21,6 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
-use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::connection::{record_outbound_probe_activity, PingProbeState};
@@ -2431,7 +2431,7 @@ pub(super) fn charge_egress_bytes(
 pub(super) struct SendAccounting<'a> {
     receiver: &'a OutboundReceiver,
     server: &'a Arc<EnhancedGameServer>,
-    ping_probe_state: &'a watch::Sender<PingProbeState>,
+    ping_probe_state: &'a lite_watch::Sender<PingProbeState>,
     player_id: PlayerId,
     class: Option<crate::protocol::DeliveryClass>,
     resolved: bool,
@@ -2446,7 +2446,7 @@ impl<'a> SendAccounting<'a> {
     pub(super) fn new(
         receiver: &'a OutboundReceiver,
         server: &'a Arc<EnhancedGameServer>,
-        ping_probe_state: &'a watch::Sender<PingProbeState>,
+        ping_probe_state: &'a lite_watch::Sender<PingProbeState>,
         player_id: PlayerId,
         class: Option<crate::protocol::DeliveryClass>,
     ) -> Self {
@@ -4160,7 +4160,7 @@ mod tests {
             .await
             .expect("construct accounting-fence test server");
             let (_tx, rx) = channel(4, 4);
-            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
             let from_player = PlayerId::from_u128(3);
             let metadata = DataDeliveryMetadata {
                 class: crate::protocol::DeliveryClass::Reliable,
@@ -4280,7 +4280,7 @@ mod tests {
             None,
         ] {
             let player_id = PlayerId::from_u128(1);
-            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
             let (single_server, _single_tx, single_rx) = tracked_accounting_queue(player_id).await;
             drop(SendAccounting::new(
@@ -4469,7 +4469,7 @@ mod tests {
         .expect("construct unheld-range test server");
         let (tx, rx) = channel(4, 4);
         tx.set_protocol_version(3);
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let room_id = RoomId::from_u128(5);
         let metadata = |sender: u128| DataDeliveryMetadata {
             class: crate::protocol::DeliveryClass::Reliable,

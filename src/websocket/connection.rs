@@ -1,3 +1,4 @@
+use crate::coordination::lite_watch;
 use crate::coordination::outbound_queue::{
     self, OutboundReceiver, OutboundSender, TryEnqueueError, TryReceiveError,
 };
@@ -31,7 +32,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch, RwLock};
+use tokio::sync::{oneshot, RwLock};
 use tokio::time::Instant;
 
 use super::batching::{
@@ -601,7 +602,7 @@ async fn complete_ping_write<F, E>(
     timeout: Duration,
     timeout_reason: CloseReason,
     write: F,
-    probe_state: &watch::Sender<PingProbeState>,
+    probe_state: &lite_watch::Sender<PingProbeState>,
     nonce: u64,
     close_signal: &ConnectionCloseSignal,
     server: &EnhancedGameServer,
@@ -641,7 +642,7 @@ where
 }
 
 fn begin_ping_probe(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     baseline_generation: u64,
     nonce: u64,
     started_at: Instant,
@@ -670,13 +671,13 @@ fn begin_ping_probe(
 /// The ping task reads the state on each tick, and waits for a change only
 /// while a probe is active. Without an active probe, `resolve_ping_probe`
 /// gives `None` whatever else changed, so the update is silent: `borrow`
-/// still sees it, but `watch` skips its wakeup, which costs eight lock and
-/// unlock pairs with no waiter.
+/// still sees it, but the channel skips its wakeup, which locks the wait list
+/// with no waiter in it.
 const fn probe_waiter_needs_wake(state: &PingProbeState) -> bool {
     state.active.is_some()
 }
 
-fn record_inbound_probe_activity(state: &watch::Sender<PingProbeState>, received_at: Instant) {
+fn record_inbound_probe_activity(state: &lite_watch::Sender<PingProbeState>, received_at: Instant) {
     state.send_if_modified(|current| {
         current.inbound_generation = current.inbound_generation.wrapping_add(1);
         current.inbound_processing = true;
@@ -690,7 +691,7 @@ fn record_inbound_probe_activity(state: &watch::Sender<PingProbeState>, received
 }
 
 pub(super) fn record_outbound_probe_activity(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     completed_at: Instant,
 ) {
     state.send_if_modified(|current| {
@@ -705,11 +706,11 @@ pub(super) fn record_outbound_probe_activity(
 }
 
 struct InboundProbeActivityGuard {
-    state: watch::Sender<PingProbeState>,
+    state: lite_watch::Sender<PingProbeState>,
 }
 
 impl InboundProbeActivityGuard {
-    fn begin(state: &watch::Sender<PingProbeState>, received_at: Instant) -> Self {
+    fn begin(state: &lite_watch::Sender<PingProbeState>, received_at: Instant) -> Self {
         record_inbound_probe_activity(state, received_at);
         Self {
             state: state.clone(),
@@ -731,7 +732,7 @@ impl Drop for InboundProbeActivityGuard {
 }
 
 fn try_record_matching_pong(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     nonce: u64,
     received_at: Instant,
 ) -> bool {
@@ -750,7 +751,7 @@ fn try_record_matching_pong(
     recorded
 }
 
-fn clear_ping_probe(state: &watch::Sender<PingProbeState>, nonce: u64) {
+fn clear_ping_probe(state: &lite_watch::Sender<PingProbeState>, nonce: u64) {
     state.send_if_modified(|current| {
         if current.active.is_some_and(|active| active.nonce == nonce) {
             current.active = None;
@@ -762,7 +763,7 @@ fn clear_ping_probe(state: &watch::Sender<PingProbeState>, nonce: u64) {
 }
 
 fn resolve_ping_probe(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     nonce: u64,
     deadline_at: Instant,
     deadline_reached: bool,
@@ -1038,7 +1039,7 @@ async fn finalize_closed_connection(
     player_id: &PlayerId,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
-    ping_probe_state: &watch::Sender<PingProbeState>,
+    ping_probe_state: &lite_watch::Sender<PingProbeState>,
     max_sojourn: Duration,
 ) {
     let mut terminal_reason = reason;
@@ -1685,7 +1686,7 @@ async fn handle_socket_supervised(
     // One coalescing O(1) state connects ticker, writer, and reader. It records
     // inbound activity before application handling can block, and retains only
     // the first evidence for the single active probe.
-    let (ping_probe_state_tx, ping_probe_state_rx) = watch::channel(PingProbeState::default());
+    let (ping_probe_state_tx, ping_probe_state_rx) = lite_watch::channel(PingProbeState::default());
     let ping_probe_state_for_send = ping_probe_state_tx.clone();
     let server_ping_interval_secs = server.config().websocket_config.server_ping_interval_secs;
     let ping_probe_state_for_receive =
@@ -4520,7 +4521,7 @@ mod tests {
             ] {
                 let server = test_server().await;
                 let (close, close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 let nonce = 7;
                 let started_at = Instant::now();
                 assert_eq!(begin_ping_probe(&probe_state, 0, nonce, started_at), Ok(()));
@@ -4583,7 +4584,7 @@ mod tests {
     async fn ping_write_completes_strictly_before_deadline_and_keeps_probe_active() {
         let server = test_server().await;
         let (close, close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let nonce = 7;
         let started_at = Instant::now();
         assert_eq!(begin_ping_probe(&probe_state, 0, nonce, started_at), Ok(()));
@@ -4622,7 +4623,7 @@ mod tests {
     async fn ping_socket_error_clears_probe_and_requests_policy_reason() {
         let server = test_server().await;
         let (close, close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let nonce = 7;
         let started_at = Instant::now();
         assert_eq!(begin_ping_probe(&probe_state, 0, nonce, started_at), Ok(()));
@@ -4652,7 +4653,7 @@ mod tests {
 
     #[test]
     fn ping_probe_state_distinguishes_skip_pong_activity_and_timeout() {
-        let (state, _updates) = watch::channel(PingProbeState::default());
+        let (state, _updates) = lite_watch::channel(PingProbeState::default());
         let started_at = Instant::now();
         let deadline_at = started_at + Duration::from_millis(10);
 
@@ -4701,7 +4702,7 @@ mod tests {
     /// silently; activity during a probe still wakes the waiter.
     #[test]
     fn probe_activity_wakes_the_ping_task_only_during_a_probe() {
-        let (state, mut updates) = watch::channel(PingProbeState::default());
+        let (state, mut updates) = lite_watch::channel(PingProbeState::default());
         let at = Instant::now();
 
         let activity = InboundProbeActivityGuard::begin(&state, at);
@@ -4729,7 +4730,7 @@ mod tests {
 
     #[test]
     fn ping_probe_deadline_is_inclusive_and_late_evidence_cannot_satisfy_it() {
-        let (state, _updates) = watch::channel(PingProbeState::default());
+        let (state, _updates) = lite_watch::channel(PingProbeState::default());
         let started_at = Instant::now();
         let deadline_at = started_at + Duration::from_millis(5);
 
@@ -5287,7 +5288,7 @@ mod tests {
             server.has_active_socket_tasks(),
             "the accepted HTTP upgrade must count before the socket handler starts"
         );
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let drain = {
             let server = Arc::clone(&server);
             tokio::spawn(async move {
@@ -5864,7 +5865,7 @@ mod tests {
         server: &Arc<EnhancedGameServer>,
     ) -> Result<(), QueueWriteError> {
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         crate::websocket::batching::send_coalesced(
             &mut pair.server_sink,
             batcher,
@@ -5898,7 +5899,7 @@ mod tests {
         let mut batcher = MessageBatcher::new(1, 1);
         transport.writes.store(0, Ordering::Release);
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         crate::websocket::batching::send_coalesced(
             &mut pair.server_sink,
@@ -6028,7 +6029,7 @@ mod tests {
         let mut batcher = MessageBatcher::new(1, 1);
         let (close_signal, close_listener) = ConnectionCloseSignal::channel();
         let write_started_at = Instant::now();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -6151,7 +6152,7 @@ mod tests {
             );
             if too_large {
                 let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 let rejected = send_queued(
                     &mut pair.server_sink,
                     staged,
@@ -6229,7 +6230,7 @@ mod tests {
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         let first = rx.try_recv().expect("select seq 1");
         coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
@@ -6379,7 +6380,7 @@ mod tests {
         server: &Arc<EnhancedGameServer>,
         close_signal: &ConnectionCloseSignal,
     ) -> Result<(), QueueWriteError> {
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         write_live_selection(
             &mut pair.server_sink,
             batcher,
@@ -6726,7 +6727,7 @@ mod tests {
         batcher.queue(staged);
         let mut pair = UpgradedSocketPair::connect().await;
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         send_batch(
             &mut pair.server_sink,
@@ -6821,7 +6822,7 @@ mod tests {
         assert_eq!(rx.len(), 0, "seq 2 and 3 joined the write");
 
         close_signal.request_close(CloseReason::Unregistered);
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         finalize_closed_connection(
             &mut pair.server_sink,
             &mut rx,
@@ -6884,7 +6885,7 @@ mod tests {
             let first = rx.try_recv().expect("select seq 1");
             let mut batcher = MessageBatcher::new(1, 1);
             let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
             crate::websocket::batching::send_coalesced(
                 &mut pair.server_sink,
@@ -6968,7 +6969,7 @@ mod tests {
         // a gap-free prefix of the batch, never seq 17 or 18.
         transport.parked.store(false, Ordering::Release);
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         finalize_closed_connection(
             &mut pair.server_sink,
             &mut rx,
@@ -7967,7 +7968,7 @@ mod tests {
                 }
 
                 let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 if abandoned_in_flight {
                     // Cancel the selected first payload before the sink accepts it.
                     // The queue now starts at seq 2, which cannot legally reach the
@@ -8164,7 +8165,7 @@ mod tests {
             }
             panic!("server must send a coded close");
         });
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(
             &mut server_sink,
@@ -8272,7 +8273,7 @@ mod tests {
         }
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
@@ -8715,7 +8716,7 @@ mod tests {
             let (tx, mut rx) = crate::coordination::outbound_queue::channel(4, 1);
             tx.set_protocol_version(3);
             let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
             let player_id = PlayerId::from_u128(9);
             let mut batcher = MessageBatcher::new(4, 1);
             tokio::time::pause();
@@ -8873,7 +8874,7 @@ mod tests {
             crate::coordination::outbound_queue::channel_with_metrics(4, 1, server.metrics());
         tx.set_protocol_version(3);
         let (close_signal, _listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
         tokio::time::pause();
         let budget = Duration::from_millis(20);
         tx.try_enqueue_data(class_ledger_data(
@@ -8939,7 +8940,7 @@ mod tests {
                 crate::coordination::outbound_queue::channel_with_metrics(4, 1, server.metrics());
             tx.set_protocol_version(3);
             let (close_signal, _listener) = ConnectionCloseSignal::channel();
-            let (probe_state, _updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
             let mut pair = UpgradedSocketPair::connect_with_small_client_recv_buffer(Some(
                 CLIENT_CLAMPED_RECV_BUFFER_BYTES,
             ))
@@ -9049,7 +9050,7 @@ mod tests {
         player_id: &PlayerId,
         server: &Arc<EnhancedGameServer>,
         close_signal: &ConnectionCloseSignal,
-        probe_state: &watch::Sender<PingProbeState>,
+        probe_state: &lite_watch::Sender<PingProbeState>,
         pressure_frames: usize,
         expected_abandoned: u64,
     ) {
@@ -9192,7 +9193,7 @@ mod tests {
         .expect("control lane has capacity");
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         send_batch(
             &mut pair.server_sink,
@@ -9420,7 +9421,7 @@ mod tests {
                 }
 
                 let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 let mut pair = UpgradedSocketPair::connect().await;
 
                 let queued = Arc::new(message.clone());
@@ -9536,7 +9537,7 @@ mod tests {
         );
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(
@@ -9651,7 +9652,7 @@ mod tests {
         tx.set_protocol_version(2);
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(
@@ -9736,7 +9737,7 @@ mod tests {
         let server = test_server().await;
         let player_id = PlayerId::from_u128(9);
         let (_tx, mut rx) = crate::coordination::outbound_queue::channel(16, 16);
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         // The client clamps SO_RCVBUF tiny before connecting and then never
         // reads, so the server's socket buffers saturate inside the very first
@@ -9880,7 +9881,7 @@ mod tests {
         drop(tx);
 
         let (close_signal, _listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(
