@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use super::connection::handle_socket;
+use super::connection::spawn_socket_supervisor;
 use super::token_binding::{
     client_token_binding_offer, negotiate_token_binding, TokenBindingProtocolOffer,
 };
@@ -356,14 +356,17 @@ async fn websocket_handler_with_default(
             );
         })
         .on_upgrade(move |socket| {
-            handle_socket(
+            // Detached: the supervisor serves the socket to its end, and
+            // axum's upgrade task ends here instead of waiting for it (#2019).
+            drop(spawn_socket_supervisor(
                 socket,
                 socket_task,
                 addr,
                 binding_session,
                 default_protocol_version,
                 socket_request_id,
-            )
+            ));
+            std::future::ready(())
         });
     finish_upgrade_response(
         &server,
