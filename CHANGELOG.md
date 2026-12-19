@@ -42,8 +42,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     the close sequence and the setup steps), so a waiting connection no longer reserves their state. Their futures fall from 2,720, 6,192
     and 4,128 bytes to 2,192, 1,784 and 2,512 bytes in a release build. Each write and each inbound message now makes one more short-lived
     allocation.
-  - In a local heap profile of 2,000 open connections, the boxed awaits and the 1 KiB read buffer together hold 29.5 KB per connection
-    instead of 39.8 KB with a 4 KiB read buffer (32.9 KB with the boxed awaits alone).
+  - A connection's Ping ticker hands each probe to its writer through a one-slot mailbox instead of a tokio channel, which allocated a
+    32-slot block for each connection. The probes, their deadlines and their close reasons are unchanged.
+  - In a local heap profile of 2,000 open connections, the boxed awaits, the 1 KiB read buffer and the mailbox together hold 27.9 KB per
+    connection instead of 39.8 KB with a 4 KiB read buffer (32.9 KB with the boxed awaits alone).
 
 ## [0.16.3] - 2026-12-17
 

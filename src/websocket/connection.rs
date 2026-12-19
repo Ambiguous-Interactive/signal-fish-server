@@ -31,13 +31,14 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch, RwLock};
+use tokio::sync::{oneshot, watch, RwLock};
 use tokio::time::Instant;
 
 use super::batching::{
     classify_send_error, complete_selected_write, guard_reliable_sojourn, send_batch, send_queued,
     write_live_selection, MessageBatcher, QueueWriteError, WritePhase,
 };
+use super::ping_mailbox::ping_mailbox;
 use super::sending::{
     send_immediate_server_message, write_pending_unsupported_report, ImmediateSendError,
 };
@@ -1616,8 +1617,10 @@ async fn handle_socket_supervised(
 
     // Socket-internal ping commands are deliberately separate from both
     // application delivery lanes. At most one probe is outstanding, so one
-    // slot is sufficient and cannot accumulate stale probes.
-    let (ping_command_tx, mut ping_command_rx) = mpsc::channel::<ServerPingCommand>(1);
+    // slot is sufficient and cannot accumulate stale probes. A one-slot
+    // mailbox holds about 1.8 KB less per connection than a tokio channel in
+    // a local heap profile (#2019).
+    let (ping_command_tx, mut ping_command_rx) = ping_mailbox::<ServerPingCommand>();
     // One coalescing O(1) state connects ticker, writer, and reader. It records
     // inbound activity before application handling can block, and retains only
     // the first evidence for the single active probe.
@@ -3693,7 +3696,7 @@ mod tests {
                 .expect("old frame did not reach receive pause");
             server.unregister_client(&old_id).await;
 
-            let (replacement_tx, mut replacement_rx) = mpsc::channel(16);
+            let (replacement_tx, mut replacement_rx) = tokio::sync::mpsc::channel(16);
             let transient_id = server
                 .register_client(replacement_tx, "127.0.0.1:48180".parse().unwrap())
                 .await
@@ -3725,7 +3728,7 @@ mod tests {
                 } if *player_id == old_id
             ));
             match replacement_rx.try_recv() {
-                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
                 other => panic!("unexpected message after reconnect baseline: {other:?}"),
             }
 
@@ -3736,7 +3739,7 @@ mod tests {
                 .await
                 .expect("old frame did not finish");
             match replacement_rx.try_recv() {
-                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
                 other => panic!("old frame affected replacement: {stale_frame:?}, {other:?}"),
             }
             assert_eq!(
