@@ -4212,16 +4212,28 @@ mod tests {
             assert!(state.barriers.capacity() > 0, "the transition is queued");
             assert!(state.control.capacity() > 0, "the control is queued");
         }
+        // The barrier lane releases its capacity when the barrier is
+        // received, not when a later control row drains.
+        let mut barrier_received = false;
         for _ in 0..3 {
-            rx.recv().await.unwrap().unwrap();
+            let item = rx.recv().await.unwrap().unwrap();
+            if matches!(
+                &item.payload,
+                OutboundPayload::Message(message) if matches!(message.as_ref(), ServerMessage::RoomLeft)
+            ) {
+                let state = rx.shared.state();
+                assert_eq!(
+                    state.barriers.capacity(),
+                    0,
+                    "a drained barrier lane keeps capacity"
+                );
+                assert_eq!(state.control.len(), 1, "the control is still queued");
+                barrier_received = true;
+            }
         }
+        assert!(barrier_received, "the transition was received");
         {
             let state = rx.shared.state();
-            assert_eq!(
-                state.barriers.capacity(),
-                0,
-                "a drained barrier lane keeps capacity"
-            );
             assert_eq!(
                 state.control.capacity(),
                 0,

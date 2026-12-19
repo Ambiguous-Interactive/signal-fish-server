@@ -4360,12 +4360,23 @@ mod tests {
             std::mem::size_of_val(&*operation) >= OPERATION_BYTES,
             "the operation must hold its buffer across the await"
         );
+        // A large expiry too, so a guard that stores its expiry future by
+        // value fails the ceiling.
+        let mut expiry = std::pin::pin!(async {
+            let held = [0_u8; OPERATION_BYTES];
+            std::future::pending::<()>().await;
+            std::hint::black_box(held);
+        });
+        assert!(
+            std::mem::size_of_val(&*expiry) >= OPERATION_BYTES,
+            "the expiry must hold its buffer across the await"
+        );
 
         // One statement per helper: each future and its borrow end there.
         let run_until_close_size =
             std::mem::size_of_val(&run_until_close(&mut close, operation.as_mut()));
         let guard_size = std::mem::size_of_val(&guard_reliable_sojourn(
-            std::pin::pin!(std::future::pending::<()>()),
+            expiry.as_mut(),
             operation.as_mut(),
             &player_id,
             &server,
