@@ -109,6 +109,26 @@ fn arm_receive_ownership_pause(player_id: PlayerId) -> Arc<ReceiveOwnershipPause
     pause
 }
 
+/// A connection's tasks that live as long as the connection (#2019).
+#[cfg(all(test, signal_fish_repository_tests))]
+#[derive(Clone, Copy, Debug)]
+enum LongLivedTask {
+    Supervisor,
+    Send,
+    Receive,
+}
+
+/// The size of each long-lived task's future, recorded where it is spawned.
+#[cfg(all(test, signal_fish_repository_tests))]
+static LONG_LIVED_TASK_FUTURE_BYTES: [std::sync::atomic::AtomicUsize; 3] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
+#[cfg(all(test, signal_fish_repository_tests))]
+fn record_long_lived_task_future<F>(task: LongLivedTask, future: &F) {
+    LONG_LIVED_TASK_FUTURE_BYTES[task as usize]
+        .fetch_max(std::mem::size_of_val(future), Ordering::Relaxed);
+}
+
 #[cfg(all(test, signal_fish_repository_tests))]
 static WRITER_SELECTION_PAUSES: std::sync::LazyLock<
     dashmap::DashMap<PlayerId, Arc<WriterSelectionPause>>,
@@ -1413,14 +1433,17 @@ pub(super) async fn handle_socket(
     // The socket supervisor owns registration and both socket halves. Keep
     // its lifetime intact if the caller stops waiting, as room transactions
     // can still be committing when that caller is canceled.
-    let task = tokio::spawn(handle_socket_owned(
+    let supervisor = handle_socket_owned(
         socket,
         socket_task,
         addr,
         token_binding,
         default_protocol_version,
         request_id,
-    ));
+    );
+    #[cfg(all(test, signal_fish_repository_tests))]
+    record_long_lived_task_future(LongLivedTask::Supervisor, &supervisor);
+    let task = tokio::spawn(supervisor);
     if let Err(error) = task.await {
         tracing::error!(
             panicked = error.is_panic(),
@@ -1607,10 +1630,16 @@ async fn handle_socket_supervised(
     // Keep a clone of tx for sending auth responses
     let tx_clone = tx.clone();
 
-    // Register client with server
-    let player_id = match server
-        .register_classified_client_with_close(tx.clone(), close_signal.clone(), addr)
-        .await
+    // Register client with server. This supervisor lives as long as the
+    // connection, so its one-time setup awaits (registration, refusal and the
+    // token-binding challenge) are boxed and do not reserve state for the
+    // connection's whole life (#2019).
+    let player_id = match Box::pin(server.register_classified_client_with_close(
+        tx.clone(),
+        close_signal.clone(),
+        addr,
+    ))
+    .await
     {
         Ok(player_id) => player_id,
         Err(
@@ -1619,14 +1648,14 @@ async fn handle_socket_supervised(
         ) => {
             // The error's Display is the single source of the client-facing
             // refusal text for both admission refusals.
-            refuse_websocket_registration(
+            Box::pin(refuse_websocket_registration(
                 &mut sender,
                 token_binding.as_ref(),
                 addr,
                 err.to_string(),
                 server.config().max_outbound_message_size,
                 &server.metrics(),
-            )
+            ))
             .await;
             return;
         }
@@ -1706,12 +1735,12 @@ async fn handle_socket_supervised(
 
     // Registration remains the admission boundary, but a token-bound client
     // still receives the challenge before every application message or error.
-    if !send_token_binding_challenge(
+    if !Box::pin(send_token_binding_challenge(
         &mut sender,
         token_binding.as_ref(),
         addr,
         server.config().max_outbound_message_size,
-    )
+    ))
     .await
     {
         server.unregister_client(&player_id).await;
@@ -2074,7 +2103,7 @@ async fn handle_socket_supervised(
     let trace_for_output = trace;
     #[cfg(feature = "trace-validation")]
     let trace_output_for_send = trace_output;
-    let send_task = tokio::spawn(async move {
+    let send_future = async move {
         let config = server_clone.config();
         let batching_enabled = config.websocket_config.enable_batching;
         let batch_size = config.websocket_config.batch_size;
@@ -2205,14 +2234,16 @@ async fn handle_socket_supervised(
                             } => {
                                 let current_player_id =
                                     *effective_player_id_for_send.read().await;
-                                match write_idle_unsupported_report(
+                                // Boxed: an idle connection's task must not
+                                // reserve this write's state (#2019).
+                                match Box::pin(write_idle_unsupported_report(
                                     &mut sender,
                                     &rx,
                                     &current_player_id,
                                     &server_clone,
                                     &send_task_close_signal,
                                     max_sojourn,
-                                )
+                                ))
                                 .await
                                 {
                                     Ok(true) => {
@@ -2236,7 +2267,10 @@ async fn handle_socket_supervised(
                         };
                         match received {
                             Ok(Some(message)) => {
-                                if write_live_selection(
+                                // Boxed: the write path's state is several
+                                // KiB, and an idle connection's task would
+                                // otherwise reserve it while it waits (#2019).
+                                if Box::pin(write_live_selection(
                                     &mut sender,
                                     &mut batcher,
                                     &mut rx,
@@ -2246,7 +2280,7 @@ async fn handle_socket_supervised(
                                     &send_task_close_signal,
                                     &ping_probe_state_for_send,
                                     max_sojourn,
-                                )
+                                ))
                                 .await
                                 .is_err()
                                 {
@@ -2292,7 +2326,9 @@ async fn handle_socket_supervised(
         }
         let reason = resolve_final_close_reason(close_request.flatten(), &send_task_close);
         let current_player_id = *effective_player_id_for_send.read().await;
-        finalize_closed_connection(
+        // Boxed: the close sequence runs once per connection, and its state
+        // would otherwise be reserved for the connection's whole life (#2019).
+        Box::pin(finalize_closed_connection(
             &mut sender,
             &mut rx,
             &mut batcher,
@@ -2302,7 +2338,7 @@ async fn handle_socket_supervised(
             &send_task_close_signal,
             &ping_probe_state_for_send,
             max_sojourn,
-        )
+        ))
         .await;
 
         // Cleanup when send task ends
@@ -2321,7 +2357,10 @@ async fn handle_socket_supervised(
                 }
             }
         }
-    });
+    };
+    #[cfg(all(test, signal_fish_repository_tests))]
+    record_long_lived_task_future(LongLivedTask::Send, &send_future);
+    let send_task = tokio::spawn(send_future);
 
     supervision.socket_tasks[0] = Some(send_task);
 
@@ -2333,7 +2372,11 @@ async fn handle_socket_supervised(
     let auth_timeout_secs = server.config().websocket_config.auth_timeout_secs;
     let close_signal_for_receive = close_signal.clone();
     let request_id_for_receive = request_id;
-    let receive_task = tokio::spawn(async move {
+    // This task lives as long as the connection. Its message handlers, queued
+    // replies and error replies are boxed where they are awaited, so an idle
+    // connection does not reserve their state while it waits for a frame
+    // (#2019).
+    let receive_future = async move {
         let mut active_player_id = player_id;
         let token_binding = token_binding_for_receive;
         let close_signal = close_signal_for_receive;
@@ -2469,18 +2512,17 @@ async fn handle_socket_supervised(
                             max = max_size,
                             "Message exceeds size limit"
                         );
-                        let _ = server_clone
-                            .send_error_to_player_from_lifecycle(
-                                &active_player_id,
-                                format!(
-                                    "Message too large ({} bytes, max {} bytes)",
-                                    text.len(),
-                                    max_size
-                                ),
-                                Some(ErrorCode::MessageTooLarge),
-                                Arc::clone(&lifecycle_for_receive),
-                            )
-                            .await;
+                        let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
+                            &active_player_id,
+                            format!(
+                                "Message too large ({} bytes, max {} bytes)",
+                                text.len(),
+                                max_size
+                            ),
+                            Some(ErrorCode::MessageTooLarge),
+                            Arc::clone(&lifecycle_for_receive),
+                        ))
+                        .await;
                         continue;
                     }
 
@@ -2510,14 +2552,13 @@ async fn handle_socket_supervised(
                                 }
                                 // Connection stays alive: the rejection notice
                                 // rides the reliable delivery path.
-                                let _ = server_clone
-                                    .send_error_to_player_from_lifecycle(
-                                        &active_player_id,
-                                        err.user_message().to_string(),
-                                        Some(err.error_code()),
-                                        Arc::clone(&lifecycle_for_receive),
-                                    )
-                                    .await;
+                                let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
+                                    &active_player_id,
+                                    err.user_message().to_string(),
+                                    Some(err.error_code()),
+                                    Arc::clone(&lifecycle_for_receive),
+                                ))
+                                .await;
                                 continue;
                             }
                         };
@@ -2630,7 +2671,7 @@ async fn handle_socket_supervised(
                                             {
                                                 break;
                                             }
-                                            let _ = enqueue_connection_message(
+                                            let _ = Box::pin(enqueue_connection_message(
                                                 &tx_clone,
                                                 &close_signal,
                                                 &server_clone,
@@ -2641,7 +2682,7 @@ async fn handle_socket_supervised(
                                                     error_code: ErrorCode::ConnectTokenInvalid,
                                                 },
                                                 "connect token error",
-                                            )
+                                            ))
                                             .await;
                                             continue;
                                         }
@@ -2655,7 +2696,7 @@ async fn handle_socket_supervised(
                                         {
                                             break;
                                         }
-                                        let _ = enqueue_connection_message(
+                                        let _ = Box::pin(enqueue_connection_message(
                                             &tx_clone,
                                             &close_signal,
                                             &server_clone,
@@ -2668,7 +2709,7 @@ async fn handle_socket_supervised(
                                                 error_code: ErrorCode::ConnectTokenRequired,
                                             },
                                             "connect token required",
-                                        )
+                                        ))
                                         .await;
                                         continue;
                                     }
@@ -2701,7 +2742,7 @@ async fn handle_socket_supervised(
                                             {
                                                 break;
                                             }
-                                            let _ = enqueue_connection_message(
+                                            let _ = Box::pin(enqueue_connection_message(
                                                 &tx_clone,
                                                 &close_signal,
                                                 &server_clone,
@@ -2712,7 +2753,7 @@ async fn handle_socket_supervised(
                                                     error_code: ErrorCode::SdkVersionUnsupported,
                                                 },
                                                 "SDK compatibility error",
-                                            )
+                                            ))
                                             .await;
                                             continue;
                                         }
@@ -2749,7 +2790,7 @@ async fn handle_socket_supervised(
                                             {
                                                 break;
                                             }
-                                            let _ = enqueue_connection_message(
+                                            let _ = Box::pin(enqueue_connection_message(
                                                 &tx_clone,
                                                 &close_signal,
                                                 &server_clone,
@@ -2761,7 +2802,7 @@ async fn handle_socket_supervised(
                                                         ErrorCode::UnsupportedProtocolVersion,
                                                 },
                                                 "protocol version compatibility error",
-                                            )
+                                            ))
                                             .await;
                                             if matches!(
                                                 version_decision,
@@ -2813,7 +2854,7 @@ async fn handle_socket_supervised(
                                                 .charge_error_reply(&active_player_id)
                                                 .await
                                             {
-                                                let _ = enqueue_connection_message(
+                                                let _ = Box::pin(enqueue_connection_message(
                                                     &tx_clone,
                                                     &close_signal,
                                                     &server_clone,
@@ -2826,7 +2867,7 @@ async fn handle_socket_supervised(
                                                         ),
                                                     },
                                                     "game data format error",
-                                                )
+                                                ))
                                                 .await;
                                             }
                                             GameDataEncoding::Json
@@ -3015,26 +3056,28 @@ async fn handle_socket_supervised(
                                         },
                                     ));
 
-                                    let auth_response_queued = enqueue_connection_message(
-                                        &tx_clone,
-                                        &close_signal,
-                                        &server_clone,
-                                        slow_consumer_timeout,
-                                        &active_player_id,
-                                        auth_response,
-                                        "authentication success response",
-                                    )
-                                    .await;
-                                    let protocol_info_queued = enqueue_connection_message(
-                                        &tx_clone,
-                                        &close_signal,
-                                        &server_clone,
-                                        slow_consumer_timeout,
-                                        &active_player_id,
-                                        protocol_info,
-                                        "protocol info response",
-                                    )
-                                    .await;
+                                    let auth_response_queued =
+                                        Box::pin(enqueue_connection_message(
+                                            &tx_clone,
+                                            &close_signal,
+                                            &server_clone,
+                                            slow_consumer_timeout,
+                                            &active_player_id,
+                                            auth_response,
+                                            "authentication success response",
+                                        ))
+                                        .await;
+                                    let protocol_info_queued =
+                                        Box::pin(enqueue_connection_message(
+                                            &tx_clone,
+                                            &close_signal,
+                                            &server_clone,
+                                            slow_consumer_timeout,
+                                            &active_player_id,
+                                            protocol_info,
+                                            "protocol info response",
+                                        ))
+                                        .await;
                                     if auth_response_queued && protocol_info_queued {
                                         protocol_handshake_complete.store(true, Ordering::Release);
                                     }
@@ -3159,7 +3202,7 @@ async fn handle_socket_supervised(
                                         }
                                     }
                                     operation => {
-                                        server_clone
+                                        Box::pin(server_clone
                                             .handle_client_message_from_lifecycle(
                                                 &active_player_id,
                                                 ClientMessage::RoomOperation {
@@ -3167,17 +3210,17 @@ async fn handle_socket_supervised(
                                                     operation: Box::new(operation),
                                                 },
                                                 Arc::clone(&lifecycle_for_receive),
-                                            )
+                                            ))
                                             .await;
                                     }
                                 },
                                 other => {
-                                    server_clone
+                                    Box::pin(server_clone
                                         .handle_client_message_from_lifecycle(
                                             &active_player_id,
                                             other,
                                             Arc::clone(&lifecycle_for_receive),
-                                        )
+                                        ))
                                         .await;
                                 }
                             }
@@ -3244,13 +3287,12 @@ async fn handle_socket_supervised(
 
                     received_application_message = true;
                     if compact {
-                        server_clone
-                            .handle_compact_game_data_frame_from_lifecycle(
-                                &active_player_id,
-                                payload,
-                                Arc::clone(&lifecycle_for_receive),
-                            )
-                            .await;
+                        Box::pin(server_clone.handle_compact_game_data_frame_from_lifecycle(
+                            &active_player_id,
+                            payload,
+                            Arc::clone(&lifecycle_for_receive),
+                        ))
+                        .await;
                         if !server_clone.config().app_id_allowlist_enabled
                             && !authenticate_processed
                         {
@@ -3264,14 +3306,13 @@ async fn handle_socket_supervised(
                             %active_player_id,
                             "Client negotiated JSON game data but sent binary payload; dropping"
                         );
-                        let _ = server_clone
-                            .send_error_to_player_from_lifecycle(
-                                &active_player_id,
-                                "Binary payloads are disabled for this connection".to_string(),
-                                Some(ErrorCode::InvalidInput),
-                                Arc::clone(&lifecycle_for_receive),
-                            )
-                            .await;
+                        let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
+                            &active_player_id,
+                            "Binary payloads are disabled for this connection".to_string(),
+                            Some(ErrorCode::InvalidInput),
+                            Arc::clone(&lifecycle_for_receive),
+                        ))
+                        .await;
                         if !server_clone.config().app_id_allowlist_enabled
                             && !authenticate_processed
                         {
@@ -3288,35 +3329,34 @@ async fn handle_socket_supervised(
                         };
                     match decoded {
                         Some((Some(recipient), payload)) => {
-                            server_clone
-                                .handle_addressed_game_data_binary_from_lifecycle(
+                            Box::pin(
+                                server_clone.handle_addressed_game_data_binary_from_lifecycle(
                                     &active_player_id,
                                     encoding,
                                     payload,
                                     Arc::clone(&lifecycle_for_receive),
                                     AddressedTarget::Player(recipient),
-                                )
-                                .await;
+                                ),
+                            )
+                            .await;
                         }
                         Some((None, payload)) => {
-                            server_clone
-                                .handle_game_data_binary_from_lifecycle(
-                                    &active_player_id,
-                                    encoding,
-                                    payload,
-                                    Arc::clone(&lifecycle_for_receive),
-                                )
-                                .await;
+                            Box::pin(server_clone.handle_game_data_binary_from_lifecycle(
+                                &active_player_id,
+                                encoding,
+                                payload,
+                                Arc::clone(&lifecycle_for_receive),
+                            ))
+                            .await;
                         }
                         None => {
-                            let _ = server_clone
-                                .send_error_to_player_from_lifecycle(
-                                    &active_player_id,
-                                    "Invalid negotiated binary game data frame".into(),
-                                    Some(ErrorCode::InvalidInput),
-                                    Arc::clone(&lifecycle_for_receive),
-                                )
-                                .await;
+                            let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
+                                &active_player_id,
+                                "Invalid negotiated binary game data frame".into(),
+                                Some(ErrorCode::InvalidInput),
+                                Arc::clone(&lifecycle_for_receive),
+                            ))
+                            .await;
                         }
                     }
                     if !server_clone.config().app_id_allowlist_enabled && !authenticate_processed {
@@ -3336,12 +3376,11 @@ async fn handle_socket_supervised(
                     }
                     // Publish the probe observation before a potentially slow
                     // activity refresh so deadline evaluation stays independent.
-                    server_clone
-                        .record_transport_activity_from_lifecycle(
-                            &active_player_id,
-                            Arc::clone(&lifecycle_for_receive),
-                        )
-                        .await;
+                    Box::pin(server_clone.record_transport_activity_from_lifecycle(
+                        &active_player_id,
+                        Arc::clone(&lifecycle_for_receive),
+                    ))
+                    .await;
                 }
                 Message::Ping(_) => {
                     // A compliant client keepalive is inbound transport
@@ -3350,12 +3389,11 @@ async fn handle_socket_supervised(
                     // refreshed here too — otherwise a Ping-only client
                     // starves the activity reaper and is deterministically
                     // evicted while fully healthy.
-                    server_clone
-                        .record_transport_activity_from_lifecycle(
-                            &active_player_id,
-                            Arc::clone(&lifecycle_for_receive),
-                        )
-                        .await;
+                    Box::pin(server_clone.record_transport_activity_from_lifecycle(
+                        &active_player_id,
+                        Arc::clone(&lifecycle_for_receive),
+                    ))
+                    .await;
                 }
             }
         }
@@ -3371,7 +3409,10 @@ async fn handle_socket_supervised(
             server_clone.unregister_client_with_lifecycle(lifecycle_for_receive),
             drain_peer_close(&mut receiver, close_read_deadline),
         );
-    });
+    };
+    #[cfg(all(test, signal_fish_repository_tests))]
+    record_long_lived_task_future(LongLivedTask::Receive, &receive_future);
+    let receive_task = tokio::spawn(receive_future);
 
     supervision.socket_tasks[1] = Some(receive_task);
     #[cfg(test)]
@@ -5053,6 +5094,40 @@ mod tests {
             // `return` that lets CI pass while the server never became reachable.
             Ok(Err(error)) => panic!("websocket connection test failed: {error:#}"),
             Err(_) => panic!("Test timed out after 30 seconds"),
+        }
+    }
+
+    /// A connection's supervisor, send and receive tasks live as long as the
+    /// connection, and most of that time they wait. A future reserves room for
+    /// everything it awaits inline, so these tasks box their large, brief
+    /// awaits: the write path, the message handlers, the close sequence and
+    /// the setup steps (#2019).
+    ///
+    /// The ceilings are for test builds, which make larger futures than release
+    /// builds. With every await inline, a test build made these futures 14,200,
+    /// 6,648 and 4,736 bytes. With the boxes they are 7,216, 2,128 and 2,800
+    /// bytes, and a release build makes them 2,192, 1,784 and 2,512 bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg(signal_fish_repository_tests)]
+    #[cfg_attr(miri, ignore)]
+    async fn long_lived_connection_task_futures_stay_small() {
+        const CEILINGS: [(LongLivedTask, usize); 3] = [
+            (LongLivedTask::Supervisor, 9_000),
+            (LongLivedTask::Send, 3_500),
+            (LongLivedTask::Receive, 3_500),
+        ];
+        tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
+            .await
+            .expect("connection test timed out after 30 s")
+            .expect("connection test failed");
+        for (task, ceiling) in CEILINGS {
+            let size = LONG_LIVED_TASK_FUTURE_BYTES[task as usize].load(Ordering::Relaxed);
+            assert!(size > 0, "the connection did not spawn its {task:?} task");
+            assert!(
+                size <= ceiling,
+                "the {task:?} task's future is {size} bytes, over its {ceiling}-byte ceiling: \
+                 box the large, brief awaits it holds inline"
+            );
         }
     }
 

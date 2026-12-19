@@ -38,6 +38,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     than the buffer still arrives whole: the buffer grows to fit it.
   - On a t4g.micro, each added open connection now grows the server's RSS by about 36 KB instead of about 84 KB, and the host held 6,640
     near-idle 2-player rooms instead of 3,750 (#2014 window 22).
+  - A connection's supervisor, send and receive tasks now box the awaits that are large but brief (the write path, the message handlers,
+    the close sequence and the setup steps), so a waiting connection no longer reserves their state. Their futures fall from 2,720, 6,192
+    and 4,128 bytes to 2,192, 1,784 and 2,512 bytes in a release build, and a local heap profile of 2,000 open connections holds 32.9 KB per
+    connection instead of 39.8 KB. Each write and each inbound message now makes one more short-lived allocation.
 
 ## [0.16.3] - 2026-12-17
 
