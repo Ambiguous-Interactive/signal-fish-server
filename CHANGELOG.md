@@ -62,6 +62,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     In a release build, the supervisor, send, receive and Ping futures fall from 1,160, 1,800, 1,616 and 624 bytes to 928, 1,448, 672
     and 352 bytes. A received frame makes one short-lived allocation, as most frames did before, and each Ping probe makes one more.
     The local heap profile now holds 20.5 KB per connection, and server CPU in the local replay fell slightly.
+  - Tokio keeps each task in a cell that it rounds up to 128 bytes, and each of a connection's four task cells was a few bytes above a
+    step. The close wait, the watch wait and the Ping tick now keep their receiver once instead of twice, the tasks read the batch
+    settings and the Pong timeout where a rare step uses them, and the supervisor keeps only a panic flag after its wait. In a release
+    build the supervisor, send, receive and Ping cells fall from 1,152, 1,664, 896 and 512 bytes to 1,024, 1,536, 768 and 384 bytes
+    (512 bytes per connection). The local heap profile now holds 19.8 KB per connection.
 
 ## [0.16.3] - 2026-12-17
 
