@@ -2208,8 +2208,6 @@ async fn handle_socket_supervised(
         let config = server_clone.config();
         let batching_enabled = config.websocket_config.enable_batching;
         let max_sojourn = Duration::from_millis(config.websocket_config.max_sojourn_ms);
-        let slow_consumer_timeout =
-            Duration::from_millis(config.websocket_config.slow_consumer_timeout_ms);
         let mut batcher = MessageBatcher::new(
             config.websocket_config.batch_size,
             config.websocket_config.batch_interval_ms,
@@ -2285,7 +2283,15 @@ async fn handle_socket_supervised(
                                     ping_write_timeout_policy(
                                         outbound_advanced,
                                         max_sojourn,
-                                        slow_consumer_timeout,
+                                        // Read here, not kept in the task's
+                                        // state: only a Ping write uses it
+                                        // (#2019).
+                                        Duration::from_millis(
+                                            server_clone
+                                                .config()
+                                                .websocket_config
+                                                .slow_consumer_timeout_ms,
+                                        ),
                                     );
                                 let payload = command.nonce.to_be_bytes().to_vec().into();
                                 // Boxed: a Ping write runs about once per interval, so
@@ -5259,12 +5265,14 @@ mod tests {
     /// a frame's own locals live across its handler's awaits, and a box per
     /// handler would leave them in the task's state. The close wait, the
     /// watch wait and the Ping tick keep `self` once, and the tasks read
-    /// settings that only a rare step uses where that step runs.
+    /// settings that only a rare step uses where that step runs. A queued
+    /// row boxes its rare delivery report, so the writer's select holds 112
+    /// bytes for its received row instead of 208.
     ///
     /// Tokio keeps each task in a cell that it rounds up to 128 bytes, so a
     /// few bytes can decide a whole step. In a release build with the pinned
     /// toolchain the supervisor, send, receive and Ping cells are 1,024,
-    /// 1,536, 768 and 384 bytes, and their futures can grow by 16, 64, 80 and
+    /// 1,280, 768 and 384 bytes, and their futures can grow by 16, 32, 80 and
     /// 8 bytes before a cell grows (check with `RUSTC_BOOTSTRAP=1 cargo rustc
     /// --release -- -Zprint-type-sizes`; nightly lays futures out
     /// differently).
@@ -5273,16 +5281,16 @@ mod tests {
     /// builds. With every await inline, a test build made the supervisor, send
     /// and receive futures 14,200, 6,648 and 4,736 bytes, with the first boxes
     /// 7,216, 2,128 and 2,800 bytes, and with a box per handler 4,832, 1,928
-    /// and 1,648 bytes. Now they are 3,168, 1,464 and 704 bytes, and the Ping
+    /// and 1,648 bytes. Now they are 2,944, 1,240 and 704 bytes, and the Ping
     /// task's is 280 bytes. A release build with the pinned toolchain makes
-    /// them 904, 1,368, 584 and 272 bytes.
+    /// them 904, 1,144, 584 and 272 bytes.
     #[tokio::test(flavor = "multi_thread")]
     #[cfg(signal_fish_repository_tests)]
     #[cfg_attr(miri, ignore)]
     async fn long_lived_connection_task_futures_stay_small() {
         const CEILINGS: [(LongLivedTask, usize); 4] = [
-            (LongLivedTask::Supervisor, 3_600),
-            (LongLivedTask::Send, 1_650),
+            (LongLivedTask::Supervisor, 3_300),
+            (LongLivedTask::Send, 1_400),
             (LongLivedTask::Receive, 800),
             (LongLivedTask::Ping, 320),
         ];
