@@ -5,6 +5,7 @@
 //
 // - handler: WebSocket upgrade handler (entry point)
 // - connection: Main WebSocket connection handling logic
+// - ping_mailbox: One-slot mailbox from a connection's Ping ticker to its writer
 // - batching: Message batching for performance optimization
 // - sending: Message serialization and sending functions
 // - token_binding: Token binding security features
@@ -20,6 +21,7 @@ mod batching;
 mod connection;
 mod handler;
 mod metrics;
+mod ping_mailbox;
 pub(crate) mod prometheus;
 mod routes;
 mod sending;
