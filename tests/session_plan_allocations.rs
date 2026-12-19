@@ -120,7 +120,7 @@ fn session_plans_do_not_copy_custom_connection_metadata() {
             }
             let stored = server.database().get_room_by_id(&room_id).await.unwrap().unwrap();
             for player in [host, guest] {
-                assert!(matches!(&stored.players[&player].connection_info, Some(ConnectionInfo::Custom { data }) if *data == metadata));
+                assert!(matches!(stored.players[&player].connection_info.as_deref(), Some(ConnectionInfo::Custom { data }) if *data == metadata));
             }
         }
         let baseline = profiles[0].bytes_allocated;
@@ -374,7 +374,7 @@ fn finalized_membership_reuses_owned_room_snapshots(
             if reconnect {
                 assert!(connection_info.is_none());
             } else {
-                assert_eq!(connection_info, &host_info);
+                assert_eq!(connection_info.as_deref(), host_info.as_ref());
             }
             let actor_plan = actor_rx.try_recv().unwrap();
             let ServerMessage::SessionPlan(actor_plan) = actor_plan.as_ref() else {
@@ -477,7 +477,10 @@ fn finalized_membership_reuses_owned_room_snapshots(
                     "Guest".into()
                 }
             );
-            assert_eq!(stored.players[&host].connection_info, host_info);
+            assert_eq!(
+                stored.players[&host].connection_info,
+                host_info.map(Box::new)
+            );
         });
     }
     let baseline = profiles[0].bytes_allocated;
@@ -487,8 +490,14 @@ fn finalized_membership_reuses_owned_room_snapshots(
         (false, _) if direct_session => 6,
         (false, _) => 3,
     };
-    // Direct plans additionally retain one candidate and one endpoint per recipient.
-    let fixed_allowance = if direct_endpoint { 64 } else { 1024 };
+    // Direct plans additionally retain one candidate and one endpoint per recipient,
+    // and each copy of the host's `PlayerInfo` keeps its endpoint in a box (#2019):
+    // a fixed cost per copy, not one that grows with the endpoint.
+    let fixed_allowance = if direct_endpoint {
+        64 + allowed_copies * std::mem::size_of::<ConnectionInfo>()
+    } else {
+        1024
+    };
     for (bytes, stats) in sizes.into_iter().zip(profiles) {
         assert!(stats.bytes_allocated <= baseline + allowed_copies * bytes + fixed_allowance,
                 "redundant membership snapshot: reconnect={reconnect} bytes={bytes} baseline={baseline} stats={stats:?}");

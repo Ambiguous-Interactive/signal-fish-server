@@ -1951,7 +1951,9 @@ impl<'a> BorrowedPlayerSnapshot<'a> {
             is_authority: *is_authority,
             is_ready: *is_ready,
             connected_at: (!supports_v3).then_some(*connected_at).flatten(),
-            connection_info: (!supports_v3).then_some(connection_info.as_ref()).flatten(),
+            connection_info: (!supports_v3)
+                .then_some(connection_info.as_deref())
+                .flatten(),
             epoch: supports_v3.then_some(*epoch).flatten(),
             seq: supports_v3.then_some(*seq).flatten(),
             // Only a compact recipient reads sender indexes (#2049).
@@ -3677,7 +3679,7 @@ mod tests {
                         is_authority: true,
                         is_ready: false,
                         connected_at: info.as_ref().map(|_| jiff::Timestamp::UNIX_EPOCH),
-                        connection_info: info.clone(),
+                        connection_info: info.clone().map(Box::new),
                         epoch,
                         seq,
                         region_id: "internal".into(),
@@ -3918,10 +3920,10 @@ mod tests {
             is_authority: true,
             is_ready: false,
             connected_at: Some(Timestamp::now()),
-            connection_info: Some(ConnectionInfo::WebRTC {
+            connection_info: Some(Box::new(ConnectionInfo::WebRTC {
                 sdp: Some("s".repeat(512)),
                 ice_candidates: vec!["candidate".repeat(32)],
-            }),
+            })),
             epoch: Some(1),
             seq: Some(7),
             sender_index: None,

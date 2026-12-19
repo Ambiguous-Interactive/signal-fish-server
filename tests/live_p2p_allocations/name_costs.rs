@@ -78,9 +78,11 @@ pub(crate) fn relay_start_skips_player_names() {
                         is_authority: index == 1,
                         is_ready: true,
                         connected_at: Some(jiff::Timestamp::UNIX_EPOCH),
-                        connection_info: (case == "direct").then(|| ConnectionInfo::Direct {
-                            host: "192.0.2.1".into(),
-                            port: 7777,
+                        connection_info: (case == "direct").then(|| {
+                            Box::new(ConnectionInfo::Direct {
+                                host: "192.0.2.1".into(),
+                                port: 7777,
+                            })
                         }),
                         epoch: Some(1),
                         seq: Some(0),

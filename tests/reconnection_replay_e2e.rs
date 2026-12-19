@@ -775,7 +775,7 @@ async fn replayed_player_joined_trims_connection_info_for_v3_and_keeps_it_verbat
                         is_authority: false,
                         is_ready: false,
                         connected_at: Some(jiff::Timestamp::now()),
-                        connection_info: Some(
+                        connection_info: Some(Box::new(
                             signal_fish_server::protocol::ConnectionInfo::Relay {
                                 host: "relay.example.test".to_string(),
                                 port: 3478,
@@ -784,7 +784,7 @@ async fn replayed_player_joined_trims_connection_info_for_v3_and_keeps_it_verbat
                                 token: "cred-looking-secret".to_string(),
                                 client_id: None,
                             },
-                        ),
+                        )),
                         epoch: Some(1),
                         seq: Some(1),
                         sender_index: None,

@@ -114,7 +114,7 @@ pub(crate) fn direct_start_matches_borrowed_election_oracle() {
                                     is_authority: index % 2 == 0,
                                     is_ready: true,
                                     connected_at,
-                                    connection_info,
+                                    connection_info: connection_info.map(Box::new),
                                     epoch: Some(1),
                                     seq: Some(0),
                                     sender_index: None,
@@ -159,7 +159,7 @@ pub(crate) fn direct_start_matches_borrowed_election_oracle() {
                                 });
                                 let endpoint = if transport == Transport::Direct {
                                     let Some(ConnectionInfo::Direct { host, port }) =
-                                        &host.unwrap().connection_info
+                                        host.unwrap().connection_info.as_deref()
                                     else {
                                         panic!("oracle selected invalid endpoint")
                                     };

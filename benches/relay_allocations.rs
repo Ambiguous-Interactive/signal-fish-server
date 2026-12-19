@@ -823,9 +823,9 @@ fn assert_idle_replay_capture_does_not_clone_payloads() {
                 is_authority: false,
                 is_ready: false,
                 connected_at: None,
-                connection_info: Some(ConnectionInfo::Custom {
+                connection_info: Some(Box::new(ConnectionInfo::Custom {
                     data: serde_json::json!({"payload": "x".repeat(65_536)}),
-                }),
+                })),
                 epoch: None,
                 seq: None,
                 sender_index: None,

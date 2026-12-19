@@ -3444,7 +3444,7 @@ async fn concurrent_direct_endpoint_and_start_publish_consistent_generations() {
         assert_eq!(
             before.players[&host]
                 .connection_info
-                .as_ref()
+                .as_deref()
                 .and_then(DirectEndpoint::from_connection_info),
             DirectEndpoint::from_connection_info(&old),
         );
@@ -3544,7 +3544,7 @@ async fn concurrent_direct_endpoint_and_start_publish_consistent_generations() {
         assert_eq!(
             stored.players[&host]
                 .connection_info
-                .as_ref()
+                .as_deref()
                 .and_then(DirectEndpoint::from_connection_info),
             DirectEndpoint::from_connection_info(&replacement)
         );

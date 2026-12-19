@@ -216,7 +216,7 @@ async fn player_metadata_changes_renew_room_expiry() {
         match operation {
             "name" => assert_eq!(after.players[&member].name, "new name"),
             "connection" => assert!(matches!(
-                after.players[&member].connection_info,
+                after.players[&member].connection_info.as_deref(),
                 Some(ConnectionInfo::Direct { port: 1234, .. })
             )),
             "clear" => assert!(after.players[&member].connection_info.is_none()),
@@ -508,9 +508,9 @@ async fn session_snapshot_preserves_pending_members_policy_and_read_failures() {
             stored.lobby_state = state.clone();
             let player = stored.players.values_mut().next().unwrap();
             player.name = "名称\0with metadata".into();
-            player.connection_info = Some(ConnectionInfo::Custom {
+            player.connection_info = Some(Box::new(ConnectionInfo::Custom {
                 data: serde_json::json!({"nested": ["exact", 17]}),
-            });
+            }));
             player.epoch = Some(7);
             player.seq = Some(19);
         }
@@ -683,9 +683,9 @@ async fn session_selection_preserves_pending_members_policy_and_read_failures() 
             stored.lobby_state = state.clone();
             let player = stored.players.values_mut().next().unwrap();
             player.name = "名称\0with metadata".into();
-            player.connection_info = Some(ConnectionInfo::Custom {
+            player.connection_info = Some(Box::new(ConnectionInfo::Custom {
                 data: serde_json::json!({"nested": ["exact", 17]}),
-            });
+            }));
             player.epoch = Some(7);
             player.seq = Some(19);
         }
@@ -781,7 +781,7 @@ async fn session_player_projection_preserves_fields_and_validated_endpoints() {
             None,
         ),
     ] {
-        player.connection_info = info;
+        player.connection_info = info.map(Box::new);
         let before = serde_json::to_value(&player).unwrap();
         let selected = SessionPlayer::from(&*player);
         assert_eq!(selected.id, player.id);
@@ -1266,7 +1266,7 @@ async fn host_readiness_snapshot_preserves_atomic_storage_contract() {
                 .players
                 .get_mut(&host_id)
                 .unwrap()
-                .connection_info = info;
+                .connection_info = info.map(Box::new);
             for include_direct in [false, true] {
                 for player in [host_id, PlayerId::nil()] {
                     let expected = database

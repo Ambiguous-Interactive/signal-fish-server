@@ -567,7 +567,7 @@ pub(crate) fn authority_release_skips_survivor_metadata() {
                 assert!(stored.authority_player.is_none());
                 assert_eq!(stored.players.len(), usize::try_from(count).unwrap());
                 for player in stored.players.values() {
-                    assert!(matches!(&player.connection_info,
+                    assert!(matches!(player.connection_info.as_deref(),
                         Some(ConnectionInfo::Custom { data }) if *data == metadata));
                 }
             });

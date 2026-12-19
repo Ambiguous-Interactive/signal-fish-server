@@ -2357,10 +2357,10 @@ async fn emit_host_direct_room_carries_empty_ice_even_with_turn_enabled() {
 
     let room_id = uuid::Uuid::new_v4();
     let mut host_info = player_info(host, "Host", true);
-    host_info.connection_info = Some(ConnectionInfo::Direct {
+    host_info.connection_info = Some(Box::new(ConnectionInfo::Direct {
         host: "192.0.2.10".to_string(),
         port: 7777,
-    });
+    }));
     let finalized = finalized(
         "host-game",
         vec![host_info, player_info(client, "Client", false)],
@@ -3564,12 +3564,12 @@ async fn running_direct_endpoint_refresh_projects_candidates_only_for_failover()
             .unwrap();
         assert_eq!(
             stored.players[&host].connection_info,
-            Some(replacement),
+            Some(Box::new(replacement)),
             "{case}"
         );
         assert_eq!(
             stored.players[&peer].connection_info,
-            Some(peer_endpoint),
+            Some(Box::new(peer_endpoint)),
             "{case}"
         );
         assert_eq!(
@@ -3712,7 +3712,7 @@ async fn running_direct_host_endpoint_refresh_is_atomic_serialized_and_cancellat
     assert_eq!(
         room.players[&host]
             .connection_info
-            .as_ref()
+            .as_deref()
             .and_then(crate::protocol::DirectEndpoint::from_connection_info),
         crate::protocol::DirectEndpoint::from_connection_info(&replacement)
     );
@@ -3750,7 +3750,7 @@ async fn running_direct_host_endpoint_refresh_is_atomic_serialized_and_cancellat
     assert_eq!(
         room.players[&host]
             .connection_info
-            .as_ref()
+            .as_deref()
             .and_then(crate::protocol::DirectEndpoint::from_connection_info),
         crate::protocol::DirectEndpoint::from_connection_info(&next)
     );
@@ -3850,7 +3850,7 @@ async fn running_direct_host_endpoint_refresh_is_atomic_serialized_and_cancellat
     assert_eq!(
         room.players[&host]
             .connection_info
-            .as_ref()
+            .as_deref()
             .and_then(crate::protocol::DirectEndpoint::from_connection_info),
         Some(crate::protocol::DirectEndpoint {
             host: "192.0.2.60".into(),
@@ -3879,7 +3879,7 @@ async fn running_direct_host_endpoint_refresh_is_atomic_serialized_and_cancellat
     assert_eq!(
         unchanged.players[&host]
             .connection_info
-            .as_ref()
+            .as_deref()
             .and_then(crate::protocol::DirectEndpoint::from_connection_info),
         Some(crate::protocol::DirectEndpoint {
             host: "192.0.2.60".into(),
@@ -6288,7 +6288,7 @@ async fn session_member_projection_preserves_identity_capabilities_and_validates
         ),
     ] {
         let mut player = player_info(id, "Player-未知", true);
-        player.connection_info = raw;
+        player.connection_info = raw.map(Box::new);
         let before = serde_json::to_value(&player).unwrap();
         let members = server.session_members_from(std::iter::once(&player));
         assert_eq!(members.len(), 1);
@@ -6313,10 +6313,10 @@ async fn reconnect_retry_refreshes_capabilities_without_copying_member_names() {
     let (id, _receiver) = register_client(&server).await;
     server.set_client_protocol(&id, v3_webrtc());
     let mut player = player_info(id, "Player-未知", true);
-    player.connection_info = Some(ConnectionInfo::Direct {
+    player.connection_info = Some(Box::new(ConnectionInfo::Direct {
         host: "192.0.2.1".into(),
         port: 7777,
-    });
+    }));
     let mut members = server.session_members_from(std::iter::once(&player));
     let member = &mut members[0];
     let name_pointer = member.player_name.as_ptr();
@@ -7610,10 +7610,10 @@ fn finalization_projection_does_not_retain_unused_direct_endpoints() {
     };
     let mut player = player_info(PlayerId::from_u128(1), "Host-雪", true);
     player.connected_at = Some(base_time());
-    player.connection_info = Some(ConnectionInfo::Direct {
+    player.connection_info = Some(Box::new(ConnectionInfo::Direct {
         host: endpoint.host.clone(),
         port: endpoint.port,
-    });
+    }));
     let original = serde_json::to_value(&player).unwrap();
     for (case, direct_enabled, protocol, expected_endpoint) in [
         ("deployment disabled", false, direct.clone(), None),
@@ -7981,7 +7981,10 @@ async fn direct_endpoint_lookup_stops_on_sender_close() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored.players[&host].connection_info, Some(initial));
+    assert_eq!(
+        stored.players[&host].connection_info,
+        Some(Box::new(initial))
+    );
     assert_eq!(server.active_session_plan(&room), initial_active_plan);
     let peer_tail = peer_rx.try_recv();
     assert!(matches!(peer_tail, Err(mpsc::error::TryRecvError::Empty)));
@@ -8429,10 +8432,10 @@ async fn stored_unknown_join_times_finalize_and_relay_both_signal_directions() {
                 let mut info = player_info(player, "Unknown-time", false);
                 info.connected_at = None;
                 info.is_ready = false;
-                info.connection_info = Some(ConnectionInfo::Direct {
+                info.connection_info = Some(Box::new(ConnectionInfo::Direct {
                     host: format!("192.0.2.{}", player.as_u128()),
                     port: 7777,
-                });
+                }));
                 assert!(server
                     .database
                     .add_player_to_room(&room.id, info)
@@ -8537,14 +8540,14 @@ async fn start_publication_preserves_named_peers_and_endpoint_selection() {
                             }
                             server.set_client_protocol(&id, protocol);
                             let mut player = player_info(id, names[index], index == 0);
-                            player.connection_info = Some(ConnectionInfo::Direct {
+                            player.connection_info = Some(Box::new(ConnectionInfo::Direct {
                                 host: if endpoint_owner == Some(index) {
                                     "192.0.2.17".into()
                                 } else {
                                     "0.0.0.0".into()
                                 },
                                 port: 7777,
-                            });
+                            }));
                             players.push(player);
                         }
                         let expected = if desired != Topology::Relay && enable_webrtc {

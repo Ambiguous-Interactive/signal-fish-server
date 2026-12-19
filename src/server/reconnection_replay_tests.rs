@@ -159,10 +159,10 @@ fn reconnect_replay_budget_sizes_the_v3_wire_projection_before_truncation() {
             unreachable!();
         };
         player.connected_at = Some(jiff::Timestamp::UNIX_EPOCH);
-        player.connection_info = Some(crate::protocol::ConnectionInfo::WebRTC {
+        player.connection_info = Some(Box::new(crate::protocol::ConnectionInfo::WebRTC {
             sdp: Some("sdp".repeat(1000)),
             ice_candidates: Vec::new(),
-        });
+        }));
         payload.current_players.push(player.clone());
         payload
             .missed_events

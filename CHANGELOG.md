@@ -69,6 +69,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     active connection holds about 1.5 KB less, and the writer's task cell falls from 1,536 to 1,280 bytes. A delivery report makes one
     more allocation, and so does a lane's first burst of two rows. In a local heap profile, a connection holds 19.5 KB while idle and
     20.7 KB during a replay of captured browser play (from 22.4 KB), and server CPU in the replay was about 1.5% lower.
+  - A player's self-declared peer metadata (`PlayerInfo::connection_info`, used only by peer-to-peer games) is boxed, so each stored
+    player is 136 bytes instead of 208. A 2-player room's player map falls from 930 to 635 bytes, and server CPU in the local replay
+    was about 2% lower. A copy of a player with peer metadata makes one more allocation. The JSON wire format is unchanged. Rust code
+    that builds a `PlayerInfo` now wraps the value in a `Box`.
 
 ## [0.16.3] - 2026-12-17
 

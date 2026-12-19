@@ -367,7 +367,7 @@ impl SessionPlayer {
                 .then(|| {
                     player
                         .connection_info
-                        .as_ref()
+                        .as_deref()
                         .and_then(crate::protocol::DirectEndpoint::from_connection_info)
                 })
                 .flatten(),
@@ -3112,7 +3112,7 @@ impl GameDatabase for InMemoryDatabase {
                 host_present: host.is_some(),
                 direct_endpoint_ready: include_direct
                     && host
-                        .and_then(|host| host.connection_info.as_ref())
+                        .and_then(|host| host.connection_info.as_deref())
                         .and_then(crate::protocol::DirectEndpoint::validated_parts)
                         .is_some(),
             }
@@ -3132,7 +3132,7 @@ impl GameDatabase for InMemoryDatabase {
             .await
             .get(room_id)
             .and_then(|room| room.players.get(player_id))
-            .and_then(|player| player.connection_info.as_ref())
+            .and_then(|player| player.connection_info.as_deref())
             .and_then(crate::protocol::DirectEndpoint::from_connection_info))
     }
 
@@ -3151,7 +3151,7 @@ impl GameDatabase for InMemoryDatabase {
             .await
             .get(room_id)
             .and_then(|room| room.players.get(player_id))
-            .and_then(|player| player.connection_info.as_ref())
+            .and_then(|player| player.connection_info.as_deref())
             .and_then(crate::protocol::DirectEndpoint::validated_parts)
             == Some((host, port)))
     }
@@ -3544,9 +3544,9 @@ impl GameDatabase for InMemoryDatabase {
         let mut rooms = self.rooms.write().await;
         if let Some(room) = rooms.get_mut(room_id) {
             if let Some(player) = room.players.get_mut(player_id) {
-                if player.connection_info.as_ref() != Some(&connection_info) {
+                if player.connection_info.as_deref() != Some(&connection_info) {
                     let mut liveness = self.room_liveness_monotonic.write().await;
-                    player.connection_info = Some(connection_info);
+                    player.connection_info = Some(Box::new(connection_info));
                     room.update_activity();
                     liveness.insert(*room_id, RoomLiveness::Live(tokio::time::Instant::now()));
                 }
