@@ -993,22 +993,27 @@ t4g.micro.
   global attempted counter, which it increments under the queue lock, is
   2.7%, and the queue lock is 1.5%.
 
-### #2021 room-per-core upper bound (development)
+### #2021 room-per-core comparison (development)
 
 Development check only, on the window 23 hosts with `main`. It compared
 one server process (A) with one server process per vCPU (B). Each B
 process was pinned to its own CPU, had one tokio worker and its own port,
 and served an equal share of the rooms through its own runner. B's
-processes share nothing in user space, so B bounds what room-per-core in
-one process can give.
+processes share no user-space state, so B shows what removing that
+sharing gives. It is not a strict upper bound for a design in one
+process: separate processes also have costs that one process does not
+have, such as a runtime and a listener each.
 
 - t4g.micro G2: no gain. Server CPU was within 1% at 1,064 to 1,288
   rooms, and B held no more rooms than A.
 - t4g.micro G32: 6% to 13% less server CPU at 18 to 22 rooms. Both arms
-  held 22 rooms, A's sweep limit in window 23.
+  held 22 rooms, the highest count tested, so the check did not find
+  B's limit.
 - c7g.xlarge G32 at 64 rooms: 17% less server CPU, and p99 32 to 33 ms
   against 42 to 44 ms.
-- So on the t4g.micro the bound is below the #2021 experiment threshold
-  (15% more games in a t4g.micro cell) in G2, and probably in G32. #2021
-  has the proposal to park it for the t4g.micro and to reopen it for
-  hosts with 4 or more vCPUs.
+- So on the t4g.micro this check gives no sign that room-per-core can
+  reach the #2021 experiment threshold (15% more games in a t4g.micro
+  cell) in G2. In G32 the CPU saving is smaller than that threshold, but
+  the check did not measure B's room limit. #2021 has the proposal to
+  park it for the t4g.micro and to reopen it for hosts with 4 or more
+  vCPUs.
