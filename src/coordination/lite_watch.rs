@@ -368,6 +368,27 @@ mod tests {
         assert_eq!(closed, Err(RecvError(())));
     }
 
+    /// `changed` creates its `Notified` before it reads the state and does
+    /// not call `enable`. That is enough: tokio gives each `notify_waiters`
+    /// call to every `Notified` created before it, polled or not. So a send,
+    /// or the last sender's close, between the state check and the first
+    /// poll still wakes the receiver. (`enable` matters only for
+    /// `notify_one`, which this channel does not use.)
+    #[tokio::test]
+    async fn an_unpolled_notified_gets_a_send_and_the_close() {
+        let (sender, receiver) = channel(0);
+        let notified = receiver.shared.notify.notified();
+        sender.send_modify(|value| *value = 1);
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("a send reaches a Notified created before it");
+        let notified = receiver.shared.notify.notified();
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("the close reaches a Notified created before it");
+    }
+
     #[test]
     fn debug_output_shows_the_value() {
         let (sender, receiver) = channel(4_217_u32);
