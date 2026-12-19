@@ -6,6 +6,7 @@
 //! For signal-fish-server, this is an in-memory-only implementation.
 
 // Public modules
+pub(crate) mod lite_watch;
 pub(crate) mod outbound_queue;
 pub mod room_coordinator;
 
@@ -600,7 +601,7 @@ impl CloseReason {
 /// reasons that raced the drain.
 #[derive(Debug, Clone)]
 pub struct ConnectionCloseSignal {
-    tx: tokio::sync::watch::Sender<Option<ConnectionCloseRequest>>,
+    tx: lite_watch::Sender<Option<ConnectionCloseRequest>>,
     #[cfg(feature = "trace-validation")]
     trace: Option<Arc<crate::trace_validation::DeliveryTraceRecorder>>,
 }
@@ -612,7 +613,8 @@ struct ConnectionCloseRequest {
 }
 
 impl ConnectionCloseSignal {
-    /// Initialize all watch wait lists without changing the close reason.
+    /// Take the close channel's write lock once without changing the close
+    /// reason.
     #[cfg(feature = "allocation-tracking")]
     pub(crate) fn warm_waiters_for_measurement(&self) {
         self.tx.send_modify(|_| {});
@@ -655,7 +657,7 @@ impl ConnectionCloseSignal {
 
     /// Create a connected signal/listener pair for one connection.
     pub fn channel() -> (Self, ConnectionCloseListener) {
-        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (tx, rx) = lite_watch::channel(None);
         (
             Self {
                 tx,
@@ -672,7 +674,7 @@ impl ConnectionCloseSignal {
     pub fn channel_with_trace(
         trace: Arc<crate::trace_validation::DeliveryTraceRecorder>,
     ) -> (Self, ConnectionCloseListener) {
-        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (tx, rx) = lite_watch::channel(None);
         (
             Self {
                 tx,
@@ -876,7 +878,7 @@ impl ConnectionCloseSignal {
 /// tasks.
 #[derive(Debug, Clone)]
 pub struct ConnectionCloseListener {
-    rx: tokio::sync::watch::Receiver<Option<ConnectionCloseRequest>>,
+    rx: lite_watch::Receiver<Option<ConnectionCloseRequest>>,
 }
 
 impl ConnectionCloseListener {

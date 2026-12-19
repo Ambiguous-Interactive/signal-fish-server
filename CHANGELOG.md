@@ -53,6 +53,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     in a box that it frees before its first await, the receive task boxes its Authenticate step and its close sequence, and the writer's
     sojourn guard no longer stores its timer twice. A queue lane of control replies or generation barriers gives back its capacity when it
     drains; the data lanes keep theirs. The local heap profile now holds 22.7 KB per connection.
+  - A connection's close signal and Ping probe state now use a watch channel with one wait list instead of tokio's watch, which keeps nine
+    wait lists in each channel (about 400 bytes). The close reasons, the probes and their order are unchanged. The local heap profile now
+    holds 22.0 KB per connection, and server CPU in a local replay of captured browser play fell about 3.6%.
 
 ## [0.16.3] - 2026-12-17
 
