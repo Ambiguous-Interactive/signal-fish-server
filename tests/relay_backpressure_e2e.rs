@@ -243,16 +243,16 @@ async fn game_data_burst_is_relayed_completely_and_in_order() {
     running_server.shutdown().await;
 }
 
-/// The server reads each connection through a 4 KiB WebSocket read buffer
+/// The server reads each connection through a 1 KiB WebSocket read buffer
 /// (#2019). Client frames just under, at, and well over that size, sent back
 /// to back so that they span read boundaries, must each reach the peer whole
 /// and unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn frames_larger_than_the_read_buffer_are_relayed_whole() {
-    // Padding lengths around the 4 KiB buffer, and up to just under the
-    // default 64 KiB message limit once the JSON envelope is added.
-    const PADDING_LENGTHS: [usize; 7] = [1, 4_000, 4_096, 4_200, 8_193, 12_288, 60_000];
+    // Padding lengths around the 1 KiB buffer, over 4 KiB, and up to just
+    // under the default 64 KiB message limit once the JSON envelope is added.
+    const PADDING_LENGTHS: [usize; 7] = [1, 950, 1_024, 1_100, 4_200, 12_288, 60_000];
 
     let server = create_test_server().await;
     let running_server = start_server(server).await;
