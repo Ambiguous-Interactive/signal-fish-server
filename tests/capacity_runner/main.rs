@@ -3437,12 +3437,20 @@ async fn payload_model_mismatches_are_refused_before_any_spawn() {
             "{error}"
         );
     }
-    let mut mismatch = config.clone();
-    mismatch.send_alignment = config::SendAlignment::TickAligned;
-    let error = runner::run(mismatch)
-        .await
-        .expect_err("tick-aligned model run");
-    assert!(error.contains("needs jittered sends"), "{error}");
+    // Both tick alignments: a model's host and players send at different
+    // periods, so one room phase bound would not fit every sender.
+    for alignment in [
+        config::SendAlignment::TickAligned,
+        config::SendAlignment::TickSpread,
+    ] {
+        let mut mismatch = config.clone();
+        mismatch.send_alignment = alignment;
+        let error = runner::run(mismatch).await.expect_err("tick model run");
+        assert!(
+            error.contains("needs jittered sends"),
+            "{alignment:?}: {error}"
+        );
+    }
     let mut mismatch = config.clone();
     mismatch.payload_shape = config::PayloadShape::FloatHeavy;
     let error = runner::run(mismatch)
