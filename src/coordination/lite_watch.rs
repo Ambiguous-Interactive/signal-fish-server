@@ -17,6 +17,7 @@
 
 use std::{
     fmt,
+    future::Future,
     ops::Deref,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -199,21 +200,30 @@ impl<T> Receiver<T> {
     /// Wait for a version that this receiver has not seen, and mark it seen.
     /// Returns [`RecvError`] when every sender is gone and no unseen version
     /// is left. Cancel-safe.
-    pub(crate) async fn changed(&mut self) -> Result<(), RecvError> {
-        loop {
-            // A `Notified` gets every `notify_waiters` call made after it was
-            // created, so a send after the check below wakes it.
-            let notified = self.shared.notify.notified();
-            let state = self.shared.state.load(Ordering::SeqCst);
-            let version = state & !CLOSED;
-            if version != self.seen {
-                self.seen = version;
-                return Ok(());
+    ///
+    /// Not an `async fn`: one would keep a second copy of `self` in the
+    /// future, which a connection's tasks hold while they wait (#2019).
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "an async fn keeps a second copy of self in its future (#2019)"
+    )]
+    pub(crate) fn changed(&mut self) -> impl Future<Output = Result<(), RecvError>> + '_ {
+        async move {
+            loop {
+                // A `Notified` gets every `notify_waiters` call made after it
+                // was created, so a send after the check below wakes it.
+                let notified = self.shared.notify.notified();
+                let state = self.shared.state.load(Ordering::SeqCst);
+                let version = state & !CLOSED;
+                if version != self.seen {
+                    self.seen = version;
+                    return Ok(());
+                }
+                if state & CLOSED != 0 {
+                    return Err(RecvError(()));
+                }
+                notified.await;
             }
-            if state & CLOSED != 0 {
-                return Err(RecvError(()));
-            }
-            notified.await;
         }
     }
 }

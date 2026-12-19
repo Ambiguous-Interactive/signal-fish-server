@@ -542,16 +542,18 @@ impl InboundDeadline {
         }
     }
 
-    async fn read<F>(
+    // Not `async`: an `async fn` would keep a copy of `self` in the future that
+    // the receive task holds while it waits for a frame (#2019).
+    fn read<'a, F>(
         self,
-        close: &mut ConnectionCloseListener,
-        timer: &mut InboundDeadlineTimer,
+        close: &'a mut ConnectionCloseListener,
+        timer: &'a mut InboundDeadlineTimer,
         read: F,
-    ) -> InboundRead<F::Output>
+    ) -> impl Future<Output = InboundRead<F::Output>> + 'a
     where
-        F: Future,
+        F: Future + 'a,
     {
-        read_before_deadline(close, timer, self.at, read).await
+        read_before_deadline(close, timer, self.at, read)
     }
 
     fn expire(
@@ -1558,16 +1560,19 @@ impl SocketArgs {
 }
 
 async fn handle_socket_owned(args: Box<SocketArgs>, socket_task: SocketTaskGuard) {
-    let server = socket_task.server();
     let mut supervision = SocketSupervisorState::default();
-    let result = std::panic::AssertUnwindSafe(handle_socket_supervised(
+    // Only the panic flag outlives the wait, and the server is borrowed again
+    // after it: this task's state is kept in a cell that tokio rounds up to
+    // 128 bytes, and 8 more bytes here would add a whole step (#2019).
+    let panicked = std::panic::AssertUnwindSafe(handle_socket_supervised(
         args,
-        Arc::clone(server),
+        Arc::clone(socket_task.server()),
         &mut supervision,
     ))
     .catch_unwind()
-    .await;
-    if result.is_err() {
+    .await
+    .is_err();
+    if panicked {
         // Keep registration and child handles outside the unwind boundary.
         // Close the physical socket before async room cleanup; the lifecycle
         // follows reconnect identity moves without touching a replacement.
@@ -1575,7 +1580,10 @@ async fn handle_socket_owned(args: Box<SocketArgs>, socket_task: SocketTaskGuard
             signal.request_close(CloseReason::Unregistered);
         }
         if let Some(lifecycle) = supervision.lifecycle.take() {
-            server.unregister_client_with_lifecycle(lifecycle).await;
+            socket_task
+                .server()
+                .unregister_client_with_lifecycle(lifecycle)
+                .await;
         }
     }
     // Dropping a JoinHandle detaches its task. Join every retained child before
@@ -1600,7 +1608,7 @@ async fn handle_socket_owned(args: Box<SocketArgs>, socket_task: SocketTaskGuard
             "WebSocket child task failed"
         );
     }
-    if result.is_err() {
+    if panicked {
         tracing::error!("Owned WebSocket supervisor panicked");
     }
 }
@@ -1907,7 +1915,6 @@ async fn handle_socket_supervised(
     let effective_player_id = Arc::new(RwLock::new(player_id));
 
     if server_ping_interval_secs > 0 {
-        let pong_timeout = Duration::from_secs(server.config().websocket_config.pong_timeout_secs);
         let ping_commands = ping_command_tx.clone();
         let ping_close_signal = close_signal.clone();
         let mut ping_task_close = ping_task_close;
@@ -1915,10 +1922,11 @@ async fn handle_socket_supervised(
         let probe_state_updates = ping_probe_state_tx.clone();
         let server_for_ping = server.clone();
         let effective_player_id_for_ping = Arc::clone(&effective_player_id);
+        // Made before the task starts, so the task does not also keep the
+        // interval's setting for the connection's life (#2019).
+        let mut ticker = crate::deadline::interval(Duration::from_secs(server_ping_interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let ping_future = async move {
-            let mut ticker =
-                crate::deadline::interval(Duration::from_secs(server_ping_interval_secs));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let initial_state = *probe_states.borrow();
             let mut consumed_generation = initial_state.inbound_generation;
             let mut consumed_outbound_generation = initial_state.outbound_generation;
@@ -2011,6 +2019,11 @@ async fn handle_socket_supervised(
                         return ControlFlow::Continue(());
                     }
 
+                    // Read here, not kept in the task's state: only a probe
+                    // uses it (#2019).
+                    let pong_timeout = Duration::from_secs(
+                        server_for_ping.config().websocket_config.pong_timeout_secs,
+                    );
                     let deadline_at = checked_deadline(write_timing.completed_at, pong_timeout);
                     let deadline = tokio::time::sleep_until(deadline_at);
                     tokio::pin!(deadline);
@@ -2194,12 +2207,13 @@ async fn handle_socket_supervised(
     let send_future = async move {
         let config = server_clone.config();
         let batching_enabled = config.websocket_config.enable_batching;
-        let batch_size = config.websocket_config.batch_size;
-        let batch_interval_ms = config.websocket_config.batch_interval_ms;
         let max_sojourn = Duration::from_millis(config.websocket_config.max_sojourn_ms);
         let slow_consumer_timeout =
             Duration::from_millis(config.websocket_config.slow_consumer_timeout_ms);
-        let mut batcher = MessageBatcher::new(batch_size, batch_interval_ms);
+        let mut batcher = MessageBatcher::new(
+            config.websocket_config.batch_size,
+            config.websocket_config.batch_interval_ms,
+        );
 
         // The write loop runs INSIDE this select so a close request interrupts
         // it at ANY await point — including a socket write wedged against a
@@ -2218,7 +2232,6 @@ async fn handle_socket_supervised(
                 let _ = guard_reliable_sojourn(
                 reliable_expiry,
                 std::pin::pin!(async {
-                    let batch_interval = Duration::from_millis(batch_interval_ms.max(1));
                     loop {
                         #[cfg(all(test, signal_fish_repository_tests))]
                         if let Some(pause) = WRITER_SELECTION_PAUSES
@@ -2357,8 +2370,17 @@ async fn handle_socket_supervised(
                                 if batching_enabled {
                                     // Boxed: batching is off by default, and its
                                     // receive holds a batch timer that a connection
-                                    // without batching must not reserve (#2019).
-                                    Box::pin(rx.recv_batched(batch_size, batch_interval)).await
+                                    // without batching must not reserve. Its
+                                    // settings are read here for the same reason
+                                    // (#2019).
+                                    let websocket_config = &server_clone.config().websocket_config;
+                                    Box::pin(rx.recv_batched(
+                                        websocket_config.batch_size,
+                                        Duration::from_millis(
+                                            websocket_config.batch_interval_ms.max(1),
+                                        ),
+                                    ))
+                                    .await
                                 } else {
                                     rx.recv().await
                                 }
@@ -2475,12 +2497,11 @@ async fn handle_socket_supervised(
     // replies and error replies are boxed where they are awaited, so an idle
     // connection does not reserve their state while it waits for a frame
     // (#2019).
-    // The task uses `token_binding_for_receive` and `request_id_for_receive`
-    // where they are captured: a moved copy would store each value twice in
-    // the task's state.
+    // The task uses `token_binding_for_receive`, `request_id_for_receive` and
+    // `close_signal_for_receive` where they are captured: a moved copy would
+    // store each value twice in the task's state.
     let receive_future = async move {
         let mut active_player_id = player_id;
-        let close_signal = close_signal_for_receive;
         let auth_deadline = checked_deadline(connection_start, auth_timeout);
         // Every inbound WebSocket frame — Text, Binary, Ping, Pong, Close —
         // counts as received activity (it also resets the idle window).
@@ -2556,7 +2577,11 @@ async fn handle_socket_supervised(
                     // Timeout farewells use this connection's own outbound
                     // channel and never wait for capacity. The semantic close
                     // reason is pinned before generic unregistration can win.
-                    inbound_deadline.expire(&tx_clone, &close_signal, &active_player_id);
+                    inbound_deadline.expire(
+                        &tx_clone,
+                        &close_signal_for_receive,
+                        &active_player_id,
+                    );
                     break;
                 }
             };
@@ -2645,7 +2670,7 @@ async fn handle_socket_supervised(
                                         // never wait or escalate on a full queue.
                                         enqueue_farewell_message(
                                             &tx_clone,
-                                            &close_signal,
+                                            &close_signal_for_receive,
                                             &active_player_id,
                                             ServerMessage::Error {
                                                 message: err.user_message().to_string(),
@@ -2781,7 +2806,7 @@ async fn handle_socket_supervised(
                                                     }
                                                     let _ = enqueue_connection_message(
                                                         &tx_clone,
-                                                        &close_signal,
+                                                        &close_signal_for_receive,
                                                         &server_clone,
                                                         slow_consumer_timeout,
                                                         &active_player_id,
@@ -2806,7 +2831,7 @@ async fn handle_socket_supervised(
                                                 }
                                                 let _ = enqueue_connection_message(
                                                     &tx_clone,
-                                                    &close_signal,
+                                                    &close_signal_for_receive,
                                                     &server_clone,
                                                     slow_consumer_timeout,
                                                     &active_player_id,
@@ -2852,7 +2877,7 @@ async fn handle_socket_supervised(
                                                     }
                                                     let _ = enqueue_connection_message(
                                                         &tx_clone,
-                                                        &close_signal,
+                                                        &close_signal_for_receive,
                                                         &server_clone,
                                                         slow_consumer_timeout,
                                                         &active_player_id,
@@ -2900,7 +2925,7 @@ async fn handle_socket_supervised(
                                                     }
                                                     let _ = enqueue_connection_message(
                                                         &tx_clone,
-                                                        &close_signal,
+                                                        &close_signal_for_receive,
                                                         &server_clone,
                                                         slow_consumer_timeout,
                                                         &active_player_id,
@@ -2964,7 +2989,7 @@ async fn handle_socket_supervised(
                                                     {
                                                         let _ = enqueue_connection_message(
                                                             &tx_clone,
-                                                            &close_signal,
+                                                            &close_signal_for_receive,
                                                             &server_clone,
                                                             slow_consumer_timeout,
                                                             &active_player_id,
@@ -3167,7 +3192,7 @@ async fn handle_socket_supervised(
                                             let auth_response_queued =
                                                 enqueue_connection_message(
                                                     &tx_clone,
-                                                    &close_signal,
+                                                    &close_signal_for_receive,
                                                     &server_clone,
                                                     slow_consumer_timeout,
                                                     &active_player_id,
@@ -3178,7 +3203,7 @@ async fn handle_socket_supervised(
                                             let protocol_info_queued =
                                                 enqueue_connection_message(
                                                     &tx_clone,
-                                                    &close_signal,
+                                                    &close_signal_for_receive,
                                                     &server_clone,
                                                     slow_consumer_timeout,
                                                     &active_player_id,
@@ -3230,7 +3255,7 @@ async fn handle_socket_supervised(
                                             // is advisory and must not wait/escalate.
                                             enqueue_farewell_message(
                                                 &tx_clone,
-                                                &close_signal,
+                                                &close_signal_for_receive,
                                                 &active_player_id,
                                                 ServerMessage::AuthenticationError {
                                                     error: format!("{e:?}"),
@@ -3258,7 +3283,7 @@ async fn handle_socket_supervised(
                                     // Farewell semantics: closing immediately.
                                     enqueue_farewell_message(
                                         &tx_clone,
-                                        &close_signal,
+                                        &close_signal_for_receive,
                                         &active_player_id,
                                         ServerMessage::Error {
                                             message: "Authentication required".to_string(),
@@ -3369,7 +3394,7 @@ async fn handle_socket_supervised(
                                     );
                                     enqueue_farewell_message(
                                         &tx_clone,
-                                        &close_signal,
+                                        &close_signal_for_receive,
                                         &active_player_id,
                                         ServerMessage::Error {
                                             message: err.user_message().to_string(),
@@ -3389,7 +3414,7 @@ async fn handle_socket_supervised(
                             // Farewell semantics: closing immediately.
                             enqueue_farewell_message(
                                 &tx_clone,
-                                &close_signal,
+                                &close_signal_for_receive,
                                 &active_player_id,
                                 ServerMessage::Error {
                                     message: "Authentication required before sending binary data"
@@ -3520,9 +3545,11 @@ async fn handle_socket_supervised(
 
         // Stop the live writer as soon as the reader exits. Room cleanup can
         // wait for an admitted operation that still owns the socket lifecycle.
-        close_signal.request_close(CloseReason::Unregistered);
+        close_signal_for_receive.request_close(CloseReason::Unregistered);
         let close_read_deadline = checked_deadline(
-            close_signal.requested_at().unwrap_or_else(Instant::now),
+            close_signal_for_receive
+                .requested_at()
+                .unwrap_or_else(Instant::now),
             CLOSE_WRITE_TIMEOUT.saturating_mul(REGISTERED_SHUTDOWN_CLOSE_WRITE_STEPS),
         );
         // Boxed: the close sequence runs once per connection (#2019).
@@ -5230,24 +5257,34 @@ mod tests {
     /// handshake is boxed, and the writer's sojourn guard takes its timer
     /// pinned (#2019). The receive task boxes a whole frame, not each handler:
     /// a frame's own locals live across its handler's awaits, and a box per
-    /// handler would leave them in the task's state.
+    /// handler would leave them in the task's state. The close wait, the
+    /// watch wait and the Ping tick keep `self` once, and the tasks read
+    /// settings that only a rare step uses where that step runs.
+    ///
+    /// Tokio keeps each task in a cell that it rounds up to 128 bytes, so a
+    /// few bytes can decide a whole step. In a release build with the pinned
+    /// toolchain the supervisor, send, receive and Ping cells are 1,024,
+    /// 1,536, 768 and 384 bytes, and their futures can grow by 16, 64, 80 and
+    /// 8 bytes before a cell grows (check with `RUSTC_BOOTSTRAP=1 cargo rustc
+    /// --release -- -Zprint-type-sizes`; nightly lays futures out
+    /// differently).
     ///
     /// The ceilings are for test builds, which make larger futures than release
     /// builds. With every await inline, a test build made the supervisor, send
     /// and receive futures 14,200, 6,648 and 4,736 bytes, with the first boxes
     /// 7,216, 2,128 and 2,800 bytes, and with a box per handler 4,832, 1,928
-    /// and 1,648 bytes. Now they are 3,368, 1,544 and 800 bytes, and the Ping
-    /// task's is 360 bytes. A release build with the pinned toolchain makes
-    /// them 928, 1,448, 672 and 352 bytes.
+    /// and 1,648 bytes. Now they are 3,168, 1,464 and 704 bytes, and the Ping
+    /// task's is 280 bytes. A release build with the pinned toolchain makes
+    /// them 904, 1,368, 584 and 272 bytes.
     #[tokio::test(flavor = "multi_thread")]
     #[cfg(signal_fish_repository_tests)]
     #[cfg_attr(miri, ignore)]
     async fn long_lived_connection_task_futures_stay_small() {
         const CEILINGS: [(LongLivedTask, usize); 4] = [
-            (LongLivedTask::Supervisor, 3_900),
-            (LongLivedTask::Send, 1_800),
-            (LongLivedTask::Receive, 920),
-            (LongLivedTask::Ping, 420),
+            (LongLivedTask::Supervisor, 3_600),
+            (LongLivedTask::Send, 1_650),
+            (LongLivedTask::Receive, 800),
+            (LongLivedTask::Ping, 320),
         ];
         tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
             .await
