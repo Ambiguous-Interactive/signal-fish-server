@@ -118,6 +118,7 @@ nav:
       - Quick Start: quickstart.md
       - What Signal Fish Does: concepts/overview.md
       - Choose v2 or v3: concepts/protocol-versions.md
+      - Choose a Session Topology: concepts/choosing-a-topology.md
   - Build a Client:
       - Client Contract: guides/building-a-client.md
       - Rust Client: guides/rust-client.md
