@@ -130,15 +130,18 @@ enum LongLivedTask {
 }
 
 /// The size of each long-lived task's future, recorded where it is spawned,
-/// for each connection by its peer address. One test process can run several
-/// connections at once, so a test reads only its own connection's sizes.
+/// for each connection by its request id. One test process can run several
+/// connections at once, and two of them can have the same peer address, so a
+/// test reads only the sizes of its own connection's request id.
 #[cfg(all(test, signal_fish_repository_tests))]
-static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<dashmap::DashMap<SocketAddr, [usize; 4]>> =
+static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<dashmap::DashMap<String, [usize; 4]>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 
+/// Takes the request id by value: a borrowed copy in the supervisor would
+/// stay in its future's state, and the test would measure a larger future.
 #[cfg(all(test, signal_fish_repository_tests))]
-fn record_long_lived_task_future<F>(addr: SocketAddr, task: LongLivedTask, future: &F) {
-    let mut sizes = LONG_LIVED_TASK_FUTURE_BYTES.entry(addr).or_default();
+fn record_long_lived_task_future<F>(request_id: String, task: LongLivedTask, future: &F) {
+    let mut sizes = LONG_LIVED_TASK_FUTURE_BYTES.entry(request_id).or_default();
     let size = &mut sizes[task as usize];
     *size = (*size).max(std::mem::size_of_val(future));
 }
@@ -1477,6 +1480,8 @@ pub(super) fn spawn_socket_supervisor(
     default_protocol_version: u16,
     request_id: String,
 ) -> tokio::task::JoinHandle<()> {
+    #[cfg(all(test, signal_fish_repository_tests))]
+    let sizes_key = request_id.clone();
     // The socket supervisor owns registration and both socket halves. Keep
     // its lifetime intact if the caller stops waiting, as room transactions
     // can still be committing when that caller is canceled.
@@ -1500,7 +1505,7 @@ pub(super) fn spawn_socket_supervisor(
             }
         });
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(addr, LongLivedTask::Supervisor, &supervisor);
+    record_long_lived_task_future(sizes_key, LongLivedTask::Supervisor, &supervisor);
     tokio::spawn(supervisor)
 }
 
@@ -2101,7 +2106,7 @@ async fn handle_socket_supervised(
             }
         };
         #[cfg(all(test, signal_fish_repository_tests))]
-        record_long_lived_task_future(addr, LongLivedTask::Ping, &ping_future);
+        record_long_lived_task_future(request_id.clone(), LongLivedTask::Ping, &ping_future);
         supervision.background_tasks[0] = Some(tokio::spawn(ping_future));
     } else {
         drop(ping_task_close);
@@ -2490,7 +2495,7 @@ async fn handle_socket_supervised(
         }
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(addr, LongLivedTask::Send, &send_future);
+    record_long_lived_task_future(request_id.clone(), LongLivedTask::Send, &send_future);
     let send_task = tokio::spawn(send_future);
 
     supervision.socket_tasks[0] = Some(send_task);
@@ -2502,6 +2507,8 @@ async fn handle_socket_supervised(
     let lifecycle_for_receive = Arc::clone(&connection_lifecycle);
     let auth_timeout_secs = server.config().websocket_config.auth_timeout_secs;
     let close_signal_for_receive = close_signal.clone();
+    #[cfg(all(test, signal_fish_repository_tests))]
+    let receive_sizes_key = request_id.clone();
     let request_id_for_receive = request_id;
     // This task lives as long as the connection. Its message handlers, queued
     // replies and error replies are boxed where they are awaited, so an idle
@@ -3572,7 +3579,7 @@ async fn handle_socket_supervised(
         .await;
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(addr, LongLivedTask::Receive, &receive_future);
+    record_long_lived_task_future(receive_sizes_key, LongLivedTask::Receive, &receive_future);
     let receive_task = tokio::spawn(receive_future);
 
     supervision.socket_tasks[1] = Some(receive_task);
@@ -5296,7 +5303,7 @@ mod tests {
     /// builds. With every await inline, a test build made the supervisor, send
     /// and receive futures 14,200, 6,648 and 4,736 bytes, with the first boxes
     /// 7,216, 2,128 and 2,800 bytes, and with a box per handler 4,832, 1,928
-    /// and 1,648 bytes. Now they are 2,944, 1,240 and 704 bytes, and the Ping
+    /// and 1,648 bytes. Now they are 2,872, 1,240 and 704 bytes, and the Ping
     /// task's is 280 bytes. A release build with the pinned toolchain makes
     /// them 904, 1,144, 584 and 272 bytes.
     #[tokio::test(flavor = "multi_thread")]
@@ -5309,13 +5316,13 @@ mod tests {
             (LongLivedTask::Receive, 800),
             (LongLivedTask::Ping, 320),
         ];
-        let client_addr =
+        let request_id =
             tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
                 .await
                 .expect("connection test timed out after 30 s")
                 .expect("connection test failed");
-        let sizes = *LONG_LIVED_TASK_FUTURE_BYTES
-            .get(&client_addr)
+        let (_, sizes) = LONG_LIVED_TASK_FUTURE_BYTES
+            .remove(&request_id)
             .expect("the connection recorded its tasks");
         for (task, ceiling) in CEILINGS {
             let size = sizes[task as usize];
@@ -5456,9 +5463,8 @@ mod tests {
     // test (the wrapper panics on `Err`). A bare `return` here would let a broken
     // server silently pass CI — the exact regression this shape prevents (and the
     // `tests/loud_test_failures_scan.rs` guard enforces repo-wide).
-    /// Returns the client socket's address, which the server sees as the
-    /// connection's peer address.
-    async fn test_websocket_connection_impl() -> anyhow::Result<SocketAddr> {
+    /// Returns the connection's request id, from the upgrade response.
+    async fn test_websocket_connection_impl() -> anyhow::Result<String> {
         use anyhow::Context as _;
 
         // Start test server
@@ -5515,7 +5521,7 @@ mod tests {
 
         // Every `?` below must still reach the teardown, so the exchange runs
         // inside its own future and its result is returned after the abort.
-        let exchange: anyhow::Result<SocketAddr> = async {
+        let exchange: anyhow::Result<String> = async {
             // Poll the server until it accepts a WebSocket connection, rather than a
             // fixed startup sleep (zero-flakiness policy, .llm/context-testing.md): a
             // fixed sleep flakes when an oversubscribed runner has not bound the
@@ -5524,11 +5530,11 @@ mod tests {
             // pathological load.
             let url = format!("ws://{addr}/ws");
             let ready_deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
-            let ws_stream = loop {
+            let (ws_stream, upgrade_response) = loop {
                 match tokio::time::timeout(tokio::time::Duration::from_secs(5), connect_async(&url))
                     .await
                 {
-                    Ok(Ok((stream, _response))) => break stream,
+                    Ok(Ok((stream, response))) => break (stream, response),
                     outcome => {
                         anyhow::ensure!(
                             tokio::time::Instant::now() < ready_deadline,
@@ -5538,10 +5544,13 @@ mod tests {
                     }
                 }
             };
-            let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = ws_stream.get_ref() else {
-                anyhow::bail!("expected a plain TCP test connection");
-            };
-            let client_addr = tcp.local_addr().context("read the client address")?;
+            let request_id = upgrade_response
+                .headers()
+                .get(crate::websocket::WEBSOCKET_REQUEST_ID_HEADER)
+                .context("the upgrade response names its request id")?
+                .to_str()
+                .context("read the request id")?
+                .to_owned();
             let (mut ws_sender, mut ws_receiver) = ws_stream.split();
 
             // Send join room message
@@ -5578,7 +5587,7 @@ mod tests {
             let server_message: ServerMessage =
                 serde_json::from_str(&text).context("deserialize server message")?;
             match server_message {
-                ServerMessage::RoomJoined(_) => Ok(client_addr),
+                ServerMessage::RoomJoined(_) => Ok(request_id),
                 ServerMessage::RoomJoinFailed { reason, .. } => {
                     anyhow::bail!("room join failed: {reason}")
                 }
