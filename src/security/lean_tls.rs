@@ -136,6 +136,23 @@ impl<IO> LeanTlsStream<IO> {
         self.outgoing.len().saturating_sub(self.outgoing_sent)
     }
 
+    /// Remove the sent bytes from the front of `outgoing` when they are at
+    /// least as many as the unsent bytes. A slow socket can keep `outgoing`
+    /// from draining, and without this its sent prefix would grow with each
+    /// write. Each byte moves at most once for each byte sent before it.
+    fn drop_sent_output(&mut self) {
+        let sent = self.outgoing_sent;
+        if sent == 0 || sent < self.unsent_len() {
+            return;
+        }
+        let len = self.outgoing.len();
+        if sent <= len {
+            self.outgoing.copy_within(sent..len, 0);
+            self.outgoing.truncate(len.saturating_sub(sent));
+            self.outgoing_sent = 0;
+        }
+    }
+
     /// Free the input buffer if it holds no part of a record.
     fn release_idle_input(&mut self) {
         if self.incoming_start >= self.incoming_len {
@@ -169,6 +186,7 @@ impl<IO> LeanTlsStream<IO> {
     /// needs more input, or the peer has closed. Records that rustls makes on
     /// the way (handshake messages, alerts, key updates) go to `outgoing`.
     fn process(&mut self, want: &mut Want<'_, '_>) -> io::Result<Progress> {
+        self.drop_sent_output();
         loop {
             let Self {
                 conn,
@@ -371,6 +389,23 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> LeanTlsStream<IO> {
     /// Read ciphertext from the socket after the filled bytes. Returns how
     /// many bytes came; 0 is the end of TCP.
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        if self.incoming.is_empty() {
+            // The stream holds no input buffer: read on the stack first, so
+            // that a read that waits allocates nothing.
+            let mut first = [0_u8; READ_SIZE];
+            let mut buf = ReadBuf::new(&mut first);
+            ready!(Pin::new(&mut self.io).poll_read(cx, &mut buf))?;
+            let read = buf.filled();
+            if !read.is_empty() {
+                let mut incoming = Vec::with_capacity(READ_SIZE);
+                incoming.extend_from_slice(read);
+                incoming.resize(READ_SIZE, 0);
+                self.incoming = incoming;
+                self.incoming_start = 0;
+                self.incoming_len = read.len();
+            }
+            return Poll::Ready(Ok(read.len()));
+        }
         if self.incoming_len >= self.incoming.len() && self.incoming_start > 0 {
             // Make room by moving the waiting bytes to the front.
             self.incoming
@@ -464,6 +499,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for LeanTlsStream<IO> {
         }
         loop {
             if this.take_plaintext(buf) {
+                this.release_idle_input();
                 return Poll::Ready(Ok(()));
             }
             match this.read_state {
@@ -478,6 +514,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for LeanTlsStream<IO> {
             match this.process(&mut Want::Read(buf)) {
                 Ok(Progress::Done) => {
                     if buf.filled().len() > filled_before {
+                        // The reader may not read again soon: free the input
+                        // now if no part of a record is left.
+                        this.release_idle_input();
                         return Poll::Ready(Ok(()));
                     }
                     // Only empty records came: look again.
@@ -646,8 +685,8 @@ where
 {
     let start = outgoing.len();
     loop {
-        // Exact: a writer that the socket holds back keeps this buffer.
-        outgoing.reserve_exact(room);
+        // Amortized growth: records that wait for a slow socket append here
+        // one after another.
         outgoing.resize(start.saturating_add(room), 0);
         let target = outgoing.get_mut(start..).ok_or_else(inconsistent)?;
         match write(target) {

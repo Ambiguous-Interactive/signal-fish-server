@@ -437,9 +437,10 @@ async fn writes_wait_when_64_kib_of_ciphertext_waits_for_the_socket() {
         (60_000..=64 * 1024 + 20_000).contains(&unsent),
         "about 64 KiB waits for the socket, not {unsent} bytes"
     );
+    let held = server.buffered_capacity();
     assert!(
-        server.buffered_capacity() <= 64 * 1024 + 20_000,
-        "the output buffer grows only to what it holds"
+        held <= 2 * (64 * 1024 + 20_000),
+        "the output buffer is at most twice what waits in it, not {held} bytes"
     );
 }
 
@@ -592,4 +593,58 @@ async fn a_second_shutdown_sends_nothing_more() {
     server.shutdown().await.unwrap();
     let mut buf = [0_u8; 8];
     assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_read_that_drains_the_input_frees_it_at_once() {
+    let (mut server, mut client) = connected().await;
+    client.write_all(&pattern(100, 4)).await.unwrap();
+    client.flush().await.unwrap();
+    let mut received = [0_u8; 100];
+    server.read_exact(&mut received).await.unwrap();
+    assert_eq!(received.to_vec(), pattern(100, 4));
+    // No read waits now: the stream must not wait for one to free the input.
+    assert_eq!(server.buffered_capacity(), 0);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_slow_reader_keeps_the_output_buffer_bounded() {
+    let (server_io, client_io) = duplex(1_024);
+    let (server, client) = tokio::join!(
+        LeanTlsStream::accept(server_io, server_config()),
+        TlsConnector::from(client_config(true))
+            .connect(ServerName::try_from("localhost").unwrap(), client_io),
+    );
+    let (mut server, mut client) = (server.unwrap(), client.unwrap());
+    // The writer keeps about 64 KiB waiting while the socket takes 1 KiB at
+    // a time, so the output buffer never drains on its own.
+    let total = 2 * 1024 * 1024;
+    let writer = async {
+        let mut largest = 0;
+        let chunk = pattern(500, 6);
+        let mut written = 0;
+        while written < total {
+            server.write_all(&chunk).await.unwrap();
+            written += chunk.len();
+            largest = largest.max(server.outgoing.capacity());
+        }
+        server.flush().await.unwrap();
+        largest
+    };
+    let reader = async {
+        let mut received = 0;
+        let mut buf = vec![0_u8; 4_096];
+        while received < total {
+            let read = client.read(&mut buf).await.unwrap();
+            assert!(read > 0, "the stream ended early");
+            received += read;
+        }
+    };
+    let (largest, ()) = tokio::join!(writer, reader);
+    assert!(
+        largest <= 4 * 64 * 1024,
+        "the output buffer grew to {largest} bytes"
+    );
 }
