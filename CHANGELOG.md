@@ -73,6 +73,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     player is 136 bytes instead of 208. A 2-player room's player map falls from 930 to 635 bytes, and server CPU in the local replay
     was about 2% lower. A copy of a player with peer metadata makes one more allocation. The JSON wire format is unchanged. Rust code
     that builds a `PlayerInfo` now wraps the value in a `Box`.
+  - A closing connection frees its socket's TLS and WebSocket buffers, its queue and its staging batch when the socket's own close
+    steps end. Before, it kept them until its room cleanup ended, and that cleanup can wait behind every other closing connection.
+    Reconnection records are boxed, so a mass disconnect no longer allocates one large new table for them. The unregister task's cell
+    falls from 2,176 to 768 bytes, because its rare and large steps are boxed. In a local run where 6,000 connections closed at once,
+    the server's highest RSS fell from 25.3 KiB to 21.6 KiB per connection: it rose 3.8 KiB per connection after the close before,
+    and now about 0.1 KiB. Server CPU in a local replay of captured browser play was unchanged.
 
 ## [0.16.3] - 2026-12-17
 

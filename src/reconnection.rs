@@ -536,7 +536,11 @@ fn is_replayable_control_event(message: &ServerMessage) -> bool {
 /// Reconnection manager
 #[derive(Default)]
 struct ReplayState {
-    disconnected_players: HashMap<PlayerId, ReconnectionRecord>,
+    /// Boxed: a record is about 400 bytes and the table keeps up to half its
+    /// buckets free, so inline records made a mass disconnect allocate one
+    /// large fresh table. Boxed records reuse the memory of the connections
+    /// that just closed (#2019).
+    disconnected_players: HashMap<PlayerId, Box<ReconnectionRecord>>,
     event_buffers: HashMap<RoomId, EventBuffer>,
     next_sequence: u64,
 }
@@ -1068,7 +1072,9 @@ impl ReconnectionManager {
                 .as_ref()
                 .is_some_and(|existing| existing.kicked),
         };
-        let previous = state.disconnected_players.insert(player_id, record);
+        let previous = state
+            .disconnected_players
+            .insert(player_id, Box::new(record));
         // A re-registration from a NEW room replaces the old pending record.
         // If this player was the old room's last pending reconnector, nothing
         // else ever releases that room's replay buffer (completion and expiry

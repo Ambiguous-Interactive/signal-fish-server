@@ -1524,7 +1524,11 @@ async fn wait_socket_child(
 
 /// Discard in-flight frames until the peer closes so unread TCP input cannot
 /// reset the socket and erase the semantic close tail during normal teardown.
-async fn drain_peer_close<S, E>(receiver: &mut S, deadline: Instant)
+///
+/// The receiver is taken by value and dropped when the drain ends. A closing
+/// connection's room cleanup can wait behind every other closing connection,
+/// and the socket's TLS and WebSocket buffers need not wait with it (#2019).
+async fn drain_peer_close<S, E>(mut receiver: S, deadline: Instant)
 where
     S: futures_util::Stream<Item = Result<Message, E>> + Unpin,
 {
@@ -2467,6 +2471,12 @@ async fn handle_socket_supervised(
             max_sojourn,
         ))
         .await;
+        // Nothing is written after the farewell. Free this half of the socket,
+        // the queue and the staging batch before the room cleanup, which can
+        // wait behind every other closing connection (#2019).
+        drop(sender);
+        drop(rx);
+        drop(batcher);
 
         // Cleanup when send task ends
         server_clone
@@ -3562,7 +3572,7 @@ async fn handle_socket_supervised(
         Box::pin(async {
             tokio::join!(
                 server_clone.unregister_client_with_lifecycle(lifecycle_for_receive),
-                drain_peer_close(&mut receiver, close_read_deadline),
+                drain_peer_close(receiver, close_read_deadline),
             )
         })
         .await;
@@ -7202,6 +7212,68 @@ mod tests {
             !registered_after_close,
             "client close must remove the connection"
         );
+    }
+
+    /// Room cleanup after a disconnect can wait behind every other closing
+    /// connection. The socket must not wait with it: its TLS and WebSocket
+    /// buffers made a mass disconnect raise the server's memory peak (#2019).
+    #[cfg(signal_fish_repository_tests)]
+    #[tokio::test]
+    async fn closed_socket_is_released_before_room_cleanup_finishes() {
+        use tokio::io::AsyncReadExt;
+
+        let server = test_server().await;
+        let gate = server.install_reconnect_teardown_test_gate();
+        let UpgradedSocketPair {
+            server_sink,
+            _server_stream: server_stream,
+            mut client,
+            serve_task,
+        } = UpgradedSocketPair::connect().await;
+        let handler = tokio::spawn(handle_socket(
+            server_sink.reunite(server_stream).expect("reunite socket"),
+            server.track_socket_task(),
+            "127.0.0.1:45562".parse().unwrap(),
+            None,
+            3,
+            "socket-release-before-cleanup".to_string(),
+        ));
+        let joined = join_socket_audit_room(&mut client, "socket-release", None).await;
+        client
+            .send(TungsteniteMessage::Close(None))
+            .await
+            .expect("client close");
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_until_armed())
+            .await
+            .expect("unregister reaches the reconnect registration pause");
+
+        // Cleanup is held at the pause. The server has already dropped its
+        // socket, so the client's TCP stream reaches its end.
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = client.get_mut() else {
+            panic!("plain test transport");
+        };
+        let mut buffer = [0_u8; 256];
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            while matches!(tcp.read(&mut buffer).await, Ok(read) if read > 0) {}
+        })
+        .await;
+        let still_registered = server.client_lifecycle(&joined.player_id).is_some();
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("cleanup finishes after the pause")
+            .expect("handler succeeds");
+        serve_task.abort();
+        let _ = serve_task.await;
+        assert!(
+            released.is_ok(),
+            "the server kept its socket open while room cleanup waited"
+        );
+        assert!(
+            still_registered,
+            "the socket was released while cleanup was still held"
+        );
+        assert!(!server.has_active_socket_tasks());
     }
 
     async fn join_socket_audit_room(
