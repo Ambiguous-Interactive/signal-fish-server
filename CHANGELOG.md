@@ -70,9 +70,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     and now about 0.1 KiB. Server CPU in a local replay of captured browser play was unchanged.
 - The built-in TLS listener holds no TLS buffer while a connection waits. It now drives rustls's unbuffered API and frees each buffer when it
   drains, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. In a local heap profile of 2,000 open connections,
-  each held 35.5 KB instead of 39.8 KB, and server CPU in a local replay of captured browser play was the same. A slow client can make a
-  connection hold at most about twice the 64 KiB of ciphertext that waits for it, as before. The bytes on the wire do not change. Set the new `security.transport.tls.lean_buffers` setting (`true` by default) to `false` to use tokio-rustls's buffered
-  stream. `TlsServerConfig` has the new `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
+  each held 35.5 KB instead of 39.8 KB, and server CPU in a local replay of captured browser play was the same. The output buffer of a
+  connection to a slow client stays under 256 KiB. The bytes on the wire do not change. Set the new `security.transport.tls.lean_buffers`
+  setting (`true` by default) to `false` to use tokio-rustls's buffered stream. `TlsServerConfig` has the new `lean_buffers` field, and
+  `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
 
 ## [0.16.3] - 2026-12-17
 
