@@ -49,11 +49,13 @@ const PROBE_ATTEMPT_ID_MAX_LEN: usize = 64;
 /// tungstenite allocates this much for each connection at the upgrade, and it
 /// zero-fills up to this much before every read attempt, including one that
 /// finds no data. Most client frames are small: in the captured browser play
-/// of the #2014 cells, 93% are under 400 B. For a larger frame, tungstenite
-/// grows the buffer to fit it and reads it in more than one call. So 4 KiB
-/// holds 12 KiB less per idle connection than 16 KiB did, and zero-fills a
-/// quarter as much per read (#2019).
-const CONNECTION_READ_BUFFER_BYTES: usize = 4 * 1024;
+/// of the #2014 cells, 93% are under 400 B, and the rest are over 4 KiB. For
+/// a larger frame, tungstenite grows the buffer to fit it and reads it in more
+/// than one call, each a copy from the TLS layer's own buffer. So 1 KiB holds
+/// 15 KiB less per idle connection than 16 KiB did, and zero-fills a sixteenth
+/// as much per read. In a local replay of that play, server CPU was the same
+/// as with 4 KiB (#2019).
+const CONNECTION_READ_BUFFER_BYTES: usize = 1024;
 
 /// The probe attempt ID of a request, when it carries exactly one valid one:
 /// 1 to 64 ASCII letters, digits or hyphens. Any other value is not logged,
