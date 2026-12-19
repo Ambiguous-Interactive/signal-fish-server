@@ -297,6 +297,7 @@ mod tls_write_history {
                     client_ca_cert_path: Some(fixture("cert.pem")),
                     client_auth: crate::config::ClientAuthMode::Require,
                     crypto_provider: crate::config::TlsCryptoProvider::Ring,
+                    lean_buffers: true,
                 },
                 token_binding: crate::config::TokenBindingConfig {
                     enabled: true,
@@ -339,14 +340,13 @@ mod tls_write_history {
             .with_state(Arc::clone(&server));
             let normal = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = normal.local_addr().unwrap();
-            let normal_server =
-                axum_server::from_tcp_rustls(normal.into_std().unwrap(), tls.clone())
-                    .unwrap()
-                    .map(|rustls| {
-                        crate::security::VerifiedClientCertificateAcceptor::new(
-                            rustls.acceptor(crate::websocket::ConfiguredAcceptor),
-                        )
-                    });
+            let normal_server = axum_server::from_tcp(normal.into_std().unwrap())
+                .unwrap()
+                .acceptor(crate::security::BuiltInTlsAcceptor::new(
+                    crate::websocket::ConfiguredAcceptor,
+                    tls.clone(),
+                    true,
+                ));
             let normal_task = tokio::spawn(
                 normal_server.serve(
                     router
@@ -382,11 +382,13 @@ mod tls_write_history {
                     // a writer parked with an incomplete record.
                 })
             } else {
-                let cut_server = axum_server::from_tcp_rustls(listener.into_std().unwrap(), tls)
+                let cut_server = axum_server::from_tcp(listener.into_std().unwrap())
                     .unwrap()
-                    .map(|inner| TlsCutAcceptor {
-                        inner: crate::security::VerifiedClientCertificateAcceptor::new(
-                            inner.acceptor(crate::websocket::ConfiguredAcceptor),
+                    .acceptor(TlsCutAcceptor {
+                        inner: crate::security::BuiltInTlsAcceptor::new(
+                            crate::websocket::ConfiguredAcceptor,
+                            tls,
+                            true,
                         ),
                         cut: Arc::clone(&cut),
                     });

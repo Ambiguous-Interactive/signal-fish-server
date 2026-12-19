@@ -68,6 +68,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     falls from 2,176 to 768 bytes, because its rare and large steps are boxed. In a local run where 6,000 connections closed at once,
     the server's highest RSS fell from 25.3 KiB to 21.6 KiB per connection: it rose 3.8 KiB per connection after the close before,
     and now about 0.1 KiB. Server CPU in a local replay of captured browser play was unchanged.
+- The built-in TLS listener holds no TLS buffer while a connection waits. It now drives rustls's unbuffered API and frees each buffer when it
+  drains, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. In a local heap profile of 2,000 open connections,
+  each held 35.8 KB instead of 39.8 KB, and server CPU in a local replay of captured browser play was the same. The bytes on the wire do not
+  change. The new `security.transport.tls.lean_buffers` setting (`true` by default) turns it off. `TlsServerConfig` has the new
+  `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
 
 ## [0.16.3] - 2026-12-17
 
