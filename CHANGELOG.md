@@ -53,6 +53,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A connection's close signal and Ping probe state now use a watch channel with one wait list instead of tokio's watch, which keeps nine
     wait lists in each channel (about 400 bytes). The close reasons, the probes and their order are unchanged. The local heap profile now
     holds 22.0 KB per connection, and server CPU in a local replay of captured browser play fell about 3.6%.
+  - The receive task boxes the handling of each received frame instead of each message handler, so a waiting connection no longer
+    reserves a frame's own locals. The Ping task boxes each probe, and the writer each Ping write. In a release build, the receive, send
+    and Ping futures fall from 1,416, 1,552 and 624 bytes to 768, 1,448 and 352 bytes. A received frame makes one short-lived
+    allocation, as most frames did before, and each Ping probe makes one more. The local heap profile now holds 20.6 KB per connection,
+    and server CPU in the local replay was about 1% lower.
 
 ## [0.16.3] - 2026-12-17
 
