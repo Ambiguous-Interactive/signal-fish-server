@@ -295,10 +295,10 @@ pub(crate) fn direct_repeat_cost_does_not_copy_other_members() {
                     .unwrap()
                     .players[&host]
                     .connection_info,
-                Some(ConnectionInfo::Direct {
+                Some(Box::new(ConnectionInfo::Direct {
                     host: "192.0.2.1".into(),
                     port: 7777
-                })
+                }))
             );
             let mut hostname_profiles = Vec::new();
             for hostname in [
@@ -519,9 +519,9 @@ pub(crate) fn room_operation_refusal_skips_player_metadata() {
                                 PlayerInfo {
                                     id: Uuid::from_u128(index),
                                     name: format!("player-{index}"),
-                                    connection_info: Some(ConnectionInfo::Custom {
+                                    connection_info: Some(Box::new(ConnectionInfo::Custom {
                                         data: metadata.clone()
-                                    }),
+                                    })),
                                     is_authority: false,
                                     is_ready: false,
                                     connected_at: None,
@@ -684,7 +684,7 @@ pub(crate) fn room_operation_refusal_skips_player_metadata() {
                     assert!(stored.password.is_none());
                     for player in stored.players.values() {
                         assert!(
-                            matches!(&player.connection_info, Some(ConnectionInfo::Custom {data}) if *data == metadata)
+                            matches!(player.connection_info.as_deref(), Some(ConnectionInfo::Custom {data}) if *data == metadata)
                         );
                     }
                 });

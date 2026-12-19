@@ -1878,7 +1878,7 @@ mod handler_honesty {
         let stored = players
             .iter()
             .find(|p| p.id == player)
-            .and_then(|p| p.connection_info.as_ref());
+            .and_then(|p| p.connection_info.as_deref());
         let matches_direct = match stored {
             Some(ConnectionInfo::Direct { host, port }) => host == "127.0.0.1" && *port == 7777,
             _ => false,

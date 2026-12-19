@@ -315,7 +315,7 @@ pub struct PlayerInfo {
     /// member with no snapshot protocol purpose). Negotiated v2 connections
     /// keep the frozen legacy wire shape, which includes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub connection_info: Option<ConnectionInfo>,
+    pub connection_info: Option<Box<ConnectionInfo>>,
     /// Server-tracked incarnation epoch (v3 only): this player's current
     /// incarnation epoch behind
     /// [`ServerMessage::GameData::epoch`](crate::protocol::ServerMessage) — a
@@ -430,7 +430,7 @@ impl PeerConnectionInfo {
             player_name: player.name.clone(),
             is_authority: player.is_authority,
             relay_type: relay_type.to_owned(),
-            connection_info: player.connection_info.clone(),
+            connection_info: player.connection_info.as_deref().cloned(),
         }
     }
 
@@ -828,7 +828,7 @@ mod tests {
             is_authority,
             is_ready: true,
             connected_at: Some(Timestamp::new(1_700_000_000, 0).unwrap()),
-            connection_info,
+            connection_info: connection_info.map(Box::new),
             epoch: None,
             seq: None,
             sender_index: None,

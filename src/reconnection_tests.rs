@@ -1715,10 +1715,10 @@ async fn same_room_reregistration_preserves_disconnect_snapshot() {
         is_authority: true,
         is_ready: false,
         connected_at: Some(Timestamp::now()),
-        connection_info: Some(ConnectionInfo::Direct {
+        connection_info: Some(Box::new(ConnectionInfo::Direct {
             host: "old-network.example".to_string(),
             port: 7777,
-        }),
+        })),
         epoch: None,
         seq: None,
         sender_index: None,

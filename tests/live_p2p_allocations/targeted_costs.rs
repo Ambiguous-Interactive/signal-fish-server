@@ -184,9 +184,9 @@ pub(crate) fn player_events_do_not_copy_hidden_metadata() {
             is_authority: true,
             is_ready: false,
             connected_at: Some(jiff::Timestamp::UNIX_EPOCH),
-            connection_info: Some(ConnectionInfo::Custom {
+            connection_info: Some(Box::new(ConnectionInfo::Custom {
                 data: serde_json::json!({"nested": ["x".repeat(bytes)]}),
-            }),
+            })),
             epoch: Some(7),
             seq: Some(19),
             sender_index: None,
