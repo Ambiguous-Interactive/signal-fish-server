@@ -1205,13 +1205,16 @@ impl EnhancedGameServer {
             "Active session host is missing or incapable after a departure; re-electing"
         );
 
-        self.replan_host_session(
+        // Boxed: only a room with a live peer-to-peer host session gets here, and
+        // inline this step would size every departure's future, including each
+        // disconnect's unregister task (#2019).
+        Box::pin(self.replan_host_session(
             room_id,
             stored,
             room.authority_player,
             members,
             room_event_guard,
-        )
+        ))
         .await
     }
 
