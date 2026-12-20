@@ -206,6 +206,11 @@ cargo build --features tls
 # C compiler). Select it with security.transport.tls.crypto_provider=aws-lc-rs.
 cargo build --features tls-aws-lc-rs
 
+# TLS with Linux kernel TLS (experiment #2023). Select it with
+# security.transport.tls.kernel_tls=true; the kernel needs `modprobe tls`. The
+# kernel tests skip without it, and fail when SIGNAL_FISH_REQUIRE_KERNEL_TLS=1.
+cargo build --features tls-kernel
+
 # Legacy full-mesh mode (UNAUTHENTICATED, unguarded; local interop testing only,
 # never expose to the public internet)
 cargo build --features legacy-fullmesh

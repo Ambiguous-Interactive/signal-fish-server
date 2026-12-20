@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The experimental `tls-kernel` Cargo feature and the new `security.transport.tls.kernel_tls` setting (`false` by default; startup refuses it without the
+  feature or `lean_buffers`) give each TLS 1.3 connection's record layer to the Linux kernel after the handshake (writes fail one record before the cipher
+  suite's record limit, as the kernel cannot update keys), or keep it in user space with a warning when the kernel's `tls` module is missing. The new metrics
+  `signal_fish_tls_kernel_connections_total` and `signal_fish_tls_kernel_kept_total` count the connections that moved and the ones that stayed, and a moved
+  connection's socket I/O metrics count plaintext bytes, TLS alerts included (#2023).
+
+### Changed
+
+- **Breaking:** `TlsServerConfig` has the new public field `kernel_tls`, so a struct literal must set it. With kernel TLS compiled in, the transport under
+  `BuiltInTlsAcceptor` and `BuiltInTlsStream` must also implement `security::kernel_tls::KernelTlsSocket`, which tokio's `TcpStream` implements (#2023).
+
 ## [0.17.0] - 2026-12-20
 
 ### Added
