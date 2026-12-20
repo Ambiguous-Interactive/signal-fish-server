@@ -50,6 +50,20 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(feature = "tls")]
 use super::lean_tls::LeanTlsStream;
 
+/// The transport under a built-in TLS stream: the accepted TCP stream. With
+/// kernel TLS compiled in (#2023), it must also give its socket.
+#[cfg(all(feature = "tls", feature = "tls-kernel", target_os = "linux"))]
+pub trait TlsTransport: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsFd {}
+#[cfg(all(feature = "tls", feature = "tls-kernel", target_os = "linux"))]
+impl<T: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsFd> TlsTransport for T {}
+
+/// The transport under a built-in TLS stream: the accepted TCP stream. With
+/// kernel TLS compiled in (#2023), it must also give its socket.
+#[cfg(all(feature = "tls", not(all(feature = "tls-kernel", target_os = "linux"))))]
+pub trait TlsTransport: AsyncRead + AsyncWrite + Unpin {}
+#[cfg(all(feature = "tls", not(all(feature = "tls-kernel", target_os = "linux"))))]
+impl<T: AsyncRead + AsyncWrite + Unpin> TlsTransport for T {}
+
 #[cfg(feature = "tls")]
 use tower::Layer;
 
@@ -62,6 +76,56 @@ pub const CLIENT_FINGERPRINT_HEADER_CANDIDATES: &[&str] = &[
     "x-signalfish-client-cert-sha256",
     "x-forwarded-client-cert-sha256",
 ];
+
+/// Connections whose record layer moved to the kernel, and connections that
+/// stayed in user space although `security.transport.tls.kernel_tls` is on
+/// (#2023). Process-wide, as the socket counters are.
+pub(crate) static KERNEL_TLS: KernelTlsCounters = KernelTlsCounters::new();
+
+/// Counters of kernel TLS hand-offs (#2023).
+#[derive(Debug)]
+pub(crate) struct KernelTlsCounters {
+    moved: std::sync::atomic::AtomicU64,
+    kept: std::sync::atomic::AtomicU64,
+}
+
+impl KernelTlsCounters {
+    const fn new() -> Self {
+        Self {
+            moved: std::sync::atomic::AtomicU64::new(0),
+            kept: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// A connection's record layer moved to the kernel.
+    #[cfg_attr(
+        not(all(feature = "tls-kernel", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn record_moved(&self) {
+        self.moved
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A connection stayed in user space although kernel TLS is on.
+    #[cfg_attr(
+        not(all(feature = "tls-kernel", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn record_kept(&self) {
+        self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Connections whose record layer moved to the kernel.
+    pub(crate) fn moved(&self) -> u64 {
+        self.moved.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Connections that stayed in user space although kernel TLS is on.
+    pub(crate) fn kept(&self) -> u64 {
+        self.kept.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 /// Verified client certificate fingerprint metadata propagated through request extensions.
 #[derive(Debug, Clone)]
@@ -131,7 +195,8 @@ where
 /// applies to new connections, #1975) and installs the client certificate
 /// fingerprint as [`VerifiedClientCertificate`]. With `lean_buffers` the
 /// stream holds no TLS buffer while the connection waits (#2019); without it,
-/// the stream is tokio-rustls's buffered stream.
+/// the stream is tokio-rustls's buffered stream. With kernel TLS (#2023), a
+/// lean stream gives its record layer to the kernel after the handshake.
 #[cfg(feature = "tls")]
 #[derive(Clone)]
 pub struct BuiltInTlsAcceptor<A> {
@@ -139,6 +204,8 @@ pub struct BuiltInTlsAcceptor<A> {
     config: RustlsConfig,
     lean_buffers: bool,
     handshake_timeout: Duration,
+    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+    kernel: Option<super::kernel_tls::KernelTlsSupport>,
 }
 
 #[cfg(feature = "tls")]
@@ -151,7 +218,20 @@ impl<A> BuiltInTlsAcceptor<A> {
             config,
             lean_buffers,
             handshake_timeout: Duration::from_secs(10),
+            #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+            kernel: None,
         }
+    }
+
+    /// Give each lean stream's record layer to the kernel after the
+    /// handshake, for the cipher suites in `support` (#2023). `None` keeps
+    /// every stream in user space. The server config must allow secret
+    /// extraction (`security.transport.tls.kernel_tls`).
+    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+    #[must_use]
+    pub fn kernel_tls(mut self, support: Option<super::kernel_tls::KernelTlsSupport>) -> Self {
+        self.kernel = support;
+        self
     }
 
     /// Set the longest time that a TLS handshake can take.
@@ -166,7 +246,7 @@ impl<A> BuiltInTlsAcceptor<A> {
 impl<A, S> Accept<TcpStream, S> for BuiltInTlsAcceptor<A>
 where
     A: Accept<TcpStream, S> + Clone + Send + Sync + 'static,
-    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A::Stream: TlsTransport + Send + 'static,
     A::Future: Send + 'static,
     A::Service: Send + 'static,
     S: Send + 'static,
@@ -180,15 +260,29 @@ where
         let config = self.config.clone();
         let lean_buffers = self.lean_buffers;
         let handshake_timeout = self.handshake_timeout;
+        #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+        let kernel = self.kernel;
 
         Box::pin(async move {
             let (stream, service) = inner.accept(stream, service).await?;
             let server_config = config.get_inner();
             let handshake = async move {
                 if lean_buffers {
-                    LeanTlsStream::accept(stream, server_config)
-                        .await
-                        .map(BuiltInTlsStream::Lean)
+                    let stream = LeanTlsStream::accept(stream, server_config).await?;
+                    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+                    if let Some(support) = kernel {
+                        return match stream.into_kernel(support).await? {
+                            Ok(stream) => {
+                                KERNEL_TLS.record_moved();
+                                Ok(BuiltInTlsStream::Kernel(stream))
+                            }
+                            Err(stream) => {
+                                KERNEL_TLS.record_kept();
+                                Ok(BuiltInTlsStream::lean(stream))
+                            }
+                        };
+                    }
+                    Ok(BuiltInTlsStream::lean(stream))
                 } else {
                     tokio_rustls::TlsAcceptor::from(server_config)
                         .accept(stream)
@@ -209,32 +303,58 @@ where
     }
 }
 
+/// The lean variant's slot in [`BuiltInTlsStream`]. hyper boxes the whole
+/// stream once at the upgrade, so without kernel TLS a second box would add
+/// an allocation for no saving. With kernel TLS, most connections leave the
+/// lean stream after the handshake: the box lets them keep only the small
+/// kernel stream (#2023).
+#[cfg(all(feature = "tls", not(all(feature = "tls-kernel", target_os = "linux"))))]
+pub type LeanSlot<IO> = LeanTlsStream<IO>;
+/// The lean variant's slot in [`BuiltInTlsStream`]: boxed, so that a
+/// connection whose record layer moved to the kernel does not keep the
+/// space of a lean stream (#2023).
+#[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+pub type LeanSlot<IO> = Box<LeanTlsStream<IO>>;
+
 /// A connection of the built-in TLS listener.
 #[cfg(feature = "tls")]
-// hyper boxes the whole stream once at the upgrade; a second box for the
-// common lean variant would add an allocation for no saving.
-#[allow(clippy::large_enum_variant)]
+#[cfg_attr(
+    not(all(feature = "tls-kernel", target_os = "linux")),
+    allow(clippy::large_enum_variant)
+)]
 pub enum BuiltInTlsStream<IO> {
     /// Holds no TLS buffer while the connection waits (#2019).
-    Lean(LeanTlsStream<IO>),
+    Lean(LeanSlot<IO>),
     /// tokio-rustls's buffered stream, boxed so that the lean variant sets
     /// the size of this enum.
     Buffered(Box<TlsStream<IO>>),
+    /// The kernel holds the record layer (#2023).
+    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+    Kernel(super::kernel_tls::KernelTlsStream<IO>),
 }
 
 #[cfg(feature = "tls")]
 impl<IO> BuiltInTlsStream<IO> {
+    /// Wrap a lean stream in its slot.
+    fn lean(stream: LeanTlsStream<IO>) -> Self {
+        #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+        let stream = Box::new(stream);
+        Self::Lean(stream)
+    }
+
     /// The certificate chain that the client presented, if any.
     pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
         match self {
             Self::Lean(stream) => stream.peer_certificates(),
             Self::Buffered(stream) => stream.get_ref().1.peer_certificates(),
+            #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+            Self::Kernel(stream) => stream.peer_certificates(),
         }
     }
 }
 
 #[cfg(feature = "tls")]
-impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for BuiltInTlsStream<IO> {
+impl<IO: TlsTransport> AsyncRead for BuiltInTlsStream<IO> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -243,12 +363,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for BuiltInTlsStream<IO> {
         match self.get_mut() {
             Self::Lean(stream) => Pin::new(stream).poll_read(cx, buf),
             Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+            Self::Kernel(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
 
 #[cfg(feature = "tls")]
-impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for BuiltInTlsStream<IO> {
+impl<IO: TlsTransport> AsyncWrite for BuiltInTlsStream<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -257,6 +379,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for BuiltInTlsStream<IO> {
         match self.get_mut() {
             Self::Lean(stream) => Pin::new(stream).poll_write(cx, data),
             Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_write(cx, data),
+            #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+            Self::Kernel(stream) => Pin::new(stream).poll_write(cx, data),
         }
     }
 
@@ -264,6 +388,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for BuiltInTlsStream<IO> {
         match self.get_mut() {
             Self::Lean(stream) => Pin::new(stream).poll_flush(cx),
             Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+            Self::Kernel(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
@@ -271,6 +397,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for BuiltInTlsStream<IO> {
         match self.get_mut() {
             Self::Lean(stream) => Pin::new(stream).poll_shutdown(cx),
             Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+            Self::Kernel(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
@@ -336,6 +464,8 @@ fn build_server_config(tls: &TlsServerConfig) -> Result<RustlsServerConfig> {
 
     // HTTP/1.1 + HTTP/2 are enabled so reverse proxies can continue to negotiate either protocol.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Kernel TLS takes the traffic keys from rustls after the handshake (#2023).
+    config.enable_secret_extraction = tls.kernel_tls;
 
     Ok(config)
 }

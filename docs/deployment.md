@@ -530,7 +530,12 @@ Protocol-v3 delivery outcomes are exported as `signal_fish_websocket_delivery_cl
 Socket I/O is exported as `signal_fish_socket_writes_total`, `signal_fish_socket_write_bytes_total`, `signal_fish_socket_reads_total`, and `signal_fish_socket_read_bytes_total`.
 They count read and write calls that move at least one byte on the TCP sockets that this process accepts, below TLS and WebSocket framing. End-of-stream reads and
 zero-byte writes do not count. All HTTP traffic counts, including metrics scrapes. A partial write counts once. Embedders that serve through `bind_serve_listener`
-and `axum::serve` are not counted.
+and `axum::serve` are not counted. On a connection whose record layer moved to the kernel (`security.transport.tls.kernel_tls`), the calls are the same, but their
+bytes are plaintext: the kernel adds the TLS record bytes.
+
+Kernel TLS (experiment #2023) is exported as `signal_fish_tls_kernel_connections_total`, the TLS connections whose record layer moved to the kernel, and
+`signal_fish_tls_kernel_kept_total`, the TLS connections that stayed in user space although `security.transport.tls.kernel_tls` is on (TLS 1.2, a cipher suite that
+the kernel does not take, or a peer that was closing).
 
 Live writes of queued items are exported as the `signal_fish_websocket_flush_frames` histogram (`_bucket{le=...}`, `_sum`, `_count`), with buckets at 1, 2, 4, 8 and 16 frames.
 Each write counts once, with the frames it flushed; control and queued `DeliveryReport` writes count as 1. `_sum / _count` is the mean number of frames per flush. A mean near 1

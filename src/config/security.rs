@@ -469,6 +469,12 @@ pub struct TlsServerConfig {
     /// buffer for each connection's whole life.
     #[serde(default = "default_tls_lean_buffers")]
     pub lean_buffers: bool,
+    /// Give each TLS 1.3 connection's record layer to the Linux kernel after
+    /// the handshake (kTLS, experiment #2023). It needs `lean_buffers`, a
+    /// binary built with the `tls-kernel` Cargo feature, and the kernel's
+    /// `tls` module. Without the module, connections stay in user space.
+    #[serde(default)]
+    pub kernel_tls: bool,
 }
 
 impl Default for TlsServerConfig {
@@ -481,6 +487,7 @@ impl Default for TlsServerConfig {
             client_auth: default_client_auth_mode(),
             crypto_provider: TlsCryptoProvider::default(),
             lean_buffers: default_tls_lean_buffers(),
+            kernel_tls: false,
         }
     }
 }

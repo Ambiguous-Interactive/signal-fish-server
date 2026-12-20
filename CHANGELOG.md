@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The experimental `tls-kernel` Cargo feature and the new `security.transport.tls.kernel_tls` setting (`false` by default) give each TLS 1.3 connection's record
+  layer to the Linux kernel (kTLS) after the rustls handshake. It needs `lean_buffers`, a Linux binary with the feature, or startup refuses it, and the kernel's `tls`
+  module, without which the server logs a warning and keeps connections in user space. TLS 1.2 stays in user space. The new metrics
+  `signal_fish_tls_kernel_connections_total` and `signal_fish_tls_kernel_kept_total` count the connections that moved and the ones that stayed. Release artifacts do
+  not enable the feature (#2023).
+
+### Changed
+
+- **Breaking:** `TlsServerConfig` has the new public field `kernel_tls`, so a struct literal must set it. With kernel TLS compiled in, the transport under
+  `BuiltInTlsAcceptor` and `BuiltInTlsStream` must also implement `AsFd` (#2023).
+
 ## [0.17.0] - 2026-12-20
 
 ### Added

@@ -1024,6 +1024,13 @@ pub fn validate_config_security(config: &Config) -> anyhow::Result<()> {
         {
             anyhow::bail!(error);
         }
+        if let Some(error) = kernel_tls_error(
+            tls.kernel_tls,
+            tls.lean_buffers,
+            cfg!(all(feature = "tls-kernel", target_os = "linux")),
+        ) {
+            anyhow::bail!(error);
+        }
         // The TLS loader reads each configured path verbatim, so admission
         // must check the exact file the server would load, not its trimmed
         // view; a padded path would pass the existence check below and then
@@ -1219,6 +1226,34 @@ fn crypto_provider_error(
         ),
         TlsCryptoProvider::Ring | TlsCryptoProvider::AwsLcRs => None,
     }
+}
+
+/// The startup error for kernel TLS (#2023) in a binary or configuration
+/// that cannot use it, with the compile flag made explicit so tests cover
+/// both build modes. A kernel without TLS support is not an error: the
+/// server logs it and keeps connections in user space.
+fn kernel_tls_error(
+    kernel_tls: bool,
+    lean_buffers: bool,
+    kernel_tls_compiled: bool,
+) -> Option<&'static str> {
+    if !kernel_tls {
+        return None;
+    }
+    if !kernel_tls_compiled {
+        return Some(
+            "security.transport.tls.kernel_tls=true requires a Linux binary compiled with the \
+             `tls-kernel` Cargo feature (rebuild with `--features tls-kernel`)",
+        );
+    }
+    if !lean_buffers {
+        return Some(
+            "security.transport.tls.kernel_tls=true requires \
+             security.transport.tls.lean_buffers=true: the record layer moves to the kernel \
+             from the lean stream",
+        );
+    }
+    None
 }
 
 /// Whether every independent liveness mechanism is disabled at once.
@@ -1889,6 +1924,22 @@ mod tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    #[test]
+    fn kernel_tls_is_refused_without_its_feature_or_the_lean_stream() {
+        for lean_buffers in [false, true] {
+            for compiled in [false, true] {
+                assert_eq!(kernel_tls_error(false, lean_buffers, compiled), None);
+            }
+        }
+        assert_eq!(kernel_tls_error(true, true, true), None);
+        let error = kernel_tls_error(true, true, false)
+            .expect("kernel TLS without its feature must be refused");
+        assert!(error.contains("`tls-kernel` Cargo feature"), "{error}");
+        let error = kernel_tls_error(true, false, true)
+            .expect("kernel TLS without the lean stream must be refused");
+        assert!(error.contains("lean_buffers=true"), "{error}");
     }
 
     #[cfg(feature = "tls")]

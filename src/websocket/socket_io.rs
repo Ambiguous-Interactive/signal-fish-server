@@ -95,6 +95,14 @@ impl<T> CountingIo<T> {
     }
 }
 
+/// Kernel TLS (#2023) reaches the socket through the counting wrapper.
+#[cfg(unix)]
+impl<T: std::os::fd::AsFd> std::os::fd::AsFd for CountingIo<T> {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
 impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
