@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Breaking:** `TlsServerConfig` has the new public field `kernel_tls`, so a struct literal must set it. With kernel TLS compiled in, the transport under
-  `BuiltInTlsAcceptor` and `BuiltInTlsStream` must also implement `AsFd` (#2023).
+  `BuiltInTlsAcceptor` and `BuiltInTlsStream` must also implement `security::kernel_tls::KernelTlsSocket`, which tokio's `TcpStream` implements (#2023).
 
 ## [0.17.0] - 2026-12-20
 

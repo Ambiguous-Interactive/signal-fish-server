@@ -620,3 +620,52 @@ async fn the_built_in_acceptor_counts_connections_it_keeps() {
     let (_stream, _client) = tokio::join!(server, client);
     assert!(crate::security::KERNEL_TLS.kept() > kept_before);
 }
+
+/// With the socket's send buffer full, shutdown waits until the socket takes
+/// `close_notify`: the peer reads every byte, then a clean end, not TCP's end
+/// alone.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn shutdown_with_a_full_send_buffer_still_sends_close_notify() {
+    use std::task::Poll;
+    use tokio::io::AsyncWrite;
+
+    let Some(support) = kernel_support() else {
+        return;
+    };
+    let (server, mut client) = connected(None, false).await;
+    let mut server = into_kernel(server, support).await;
+
+    // The client does not read yet, so the socket fills.
+    let chunk = vec![7_u8; 16_384];
+    let mut sent = 0_usize;
+    loop {
+        let written = std::future::poll_fn(|cx| {
+            Poll::Ready(
+                match std::pin::Pin::new(&mut server).poll_write(cx, &chunk) {
+                    Poll::Ready(result) => Some(result.unwrap()),
+                    Poll::Pending => None,
+                },
+            )
+        })
+        .await;
+        match written {
+            Some(written) => sent += written,
+            None => break,
+        }
+        assert!(sent < 256 * 1024 * 1024, "the socket never filled");
+    }
+
+    let reader = async {
+        let mut received = Vec::new();
+        let result = client.read_to_end(&mut received).await;
+        (result, received)
+    };
+    let (shutdown, (read, received)) = tokio::join!(server.shutdown(), reader);
+    shutdown.unwrap();
+    assert_eq!(
+        read.expect("the client reads close_notify, not TCP's end alone"),
+        sent
+    );
+    assert!(received.iter().all(|&byte| byte == 7));
+}

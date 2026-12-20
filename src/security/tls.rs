@@ -53,9 +53,12 @@ use super::lean_tls::LeanTlsStream;
 /// The transport under a built-in TLS stream: the accepted TCP stream. With
 /// kernel TLS compiled in (#2023), it must also give its socket.
 #[cfg(all(feature = "tls", feature = "tls-kernel", target_os = "linux"))]
-pub trait TlsTransport: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsFd {}
+pub trait TlsTransport:
+    AsyncRead + AsyncWrite + Unpin + super::kernel_tls::KernelTlsSocket
+{
+}
 #[cfg(all(feature = "tls", feature = "tls-kernel", target_os = "linux"))]
-impl<T: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsFd> TlsTransport for T {}
+impl<T: AsyncRead + AsyncWrite + Unpin + super::kernel_tls::KernelTlsSocket> TlsTransport for T {}
 
 /// The transport under a built-in TLS stream: the accepted TCP stream. With
 /// kernel TLS compiled in (#2023), it must also give its socket.

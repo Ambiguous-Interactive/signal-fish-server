@@ -103,6 +103,26 @@ impl<T: std::os::fd::AsFd> std::os::fd::AsFd for CountingIo<T> {
     }
 }
 
+/// Kernel TLS sends `close_notify` outside the counted write path (#2023).
+#[cfg(all(feature = "tls-kernel", target_os = "linux"))]
+impl<T: crate::security::kernel_tls::KernelTlsSocket> crate::security::kernel_tls::KernelTlsSocket
+    for CountingIo<T>
+{
+    fn poll_write_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner.poll_write_ready(cx)
+    }
+
+    fn try_write_with(
+        &self,
+        write: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.inner.try_write_with(write)
+    }
+}
+
 impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,

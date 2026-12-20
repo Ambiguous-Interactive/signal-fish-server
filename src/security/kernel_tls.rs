@@ -20,8 +20,8 @@
 //! The behavior that the HTTP and WebSocket layers see is the same as with
 //! the lean stream: `close_notify` ends reads cleanly, TCP's end without it is
 //! `UnexpectedEof` once, and shutdown sends `close_notify` before TCP's end.
-//! One difference: if the socket's send buffer is full at shutdown, the alert
-//! is not sent, and the peer sees TCP's end alone.
+//! When the socket's send buffer is full, shutdown waits until the socket
+//! takes the alert.
 
 use std::{
     io::{self, IoSlice, IoSliceMut},
@@ -42,7 +42,7 @@ use nix::{
 };
 use rustls::{CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, SupportedCipherSuite};
 use rustls_pki_types::CertificateDer;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 
 /// Plaintext in one record at most: the kernel splits a larger write.
 const MAX_FRAGMENT: usize = 16_384;
@@ -293,6 +293,28 @@ pub(super) fn record_budget(suite: SupportedCipherSuite, tx_sequence: u64) -> u6
         .saturating_sub(tx_sequence)
 }
 
+/// The socket under a kernel TLS stream. The stream sends `close_notify` with
+/// its own `sendmsg`, outside the socket's write path, so it waits on the
+/// socket's write readiness itself.
+pub trait KernelTlsSocket: AsFd {
+    /// Wait until the socket may take a write.
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+
+    /// Run `write` on the socket. A `WouldBlock` from it clears the write
+    /// readiness, so that the next [`Self::poll_write_ready`] waits.
+    fn try_write_with(&self, write: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>;
+}
+
+impl KernelTlsSocket for tokio::net::TcpStream {
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::net::TcpStream::poll_write_ready(self, cx)
+    }
+
+    fn try_write_with(&self, write: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        self.try_io(Interest::WRITABLE, write)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadState {
     Open,
@@ -324,7 +346,10 @@ pub struct KernelTlsStream<IO> {
     plaintext_taken: usize,
     peer_certificates: Option<Box<[CertificateDer<'static>]>>,
     read_state: ReadState,
+    /// Shutdown started: writes fail.
     write_closed: bool,
+    /// The socket took `close_notify`: shutdown ends TCP's write side.
+    close_notify_sent: bool,
     /// Records that the transmit key can still encrypt.
     records_left: u64,
 }
@@ -344,6 +369,7 @@ impl<IO> KernelTlsStream<IO> {
             peer_certificates,
             read_state: ReadState::Open,
             write_closed: false,
+            close_notify_sent: false,
             records_left,
         };
         if stream.plaintext_taken >= stream.plaintext.len() {
@@ -422,20 +448,36 @@ impl<IO: AsFd> KernelTlsStream<IO> {
         let payload = payload.get(..bytes).unwrap_or_default();
         classify(record_type, payload)
     }
+}
 
-    /// Send `close_notify` if the socket takes it now.
-    fn send_close_notify(&self) -> io::Result<()> {
-        let control = close_notify_control();
-        let iov = [IoSlice::new(&CLOSE_NOTIFY)];
-        let message = socket2::MsgHdr::new()
-            .with_buffers(&iov)
-            .with_control(&control);
-        let sent = socket2::SockRef::from(&self.io).sendmsg(&message, libc::MSG_DONTWAIT)?;
-        if sent == CLOSE_NOTIFY.len() {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::WriteZero.into())
+impl<IO: KernelTlsSocket> KernelTlsStream<IO> {
+    /// Send `close_notify`, and wait while the socket's send buffer is full.
+    fn poll_send_close_notify(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            ready!(self.io.poll_write_ready(cx))?;
+            match self
+                .io
+                .try_write_with(&mut || send_close_notify(self.io.as_fd()))
+            {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return Poll::Ready(result),
+            }
         }
+    }
+}
+
+/// Send `close_notify` now: an alert record from the kernel.
+fn send_close_notify(socket: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    let control = close_notify_control();
+    let iov = [IoSlice::new(&CLOSE_NOTIFY)];
+    let message = socket2::MsgHdr::new()
+        .with_buffers(&iov)
+        .with_control(&control);
+    let sent = socket2::SockRef::from(&socket).sendmsg(&message, libc::MSG_DONTWAIT)?;
+    if sent == CLOSE_NOTIFY.len() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::WriteZero.into())
     }
 }
 
@@ -547,7 +589,7 @@ impl<IO: AsyncRead + AsFd + Unpin> AsyncRead for KernelTlsStream<IO> {
     }
 }
 
-impl<IO: AsyncWrite + AsFd + Unpin> AsyncWrite for KernelTlsStream<IO> {
+impl<IO: AsyncWrite + KernelTlsSocket + Unpin> AsyncWrite for KernelTlsStream<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -574,13 +616,14 @@ impl<IO: AsyncWrite + AsFd + Unpin> AsyncWrite for KernelTlsStream<IO> {
         Pin::new(&mut self.get_mut().io).poll_flush(cx)
     }
 
+    /// Send `close_notify`, then end TCP's write side. While the send buffer
+    /// is full, this waits: TCP's end must not overtake the alert.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.write_closed {
-            this.write_closed = true;
-            if let Err(error) = this.send_close_notify() {
-                tracing::debug!(%error, "Could not send the TLS close_notify");
-            }
+        this.write_closed = true;
+        if !this.close_notify_sent {
+            ready!(this.poll_send_close_notify(cx))?;
+            this.close_notify_sent = true;
         }
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
