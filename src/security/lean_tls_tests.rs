@@ -183,6 +183,38 @@ async fn key_updates_from_the_client_keep_both_directions_working() {
     }
 }
 
+/// A read that returns data can leave a later control record in the input,
+/// and the next write can be the call that processes it. That write frees the
+/// input, so the connection holds no input buffer while it waits.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_write_that_drains_the_input_frees_it() {
+    let (mut server, mut client) = connected().await;
+    let sent = pattern(100, 3);
+    client.write_all(&sent).await.unwrap();
+    // The KeyUpdate goes out after the data, in the same flush.
+    client.get_mut().1.refresh_traffic_keys().unwrap();
+    client.flush().await.unwrap();
+    let mut received = vec![0_u8; sent.len()];
+    server.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, sent);
+    assert!(
+        server.incoming_len > server.incoming_start,
+        "the KeyUpdate waits in the input after the read"
+    );
+    server.write_all(b"reply").await.unwrap();
+    assert_eq!(server.incoming_len, server.incoming_start);
+    assert_eq!(
+        server.incoming.capacity(),
+        0,
+        "the write frees the drained input"
+    );
+    server.flush().await.unwrap();
+    let mut echoed = [0_u8; 5];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"reply");
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn close_notify_ends_reads_cleanly_in_both_directions() {

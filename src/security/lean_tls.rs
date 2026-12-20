@@ -578,7 +578,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for LeanTlsStream<IO> {
         let room = OUTGOING_LIMIT.saturating_sub(this.unsent_len()).max(1);
         let accepted = data.get(..room).unwrap_or(data);
         match this.process(&mut Want::Write(accepted)) {
-            Ok(Progress::Done) => {}
+            // A write can process the last record that a read left (a key
+            // update): free the input then, as a read does.
+            Ok(Progress::Done) => this.release_idle_input(),
             Ok(Progress::PeerClosed | Progress::NeedInput) => {
                 this.fail(cx);
                 return Poll::Ready(Err(io::Error::other(
