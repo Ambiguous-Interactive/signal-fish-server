@@ -348,24 +348,54 @@ mod tests {
         assert_eq!(changed_now(&mut receiver).await, Some(Err(RecvError(()))));
     }
 
-    #[tokio::test]
-    async fn a_waiting_receiver_wakes_for_a_send_and_for_the_close() {
+    /// Records whether it was woken.
+    struct WakeFlag(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for WakeFlag {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Each `changed` future is parked (polled to `Pending`) before the send
+    /// or the close, and the test checks that the send or the close woke it.
+    /// A later poll alone would not show that: it reads the new state even
+    /// when no wake came.
+    #[test]
+    fn a_parked_receiver_wakes_for_a_send_and_for_the_close() {
+        use std::future::Future as _;
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Poll, Waker};
+
         let (sender, mut receiver) = channel(0);
-        let waiter = tokio::spawn(async move {
-            receiver.changed().await.unwrap();
-            let seen = *receiver.borrow_and_update();
-            (seen, receiver.changed().await)
-        });
-        tokio::task::yield_now().await;
-        sender.send_modify(|value| *value = 4);
-        tokio::task::yield_now().await;
+        let flag = std::sync::Arc::new(WakeFlag(std::sync::atomic::AtomicBool::new(false)));
+        let waker = Waker::from(std::sync::Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut changed = std::pin::pin!(receiver.changed());
+            assert!(changed.as_mut().poll(&mut cx).is_pending());
+            assert!(!flag.0.load(Ordering::SeqCst));
+            sender.send_modify(|value| *value = 4);
+            assert!(
+                flag.0.load(Ordering::SeqCst),
+                "the send wakes the parked receiver"
+            );
+            assert_eq!(changed.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        }
+        assert_eq!(*receiver.borrow_and_update(), 4);
+        flag.0.store(false, Ordering::SeqCst);
+        let mut changed = std::pin::pin!(receiver.changed());
+        assert!(changed.as_mut().poll(&mut cx).is_pending());
+        assert!(!flag.0.load(Ordering::SeqCst));
         drop(sender);
-        let (seen, closed) = tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(seen, 4);
-        assert_eq!(closed, Err(RecvError(())));
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "the close wakes the parked receiver"
+        );
+        assert_eq!(
+            changed.as_mut().poll(&mut cx),
+            Poll::Ready(Err(RecvError(())))
+        );
     }
 
     /// `changed` creates its `Notified` before it reads the state and does
