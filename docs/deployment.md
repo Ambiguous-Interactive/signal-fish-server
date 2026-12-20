@@ -534,8 +534,8 @@ and `axum::serve` are not counted. On a connection whose record layer moved to t
 bytes are plaintext: the kernel adds the TLS record bytes.
 
 Kernel TLS (experiment #2023) is exported as `signal_fish_tls_kernel_connections_total`, the TLS connections whose record layer moved to the kernel, and
-`signal_fish_tls_kernel_kept_total`, the TLS connections that stayed in user space although `security.transport.tls.kernel_tls` is on (TLS 1.2, a cipher suite that
-the kernel does not take, or a peer that was closing).
+`signal_fish_tls_kernel_kept_total`, the TLS connections that stayed in user space although `security.transport.tls.kernel_tls` is on (a kernel without TLS
+support, TLS 1.2, a cipher suite that the kernel does not take, or a peer that was closing).
 
 Live writes of queued items are exported as the `signal_fish_websocket_flush_frames` histogram (`_bucket{le=...}`, `_sum`, `_count`), with buckets at 1, 2, 4, 8 and 16 frames.
 Each write counts once, with the frames it flushed; control and queued `DeliveryReport` writes count as 1. `_sum / _count` is the mean number of frames per flush. A mean near 1

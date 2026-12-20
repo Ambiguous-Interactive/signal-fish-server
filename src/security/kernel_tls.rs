@@ -123,9 +123,9 @@ pub fn probe() -> io::Result<KernelTlsSupport> {
 }
 
 /// The cipher suites that connections give to the kernel, decided once at
-/// startup and logged. `None` when kernel TLS is off, and when the kernel has
-/// no TLS support or takes no TLS 1.3 suite: connections then stay in user
-/// space.
+/// startup and logged. `None` when kernel TLS is off. When the kernel has no
+/// TLS support or takes no TLS 1.3 suite, the support takes no suite:
+/// connections stay in user space, and the metrics count them as kept.
 pub fn startup_support(enabled: bool) -> Option<KernelTlsSupport> {
     if !enabled {
         return None;
@@ -146,7 +146,7 @@ pub fn startup_support(enabled: bool) -> Option<KernelTlsSupport> {
                 "Kernel TLS is configured, but the kernel takes no TLS 1.3 cipher suite; \
                  connections stay in user space"
             );
-            None
+            Some(KernelTlsSupport::default())
         }
         Err(error) => {
             tracing::warn!(
@@ -154,7 +154,7 @@ pub fn startup_support(enabled: bool) -> Option<KernelTlsSupport> {
                 "Kernel TLS is configured, but the kernel has no TLS support (load its `tls` \
                  module); connections stay in user space"
             );
-            None
+            Some(KernelTlsSupport::default())
         }
     }
 }

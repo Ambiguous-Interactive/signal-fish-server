@@ -554,7 +554,7 @@ pub(crate) fn render_prometheus_metrics(
         ),
         (
             "signal_fish_tls_kernel_kept_total",
-            "TLS connections that stayed in user space although security.transport.tls.kernel_tls is on: TLS 1.2, a cipher suite the kernel does not take, or a peer that was closing",
+            "TLS connections that stayed in user space although security.transport.tls.kernel_tls is on: a kernel without TLS support, TLS 1.2, a cipher suite the kernel does not take, or a peer that was closing",
             crate::security::KERNEL_TLS.kept(),
         ),
     ] {

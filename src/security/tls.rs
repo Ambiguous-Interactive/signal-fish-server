@@ -224,9 +224,10 @@ impl<A> BuiltInTlsAcceptor<A> {
     }
 
     /// Give each lean stream's record layer to the kernel after the
-    /// handshake, for the cipher suites in `support` (#2023). `None` keeps
-    /// every stream in user space. The server config must allow secret
-    /// extraction (`security.transport.tls.kernel_tls`).
+    /// handshake, for the cipher suites in `support` (#2023). `None` turns
+    /// kernel TLS off. A support that takes no suite keeps every stream in
+    /// user space and counts each one as kept. The server config must allow
+    /// secret extraction (`security.transport.tls.kernel_tls`).
     #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
     #[must_use]
     pub fn kernel_tls(mut self, support: Option<super::kernel_tls::KernelTlsSupport>) -> Self {

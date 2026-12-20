@@ -10,8 +10,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{client::TlsStream as ClientTlsStream, TlsConnector};
 
 use super::{
-    classify, close_notify_control, crypto_info, probe, records_for, Control, KernelTlsStream,
-    KernelTlsSupport, TlsCryptoInfo, CMSG_HEADER_LEN, RECORD_ALERT,
+    classify, close_notify_control, crypto_info, probe, records_for, startup_support, Control,
+    KernelTlsStream, KernelTlsSupport, TlsCryptoInfo, CMSG_HEADER_LEN, RECORD_ALERT,
 };
 use crate::security::lean_tls::LeanTlsStream;
 
@@ -578,4 +578,45 @@ fn a_moved_connection_keeps_no_lean_stream_space() {
         lean > 4 * built_in,
         "lean {lean} bytes, built-in {built_in} bytes"
     );
+}
+
+/// Kernel TLS that is on stays on when the kernel takes no suite, so that
+/// the metrics count each connection that stays in user space.
+#[test]
+fn kernel_tls_that_is_on_stays_on_without_kernel_support() {
+    assert_eq!(startup_support(false), None);
+    let support = startup_support(true).expect("on");
+    if !probe().is_ok_and(|probed| probed.any()) {
+        assert_eq!(support, KernelTlsSupport::default());
+    }
+}
+
+/// A connection that stays in user space while kernel TLS is on counts as
+/// kept. This runs on every kernel.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn the_built_in_acceptor_counts_connections_it_keeps() {
+    use axum_server::accept::{Accept, DefaultAcceptor};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(server_config(None));
+    let acceptor = crate::security::BuiltInTlsAcceptor::new(DefaultAcceptor, rustls_config, true)
+        .kernel_tls(Some(KernelTlsSupport::default()));
+    let kept_before = crate::security::KERNEL_TLS.kept();
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (stream, _service) = acceptor.accept(tcp, ()).await.unwrap();
+        assert!(matches!(stream, crate::security::BuiltInTlsStream::Lean(_)));
+        stream
+    };
+    let client = async {
+        let tcp = TcpStream::connect(address).await.unwrap();
+        TlsConnector::from(client_config(None, false))
+            .connect(name(), tcp)
+            .await
+            .unwrap()
+    };
+    let (_stream, _client) = tokio::join!(server, client);
+    assert!(crate::security::KERNEL_TLS.kept() > kept_before);
 }
