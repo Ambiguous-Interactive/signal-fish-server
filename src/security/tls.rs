@@ -38,6 +38,19 @@ use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
 #[cfg(feature = "tls")]
+use std::{
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
+
+#[cfg(feature = "tls")]
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[cfg(feature = "tls")]
+use super::lean_tls::LeanTlsStream;
+
+#[cfg(feature = "tls")]
 use tower::Layer;
 
 /// Header names an embedding layer may map to a SHA-256 certificate
@@ -109,6 +122,156 @@ where
             let service = Extension(VerifiedClientCertificate(verified)).layer(service);
             Ok((stream, service))
         })
+    }
+}
+
+/// The acceptor of the built-in TLS listener.
+///
+/// It completes the TLS handshake with the current certificate (so a reload
+/// applies to new connections, #1975) and installs the client certificate
+/// fingerprint as [`VerifiedClientCertificate`]. With `lean_buffers` the
+/// stream holds no TLS buffer while the connection waits (#2019); without it,
+/// the stream is tokio-rustls's buffered stream.
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+pub struct BuiltInTlsAcceptor<A> {
+    inner: A,
+    config: RustlsConfig,
+    lean_buffers: bool,
+    handshake_timeout: Duration,
+}
+
+#[cfg(feature = "tls")]
+impl<A> BuiltInTlsAcceptor<A> {
+    /// Accept with `inner`, then complete the TLS handshake with `config`.
+    /// The handshake timeout is 10 seconds, as axum-server's acceptor uses.
+    pub fn new(inner: A, config: RustlsConfig, lean_buffers: bool) -> Self {
+        Self {
+            inner,
+            config,
+            lean_buffers,
+            handshake_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Set the longest time that a TLS handshake can take.
+    #[must_use]
+    pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<A, S> Accept<TcpStream, S> for BuiltInTlsAcceptor<A>
+where
+    A: Accept<TcpStream, S> + Clone + Send + Sync + 'static,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A::Future: Send + 'static,
+    A::Service: Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = BuiltInTlsStream<A::Stream>;
+    type Service = AddExtension<A::Service, VerifiedClientCertificate>;
+    type Future = BoxFuture<'static, io::Result<(Self::Stream, Self::Service)>>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        let inner = self.inner.clone();
+        let config = self.config.clone();
+        let lean_buffers = self.lean_buffers;
+        let handshake_timeout = self.handshake_timeout;
+
+        Box::pin(async move {
+            let (stream, service) = inner.accept(stream, service).await?;
+            let server_config = config.get_inner();
+            let handshake = async move {
+                if lean_buffers {
+                    LeanTlsStream::accept(stream, server_config)
+                        .await
+                        .map(BuiltInTlsStream::Lean)
+                } else {
+                    tokio_rustls::TlsAcceptor::from(server_config)
+                        .accept(stream)
+                        .await
+                        .map(|stream| BuiltInTlsStream::Buffered(Box::new(stream)))
+                }
+            };
+            let stream = tokio::time::timeout(handshake_timeout, handshake)
+                .await
+                .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))??;
+            let verified = stream
+                .peer_certificates()
+                .and_then(|certificates| certificates.first())
+                .and_then(client_certificate_fingerprint);
+            let service = Extension(VerifiedClientCertificate(verified)).layer(service);
+            Ok((stream, service))
+        })
+    }
+}
+
+/// A connection of the built-in TLS listener.
+#[cfg(feature = "tls")]
+// hyper boxes the whole stream once at the upgrade; a second box for the
+// common lean variant would add an allocation for no saving.
+#[allow(clippy::large_enum_variant)]
+pub enum BuiltInTlsStream<IO> {
+    /// Holds no TLS buffer while the connection waits (#2019).
+    Lean(LeanTlsStream<IO>),
+    /// tokio-rustls's buffered stream, boxed so that the lean variant sets
+    /// the size of this enum.
+    Buffered(Box<TlsStream<IO>>),
+}
+
+#[cfg(feature = "tls")]
+impl<IO> BuiltInTlsStream<IO> {
+    /// The certificate chain that the client presented, if any.
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        match self {
+            Self::Lean(stream) => stream.peer_certificates(),
+            Self::Buffered(stream) => stream.get_ref().1.peer_certificates(),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for BuiltInTlsStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Lean(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for BuiltInTlsStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Lean(stream) => Pin::new(stream).poll_write(cx, data),
+            Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_write(cx, data),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Lean(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Lean(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Buffered(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
     }
 }
 

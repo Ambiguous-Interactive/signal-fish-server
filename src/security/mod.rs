@@ -7,6 +7,8 @@
 /// - Optional tenant `connect_token` verification (issue #517)
 pub mod connect_token;
 pub mod crypto;
+#[cfg(feature = "tls")]
+pub mod lean_tls;
 pub mod origin;
 pub mod origin_gate;
 pub mod response_headers;
@@ -38,8 +40,8 @@ pub use tls::{ClientCertificateFingerprint, CLIENT_FINGERPRINT_HEADER_CANDIDATES
 
 #[cfg(feature = "tls")]
 pub use tls::{
-    build_rustls_config, reload_rustls_config, VerifiedClientCertificate,
-    VerifiedClientCertificateAcceptor,
+    build_rustls_config, reload_rustls_config, BuiltInTlsAcceptor, BuiltInTlsStream,
+    VerifiedClientCertificate, VerifiedClientCertificateAcceptor,
 };
 
 /// Compare two secrets without leaking, via timing, how many leading bytes
