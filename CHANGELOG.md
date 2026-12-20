@@ -53,6 +53,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     in a box that it frees before its first await, the receive task boxes its Authenticate step and its close sequence, and the writer's
     sojourn guard no longer stores its timer twice. A queue lane of control replies or generation barriers gives back its capacity when it
     drains; the data lanes keep theirs. The local heap profile now holds 22.7 KB per connection.
+  - A connection's tasks and queues hold less memory. The close signal and Ping probe state use a watch channel with one wait list
+    instead of tokio's nine, the tasks box their rare and brief steps, each task fits in a smaller tokio cell, and a queued row is 112
+    bytes instead of 208. In a local heap profile an idle connection holds 19.5 KB instead of 22.7 KB. In a local replay of captured
+    browser play, server CPU fell about 3.6% with the watch channel and about 1.5% with the smaller rows. Each Ping probe, each delivery
+    report and a lane's first burst of two rows make one more short-lived allocation. The close reasons and the Ping probes are
+    unchanged, and the first probe still waits one full interval after the Ping task starts.
+  - `PlayerInfo::connection_info` (self-declared peer metadata, used only by peer-to-peer games) is boxed, so each stored player is 136
+    bytes instead of 208, and server CPU in the local replay was about 2% lower. A copy of a player with peer metadata makes one more
+    allocation. The JSON wire format is unchanged. Rust code that builds a `PlayerInfo` now wraps the value in a `Box`.
 
 ## [0.16.3] - 2026-12-17
 

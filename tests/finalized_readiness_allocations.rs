@@ -41,9 +41,9 @@ async fn finalized_readiness_projection_copies_only_ready_identities() {
                         is_authority: false,
                         is_ready: false,
                         connected_at: None,
-                        connection_info: Some(ConnectionInfo::Custom {
+                        connection_info: Some(Box::new(ConnectionInfo::Custom {
                             data: serde_json::json!({"nested": ["metadata".repeat(1024)]}),
-                        }),
+                        })),
                         epoch: Some(3),
                         seq: Some(7),
                         sender_index: None,

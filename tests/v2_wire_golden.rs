@@ -81,10 +81,10 @@ fn player_info_b() -> PlayerInfo {
         is_authority: false,
         is_ready: true,
         connected_at: Some(fixed_time()),
-        connection_info: Some(ConnectionInfo::Direct {
+        connection_info: Some(Box::new(ConnectionInfo::Direct {
             host: "10.0.0.5".to_string(),
             port: 7777,
-        }),
+        })),
         epoch: None,
         seq: None,
         sender_index: None,

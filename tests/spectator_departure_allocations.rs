@@ -202,9 +202,9 @@ fn spectator_snapshot_cost_is_independent_of_seated_player_metadata() {
                 for index in 1..players {
                     member.id = Uuid::from_u128(index + 1);
                     member.name = format!("Player-{index:023}");
-                    member.connection_info = Some(ConnectionInfo::Custom {
+                    member.connection_info = Some(Box::new(ConnectionInfo::Custom {
                         data: serde_json::json!({"metadata": "x".repeat(64 * 1024)}),
-                    });
+                    }));
                     assert!(database.add_player_to_room(&room.id, member.clone()).await.unwrap());
                 }
                 for index in 0..spectators {

@@ -1,3 +1,4 @@
+use crate::coordination::lite_watch;
 use crate::coordination::outbound_queue::{
     self, OutboundReceiver, OutboundSender, TryEnqueueError, TryReceiveError,
 };
@@ -28,10 +29,11 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use rand::RngExt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch, RwLock};
+use tokio::sync::{oneshot, RwLock};
 use tokio::time::Instant;
 
 use super::batching::{
@@ -124,17 +126,24 @@ enum LongLivedTask {
     Supervisor,
     Send,
     Receive,
+    Ping,
 }
 
-/// The size of each long-lived task's future, recorded where it is spawned.
+/// The size of each long-lived task's future, recorded where it is spawned,
+/// for each connection by its request id. One test process can run several
+/// connections at once, and two of them can have the same peer address, so a
+/// test reads only the sizes of its own connection's request id.
 #[cfg(all(test, signal_fish_repository_tests))]
-static LONG_LIVED_TASK_FUTURE_BYTES: [std::sync::atomic::AtomicUsize; 3] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<dashmap::DashMap<String, [usize; 4]>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
 
+/// Takes the request id by value: a borrowed copy in the supervisor would
+/// stay in its future's state, and the test would measure a larger future.
 #[cfg(all(test, signal_fish_repository_tests))]
-fn record_long_lived_task_future<F>(task: LongLivedTask, future: &F) {
-    LONG_LIVED_TASK_FUTURE_BYTES[task as usize]
-        .fetch_max(std::mem::size_of_val(future), Ordering::Relaxed);
+fn record_long_lived_task_future<F>(request_id: String, task: LongLivedTask, future: &F) {
+    let mut sizes = LONG_LIVED_TASK_FUTURE_BYTES.entry(request_id).or_default();
+    let size = &mut sizes[task as usize];
+    *size = (*size).max(std::mem::size_of_val(future));
 }
 
 #[cfg(all(test, signal_fish_repository_tests))]
@@ -539,16 +548,18 @@ impl InboundDeadline {
         }
     }
 
-    async fn read<F>(
+    // Not `async`: an `async fn` would keep a copy of `self` in the future that
+    // the receive task holds while it waits for a frame (#2019).
+    fn read<'a, F>(
         self,
-        close: &mut ConnectionCloseListener,
-        timer: &mut InboundDeadlineTimer,
+        close: &'a mut ConnectionCloseListener,
+        timer: &'a mut InboundDeadlineTimer,
         read: F,
-    ) -> InboundRead<F::Output>
+    ) -> impl Future<Output = InboundRead<F::Output>> + 'a
     where
-        F: Future,
+        F: Future + 'a,
     {
-        read_before_deadline(close, timer, self.at, read).await
+        read_before_deadline(close, timer, self.at, read)
     }
 
     fn expire(
@@ -601,7 +612,7 @@ async fn complete_ping_write<F, E>(
     timeout: Duration,
     timeout_reason: CloseReason,
     write: F,
-    probe_state: &watch::Sender<PingProbeState>,
+    probe_state: &lite_watch::Sender<PingProbeState>,
     nonce: u64,
     close_signal: &ConnectionCloseSignal,
     server: &EnhancedGameServer,
@@ -641,7 +652,7 @@ where
 }
 
 fn begin_ping_probe(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     baseline_generation: u64,
     nonce: u64,
     started_at: Instant,
@@ -670,13 +681,13 @@ fn begin_ping_probe(
 /// The ping task reads the state on each tick, and waits for a change only
 /// while a probe is active. Without an active probe, `resolve_ping_probe`
 /// gives `None` whatever else changed, so the update is silent: `borrow`
-/// still sees it, but `watch` skips its wakeup, which costs eight lock and
-/// unlock pairs with no waiter.
+/// still sees it, but the channel skips its wakeup, which locks the wait list
+/// with no waiter in it.
 const fn probe_waiter_needs_wake(state: &PingProbeState) -> bool {
     state.active.is_some()
 }
 
-fn record_inbound_probe_activity(state: &watch::Sender<PingProbeState>, received_at: Instant) {
+fn record_inbound_probe_activity(state: &lite_watch::Sender<PingProbeState>, received_at: Instant) {
     state.send_if_modified(|current| {
         current.inbound_generation = current.inbound_generation.wrapping_add(1);
         current.inbound_processing = true;
@@ -690,7 +701,7 @@ fn record_inbound_probe_activity(state: &watch::Sender<PingProbeState>, received
 }
 
 pub(super) fn record_outbound_probe_activity(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     completed_at: Instant,
 ) {
     state.send_if_modified(|current| {
@@ -705,11 +716,11 @@ pub(super) fn record_outbound_probe_activity(
 }
 
 struct InboundProbeActivityGuard {
-    state: watch::Sender<PingProbeState>,
+    state: lite_watch::Sender<PingProbeState>,
 }
 
 impl InboundProbeActivityGuard {
-    fn begin(state: &watch::Sender<PingProbeState>, received_at: Instant) -> Self {
+    fn begin(state: &lite_watch::Sender<PingProbeState>, received_at: Instant) -> Self {
         record_inbound_probe_activity(state, received_at);
         Self {
             state: state.clone(),
@@ -731,7 +742,7 @@ impl Drop for InboundProbeActivityGuard {
 }
 
 fn try_record_matching_pong(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     nonce: u64,
     received_at: Instant,
 ) -> bool {
@@ -750,7 +761,7 @@ fn try_record_matching_pong(
     recorded
 }
 
-fn clear_ping_probe(state: &watch::Sender<PingProbeState>, nonce: u64) {
+fn clear_ping_probe(state: &lite_watch::Sender<PingProbeState>, nonce: u64) {
     state.send_if_modified(|current| {
         if current.active.is_some_and(|active| active.nonce == nonce) {
             current.active = None;
@@ -762,7 +773,7 @@ fn clear_ping_probe(state: &watch::Sender<PingProbeState>, nonce: u64) {
 }
 
 fn resolve_ping_probe(
-    state: &watch::Sender<PingProbeState>,
+    state: &lite_watch::Sender<PingProbeState>,
     nonce: u64,
     deadline_at: Instant,
     deadline_reached: bool,
@@ -1038,7 +1049,7 @@ async fn finalize_closed_connection(
     player_id: &PlayerId,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
-    ping_probe_state: &watch::Sender<PingProbeState>,
+    ping_probe_state: &lite_watch::Sender<PingProbeState>,
     max_sojourn: Duration,
 ) {
     let mut terminal_reason = reason;
@@ -1437,7 +1448,7 @@ async fn handle_socket(
     socket: WebSocket,
     socket_task: SocketTaskGuard,
     addr: SocketAddr,
-    token_binding: Option<TokenBindingHandshake>,
+    token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
     request_id: String,
 ) {
@@ -1465,10 +1476,12 @@ pub(super) fn spawn_socket_supervisor(
     socket: WebSocket,
     socket_task: SocketTaskGuard,
     addr: SocketAddr,
-    token_binding: Option<TokenBindingHandshake>,
+    token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
     request_id: String,
 ) -> tokio::task::JoinHandle<()> {
+    #[cfg(all(test, signal_fish_repository_tests))]
+    let sizes_key = request_id.clone();
     // The socket supervisor owns registration and both socket halves. Keep
     // its lifetime intact if the caller stops waiting, as room transactions
     // can still be committing when that caller is canceled.
@@ -1492,7 +1505,7 @@ pub(super) fn spawn_socket_supervisor(
             }
         });
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(LongLivedTask::Supervisor, &supervisor);
+    record_long_lived_task_future(sizes_key, LongLivedTask::Supervisor, &supervisor);
     tokio::spawn(supervisor)
 }
 
@@ -1540,7 +1553,7 @@ where
 struct SocketArgs {
     socket: WebSocket,
     addr: SocketAddr,
-    token_binding: Option<TokenBindingHandshake>,
+    token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
     request_id: String,
 }
@@ -1555,16 +1568,19 @@ impl SocketArgs {
 }
 
 async fn handle_socket_owned(args: Box<SocketArgs>, socket_task: SocketTaskGuard) {
-    let server = socket_task.server();
     let mut supervision = SocketSupervisorState::default();
-    let result = std::panic::AssertUnwindSafe(handle_socket_supervised(
+    // Only the panic flag outlives the wait, and the server is borrowed again
+    // after it: this task's state is kept in a cell that tokio rounds up to
+    // 128 bytes, and 8 more bytes here would add a whole step (#2019).
+    let panicked = std::panic::AssertUnwindSafe(handle_socket_supervised(
         args,
-        Arc::clone(server),
+        Arc::clone(socket_task.server()),
         &mut supervision,
     ))
     .catch_unwind()
-    .await;
-    if result.is_err() {
+    .await
+    .is_err();
+    if panicked {
         // Keep registration and child handles outside the unwind boundary.
         // Close the physical socket before async room cleanup; the lifecycle
         // follows reconnect identity moves without touching a replacement.
@@ -1572,7 +1588,10 @@ async fn handle_socket_owned(args: Box<SocketArgs>, socket_task: SocketTaskGuard
             signal.request_close(CloseReason::Unregistered);
         }
         if let Some(lifecycle) = supervision.lifecycle.take() {
-            server.unregister_client_with_lifecycle(lifecycle).await;
+            socket_task
+                .server()
+                .unregister_client_with_lifecycle(lifecycle)
+                .await;
         }
     }
     // Dropping a JoinHandle detaches its task. Join every retained child before
@@ -1597,7 +1616,7 @@ async fn handle_socket_owned(args: Box<SocketArgs>, socket_task: SocketTaskGuard
             "WebSocket child task failed"
         );
     }
-    if result.is_err() {
+    if panicked {
         tracing::error!("Owned WebSocket supervisor panicked");
     }
 }
@@ -1685,7 +1704,7 @@ async fn handle_socket_supervised(
     // One coalescing O(1) state connects ticker, writer, and reader. It records
     // inbound activity before application handling can block, and retains only
     // the first evidence for the single active probe.
-    let (ping_probe_state_tx, ping_probe_state_rx) = watch::channel(PingProbeState::default());
+    let (ping_probe_state_tx, ping_probe_state_rx) = lite_watch::channel(PingProbeState::default());
     let ping_probe_state_for_send = ping_probe_state_tx.clone();
     let server_ping_interval_secs = server.config().websocket_config.server_ping_interval_secs;
     let ping_probe_state_for_receive =
@@ -1714,7 +1733,7 @@ async fn handle_socket_supervised(
             // refusal text for both admission refusals.
             Box::pin(refuse_websocket_registration(
                 &mut sender,
-                token_binding.as_ref(),
+                token_binding.as_deref(),
                 addr,
                 err.to_string(),
                 server.config().max_outbound_message_size,
@@ -1741,7 +1760,15 @@ async fn handle_socket_supervised(
                 code,
                 reason: reason.into(),
             }));
-            match tokio::time::timeout(CLOSE_WRITE_TIMEOUT, sender.send(close_frame)).await {
+            // Boxed, as are the supervisor's other once-per-connection steps
+            // below whose state is larger than its wait for the socket tasks:
+            // the wait must not reserve it (#2019).
+            match Box::pin(tokio::time::timeout(
+                CLOSE_WRITE_TIMEOUT,
+                sender.send(close_frame),
+            ))
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     tracing::debug!(
@@ -1801,13 +1828,13 @@ async fn handle_socket_supervised(
     // still receives the challenge before every application message or error.
     if !Box::pin(send_token_binding_challenge(
         &mut sender,
-        token_binding.as_ref(),
+        token_binding.as_deref(),
         addr,
         server.config().max_outbound_message_size,
     ))
     .await
     {
-        server.unregister_client(&player_id).await;
+        Box::pin(server.unregister_client(&player_id)).await;
         return;
     }
     let reconnection_identity = token_binding
@@ -1834,7 +1861,7 @@ async fn handle_socket_supervised(
             ),
             error_code: ErrorCode::UnsupportedProtocolVersion,
         };
-        let send_result = tokio::time::timeout(
+        let send_result = Box::pin(tokio::time::timeout(
             CLOSE_WRITE_TIMEOUT,
             send_immediate_server_message(
                 &mut sender,
@@ -1842,13 +1869,13 @@ async fn handle_socket_supervised(
                 server.config().max_outbound_message_size,
                 &server.metrics(),
             ),
-        )
+        ))
         .await;
         if let Ok(Err(error)) = &send_result {
-            handle_immediate_send_error(&mut sender, error).await;
+            Box::pin(handle_immediate_send_error(&mut sender, error)).await;
         }
         let _ = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, sender.close()).await;
-        server.unregister_client(&player_id).await;
+        Box::pin(server.unregister_client(&player_id)).await;
         return;
     }
 
@@ -1896,7 +1923,6 @@ async fn handle_socket_supervised(
     let effective_player_id = Arc::new(RwLock::new(player_id));
 
     if server_ping_interval_secs > 0 {
-        let pong_timeout = Duration::from_secs(server.config().websocket_config.pong_timeout_secs);
         let ping_commands = ping_command_tx.clone();
         let ping_close_signal = close_signal.clone();
         let mut ping_task_close = ping_task_close;
@@ -1904,15 +1930,17 @@ async fn handle_socket_supervised(
         let probe_state_updates = ping_probe_state_tx.clone();
         let server_for_ping = server.clone();
         let effective_player_id_for_ping = Arc::clone(&effective_player_id);
-        supervision.background_tasks[0] = Some(tokio::spawn(async move {
-            let mut ticker =
-                crate::deadline::interval(Duration::from_secs(server_ping_interval_secs));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Made before the task starts, so the task does not also keep the
+        // interval's setting for the connection's life (#2019).
+        let mut ticker = crate::deadline::interval(Duration::from_secs(server_ping_interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let ping_future = async move {
             let initial_state = *probe_states.borrow();
             let mut consumed_generation = initial_state.inbound_generation;
             let mut consumed_outbound_generation = initial_state.outbound_generation;
-            // Start probing after one full configured interval.
-            ticker.tick().await;
+            // Start probing one full interval after this task first runs. The
+            // supervisor made the ticker, and this task can first run late.
+            ticker.restart();
             loop {
                 tokio::select! {
                     reason = ping_task_close.closed() => {
@@ -1934,134 +1962,152 @@ async fn handle_socket_supervised(
                     continue;
                 }
 
-                let nonce = random_ping_nonce();
-                let (write_outcome_tx, write_outcome_rx) = oneshot::channel();
-                let command = ServerPingCommand {
-                    nonce,
-                    baseline_generation: consumed_generation,
-                    baseline_outbound_generation: consumed_outbound_generation,
-                    write_outcome: write_outcome_tx,
-                };
-                tokio::select! {
-                    reason = ping_task_close.closed() => {
-                        tracing::debug!(?reason, "Connection closing before WebSocket Ping write");
-                        break;
-                    }
-                    result = ping_commands.send(command) => {
-                        if result.is_err() {
-                            break;
+                // Boxed: a probe runs about once per interval, so the task does
+                // not reserve the probe's state while it waits for the next tick
+                // (#2019).
+                let step = Box::pin(async {
+                    let nonce = random_ping_nonce();
+                    let (write_outcome_tx, write_outcome_rx) = oneshot::channel();
+                    let command = ServerPingCommand {
+                        nonce,
+                        baseline_generation: consumed_generation,
+                        baseline_outbound_generation: consumed_outbound_generation,
+                        write_outcome: write_outcome_tx,
+                    };
+                    tokio::select! {
+                        reason = ping_task_close.closed() => {
+                            tracing::debug!(?reason, "Connection closing before WebSocket Ping write");
+                            return ControlFlow::Break(());
+                        }
+                        result = ping_commands.send(command) => {
+                            if result.is_err() {
+                                return ControlFlow::Break(());
+                            }
                         }
                     }
-                }
-                let write_outcome = tokio::select! {
-                    reason = ping_task_close.closed() => {
-                        tracing::debug!(?reason, "Connection closing during WebSocket Ping write");
-                        break;
-                    }
-                    result = write_outcome_rx => {
-                        let Ok(write_outcome) = result else {
-                            break;
-                        };
-                        write_outcome
-                    }
-                };
-                let write_timing = match write_outcome {
-                    PingWriteOutcome::Written(timing) => timing,
-                    PingWriteOutcome::SkippedActivity {
-                        inbound_generation,
-                        outbound_generation,
-                    } => {
-                        consumed_generation = inbound_generation;
-                        consumed_outbound_generation = outbound_generation;
+                    let write_outcome = tokio::select! {
+                        reason = ping_task_close.closed() => {
+                            tracing::debug!(?reason, "Connection closing during WebSocket Ping write");
+                            return ControlFlow::Break(());
+                        }
+                        result = write_outcome_rx => {
+                            let Ok(write_outcome) = result else {
+                                return ControlFlow::Break(());
+                            };
+                            write_outcome
+                        }
+                    };
+                    let write_timing = match write_outcome {
+                        PingWriteOutcome::Written(timing) => timing,
+                        PingWriteOutcome::SkippedActivity {
+                            inbound_generation,
+                            outbound_generation,
+                        } => {
+                            consumed_generation = inbound_generation;
+                            consumed_outbound_generation = outbound_generation;
+                            probe_states.borrow_and_update();
+                            server_for_ping
+                                .metrics()
+                                .increment_websocket_ping_probes_skipped_activity();
+                            return ControlFlow::Continue(());
+                        }
+                    };
+                    if write_timing.outbound_generation != consumed_outbound_generation {
+                        // The Ping was still written so a read-only client can
+                        // return an automatic Pong and refresh the independent
+                        // inbound-activity reaper. Do not enforce this particular
+                        // Pong deadline: application output completed since the
+                        // previous probe boundary and may still be ahead of the
+                        // Ping on a constrained connection.
+                        clear_ping_probe(&probe_state_updates, nonce);
+                        consumed_outbound_generation = write_timing.outbound_generation;
                         probe_states.borrow_and_update();
                         server_for_ping
                             .metrics()
-                            .increment_websocket_ping_probes_skipped_activity();
-                        continue;
+                            .increment_websocket_ping_probes_cancelled_activity();
+                        return ControlFlow::Continue(());
                     }
-                };
-                if write_timing.outbound_generation != consumed_outbound_generation {
-                    // The Ping was still written so a read-only client can
-                    // return an automatic Pong and refresh the independent
-                    // inbound-activity reaper. Do not enforce this particular
-                    // Pong deadline: application output completed since the
-                    // previous probe boundary and may still be ahead of the
-                    // Ping on a constrained connection.
-                    clear_ping_probe(&probe_state_updates, nonce);
-                    consumed_outbound_generation = write_timing.outbound_generation;
-                    probe_states.borrow_and_update();
-                    server_for_ping
-                        .metrics()
-                        .increment_websocket_ping_probes_cancelled_activity();
-                    continue;
-                }
 
-                let deadline_at = checked_deadline(write_timing.completed_at, pong_timeout);
-                let deadline = tokio::time::sleep_until(deadline_at);
-                tokio::pin!(deadline);
-                let resolution = loop {
-                    if let Some(resolution) =
-                        resolve_ping_probe(&probe_state_updates, nonce, deadline_at, false)
-                    {
-                        break resolution;
-                    }
-                    tokio::select! {
-                        reason = ping_task_close.closed() => {
-                            tracing::debug!(?reason, "Connection closing while awaiting WebSocket Pong");
-                            return;
+                    // Read here, not kept in the task's state: only a probe
+                    // uses it (#2019).
+                    let pong_timeout = Duration::from_secs(
+                        server_for_ping.config().websocket_config.pong_timeout_secs,
+                    );
+                    let deadline_at = checked_deadline(write_timing.completed_at, pong_timeout);
+                    let deadline = tokio::time::sleep_until(deadline_at);
+                    tokio::pin!(deadline);
+                    let resolution = loop {
+                        if let Some(resolution) =
+                            resolve_ping_probe(&probe_state_updates, nonce, deadline_at, false)
+                        {
+                            break resolution;
                         }
-                        changed = probe_states.changed() => {
-                            if changed.is_err() {
-                                return;
+                        tokio::select! {
+                            reason = ping_task_close.closed() => {
+                                tracing::debug!(?reason, "Connection closing while awaiting WebSocket Pong");
+                                return ControlFlow::Break(());
+                            }
+                            changed = probe_states.changed() => {
+                                if changed.is_err() {
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                            () = &mut deadline => {
+                                break resolve_ping_probe(
+                                    &probe_state_updates,
+                                    nonce,
+                                    deadline_at,
+                                    true,
+                                )
+                                .unwrap_or(PingProbeResolution::TimedOut);
                             }
                         }
-                        () = &mut deadline => {
-                            break resolve_ping_probe(
-                                &probe_state_updates,
-                                nonce,
-                                deadline_at,
-                                true,
-                            )
-                            .unwrap_or(PingProbeResolution::TimedOut);
-                        }
-                    }
-                };
-                match resolution {
-                    PingProbeResolution::MatchingPong(rtt) => {
-                        server_for_ping
-                            .metrics()
-                            .record_websocket_ping_rtt(rtt)
-                            .await;
-                    }
-                    PingProbeResolution::InboundActivity { generation } => {
-                        consumed_generation = generation;
-                        server_for_ping
-                            .metrics()
-                            .increment_websocket_ping_probes_cancelled_activity();
-                    }
-                    PingProbeResolution::OutboundActivity { generation } => {
-                        consumed_outbound_generation = generation;
-                        server_for_ping
-                            .metrics()
-                            .increment_websocket_ping_probes_cancelled_activity();
-                    }
-                    PingProbeResolution::TimedOut => {
-                        if ping_close_signal.request_close(CloseReason::ActivityTimeout) {
-                            let current_player_id = *effective_player_id_for_ping.read().await;
-                            tracing::info!(
-                                %current_player_id,
-                                timeout_secs = pong_timeout.as_secs(),
-                                "WebSocket Pong timeout - closing connection"
-                            );
+                    };
+                    match resolution {
+                        PingProbeResolution::MatchingPong(rtt) => {
                             server_for_ping
                                 .metrics()
-                                .increment_websocket_ping_timeouts();
+                                .record_websocket_ping_rtt(rtt)
+                                .await;
                         }
-                        return;
+                        PingProbeResolution::InboundActivity { generation } => {
+                            consumed_generation = generation;
+                            server_for_ping
+                                .metrics()
+                                .increment_websocket_ping_probes_cancelled_activity();
+                        }
+                        PingProbeResolution::OutboundActivity { generation } => {
+                            consumed_outbound_generation = generation;
+                            server_for_ping
+                                .metrics()
+                                .increment_websocket_ping_probes_cancelled_activity();
+                        }
+                        PingProbeResolution::TimedOut => {
+                            if ping_close_signal.request_close(CloseReason::ActivityTimeout) {
+                                let current_player_id = *effective_player_id_for_ping.read().await;
+                                tracing::info!(
+                                    %current_player_id,
+                                    timeout_secs = pong_timeout.as_secs(),
+                                    "WebSocket Pong timeout - closing connection"
+                                );
+                                server_for_ping
+                                    .metrics()
+                                    .increment_websocket_ping_timeouts();
+                            }
+                            return ControlFlow::Break(());
+                        }
                     }
+                    ControlFlow::Continue(())
+                })
+                .await;
+                if step.is_break() {
+                    break;
                 }
             }
-        }));
+        };
+        #[cfg(all(test, signal_fish_repository_tests))]
+        record_long_lived_task_future(request_id.clone(), LongLivedTask::Ping, &ping_future);
+        supervision.background_tasks[0] = Some(tokio::spawn(ping_future));
     } else {
         drop(ping_task_close);
         drop(ping_probe_state_rx);
@@ -2170,12 +2216,11 @@ async fn handle_socket_supervised(
     let send_future = async move {
         let config = server_clone.config();
         let batching_enabled = config.websocket_config.enable_batching;
-        let batch_size = config.websocket_config.batch_size;
-        let batch_interval_ms = config.websocket_config.batch_interval_ms;
         let max_sojourn = Duration::from_millis(config.websocket_config.max_sojourn_ms);
-        let slow_consumer_timeout =
-            Duration::from_millis(config.websocket_config.slow_consumer_timeout_ms);
-        let mut batcher = MessageBatcher::new(batch_size, batch_interval_ms);
+        let mut batcher = MessageBatcher::new(
+            config.websocket_config.batch_size,
+            config.websocket_config.batch_interval_ms,
+        );
 
         // The write loop runs INSIDE this select so a close request interrupts
         // it at ANY await point — including a socket write wedged against a
@@ -2194,7 +2239,6 @@ async fn handle_socket_supervised(
                 let _ = guard_reliable_sojourn(
                 reliable_expiry,
                 std::pin::pin!(async {
-                    let batch_interval = Duration::from_millis(batch_interval_ms.max(1));
                     loop {
                         #[cfg(all(test, signal_fish_repository_tests))]
                         if let Some(pause) = WRITER_SELECTION_PAUSES
@@ -2248,10 +2292,21 @@ async fn handle_socket_supervised(
                                     ping_write_timeout_policy(
                                         outbound_advanced,
                                         max_sojourn,
-                                        slow_consumer_timeout,
+                                        // Read here, not kept in the task's
+                                        // state: only a Ping write uses it
+                                        // (#2019).
+                                        Duration::from_millis(
+                                            server_clone
+                                                .config()
+                                                .websocket_config
+                                                .slow_consumer_timeout_ms,
+                                        ),
                                     );
                                 let payload = command.nonce.to_be_bytes().to_vec().into();
-                                match complete_ping_write(
+                                // Boxed: a Ping write runs about once per interval, so
+                                // the writer does not reserve its state while it waits
+                                // (#2019).
+                                match Box::pin(complete_ping_write(
                                     write_started_at,
                                     ping_write_timeout,
                                     ping_write_timeout_reason,
@@ -2260,7 +2315,7 @@ async fn handle_socket_supervised(
                                     command.nonce,
                                     &send_task_close_signal,
                                     &server_clone,
-                                )
+                                ))
                                 .await
                                 {
                                     Ok(timing) => {
@@ -2292,7 +2347,12 @@ async fn handle_socket_supervised(
                             // cancel-safe, so losing this race costs nothing.
                             () = async {
                                 match pending_flush_deadline {
-                                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                    // Boxed: a deadline waits only while a report
+                                    // does, so an idle connection's task must not
+                                    // reserve a timer for it (#2019).
+                                    Some(deadline) => {
+                                        Box::pin(tokio::time::sleep_until(deadline)).await;
+                                    }
                                     None => std::future::pending().await,
                                 }
                             } => {
@@ -2323,7 +2383,19 @@ async fn handle_socket_supervised(
                             }
                             received = async {
                                 if batching_enabled {
-                                    rx.recv_batched(batch_size, batch_interval).await
+                                    // Boxed: batching is off by default, and its
+                                    // receive holds a batch timer that a connection
+                                    // without batching must not reserve. Its
+                                    // settings are read here for the same reason
+                                    // (#2019).
+                                    let websocket_config = &server_clone.config().websocket_config;
+                                    Box::pin(rx.recv_batched(
+                                        websocket_config.batch_size,
+                                        Duration::from_millis(
+                                            websocket_config.batch_interval_ms.max(1),
+                                        ),
+                                    ))
+                                    .await
                                 } else {
                                     rx.recv().await
                                 }
@@ -2423,28 +2495,30 @@ async fn handle_socket_supervised(
         }
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(LongLivedTask::Send, &send_future);
+    record_long_lived_task_future(request_id.clone(), LongLivedTask::Send, &send_future);
     let send_task = tokio::spawn(send_future);
 
     supervision.socket_tasks[0] = Some(send_task);
 
     // Handle incoming messages
-    let token_binding_for_receive = token_binding.clone();
+    let token_binding_for_receive = token_binding;
     let server_clone = server.clone();
     let effective_player_id_for_receive = Arc::clone(&effective_player_id);
     let lifecycle_for_receive = Arc::clone(&connection_lifecycle);
     let auth_timeout_secs = server.config().websocket_config.auth_timeout_secs;
     let close_signal_for_receive = close_signal.clone();
+    #[cfg(all(test, signal_fish_repository_tests))]
+    let receive_sizes_key = request_id.clone();
     let request_id_for_receive = request_id;
     // This task lives as long as the connection. Its message handlers, queued
     // replies and error replies are boxed where they are awaited, so an idle
     // connection does not reserve their state while it waits for a frame
     // (#2019).
+    // The task uses `token_binding_for_receive`, `request_id_for_receive` and
+    // `close_signal_for_receive` where they are captured: a moved copy would
+    // store each value twice in the task's state.
     let receive_future = async move {
         let mut active_player_id = player_id;
-        let token_binding = token_binding_for_receive;
-        let close_signal = close_signal_for_receive;
-        let request_id = request_id_for_receive;
         let auth_deadline = checked_deadline(connection_start, auth_timeout);
         // Every inbound WebSocket frame — Text, Binary, Ping, Pong, Close —
         // counts as received activity (it also resets the idle window).
@@ -2494,7 +2568,7 @@ async fn handle_socket_supervised(
                         InboundDeadlineKind::Authentication => {
                             tracing::warn!(
                                 %active_player_id,
-                                request_id = %request_id,
+                                request_id = %request_id_for_receive,
                                 received_frames,
                                 elapsed_ms,
                                 timeout_secs = inbound_deadline.timeout_secs,
@@ -2504,7 +2578,7 @@ async fn handle_socket_supervised(
                         InboundDeadlineKind::Idle => {
                             tracing::info!(
                                 %active_player_id,
-                                request_id = %request_id,
+                                request_id = %request_id_for_receive,
                                 received_frames,
                                 elapsed_ms,
                                 timeout_secs = inbound_deadline.timeout_secs,
@@ -2520,7 +2594,11 @@ async fn handle_socket_supervised(
                     // Timeout farewells use this connection's own outbound
                     // channel and never wait for capacity. The semantic close
                     // reason is pinned before generic unregistration can win.
-                    inbound_deadline.expire(&tx_clone, &close_signal, &active_player_id);
+                    inbound_deadline.expire(
+                        &tx_clone,
+                        &close_signal_for_receive,
+                        &active_player_id,
+                    );
                     break;
                 }
             };
@@ -2565,702 +2643,681 @@ async fn handle_socket_supervised(
                 None
             };
 
-            match msg {
-                Message::Text(text) => {
-                    // Check message size limit
-                    let max_size = server_clone.config().max_message_size;
-                    if text.len() > max_size {
-                        tracing::warn!(
-                            %active_player_id,
-                            size = text.len(),
-                            max = max_size,
-                            "Message exceeds size limit"
-                        );
-                        let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
-                            &active_player_id,
-                            format!(
-                                "Message too large ({} bytes, max {} bytes)",
-                                text.len(),
-                                max_size
-                            ),
-                            Some(ErrorCode::MessageTooLarge),
-                            Arc::clone(&lifecycle_for_receive),
-                        ))
-                        .await;
-                        continue;
-                    }
+            // Boxed: a frame's locals and its handler's state live only while
+            // the frame is handled, so a connection that waits for a frame does
+            // not reserve them (#2019). The handlers run inline in this box, so
+            // a frame still makes one allocation.
+            let step = Box::pin(async {
+                match msg {
+                    Message::Text(text) => {
+                        // Check message size limit
+                        let max_size = server_clone.config().max_message_size;
+                        if text.len() > max_size {
+                            tracing::warn!(
+                                %active_player_id,
+                                size = text.len(),
+                                max = max_size,
+                                "Message exceeds size limit"
+                            );
+                            let _ = server_clone.send_error_to_player_from_lifecycle(
+                                &active_player_id,
+                                format!(
+                                    "Message too large ({} bytes, max {} bytes)",
+                                    text.len(),
+                                    max_size
+                                ),
+                                Some(ErrorCode::MessageTooLarge),
+                                Arc::clone(&lifecycle_for_receive),
+                            )
+                            .await;
+                            return ReceiveLoop::Continue;
+                        }
 
-                    let client_message =
-                        match parse_client_text_frame(&text, token_binding.as_ref()) {
-                            Ok(message) => message,
-                            Err(err) => {
-                                tracing::warn!(
-                                    %active_player_id,
-                                    error = %err,
-                                    "Rejected client WebSocket frame"
-                                );
-                                if err.should_disconnect() {
-                                    // Farewell semantics: closing immediately, so
-                                    // never wait or escalate on a full queue.
-                                    enqueue_farewell_message(
-                                        &tx_clone,
-                                        &close_signal,
-                                        &active_player_id,
-                                        ServerMessage::Error {
-                                            message: err.user_message().to_string(),
-                                            error_code: Some(err.error_code()),
-                                        },
-                                        "rejected frame (disconnecting)",
-                                    );
-                                    break;
-                                }
-                                // Connection stays alive: the rejection notice
-                                // rides the reliable delivery path.
-                                let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
-                                    &active_player_id,
-                                    err.user_message().to_string(),
-                                    Some(err.error_code()),
-                                    Arc::clone(&lifecycle_for_receive),
-                                ))
-                                .await;
-                                continue;
-                            }
-                        };
-
-                    match client_message {
-                        ClientMessage::Authenticate {
-                            app_id,
-                            connect_token,
-                            sdk_version,
-                            platform,
-                            game_data_format,
-                            protocol_version,
-                            supported_transports,
-                            supported_topologies,
-                            requested_capabilities,
-                            game_data_codecs,
-                        } => {
-                            // Boxed: Authenticate runs once per connection, so the receive
-                            // task must not reserve its state for the connection's life (#2019).
-                            let next = Box::pin(async {
-                                let _source_guard = lifecycle_for_receive.lock().await;
-                                if lifecycle_for_receive.player_id() != active_player_id
-                                    || !server_clone
-                                        .client_lifecycle(&active_player_id)
-                                        .is_some_and(|current| {
-                                            Arc::ptr_eq(&current, &lifecycle_for_receive)
-                                        })
-                                {
-                                    return ReceiveLoop::Break;
-                                }
-                                if server_clone.config().app_id_allowlist_enabled
-                                    && app_handshake_complete
-                                {
-                                    tracing::warn!(%active_player_id, "App-ID handshake already completed");
-                                    let _ = server_clone
-                                        .send_error_to_player(
-                                            &active_player_id,
-                                            "Authenticate already completed on this connection"
-                                                .to_string(),
-                                            Some(ErrorCode::InvalidInput),
-                                        )
-                                        .await;
-                                    return ReceiveLoop::Continue;
-                                }
-                                if !server_clone.config().app_id_allowlist_enabled
-                                    && (authenticate_processed || received_application_message)
-                                {
+                        let client_message =
+                            match parse_client_text_frame(&text, token_binding_for_receive.as_deref()) {
+                                Ok(message) => message,
+                                Err(err) => {
                                     tracing::warn!(
                                         %active_player_id,
-                                        "Authenticate must be the first client message"
+                                        error = %err,
+                                        "Rejected client WebSocket frame"
                                     );
-                                    // `authenticate_processed` survives a reconnect
-                                    // identity swap, so this refusal also covers a
-                                    // re-Authenticate on an already-swapped socket.
-                                    let refusal = if authenticate_processed {
-                                        "Authenticate already completed on this connection"
-                                    } else {
-                                        "Authenticate must be the first application message"
-                                    };
-                                    let _ = server_clone
-                                        .send_error_to_player(
+                                    if err.should_disconnect() {
+                                        // Farewell semantics: closing immediately, so
+                                        // never wait or escalate on a full queue.
+                                        enqueue_farewell_message(
+                                            &tx_clone,
+                                            &close_signal_for_receive,
                                             &active_player_id,
-                                            refusal.to_string(),
-                                            Some(ErrorCode::InvalidInput),
-                                        )
-                                        .await;
+                                            ServerMessage::Error {
+                                                message: err.user_message().to_string(),
+                                                error_code: Some(err.error_code()),
+                                            },
+                                            "rejected frame (disconnecting)",
+                                        );
+                                        return ReceiveLoop::Break;
+                                    }
+                                    // Connection stays alive: the rejection notice
+                                    // rides the reliable delivery path.
+                                    let _ = server_clone.send_error_to_player_from_lifecycle(
+                                        &active_player_id,
+                                        err.user_message().to_string(),
+                                        Some(err.error_code()),
+                                        Arc::clone(&lifecycle_for_receive),
+                                    )
+                                    .await;
                                     return ReceiveLoop::Continue;
                                 }
+                            };
 
-                                // Validate App ID. In allowlist mode the
-                                // connection's source keys the per-source share of
-                                // the app rate budget; open mode resolves an
-                                // unauthenticated default context with no
-                                // app-level budget (per-connection bounds still
-                                // apply).
-                                match server_clone
-                                    .app_id_allowlist
-                                    .resolve_app_id(&app_id, addr.ip())
-                                    .await
-                                {
-                                    Ok(info) => {
-                                        // Optional tenant credential (issue
-                                        // #517): verified after the allowlist
-                                        // resolves the app and before any
-                                        // capability negotiation. When the
-                                        // deployment (or the resolved app's
-                                        // registration) requires the
-                                        // credential (issue #574), its absence
-                                        // is refused the same way — retryable,
-                                        // so it charges the per-connection
-                                        // error-reply budget (issue #518)
-                                        // exactly like a failed verification,
-                                        // and mutates no admission state
-                                        // (`app_handshake_complete` is only
-                                        // committed on full success).
-                                        let token_required = info
-                                            .require_connect_token
-                                            .unwrap_or_else(|| server_clone.connect_token_required());
-                                        if let Some(token) = connect_token.as_deref() {
-                                            if let Err(error) =
-                                                server_clone.verify_connect_token(&app_id, token)
-                                            {
-                                                let error_message = error.to_string();
-                                                tracing::warn!(
-                                                    %active_player_id,
-                                                    app_id = %app_id,
-                                                    error = %error_message,
-                                                    "Connect token rejected"
-                                                );
-                                                if !server_clone
-                                                    .charge_error_reply(&active_player_id)
-                                                    .await
-                                                {
-                                                    return ReceiveLoop::Break;
-                                                }
-                                                let _ = Box::pin(enqueue_connection_message(
-                                                    &tx_clone,
-                                                    &close_signal,
-                                                    &server_clone,
-                                                    slow_consumer_timeout,
-                                                    &active_player_id,
-                                                    ServerMessage::AuthenticationError {
-                                                        error: error_message,
-                                                        error_code: ErrorCode::ConnectTokenInvalid,
-                                                    },
-                                                    "connect token error",
-                                                ))
-                                                .await;
-                                                return ReceiveLoop::Continue;
-                                            }
-                                        } else if token_required {
-                                            tracing::warn!(
-                                                %active_player_id,
-                                                app_id = %app_id,
-                                                "Connect token required but absent"
-                                            );
-                                            if !server_clone.charge_error_reply(&active_player_id).await
-                                            {
-                                                return ReceiveLoop::Break;
-                                            }
-                                            let _ = Box::pin(enqueue_connection_message(
-                                                &tx_clone,
-                                                &close_signal,
-                                                &server_clone,
-                                                slow_consumer_timeout,
+                        match client_message {
+                            ClientMessage::Authenticate {
+                                app_id,
+                                connect_token,
+                                sdk_version,
+                                platform,
+                                game_data_format,
+                                protocol_version,
+                                supported_transports,
+                                supported_topologies,
+                                requested_capabilities,
+                                game_data_codecs,
+                            } => {
+                                // Boxed: Authenticate runs once per connection, so the receive
+                                // task must not reserve its state for the connection's life (#2019).
+                                let next = Box::pin(async {
+                                    let _source_guard = lifecycle_for_receive.lock().await;
+                                    if lifecycle_for_receive.player_id() != active_player_id
+                                        || !server_clone
+                                            .client_lifecycle(&active_player_id)
+                                            .is_some_and(|current| {
+                                                Arc::ptr_eq(&current, &lifecycle_for_receive)
+                                            })
+                                    {
+                                        return ReceiveLoop::Break;
+                                    }
+                                    if server_clone.config().app_id_allowlist_enabled
+                                        && app_handshake_complete
+                                    {
+                                        tracing::warn!(%active_player_id, "App-ID handshake already completed");
+                                        let _ = server_clone
+                                            .send_error_to_player(
                                                 &active_player_id,
-                                                ServerMessage::AuthenticationError {
-                                                    error: ErrorCode::ConnectTokenRequired
-                                                        .description()
-                                                        .to_string(),
-                                                    error_code: ErrorCode::ConnectTokenRequired,
-                                                },
-                                                "connect token required",
-                                            ))
+                                                "Authenticate already completed on this connection"
+                                                    .to_string(),
+                                                Some(ErrorCode::InvalidInput),
+                                            )
                                             .await;
-                                            return ReceiveLoop::Continue;
-                                        }
-
-                                        let compatibility = match server_clone
-                                            .protocol_config()
-                                            .sdk_compatibility
-                                            .evaluate(platform.as_deref(), sdk_version.as_deref())
-                                        {
-                                            Ok(report) => report,
-                                            Err(err) => {
-                                                let error_message = err.to_string();
-                                                tracing::warn!(
-                                                    %active_player_id,
-                                                    app_id = %app_id,
-                                                    ?sdk_version,
-                                                    ?platform,
-                                                    error = %error_message,
-                                                    "SDK compatibility check failed"
-                                                );
-                                                // A retryable handshake refusal is a
-                                                // polite per-frame reply: it charges
-                                                // the per-connection error-reply
-                                                // budget (issue #518), so a
-                                                // bad-handshake loop cannot buy
-                                                // unbounded replies.
-                                                if !server_clone
-                                                    .charge_error_reply(&active_player_id)
-                                                    .await
-                                                {
-                                                    return ReceiveLoop::Break;
-                                                }
-                                                let _ = Box::pin(enqueue_connection_message(
-                                                    &tx_clone,
-                                                    &close_signal,
-                                                    &server_clone,
-                                                    slow_consumer_timeout,
-                                                    &active_player_id,
-                                                    ServerMessage::AuthenticationError {
-                                                        error: error_message,
-                                                        error_code: ErrorCode::SdkVersionUnsupported,
-                                                    },
-                                                    "SDK compatibility error",
-                                                ))
-                                                .await;
-                                                return ReceiveLoop::Continue;
-                                            }
-                                        };
-
-                                        let cfg = server_clone.protocol_config();
-                                        let version_decision = decide_handshake_version(
-                                            protocol_version,
-                                            default_protocol_version,
-                                            cfg.min_protocol_version,
-                                            cfg.max_protocol_version,
-                                            app_handshake_complete,
+                                        return ReceiveLoop::Continue;
+                                    }
+                                    if !server_clone.config().app_id_allowlist_enabled
+                                        && (authenticate_processed || received_application_message)
+                                    {
+                                        tracing::warn!(
+                                            %active_player_id,
+                                            "Authenticate must be the first client message"
                                         );
-                                        let negotiated_version = match version_decision {
-                                            HandshakeVersionDecision::Accepted(version) => version,
-                                            HandshakeVersionDecision::Retry(negotiated_version)
-                                            | HandshakeVersionDecision::Close(negotiated_version) => {
-                                                let error_message = format!(
-                                                "Client protocol version {negotiated_version} is below the server minimum {}",
-                                                cfg.min_protocol_version
-                                            );
-                                                tracing::warn!(
-                                                    %active_player_id,
-                                                    client_protocol_version = negotiated_version,
-                                                    server_min_protocol_version = cfg.min_protocol_version,
-                                                    "Protocol version negotiation failed"
-                                                );
-                                                // Charged like the SDK-refusal above
-                                                // (issue #518): a retryable refusal is
-                                                // still a one-write-one-reply channel.
-                                                if !server_clone
-                                                    .charge_error_reply(&active_player_id)
-                                                    .await
-                                                {
-                                                    return ReceiveLoop::Break;
-                                                }
-                                                let _ = Box::pin(enqueue_connection_message(
-                                                    &tx_clone,
-                                                    &close_signal,
-                                                    &server_clone,
-                                                    slow_consumer_timeout,
-                                                    &active_player_id,
-                                                    ServerMessage::AuthenticationError {
-                                                        error: error_message,
-                                                        error_code:
-                                                            ErrorCode::UnsupportedProtocolVersion,
-                                                    },
-                                                    "protocol version compatibility error",
-                                                ))
-                                                .await;
-                                                if matches!(
-                                                    version_decision,
-                                                    HandshakeVersionDecision::Close(_)
-                                                ) {
-                                                    return ReceiveLoop::Break;
-                                                }
-                                                return ReceiveLoop::Continue;
-                                            }
+                                        // `authenticate_processed` survives a reconnect
+                                        // identity swap, so this refusal also covers a
+                                        // re-Authenticate on an already-swapped socket.
+                                        let refusal = if authenticate_processed {
+                                            "Authenticate already completed on this connection"
+                                        } else {
+                                            "Authenticate must be the first application message"
                                         };
+                                        let _ = server_clone
+                                            .send_error_to_player(
+                                                &active_player_id,
+                                                refusal.to_string(),
+                                                Some(ErrorCode::InvalidInput),
+                                            )
+                                            .await;
+                                        return ReceiveLoop::Continue;
+                                    }
 
-                                        app_handshake_complete = true;
-                                        authenticate_processed = true;
-                                        server_clone
-                                            .set_client_app_context(&active_player_id, info.clone());
-                                        server_clone.apply_app_bandwidth_policy(&info);
-                                        let supported_formats = server_clone
-                                            .protocol_config()
-                                            .supported_game_data_formats();
-                                        let negotiated_format = match game_data_format {
-                                            Some(format) if supported_formats.contains(&format) => {
-                                                format
-                                            }
-                                            Some(format) => {
-                                                let supported_list: Vec<String> = supported_formats
-                                                    .iter()
-                                                    .map(|format| format.as_wire_str().to_string())
-                                                    .collect();
-                                                let error_message = format!(
-                                                    "Requested game data format '{}' is not supported. Server supports: {}. Falling back to JSON.",
-                                                    format.as_wire_str(),
-                                                    supported_list.join(", ")
-                                                );
-                                                tracing::warn!(
-                                                    %active_player_id,
-                                                    requested_format = format.as_wire_str(),
-                                                    supported_formats = %supported_list.join(", "),
-                                                    "Client requested unsupported game_data_format"
-                                                );
-                                                // The capability-mismatch warning is
-                                                // a polite per-frame reply: it
-                                                // charges the error-reply budget
-                                                // (issue #518) like every other
-                                                // refusal, for contract uniformity.
-                                                // Authentication runs at most once
-                                                // per socket, so this arm fires at
-                                                // most once.
-                                                if server_clone
-                                                    .charge_error_reply(&active_player_id)
-                                                    .await
+                                    // Validate App ID. In allowlist mode the
+                                    // connection's source keys the per-source share of
+                                    // the app rate budget; open mode resolves an
+                                    // unauthenticated default context with no
+                                    // app-level budget (per-connection bounds still
+                                    // apply).
+                                    match server_clone
+                                        .app_id_allowlist
+                                        .resolve_app_id(&app_id, addr.ip())
+                                        .await
+                                    {
+                                        Ok(info) => {
+                                            // Optional tenant credential (issue
+                                            // #517): verified after the allowlist
+                                            // resolves the app and before any
+                                            // capability negotiation. When the
+                                            // deployment (or the resolved app's
+                                            // registration) requires the
+                                            // credential (issue #574), its absence
+                                            // is refused the same way — retryable,
+                                            // so it charges the per-connection
+                                            // error-reply budget (issue #518)
+                                            // exactly like a failed verification,
+                                            // and mutates no admission state
+                                            // (`app_handshake_complete` is only
+                                            // committed on full success).
+                                            let token_required = info
+                                                .require_connect_token
+                                                .unwrap_or_else(|| server_clone.connect_token_required());
+                                            if let Some(token) = connect_token.as_deref() {
+                                                if let Err(error) =
+                                                    server_clone.verify_connect_token(&app_id, token)
                                                 {
-                                                    let _ = Box::pin(enqueue_connection_message(
+                                                    let error_message = error.to_string();
+                                                    tracing::warn!(
+                                                        %active_player_id,
+                                                        app_id = %app_id,
+                                                        error = %error_message,
+                                                        "Connect token rejected"
+                                                    );
+                                                    if !server_clone
+                                                        .charge_error_reply(&active_player_id)
+                                                        .await
+                                                    {
+                                                        return ReceiveLoop::Break;
+                                                    }
+                                                    let _ = enqueue_connection_message(
                                                         &tx_clone,
-                                                        &close_signal,
+                                                        &close_signal_for_receive,
                                                         &server_clone,
                                                         slow_consumer_timeout,
                                                         &active_player_id,
-                                                        ServerMessage::Error {
-                                                            message: error_message,
-                                                            error_code: Some(
-                                                                ErrorCode::UnsupportedGameDataFormat,
-                                                            ),
+                                                        ServerMessage::AuthenticationError {
+                                                            error: error_message,
+                                                            error_code: ErrorCode::ConnectTokenInvalid,
                                                         },
-                                                        "game data format error",
-                                                    ))
+                                                        "connect token error",
+                                                    )
                                                     .await;
+                                                    return ReceiveLoop::Continue;
                                                 }
-                                                GameDataEncoding::Json
+                                            } else if token_required {
+                                                tracing::warn!(
+                                                    %active_player_id,
+                                                    app_id = %app_id,
+                                                    "Connect token required but absent"
+                                                );
+                                                if !server_clone.charge_error_reply(&active_player_id).await
+                                                {
+                                                    return ReceiveLoop::Break;
+                                                }
+                                                let _ = enqueue_connection_message(
+                                                    &tx_clone,
+                                                    &close_signal_for_receive,
+                                                    &server_clone,
+                                                    slow_consumer_timeout,
+                                                    &active_player_id,
+                                                    ServerMessage::AuthenticationError {
+                                                        error: ErrorCode::ConnectTokenRequired
+                                                            .description()
+                                                            .to_string(),
+                                                        error_code: ErrorCode::ConnectTokenRequired,
+                                                    },
+                                                    "connect token required",
+                                                )
+                                                .await;
+                                                return ReceiveLoop::Continue;
                                             }
-                                            None => GameDataEncoding::Json,
-                                        };
-                                        server_clone.set_client_game_data_format(
-                                            &active_player_id,
-                                            negotiated_format,
-                                        );
 
-                                        let (negotiated_transports, negotiated_topologies) =
-                                            negotiate_capabilities(
-                                                negotiated_version,
-                                                supported_transports,
-                                                supported_topologies,
-                                            );
-                                        let room_operation_ids = negotiated_version >= 3
-                                            && requested_capabilities.as_ref().is_some_and(
-                                                |capabilities| {
-                                                    capabilities.iter().any(|capability| {
-                                                        capability == ROOM_OPERATION_IDS_CAPABILITY
-                                                    })
-                                                },
-                                            );
+                                            let compatibility = match server_clone
+                                                .protocol_config()
+                                                .sdk_compatibility
+                                                .evaluate(platform.as_deref(), sdk_version.as_deref())
+                                            {
+                                                Ok(report) => report,
+                                                Err(err) => {
+                                                    let error_message = err.to_string();
+                                                    tracing::warn!(
+                                                        %active_player_id,
+                                                        app_id = %app_id,
+                                                        ?sdk_version,
+                                                        ?platform,
+                                                        error = %error_message,
+                                                        "SDK compatibility check failed"
+                                                    );
+                                                    // A retryable handshake refusal is a
+                                                    // polite per-frame reply: it charges
+                                                    // the per-connection error-reply
+                                                    // budget (issue #518), so a
+                                                    // bad-handshake loop cannot buy
+                                                    // unbounded replies.
+                                                    if !server_clone
+                                                        .charge_error_reply(&active_player_id)
+                                                        .await
+                                                    {
+                                                        return ReceiveLoop::Break;
+                                                    }
+                                                    let _ = enqueue_connection_message(
+                                                        &tx_clone,
+                                                        &close_signal_for_receive,
+                                                        &server_clone,
+                                                        slow_consumer_timeout,
+                                                        &active_player_id,
+                                                        ServerMessage::AuthenticationError {
+                                                            error: error_message,
+                                                            error_code: ErrorCode::SdkVersionUnsupported,
+                                                        },
+                                                        "SDK compatibility error",
+                                                    )
+                                                    .await;
+                                                    return ReceiveLoop::Continue;
+                                                }
+                                            };
 
-                                        let requested = |token: &str| {
-                                            requested_capabilities.as_ref().is_some_and(
-                                                |capabilities| {
-                                                    capabilities
+                                            let cfg = server_clone.protocol_config();
+                                            let version_decision = decide_handshake_version(
+                                                protocol_version,
+                                                default_protocol_version,
+                                                cfg.min_protocol_version,
+                                                cfg.max_protocol_version,
+                                                app_handshake_complete,
+                                            );
+                                            let negotiated_version = match version_decision {
+                                                HandshakeVersionDecision::Accepted(version) => version,
+                                                HandshakeVersionDecision::Retry(negotiated_version)
+                                                | HandshakeVersionDecision::Close(negotiated_version) => {
+                                                    let error_message = format!(
+                                                    "Client protocol version {negotiated_version} is below the server minimum {}",
+                                                    cfg.min_protocol_version
+                                                );
+                                                    tracing::warn!(
+                                                        %active_player_id,
+                                                        client_protocol_version = negotiated_version,
+                                                        server_min_protocol_version = cfg.min_protocol_version,
+                                                        "Protocol version negotiation failed"
+                                                    );
+                                                    // Charged like the SDK-refusal above
+                                                    // (issue #518): a retryable refusal is
+                                                    // still a one-write-one-reply channel.
+                                                    if !server_clone
+                                                        .charge_error_reply(&active_player_id)
+                                                        .await
+                                                    {
+                                                        return ReceiveLoop::Break;
+                                                    }
+                                                    let _ = enqueue_connection_message(
+                                                        &tx_clone,
+                                                        &close_signal_for_receive,
+                                                        &server_clone,
+                                                        slow_consumer_timeout,
+                                                        &active_player_id,
+                                                        ServerMessage::AuthenticationError {
+                                                            error: error_message,
+                                                            error_code:
+                                                                ErrorCode::UnsupportedProtocolVersion,
+                                                        },
+                                                        "protocol version compatibility error",
+                                                    )
+                                                    .await;
+                                                    if matches!(
+                                                        version_decision,
+                                                        HandshakeVersionDecision::Close(_)
+                                                    ) {
+                                                        return ReceiveLoop::Break;
+                                                    }
+                                                    return ReceiveLoop::Continue;
+                                                }
+                                            };
+
+                                            app_handshake_complete = true;
+                                            authenticate_processed = true;
+                                            server_clone
+                                                .set_client_app_context(&active_player_id, info.clone());
+                                            server_clone.apply_app_bandwidth_policy(&info);
+                                            let supported_formats = server_clone
+                                                .protocol_config()
+                                                .supported_game_data_formats();
+                                            let negotiated_format = match game_data_format {
+                                                Some(format) if supported_formats.contains(&format) => {
+                                                    format
+                                                }
+                                                Some(format) => {
+                                                    let supported_list: Vec<String> = supported_formats
                                                         .iter()
-                                                        .any(|capability| capability == token)
-                                                },
-                                            )
-                                        };
-                                        // Compact frames (#2049): v3 only, behind
-                                        // the deployment switch, and only on request.
-                                        let compact_game_data =
-                                            server_clone.protocol_config().enable_compact_game_data
-                                                && negotiated_version >= 3
-                                                && requested(COMPACT_GAME_DATA_CAPABILITY);
-                                        server_clone.set_client_compact_game_data(
-                                            &active_player_id,
-                                            compact_game_data,
-                                        );
-                                        // Codecs (#2057): only on a compact
-                                        // connection, behind their own switch.
-                                        let game_data_codecs = negotiate_game_data_codecs(
-                                            server_clone.protocol_config().enable_game_data_codecs,
-                                            compact_game_data,
-                                            requested(GAME_DATA_CODECS_CAPABILITY),
-                                            game_data_codecs.as_deref(),
-                                        );
-                                        server_clone.set_client_game_data_codecs(
-                                            &active_player_id,
-                                            game_data_codecs,
-                                        );
-                                        // A compact connection sends binary frames
-                                        // in every format, so it can also address.
-                                        let addressed_binary = server_clone
-                                            .supports_addressed_game_data()
-                                            && negotiated_version >= 3
-                                            && (negotiated_format != GameDataEncoding::Json
-                                                || compact_game_data)
-                                            && requested(ADDRESSED_BINARY_GAME_DATA_CAPABILITY);
-                                        server_clone.set_client_addressed_binary(
-                                            &active_player_id,
-                                            addressed_binary,
-                                        );
-
-                                        let min_protocol_version = cfg.min_protocol_version;
-                                        let max_protocol_version = cfg.max_protocol_version;
-
-                                        server_clone.set_client_protocol(
-                                            &active_player_id,
-                                            NegotiatedProtocol {
-                                                version: negotiated_version,
-                                                transports: negotiated_transports.clone(),
-                                                topologies: negotiated_topologies.clone(),
-                                            },
-                                        );
-                                        server_clone.set_client_room_operation_ids(
-                                            &active_player_id,
-                                            room_operation_ids,
-                                        );
-
-                                        tracing::info!(
-                                            %active_player_id,
-                                            app_name = %info.name,
-                                            app_id = %app_id,
-                                            ?sdk_version,
-                                            ?platform,
-                                            protocol_version = negotiated_version,
-                                            ?negotiated_transports,
-                                            ?negotiated_topologies,
-                                            "Public app ID accepted"
-                                        );
-
-                                        // Send success response
-                                        let auth_response = ServerMessage::Authenticated {
-                                            app_name: info.name.clone(),
-                                            organization: info.organization.clone(),
-                                            rate_limits: RateLimitInfo {
-                                                per_minute: info.rate_limits.per_minute,
-                                                per_hour: info.rate_limits.per_hour,
-                                                per_day: info.rate_limits.per_day,
-                                            },
-                                        };
-
-                                        let player_name_rules =
-                                            PlayerNameRulesPayload::from_protocol_config(
-                                                server_clone.protocol_config(),
+                                                        .map(|format| format.as_wire_str().to_string())
+                                                        .collect();
+                                                    let error_message = format!(
+                                                        "Requested game data format '{}' is not supported. Server supports: {}. Falling back to JSON.",
+                                                        format.as_wire_str(),
+                                                        supported_list.join(", ")
+                                                    );
+                                                    tracing::warn!(
+                                                        %active_player_id,
+                                                        requested_format = format.as_wire_str(),
+                                                        supported_formats = %supported_list.join(", "),
+                                                        "Client requested unsupported game_data_format"
+                                                    );
+                                                    // The capability-mismatch warning is
+                                                    // a polite per-frame reply: it
+                                                    // charges the error-reply budget
+                                                    // (issue #518) like every other
+                                                    // refusal, for contract uniformity.
+                                                    // Authentication runs at most once
+                                                    // per socket, so this arm fires at
+                                                    // most once.
+                                                    if server_clone
+                                                        .charge_error_reply(&active_player_id)
+                                                        .await
+                                                    {
+                                                        let _ = enqueue_connection_message(
+                                                            &tx_clone,
+                                                            &close_signal_for_receive,
+                                                            &server_clone,
+                                                            slow_consumer_timeout,
+                                                            &active_player_id,
+                                                            ServerMessage::Error {
+                                                                message: error_message,
+                                                                error_code: Some(
+                                                                    ErrorCode::UnsupportedGameDataFormat,
+                                                                ),
+                                                            },
+                                                            "game data format error",
+                                                        )
+                                                        .await;
+                                                    }
+                                                    GameDataEncoding::Json
+                                                }
+                                                None => GameDataEncoding::Json,
+                                            };
+                                            server_clone.set_client_game_data_format(
+                                                &active_player_id,
+                                                negotiated_format,
                                             );
-                                        let (
-                                            response_protocol_version,
-                                            response_min_protocol_version,
-                                            response_max_protocol_version,
-                                            response_transports,
-                                        ) = if negotiated_version >= 3 {
-                                            (
-                                                Some(negotiated_version),
-                                                Some(min_protocol_version),
-                                                Some(max_protocol_version),
-                                                Some(vec![
-                                                    PROTOCOL_INFO_TRANSPORT_WEBSOCKET.to_string()
-                                                ]),
-                                            )
-                                        } else {
-                                            (None, None, None, None)
-                                        };
-                                        // Computed before `supported_formats` moves into the
-                                        // payload: the disclosure is projection-only, so the
-                                        // borrow must end before the field consumes the vec.
-                                        // v2 connections keep the frozen wire shape: no
-                                        // disclosure even when caps are configured.
-                                        // A codec connection gets the ceiling of every
-                                        // format, the frame cap included, so a codec
-                                        // sender can keep each compressed body within
-                                        // the limit the server applies (#2057).
-                                        let game_data_limits = if negotiated_version < 3 {
-                                            None
-                                        } else if game_data_codecs.is_empty() {
-                                            GameDataLimitPayload::disclosure_for(
-                                                server_clone.config().max_game_data_bytes.as_ref(),
-                                                &supported_formats,
-                                            )
-                                        } else {
-                                            Some(GameDataLimitPayload::effective_for(
-                                                server_clone.config().max_game_data_bytes.as_ref(),
-                                                server_clone.config().max_message_size,
-                                                &supported_formats,
-                                            ))
-                                        };
-                                        let protocol_info = ServerMessage::ProtocolInfo(Box::new(
-                                            ProtocolInfoPayload {
-                                                platform: compatibility.platform.clone(),
-                                                sdk_version: compatibility.sdk_version.clone(),
-                                                minimum_version: compatibility.minimum_version.clone(),
-                                                recommended_version: compatibility
-                                                    .recommended_version
-                                                    .clone(),
-                                                capabilities: protocol_info_capabilities(
-                                                    compatibility.capabilities.clone(),
-                                                    room_operation_ids,
-                                                    addressed_binary,
-                                                    compact_game_data,
-                                                    !game_data_codecs.is_empty(),
-                                                    negotiated_version,
-                                                ),
-                                                notes: compatibility.notes.clone(),
-                                                game_data_formats: supported_formats,
-                                                player_name_rules: Some(player_name_rules),
-                                                protocol_version: response_protocol_version,
-                                                min_protocol_version: response_min_protocol_version,
-                                                max_protocol_version: response_max_protocol_version,
-                                                transports: response_transports,
-                                                max_outbound_message_size: (negotiated_version >= 3)
-                                                    .then_some(
-                                                        server_clone.config().max_outbound_message_size,
-                                                    ),
-                                                implementation_version: (negotiated_version >= 3)
-                                                    .then(|| env!("CARGO_PKG_VERSION").to_string()),
-                                                game_data_limits,
-                                                game_data_codecs: (!game_data_codecs.is_empty())
-                                                    .then_some(game_data_codecs),
-                                            },
-                                        ));
 
-                                        let auth_response_queued =
-                                            Box::pin(enqueue_connection_message(
-                                                &tx_clone,
-                                                &close_signal,
-                                                &server_clone,
-                                                slow_consumer_timeout,
+                                            let (negotiated_transports, negotiated_topologies) =
+                                                negotiate_capabilities(
+                                                    negotiated_version,
+                                                    supported_transports,
+                                                    supported_topologies,
+                                                );
+                                            let room_operation_ids = negotiated_version >= 3
+                                                && requested_capabilities.as_ref().is_some_and(
+                                                    |capabilities| {
+                                                        capabilities.iter().any(|capability| {
+                                                            capability == ROOM_OPERATION_IDS_CAPABILITY
+                                                        })
+                                                    },
+                                                );
+
+                                            let requested = |token: &str| {
+                                                requested_capabilities.as_ref().is_some_and(
+                                                    |capabilities| {
+                                                        capabilities
+                                                            .iter()
+                                                            .any(|capability| capability == token)
+                                                    },
+                                                )
+                                            };
+                                            // Compact frames (#2049): v3 only, behind
+                                            // the deployment switch, and only on request.
+                                            let compact_game_data =
+                                                server_clone.protocol_config().enable_compact_game_data
+                                                    && negotiated_version >= 3
+                                                    && requested(COMPACT_GAME_DATA_CAPABILITY);
+                                            server_clone.set_client_compact_game_data(
                                                 &active_player_id,
-                                                auth_response,
-                                                "authentication success response",
-                                            ))
-                                            .await;
-                                        let protocol_info_queued =
-                                            Box::pin(enqueue_connection_message(
-                                                &tx_clone,
-                                                &close_signal,
-                                                &server_clone,
-                                                slow_consumer_timeout,
+                                                compact_game_data,
+                                            );
+                                            // Codecs (#2057): only on a compact
+                                            // connection, behind their own switch.
+                                            let game_data_codecs = negotiate_game_data_codecs(
+                                                server_clone.protocol_config().enable_game_data_codecs,
+                                                compact_game_data,
+                                                requested(GAME_DATA_CODECS_CAPABILITY),
+                                                game_data_codecs.as_deref(),
+                                            );
+                                            server_clone.set_client_game_data_codecs(
                                                 &active_player_id,
-                                                protocol_info,
-                                                "protocol info response",
-                                            ))
-                                            .await;
-                                        if auth_response_queued && protocol_info_queued {
-                                            protocol_handshake_complete.store(true, Ordering::Release);
+                                                game_data_codecs,
+                                            );
+                                            // A compact connection sends binary frames
+                                            // in every format, so it can also address.
+                                            let addressed_binary = server_clone
+                                                .supports_addressed_game_data()
+                                                && negotiated_version >= 3
+                                                && (negotiated_format != GameDataEncoding::Json
+                                                    || compact_game_data)
+                                                && requested(ADDRESSED_BINARY_GAME_DATA_CAPABILITY);
+                                            server_clone.set_client_addressed_binary(
+                                                &active_player_id,
+                                                addressed_binary,
+                                            );
+
+                                            let min_protocol_version = cfg.min_protocol_version;
+                                            let max_protocol_version = cfg.max_protocol_version;
+
+                                            server_clone.set_client_protocol(
+                                                &active_player_id,
+                                                NegotiatedProtocol {
+                                                    version: negotiated_version,
+                                                    transports: negotiated_transports.clone(),
+                                                    topologies: negotiated_topologies.clone(),
+                                                },
+                                            );
+                                            server_clone.set_client_room_operation_ids(
+                                                &active_player_id,
+                                                room_operation_ids,
+                                            );
+
+                                            tracing::info!(
+                                                %active_player_id,
+                                                app_name = %info.name,
+                                                app_id = %app_id,
+                                                ?sdk_version,
+                                                ?platform,
+                                                protocol_version = negotiated_version,
+                                                ?negotiated_transports,
+                                                ?negotiated_topologies,
+                                                "Public app ID accepted"
+                                            );
+
+                                            // Send success response
+                                            let auth_response = ServerMessage::Authenticated {
+                                                app_name: info.name.clone(),
+                                                organization: info.organization.clone(),
+                                                rate_limits: RateLimitInfo {
+                                                    per_minute: info.rate_limits.per_minute,
+                                                    per_hour: info.rate_limits.per_hour,
+                                                    per_day: info.rate_limits.per_day,
+                                                },
+                                            };
+
+                                            let player_name_rules =
+                                                PlayerNameRulesPayload::from_protocol_config(
+                                                    server_clone.protocol_config(),
+                                                );
+                                            let (
+                                                response_protocol_version,
+                                                response_min_protocol_version,
+                                                response_max_protocol_version,
+                                                response_transports,
+                                            ) = if negotiated_version >= 3 {
+                                                (
+                                                    Some(negotiated_version),
+                                                    Some(min_protocol_version),
+                                                    Some(max_protocol_version),
+                                                    Some(vec![
+                                                        PROTOCOL_INFO_TRANSPORT_WEBSOCKET.to_string()
+                                                    ]),
+                                                )
+                                            } else {
+                                                (None, None, None, None)
+                                            };
+                                            // Computed before `supported_formats` moves into the
+                                            // payload: the disclosure is projection-only, so the
+                                            // borrow must end before the field consumes the vec.
+                                            // v2 connections keep the frozen wire shape: no
+                                            // disclosure even when caps are configured.
+                                            // A codec connection gets the ceiling of every
+                                            // format, the frame cap included, so a codec
+                                            // sender can keep each compressed body within
+                                            // the limit the server applies (#2057).
+                                            let game_data_limits = if negotiated_version < 3 {
+                                                None
+                                            } else if game_data_codecs.is_empty() {
+                                                GameDataLimitPayload::disclosure_for(
+                                                    server_clone.config().max_game_data_bytes.as_ref(),
+                                                    &supported_formats,
+                                                )
+                                            } else {
+                                                Some(GameDataLimitPayload::effective_for(
+                                                    server_clone.config().max_game_data_bytes.as_ref(),
+                                                    server_clone.config().max_message_size,
+                                                    &supported_formats,
+                                                ))
+                                            };
+                                            let protocol_info = ServerMessage::ProtocolInfo(Box::new(
+                                                ProtocolInfoPayload {
+                                                    platform: compatibility.platform.clone(),
+                                                    sdk_version: compatibility.sdk_version.clone(),
+                                                    minimum_version: compatibility.minimum_version.clone(),
+                                                    recommended_version: compatibility
+                                                        .recommended_version
+                                                        .clone(),
+                                                    capabilities: protocol_info_capabilities(
+                                                        compatibility.capabilities.clone(),
+                                                        room_operation_ids,
+                                                        addressed_binary,
+                                                        compact_game_data,
+                                                        !game_data_codecs.is_empty(),
+                                                        negotiated_version,
+                                                    ),
+                                                    notes: compatibility.notes.clone(),
+                                                    game_data_formats: supported_formats,
+                                                    player_name_rules: Some(player_name_rules),
+                                                    protocol_version: response_protocol_version,
+                                                    min_protocol_version: response_min_protocol_version,
+                                                    max_protocol_version: response_max_protocol_version,
+                                                    transports: response_transports,
+                                                    max_outbound_message_size: (negotiated_version >= 3)
+                                                        .then_some(
+                                                            server_clone.config().max_outbound_message_size,
+                                                        ),
+                                                    implementation_version: (negotiated_version >= 3)
+                                                        .then(|| env!("CARGO_PKG_VERSION").to_string()),
+                                                    game_data_limits,
+                                                    game_data_codecs: (!game_data_codecs.is_empty())
+                                                        .then_some(game_data_codecs),
+                                                },
+                                            ));
+
+                                            let auth_response_queued =
+                                                enqueue_connection_message(
+                                                    &tx_clone,
+                                                    &close_signal_for_receive,
+                                                    &server_clone,
+                                                    slow_consumer_timeout,
+                                                    &active_player_id,
+                                                    auth_response,
+                                                    "authentication success response",
+                                                )
+                                                .await;
+                                            let protocol_info_queued =
+                                                enqueue_connection_message(
+                                                    &tx_clone,
+                                                    &close_signal_for_receive,
+                                                    &server_clone,
+                                                    slow_consumer_timeout,
+                                                    &active_player_id,
+                                                    protocol_info,
+                                                    "protocol info response",
+                                                )
+                                                .await;
+                                            if auth_response_queued && protocol_info_queued {
+                                                protocol_handshake_complete.store(true, Ordering::Release);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            // Debug-escaped deliberately: this arm
+                                            // runs when the log-safety gate already
+                                            // rejected the ID, so a raw `%` field
+                                            // would let control characters forge
+                                            // this log line.
+                                            tracing::warn!(%active_player_id, ?app_id, "Public app ID rejected: {:?}", e);
+
+                                            // Send error response.
+                                            // The AppIdExpired, AppIdRevoked, and AppIdSuspended
+                                            // variants are not currently returned by
+                                            // `resolve_app_id`, but are retained for future
+                                            // backend implementations (e.g., app status management
+                                            // or admin-controlled app suspension).
+                                            let error_code = match e {
+                                                crate::auth::AuthError::DuplicateAppId => {
+                                                    ErrorCode::InternalError
+                                                }
+                                                crate::auth::AuthError::InvalidAppId => {
+                                                    ErrorCode::InvalidAppId
+                                                }
+                                                crate::auth::AuthError::AppIdExpired => {
+                                                    ErrorCode::AppIdExpired
+                                                }
+                                                crate::auth::AuthError::AppIdRevoked => {
+                                                    ErrorCode::AppIdRevoked
+                                                }
+                                                crate::auth::AuthError::AppIdSuspended => {
+                                                    ErrorCode::AppIdSuspended
+                                                }
+                                                crate::auth::AuthError::RateLimitExceeded => {
+                                                    ErrorCode::RateLimitExceeded
+                                                }
+                                            };
+
+                                            // Farewell semantics: the connection is
+                                            // closed immediately below, so this frame
+                                            // is advisory and must not wait/escalate.
+                                            enqueue_farewell_message(
+                                                &tx_clone,
+                                                &close_signal_for_receive,
+                                                &active_player_id,
+                                                ServerMessage::AuthenticationError {
+                                                    error: format!("{e:?}"),
+                                                    error_code,
+                                                },
+                                                "authentication failure response",
+                                            );
+
+                                            // Close connection after auth failure
+                                            return ReceiveLoop::Break;
                                         }
                                     }
-                                    Err(e) => {
-                                        // Debug-escaped deliberately: this arm
-                                        // runs when the log-safety gate already
-                                        // rejected the ID, so a raw `%` field
-                                        // would let control characters forge
-                                        // this log line.
-                                        tracing::warn!(%active_player_id, ?app_id, "Public app ID rejected: {:?}", e);
-
-                                        // Send error response.
-                                        // The AppIdExpired, AppIdRevoked, and AppIdSuspended
-                                        // variants are not currently returned by
-                                        // `resolve_app_id`, but are retained for future
-                                        // backend implementations (e.g., app status management
-                                        // or admin-controlled app suspension).
-                                        let error_code = match e {
-                                            crate::auth::AuthError::DuplicateAppId => {
-                                                ErrorCode::InternalError
-                                            }
-                                            crate::auth::AuthError::InvalidAppId => {
-                                                ErrorCode::InvalidAppId
-                                            }
-                                            crate::auth::AuthError::AppIdExpired => {
-                                                ErrorCode::AppIdExpired
-                                            }
-                                            crate::auth::AuthError::AppIdRevoked => {
-                                                ErrorCode::AppIdRevoked
-                                            }
-                                            crate::auth::AuthError::AppIdSuspended => {
-                                                ErrorCode::AppIdSuspended
-                                            }
-                                            crate::auth::AuthError::RateLimitExceeded => {
-                                                ErrorCode::RateLimitExceeded
-                                            }
-                                        };
-
-                                        // Farewell semantics: the connection is
-                                        // closed immediately below, so this frame
-                                        // is advisory and must not wait/escalate.
-                                        enqueue_farewell_message(
-                                            &tx_clone,
-                                            &close_signal,
-                                            &active_player_id,
-                                            ServerMessage::AuthenticationError {
-                                                error: format!("{e:?}"),
-                                                error_code,
-                                            },
-                                            "authentication failure response",
-                                        );
-
-                                        // Close connection after auth failure
-                                        return ReceiveLoop::Break;
-                                    }
+                                    ReceiveLoop::Proceed
+                                })
+                                .await;
+                                match next {
+                                    ReceiveLoop::Break => return ReceiveLoop::Break,
+                                    ReceiveLoop::Continue => return ReceiveLoop::Continue,
+                                    ReceiveLoop::Proceed => {}
                                 }
-                                ReceiveLoop::Proceed
-                            })
-                            .await;
-                            match next {
-                                ReceiveLoop::Break => break,
-                                ReceiveLoop::Continue => continue,
-                                ReceiveLoop::Proceed => {}
                             }
-                        }
-                        other => {
-                            if !app_handshake_complete {
-                                tracing::warn!(%active_player_id, "Received message before app-ID handshake");
-                                // Farewell semantics: closing immediately.
-                                enqueue_farewell_message(
-                                    &tx_clone,
-                                    &close_signal,
-                                    &active_player_id,
-                                    ServerMessage::Error {
-                                        message: "Authentication required".to_string(),
-                                        error_code: Some(ErrorCode::MissingAppId),
-                                    },
-                                    "message before authentication",
-                                );
-                                break;
-                            }
-
-                            received_application_message = true;
-                            match other {
-                                ClientMessage::Reconnect {
-                                    player_id: reconnect_player_id,
-                                    room_id,
-                                    auth_token,
-                                } => {
-                                    if server_clone
-                                        .handle_reconnect_with_identity_operation_from_lifecycle(
-                                            &active_player_id,
-                                            &reconnect_player_id,
-                                            &room_id,
-                                            &auth_token,
-                                            Arc::clone(&effective_player_id_for_receive),
-                                            None,
-                                            Arc::clone(&lifecycle_for_receive),
-                                        )
-                                        .await
-                                    {
-                                        active_player_id = reconnect_player_id;
-                                    }
+                            other => {
+                                if !app_handshake_complete {
+                                    tracing::warn!(%active_player_id, "Received message before app-ID handshake");
+                                    // Farewell semantics: closing immediately.
+                                    enqueue_farewell_message(
+                                        &tx_clone,
+                                        &close_signal_for_receive,
+                                        &active_player_id,
+                                        ServerMessage::Error {
+                                            message: "Authentication required".to_string(),
+                                            error_code: Some(ErrorCode::MissingAppId),
+                                        },
+                                        "message before authentication",
+                                    );
+                                    return ReceiveLoop::Break;
                                 }
-                                ClientMessage::RoomOperation {
-                                    operation_id,
-                                    operation,
-                                } => match *operation {
-                                    crate::protocol::RoomOperationRequest::Reconnect {
+
+                                received_application_message = true;
+                                match other {
+                                    ClientMessage::Reconnect {
                                         player_id: reconnect_player_id,
                                         room_id,
                                         auth_token,
-                                    } if server_clone
-                                        .client_supports_room_operation_ids(&active_player_id) =>
-                                    {
+                                    } => {
                                         if server_clone
                                             .handle_reconnect_with_identity_operation_from_lifecycle(
                                                 &active_player_id,
@@ -3268,7 +3325,7 @@ async fn handle_socket_supervised(
                                                 &room_id,
                                                 &auth_token,
                                                 Arc::clone(&effective_player_id_for_receive),
-                                                Some(operation_id),
+                                                None,
                                                 Arc::clone(&lifecycle_for_receive),
                                             )
                                             .await
@@ -3276,208 +3333,240 @@ async fn handle_socket_supervised(
                                             active_player_id = reconnect_player_id;
                                         }
                                     }
-                                    operation => {
-                                        Box::pin(server_clone
+                                    ClientMessage::RoomOperation {
+                                        operation_id,
+                                        operation,
+                                    } => match *operation {
+                                        crate::protocol::RoomOperationRequest::Reconnect {
+                                            player_id: reconnect_player_id,
+                                            room_id,
+                                            auth_token,
+                                        } if server_clone
+                                            .client_supports_room_operation_ids(&active_player_id) =>
+                                        {
+                                            if server_clone
+                                                .handle_reconnect_with_identity_operation_from_lifecycle(
+                                                    &active_player_id,
+                                                    &reconnect_player_id,
+                                                    &room_id,
+                                                    &auth_token,
+                                                    Arc::clone(&effective_player_id_for_receive),
+                                                    Some(operation_id),
+                                                    Arc::clone(&lifecycle_for_receive),
+                                                )
+                                                .await
+                                            {
+                                                active_player_id = reconnect_player_id;
+                                            }
+                                        }
+                                        operation => {
+                                            server_clone
+                                                .handle_client_message_from_lifecycle(
+                                                    &active_player_id,
+                                                    ClientMessage::RoomOperation {
+                                                        operation_id,
+                                                        operation: Box::new(operation),
+                                                    },
+                                                    Arc::clone(&lifecycle_for_receive),
+                                                )
+                                                .await;
+                                        }
+                                    },
+                                    other => {
+                                        server_clone
                                             .handle_client_message_from_lifecycle(
                                                 &active_player_id,
-                                                ClientMessage::RoomOperation {
-                                                    operation_id,
-                                                    operation: Box::new(operation),
-                                                },
+                                                other,
                                                 Arc::clone(&lifecycle_for_receive),
-                                            ))
+                                            )
                                             .await;
                                     }
-                                },
-                                other => {
-                                    Box::pin(server_clone
-                                        .handle_client_message_from_lifecycle(
-                                            &active_player_id,
-                                            other,
-                                            Arc::clone(&lifecycle_for_receive),
-                                        ))
-                                        .await;
+                                }
+                                if !server_clone.config().app_id_allowlist_enabled
+                                    && !authenticate_processed
+                                {
+                                    protocol_handshake_complete.store(true, Ordering::Release);
                                 }
                             }
+                        }
+                    }
+                    Message::Binary(payload) => {
+                        // Negotiated at authentication: every later binary frame
+                        // of this connection is a compact frame (#2049).
+                        let compact = server_clone.client_supports_compact_game_data(&active_player_id);
+                        let payload = if let Some(binding) = token_binding_for_receive.as_ref() {
+                            let verified = if compact {
+                                parse_compact_binary_message(&payload, binding)
+                                    .map(|frame_len| payload.slice(..frame_len))
+                            } else {
+                                parse_binary_message(&payload, binding).map(bytes::Bytes::from)
+                            };
+                            match verified {
+                                Ok(payload) => payload,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %active_player_id,
+                                        error = %err,
+                                        "Rejected token-bound binary frame"
+                                    );
+                                    enqueue_farewell_message(
+                                        &tx_clone,
+                                        &close_signal_for_receive,
+                                        &active_player_id,
+                                        ServerMessage::Error {
+                                            message: err.user_message().to_string(),
+                                            error_code: Some(err.error_code()),
+                                        },
+                                        "invalid token-bound binary frame",
+                                    );
+                                    return ReceiveLoop::Break;
+                                }
+                            }
+                        } else {
+                            payload
+                        };
+
+                        if !app_handshake_complete {
+                            tracing::warn!(%active_player_id, "Received binary message before app-ID handshake");
+                            // Farewell semantics: closing immediately.
+                            enqueue_farewell_message(
+                                &tx_clone,
+                                &close_signal_for_receive,
+                                &active_player_id,
+                                ServerMessage::Error {
+                                    message: "Authentication required before sending binary data"
+                                        .to_string(),
+                                    error_code: Some(ErrorCode::MissingAppId),
+                                },
+                                "binary before authentication",
+                            );
+                            return ReceiveLoop::Break;
+                        }
+
+                        received_application_message = true;
+                        if compact {
+                            server_clone.handle_compact_game_data_frame_from_lifecycle(
+                                &active_player_id,
+                                payload,
+                                Arc::clone(&lifecycle_for_receive),
+                            )
+                            .await;
                             if !server_clone.config().app_id_allowlist_enabled
                                 && !authenticate_processed
                             {
                                 protocol_handshake_complete.store(true, Ordering::Release);
                             }
+                            return ReceiveLoop::Continue;
                         }
-                    }
-                }
-                Message::Binary(payload) => {
-                    // Negotiated at authentication: every later binary frame
-                    // of this connection is a compact frame (#2049).
-                    let compact = server_clone.client_supports_compact_game_data(&active_player_id);
-                    let payload = if let Some(binding) = token_binding.as_ref() {
-                        let verified = if compact {
-                            parse_compact_binary_message(&payload, binding)
-                                .map(|frame_len| payload.slice(..frame_len))
-                        } else {
-                            parse_binary_message(&payload, binding).map(bytes::Bytes::from)
-                        };
-                        match verified {
-                            Ok(payload) => payload,
-                            Err(err) => {
-                                tracing::warn!(
-                                    %active_player_id,
-                                    error = %err,
-                                    "Rejected token-bound binary frame"
-                                );
-                                enqueue_farewell_message(
-                                    &tx_clone,
-                                    &close_signal,
-                                    &active_player_id,
-                                    ServerMessage::Error {
-                                        message: err.user_message().to_string(),
-                                        error_code: Some(err.error_code()),
-                                    },
-                                    "invalid token-bound binary frame",
-                                );
-                                break;
+                        let encoding = server_clone.client_game_data_format(&active_player_id);
+                        if encoding == GameDataEncoding::Json {
+                            tracing::warn!(
+                                %active_player_id,
+                                "Client negotiated JSON game data but sent binary payload; dropping"
+                            );
+                            let _ = server_clone.send_error_to_player_from_lifecycle(
+                                &active_player_id,
+                                "Binary payloads are disabled for this connection".to_string(),
+                                Some(ErrorCode::InvalidInput),
+                                Arc::clone(&lifecycle_for_receive),
+                            )
+                            .await;
+                            if !server_clone.config().app_id_allowlist_enabled
+                                && !authenticate_processed
+                            {
+                                protocol_handshake_complete.store(true, Ordering::Release);
                             }
+                            return ReceiveLoop::Continue;
                         }
-                    } else {
-                        payload
-                    };
 
-                    if !app_handshake_complete {
-                        tracing::warn!(%active_player_id, "Received binary message before app-ID handshake");
-                        // Farewell semantics: closing immediately.
-                        enqueue_farewell_message(
-                            &tx_clone,
-                            &close_signal,
-                            &active_player_id,
-                            ServerMessage::Error {
-                                message: "Authentication required before sending binary data"
-                                    .to_string(),
-                                error_code: Some(ErrorCode::MissingAppId),
-                            },
-                            "binary before authentication",
-                        );
-                        break;
-                    }
-
-                    received_application_message = true;
-                    if compact {
-                        Box::pin(server_clone.handle_compact_game_data_frame_from_lifecycle(
-                            &active_player_id,
-                            payload,
-                            Arc::clone(&lifecycle_for_receive),
-                        ))
-                        .await;
-                        if !server_clone.config().app_id_allowlist_enabled
-                            && !authenticate_processed
-                        {
-                            protocol_handshake_complete.store(true, Ordering::Release);
-                        }
-                        continue;
-                    }
-                    let encoding = server_clone.client_game_data_format(&active_player_id);
-                    if encoding == GameDataEncoding::Json {
-                        tracing::warn!(
-                            %active_player_id,
-                            "Client negotiated JSON game data but sent binary payload; dropping"
-                        );
-                        let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
-                            &active_player_id,
-                            "Binary payloads are disabled for this connection".to_string(),
-                            Some(ErrorCode::InvalidInput),
-                            Arc::clone(&lifecycle_for_receive),
-                        ))
-                        .await;
-                        if !server_clone.config().app_id_allowlist_enabled
-                            && !authenticate_processed
-                        {
-                            protocol_handshake_complete.store(true, Ordering::Release);
-                        }
-                        continue;
-                    }
-
-                    let decoded =
-                        if server_clone.client_supports_addressed_binary(&active_player_id) {
-                            decode_addressed_binary_ingress(payload)
-                        } else {
-                            Some((None, payload))
-                        };
-                    match decoded {
-                        Some((Some(recipient), payload)) => {
-                            Box::pin(
-                                server_clone.handle_addressed_game_data_binary_from_lifecycle(
+                        let decoded =
+                            if server_clone.client_supports_addressed_binary(&active_player_id) {
+                                decode_addressed_binary_ingress(payload)
+                            } else {
+                                Some((None, payload))
+                            };
+                        match decoded {
+                            Some((Some(recipient), payload)) => {
+                                    server_clone.handle_addressed_game_data_binary_from_lifecycle(
+                                        &active_player_id,
+                                        encoding,
+                                        payload,
+                                        Arc::clone(&lifecycle_for_receive),
+                                        AddressedTarget::Player(recipient),
+                                    )
+                                .await;
+                            }
+                            Some((None, payload)) => {
+                                server_clone.handle_game_data_binary_from_lifecycle(
                                     &active_player_id,
                                     encoding,
                                     payload,
                                     Arc::clone(&lifecycle_for_receive),
-                                    AddressedTarget::Player(recipient),
-                                ),
-                            )
-                            .await;
+                                )
+                                .await;
+                            }
+                            None => {
+                                let _ = server_clone.send_error_to_player_from_lifecycle(
+                                    &active_player_id,
+                                    "Invalid negotiated binary game data frame".into(),
+                                    Some(ErrorCode::InvalidInput),
+                                    Arc::clone(&lifecycle_for_receive),
+                                )
+                                .await;
+                            }
                         }
-                        Some((None, payload)) => {
-                            Box::pin(server_clone.handle_game_data_binary_from_lifecycle(
-                                &active_player_id,
-                                encoding,
-                                payload,
-                                Arc::clone(&lifecycle_for_receive),
-                            ))
-                            .await;
-                        }
-                        None => {
-                            let _ = Box::pin(server_clone.send_error_to_player_from_lifecycle(
-                                &active_player_id,
-                                "Invalid negotiated binary game data frame".into(),
-                                Some(ErrorCode::InvalidInput),
-                                Arc::clone(&lifecycle_for_receive),
-                            ))
-                            .await;
+                        if !server_clone.config().app_id_allowlist_enabled && !authenticate_processed {
+                            protocol_handshake_complete.store(true, Ordering::Release);
                         }
                     }
-                    if !server_clone.config().app_id_allowlist_enabled && !authenticate_processed {
-                        protocol_handshake_complete.store(true, Ordering::Release);
+                    Message::Close(_) => {
+                        tracing::info!(%active_player_id, "WebSocket connection closed");
+                        return ReceiveLoop::Break;
                     }
-                }
-                Message::Close(_) => {
-                    tracing::info!(%active_player_id, "WebSocket connection closed");
-                    break;
-                }
-                Message::Pong(payload) => {
-                    if let Ok(bytes) = <[u8; 8]>::try_from(payload.as_ref()) {
-                        let nonce = u64::from_be_bytes(bytes);
-                        if let Some(state) = &ping_probe_state_for_receive {
-                            try_record_matching_pong(state, nonce, received_at);
+                    Message::Pong(payload) => {
+                        if let Ok(bytes) = <[u8; 8]>::try_from(payload.as_ref()) {
+                            let nonce = u64::from_be_bytes(bytes);
+                            if let Some(state) = &ping_probe_state_for_receive {
+                                try_record_matching_pong(state, nonce, received_at);
+                            }
                         }
+                        // Publish the probe observation before a potentially slow
+                        // activity refresh so deadline evaluation stays independent.
+                        server_clone.record_transport_activity_from_lifecycle(
+                            &active_player_id,
+                            Arc::clone(&lifecycle_for_receive),
+                        )
+                        .await;
                     }
-                    // Publish the probe observation before a potentially slow
-                    // activity refresh so deadline evaluation stays independent.
-                    Box::pin(server_clone.record_transport_activity_from_lifecycle(
-                        &active_player_id,
-                        Arc::clone(&lifecycle_for_receive),
-                    ))
-                    .await;
+                    Message::Ping(_) => {
+                        // A compliant client keepalive is inbound transport
+                        // activity. It already suppressed this window's own probe
+                        // via the inbound-activity guard, so liveness must be
+                        // refreshed here too — otherwise a Ping-only client
+                        // starves the activity reaper and is deterministically
+                        // evicted while fully healthy.
+                        server_clone.record_transport_activity_from_lifecycle(
+                            &active_player_id,
+                            Arc::clone(&lifecycle_for_receive),
+                        )
+                        .await;
+                    }
                 }
-                Message::Ping(_) => {
-                    // A compliant client keepalive is inbound transport
-                    // activity. It already suppressed this window's own probe
-                    // via the inbound-activity guard, so liveness must be
-                    // refreshed here too — otherwise a Ping-only client
-                    // starves the activity reaper and is deterministically
-                    // evicted while fully healthy.
-                    Box::pin(server_clone.record_transport_activity_from_lifecycle(
-                        &active_player_id,
-                        Arc::clone(&lifecycle_for_receive),
-                    ))
-                    .await;
-                }
+                ReceiveLoop::Continue
+            })
+            .await;
+            if matches!(step, ReceiveLoop::Break) {
+                break;
             }
         }
 
         // Stop the live writer as soon as the reader exits. Room cleanup can
         // wait for an admitted operation that still owns the socket lifecycle.
-        close_signal.request_close(CloseReason::Unregistered);
+        close_signal_for_receive.request_close(CloseReason::Unregistered);
         let close_read_deadline = checked_deadline(
-            close_signal.requested_at().unwrap_or_else(Instant::now),
+            close_signal_for_receive
+                .requested_at()
+                .unwrap_or_else(Instant::now),
             CLOSE_WRITE_TIMEOUT.saturating_mul(REGISTERED_SHUTDOWN_CLOSE_WRITE_STEPS),
         );
         // Boxed: the close sequence runs once per connection (#2019).
@@ -3490,7 +3579,7 @@ async fn handle_socket_supervised(
         .await;
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(LongLivedTask::Receive, &receive_future);
+    record_long_lived_task_future(receive_sizes_key, LongLivedTask::Receive, &receive_future);
     let receive_task = tokio::spawn(receive_future);
 
     supervision.socket_tasks[1] = Some(receive_task);
@@ -3558,9 +3647,7 @@ async fn handle_socket_supervised(
 
     // Keep the supervisor alive through the other half's bounded teardown.
     // The wrapper joins that half and the optional tickers.
-    server
-        .unregister_client_with_lifecycle(connection_lifecycle)
-        .await;
+    Box::pin(server.unregister_client_with_lifecycle(connection_lifecycle)).await;
 }
 
 #[cfg(test)]
@@ -4531,7 +4618,7 @@ mod tests {
             ] {
                 let server = test_server().await;
                 let (close, close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 let nonce = 7;
                 let started_at = Instant::now();
                 assert_eq!(begin_ping_probe(&probe_state, 0, nonce, started_at), Ok(()));
@@ -4594,7 +4681,7 @@ mod tests {
     async fn ping_write_completes_strictly_before_deadline_and_keeps_probe_active() {
         let server = test_server().await;
         let (close, close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let nonce = 7;
         let started_at = Instant::now();
         assert_eq!(begin_ping_probe(&probe_state, 0, nonce, started_at), Ok(()));
@@ -4633,7 +4720,7 @@ mod tests {
     async fn ping_socket_error_clears_probe_and_requests_policy_reason() {
         let server = test_server().await;
         let (close, close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let nonce = 7;
         let started_at = Instant::now();
         assert_eq!(begin_ping_probe(&probe_state, 0, nonce, started_at), Ok(()));
@@ -4663,7 +4750,7 @@ mod tests {
 
     #[test]
     fn ping_probe_state_distinguishes_skip_pong_activity_and_timeout() {
-        let (state, _updates) = watch::channel(PingProbeState::default());
+        let (state, _updates) = lite_watch::channel(PingProbeState::default());
         let started_at = Instant::now();
         let deadline_at = started_at + Duration::from_millis(10);
 
@@ -4712,7 +4799,7 @@ mod tests {
     /// silently; activity during a probe still wakes the waiter.
     #[test]
     fn probe_activity_wakes_the_ping_task_only_during_a_probe() {
-        let (state, mut updates) = watch::channel(PingProbeState::default());
+        let (state, mut updates) = lite_watch::channel(PingProbeState::default());
         let at = Instant::now();
 
         let activity = InboundProbeActivityGuard::begin(&state, at);
@@ -4740,7 +4827,7 @@ mod tests {
 
     #[test]
     fn ping_probe_deadline_is_inclusive_and_late_evidence_cannot_satisfy_it() {
-        let (state, _updates) = watch::channel(PingProbeState::default());
+        let (state, _updates) = lite_watch::channel(PingProbeState::default());
         let started_at = Instant::now();
         let deadline_at = started_at + Duration::from_millis(5);
 
@@ -5179,7 +5266,7 @@ mod tests {
         .await;
 
         match test_result {
-            Ok(Ok(())) => {} // Test completed successfully
+            Ok(Ok(_)) => {} // Test completed successfully
             // A failed setup/exchange MUST fail the test loudly — never a silent
             // `return` that lets CI pass while the server never became reachable.
             Ok(Err(error)) => panic!("websocket connection test failed: {error:#}"),
@@ -5187,34 +5274,58 @@ mod tests {
         }
     }
 
-    /// A connection's supervisor, send and receive tasks live as long as the
-    /// connection, and most of that time they wait. A future reserves room for
-    /// everything it awaits inline, and an `async fn` for its arguments, so
-    /// these tasks box their large, brief awaits (the write path, the message
-    /// handlers, the Authenticate step, the close sequence and the setup
-    /// steps), the supervisor takes its arguments in a box, and the writer's
-    /// sojourn guard takes its timer pinned (#2019).
+    /// A connection's supervisor, send, receive and Ping tasks live as long as
+    /// the connection, and most of that time they wait. A future reserves room
+    /// for everything it awaits inline, and an `async fn` for its arguments, so
+    /// these tasks box their large, brief awaits (the write path, the Ping
+    /// write, the handling of each received frame, the Authenticate step, the
+    /// close sequence, the setup and teardown steps, each Ping probe, and the
+    /// batch receive and report flush timer that most connections never use),
+    /// the supervisor takes its arguments in a box, the token-binding
+    /// handshake is boxed, and the writer's sojourn guard takes its timer
+    /// pinned (#2019). The receive task boxes a whole frame, not each handler:
+    /// a frame's own locals live across its handler's awaits, and a box per
+    /// handler would leave them in the task's state. The close wait, the
+    /// watch wait and the Ping tick keep `self` once, and the tasks read
+    /// settings that only a rare step uses where that step runs. A queued
+    /// row boxes its rare delivery report, so the writer's select holds 112
+    /// bytes for its received row instead of 208.
+    ///
+    /// Tokio keeps each task in a cell that it rounds up to 128 bytes, so a
+    /// few bytes can decide a whole step. In a release build with the pinned
+    /// toolchain the supervisor, send, receive and Ping cells are 1,024,
+    /// 1,280, 768 and 384 bytes, and their futures can grow by 16, 32, 80 and
+    /// 8 bytes before a cell grows (check with `RUSTC_BOOTSTRAP=1 cargo rustc
+    /// --release -- -Zprint-type-sizes`; nightly lays futures out
+    /// differently).
     ///
     /// The ceilings are for test builds, which make larger futures than release
-    /// builds. With every await inline, a test build made these futures 14,200,
-    /// 6,648 and 4,736 bytes, and with the first boxes 7,216, 2,128 and 2,800
-    /// bytes. Now they are 4,832, 1,928 and 1,648 bytes, and a release build
-    /// makes them about 1,170, 1,584 and 1,416 bytes.
+    /// builds. With every await inline, a test build made the supervisor, send
+    /// and receive futures 14,200, 6,648 and 4,736 bytes, with the first boxes
+    /// 7,216, 2,128 and 2,800 bytes, and with a box per handler 4,832, 1,928
+    /// and 1,648 bytes. Now they are 2,872, 1,240 and 704 bytes, and the Ping
+    /// task's is 280 bytes. A release build with the pinned toolchain makes
+    /// them 904, 1,144, 584 and 272 bytes.
     #[tokio::test(flavor = "multi_thread")]
     #[cfg(signal_fish_repository_tests)]
     #[cfg_attr(miri, ignore)]
     async fn long_lived_connection_task_futures_stay_small() {
-        const CEILINGS: [(LongLivedTask, usize); 3] = [
-            (LongLivedTask::Supervisor, 5_600),
-            (LongLivedTask::Send, 2_100),
-            (LongLivedTask::Receive, 2_000),
+        const CEILINGS: [(LongLivedTask, usize); 4] = [
+            (LongLivedTask::Supervisor, 3_300),
+            (LongLivedTask::Send, 1_400),
+            (LongLivedTask::Receive, 800),
+            (LongLivedTask::Ping, 320),
         ];
-        tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
-            .await
-            .expect("connection test timed out after 30 s")
-            .expect("connection test failed");
+        let request_id =
+            tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
+                .await
+                .expect("connection test timed out after 30 s")
+                .expect("connection test failed");
+        let (_, sizes) = LONG_LIVED_TASK_FUTURE_BYTES
+            .remove(&request_id)
+            .expect("the connection recorded its tasks");
         for (task, ceiling) in CEILINGS {
-            let size = LONG_LIVED_TASK_FUTURE_BYTES[task as usize].load(Ordering::Relaxed);
+            let size = sizes[task as usize];
             assert!(size > 0, "the connection did not spawn its {task:?} task");
             assert!(
                 size <= ceiling,
@@ -5298,7 +5409,7 @@ mod tests {
             server.has_active_socket_tasks(),
             "the accepted HTTP upgrade must count before the socket handler starts"
         );
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let drain = {
             let server = Arc::clone(&server);
             tokio::spawn(async move {
@@ -5352,7 +5463,8 @@ mod tests {
     // test (the wrapper panics on `Err`). A bare `return` here would let a broken
     // server silently pass CI — the exact regression this shape prevents (and the
     // `tests/loud_test_failures_scan.rs` guard enforces repo-wide).
-    async fn test_websocket_connection_impl() -> anyhow::Result<()> {
+    /// Returns the connection's request id, from the upgrade response.
+    async fn test_websocket_connection_impl() -> anyhow::Result<String> {
         use anyhow::Context as _;
 
         // Start test server
@@ -5409,7 +5521,7 @@ mod tests {
 
         // Every `?` below must still reach the teardown, so the exchange runs
         // inside its own future and its result is returned after the abort.
-        let exchange: anyhow::Result<()> = async {
+        let exchange: anyhow::Result<String> = async {
             // Poll the server until it accepts a WebSocket connection, rather than a
             // fixed startup sleep (zero-flakiness policy, .llm/context-testing.md): a
             // fixed sleep flakes when an oversubscribed runner has not bound the
@@ -5418,11 +5530,11 @@ mod tests {
             // pathological load.
             let url = format!("ws://{addr}/ws");
             let ready_deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
-            let ws_stream = loop {
+            let (ws_stream, upgrade_response) = loop {
                 match tokio::time::timeout(tokio::time::Duration::from_secs(5), connect_async(&url))
                     .await
                 {
-                    Ok(Ok((stream, _response))) => break stream,
+                    Ok(Ok((stream, response))) => break (stream, response),
                     outcome => {
                         anyhow::ensure!(
                             tokio::time::Instant::now() < ready_deadline,
@@ -5432,6 +5544,13 @@ mod tests {
                     }
                 }
             };
+            let request_id = upgrade_response
+                .headers()
+                .get(crate::websocket::WEBSOCKET_REQUEST_ID_HEADER)
+                .context("the upgrade response names its request id")?
+                .to_str()
+                .context("read the request id")?
+                .to_owned();
             let (mut ws_sender, mut ws_receiver) = ws_stream.split();
 
             // Send join room message
@@ -5468,7 +5587,7 @@ mod tests {
             let server_message: ServerMessage =
                 serde_json::from_str(&text).context("deserialize server message")?;
             match server_message {
-                ServerMessage::RoomJoined(_) => Ok(()),
+                ServerMessage::RoomJoined(_) => Ok(request_id),
                 ServerMessage::RoomJoinFailed { reason, .. } => {
                     anyhow::bail!("room join failed: {reason}")
                 }
@@ -5875,7 +5994,7 @@ mod tests {
         server: &Arc<EnhancedGameServer>,
     ) -> Result<(), QueueWriteError> {
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         crate::websocket::batching::send_coalesced(
             &mut pair.server_sink,
             batcher,
@@ -5909,7 +6028,7 @@ mod tests {
         let mut batcher = MessageBatcher::new(1, 1);
         transport.writes.store(0, Ordering::Release);
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         crate::websocket::batching::send_coalesced(
             &mut pair.server_sink,
@@ -6039,7 +6158,7 @@ mod tests {
         let mut batcher = MessageBatcher::new(1, 1);
         let (close_signal, close_listener) = ConnectionCloseSignal::channel();
         let write_started_at = Instant::now();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -6162,7 +6281,7 @@ mod tests {
             );
             if too_large {
                 let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 let rejected = send_queued(
                     &mut pair.server_sink,
                     staged,
@@ -6240,7 +6359,7 @@ mod tests {
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         let first = rx.try_recv().expect("select seq 1");
         coalesce_once(&mut pair, &mut batcher, &rx, first, &server)
@@ -6390,7 +6509,7 @@ mod tests {
         server: &Arc<EnhancedGameServer>,
         close_signal: &ConnectionCloseSignal,
     ) -> Result<(), QueueWriteError> {
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         write_live_selection(
             &mut pair.server_sink,
             batcher,
@@ -6737,7 +6856,7 @@ mod tests {
         batcher.queue(staged);
         let mut pair = UpgradedSocketPair::connect().await;
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         send_batch(
             &mut pair.server_sink,
@@ -6832,7 +6951,7 @@ mod tests {
         assert_eq!(rx.len(), 0, "seq 2 and 3 joined the write");
 
         close_signal.request_close(CloseReason::Unregistered);
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         finalize_closed_connection(
             &mut pair.server_sink,
             &mut rx,
@@ -6895,7 +7014,7 @@ mod tests {
             let first = rx.try_recv().expect("select seq 1");
             let mut batcher = MessageBatcher::new(1, 1);
             let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
             crate::websocket::batching::send_coalesced(
                 &mut pair.server_sink,
@@ -6979,7 +7098,7 @@ mod tests {
         // a gap-free prefix of the batch, never seq 17 or 18.
         transport.parked.store(false, Ordering::Release);
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         finalize_closed_connection(
             &mut pair.server_sink,
             &mut rx,
@@ -7978,7 +8097,7 @@ mod tests {
                 }
 
                 let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 if abandoned_in_flight {
                     // Cancel the selected first payload before the sink accepts it.
                     // The queue now starts at seq 2, which cannot legally reach the
@@ -8175,7 +8294,7 @@ mod tests {
             }
             panic!("server must send a coded close");
         });
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(
             &mut server_sink,
@@ -8283,7 +8402,7 @@ mod tests {
         }
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
@@ -8726,7 +8845,7 @@ mod tests {
             let (tx, mut rx) = crate::coordination::outbound_queue::channel(4, 1);
             tx.set_protocol_version(3);
             let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-            let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
             let player_id = PlayerId::from_u128(9);
             let mut batcher = MessageBatcher::new(4, 1);
             tokio::time::pause();
@@ -8884,7 +9003,7 @@ mod tests {
             crate::coordination::outbound_queue::channel_with_metrics(4, 1, server.metrics());
         tx.set_protocol_version(3);
         let (close_signal, _listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
         tokio::time::pause();
         let budget = Duration::from_millis(20);
         tx.try_enqueue_data(class_ledger_data(
@@ -8950,7 +9069,7 @@ mod tests {
                 crate::coordination::outbound_queue::channel_with_metrics(4, 1, server.metrics());
             tx.set_protocol_version(3);
             let (close_signal, _listener) = ConnectionCloseSignal::channel();
-            let (probe_state, _updates) = watch::channel(PingProbeState::default());
+            let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
             let mut pair = UpgradedSocketPair::connect_with_small_client_recv_buffer(Some(
                 CLIENT_CLAMPED_RECV_BUFFER_BYTES,
             ))
@@ -9060,7 +9179,7 @@ mod tests {
         player_id: &PlayerId,
         server: &Arc<EnhancedGameServer>,
         close_signal: &ConnectionCloseSignal,
-        probe_state: &watch::Sender<PingProbeState>,
+        probe_state: &lite_watch::Sender<PingProbeState>,
         pressure_frames: usize,
         expected_abandoned: u64,
     ) {
@@ -9203,7 +9322,7 @@ mod tests {
         .expect("control lane has capacity");
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         send_batch(
             &mut pair.server_sink,
@@ -9431,7 +9550,7 @@ mod tests {
                 }
 
                 let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-                let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+                let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
                 let mut pair = UpgradedSocketPair::connect().await;
 
                 let queued = Arc::new(message.clone());
@@ -9547,7 +9666,7 @@ mod tests {
         );
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(
@@ -9662,7 +9781,7 @@ mod tests {
         tx.set_protocol_version(2);
 
         let (close_signal, _close_listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(
@@ -9747,7 +9866,7 @@ mod tests {
         let server = test_server().await;
         let player_id = PlayerId::from_u128(9);
         let (_tx, mut rx) = crate::coordination::outbound_queue::channel(16, 16);
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
 
         // The client clamps SO_RCVBUF tiny before connecting and then never
         // reads, so the server's socket buffers saturate inside the very first
@@ -9891,7 +10010,7 @@ mod tests {
         drop(tx);
 
         let (close_signal, _listener) = ConnectionCloseSignal::channel();
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let mut pair = UpgradedSocketPair::connect().await;
         let mut batcher = MessageBatcher::new(1, 1);
         finalize_closed_connection(

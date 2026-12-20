@@ -6,6 +6,7 @@
 //! For signal-fish-server, this is an in-memory-only implementation.
 
 // Public modules
+pub(crate) mod lite_watch;
 pub(crate) mod outbound_queue;
 pub mod room_coordinator;
 
@@ -600,7 +601,7 @@ impl CloseReason {
 /// reasons that raced the drain.
 #[derive(Debug, Clone)]
 pub struct ConnectionCloseSignal {
-    tx: tokio::sync::watch::Sender<Option<ConnectionCloseRequest>>,
+    tx: lite_watch::Sender<Option<ConnectionCloseRequest>>,
     #[cfg(feature = "trace-validation")]
     trace: Option<Arc<crate::trace_validation::DeliveryTraceRecorder>>,
 }
@@ -612,7 +613,8 @@ struct ConnectionCloseRequest {
 }
 
 impl ConnectionCloseSignal {
-    /// Initialize all watch wait lists without changing the close reason.
+    /// Take the close channel's write lock once without changing the close
+    /// reason.
     #[cfg(feature = "allocation-tracking")]
     pub(crate) fn warm_waiters_for_measurement(&self) {
         self.tx.send_modify(|_| {});
@@ -655,7 +657,7 @@ impl ConnectionCloseSignal {
 
     /// Create a connected signal/listener pair for one connection.
     pub fn channel() -> (Self, ConnectionCloseListener) {
-        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (tx, rx) = lite_watch::channel(None);
         (
             Self {
                 tx,
@@ -672,7 +674,7 @@ impl ConnectionCloseSignal {
     pub fn channel_with_trace(
         trace: Arc<crate::trace_validation::DeliveryTraceRecorder>,
     ) -> (Self, ConnectionCloseListener) {
-        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (tx, rx) = lite_watch::channel(None);
         (
             Self {
                 tx,
@@ -876,7 +878,7 @@ impl ConnectionCloseSignal {
 /// tasks.
 #[derive(Debug, Clone)]
 pub struct ConnectionCloseListener {
-    rx: tokio::sync::watch::Receiver<Option<ConnectionCloseRequest>>,
+    rx: lite_watch::Receiver<Option<ConnectionCloseRequest>>,
 }
 
 impl ConnectionCloseListener {
@@ -885,17 +887,35 @@ impl ConnectionCloseListener {
     /// Resolves with `Some(reason)` for an explicit close request, or `None`
     /// when every [`ConnectionCloseSignal`] clone has been dropped (i.e. the
     /// connection was unregistered from all delivery maps). Cancel-safe.
-    pub async fn closed(&mut self) -> Option<CloseReason> {
-        loop {
-            if let Some(request) = *self.rx.borrow_and_update() {
-                return Some(request.reason);
-            }
-            if self.rx.changed().await.is_err() {
-                // All signal holders are gone; report any reason set right
-                // before the final drop, otherwise a plain unregistration.
-                return self.rx.borrow().map(|request| request.reason);
+    ///
+    /// Not an `async fn`: one would keep a second copy of `self` in the
+    /// future, which each of a connection's tasks holds while it waits
+    /// (#2019).
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "an async fn keeps a second copy of self in its future (#2019)"
+    )]
+    pub fn closed(&mut self) -> impl Future<Output = Option<CloseReason>> + '_ {
+        async move {
+            loop {
+                if let Some(reason) = self.mark_requested_reason_seen() {
+                    return Some(reason);
+                }
+                if self.rx.changed().await.is_err() {
+                    // All signal holders are gone; report any reason set right
+                    // before the final drop, otherwise a plain unregistration.
+                    return self.requested_reason();
+                }
             }
         }
+    }
+
+    /// The requested close reason, if any. Marks the current value seen, so
+    /// that [`Self::closed`] then waits for a change. A function of its own
+    /// so that mutation testing covers it: cargo-mutants does not change a
+    /// function that returns `impl Future`.
+    fn mark_requested_reason_seen(&mut self) -> Option<CloseReason> {
+        self.rx.borrow_and_update().map(|request| request.reason)
     }
 
     /// Non-blocking peek at the requested close reason, if any.

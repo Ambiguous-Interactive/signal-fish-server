@@ -1,3 +1,4 @@
+use crate::coordination::lite_watch;
 use crate::coordination::outbound_queue::{
     OutboundPayload, OutboundReceiver, QueuedOutbound, TryReceiveError,
 };
@@ -8,7 +9,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::RwLock;
 use tokio::time::Instant;
 
 use crate::server::EnhancedGameServer;
@@ -59,6 +60,13 @@ impl MessageBatcher {
 
     /// Queue a message for batching
     pub(super) fn queue(&mut self, message: impl Into<QueuedOutbound>) {
+        // Without timer batching the writer stages one row at a time, and
+        // this queue keeps its capacity for the connection's life: the first
+        // allocation holds one row, not the four a `VecDeque` would take
+        // (#2019). A second row grows it as before.
+        if self.pending.capacity() == 0 {
+            self.pending.reserve_exact(1);
+        }
         self.pending.push_back(message.into());
     }
 
@@ -159,7 +167,7 @@ pub(super) async fn send_batch(
     player_id: &PlayerId,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
-    ping_probe_state: &watch::Sender<PingProbeState>,
+    ping_probe_state: &lite_watch::Sender<PingProbeState>,
     max_sojourn: Duration,
     write_phase: WritePhase,
 ) -> Result<(), QueueWriteError> {
@@ -264,7 +272,7 @@ pub(super) async fn write_live_selection(
     effective_player_id: &RwLock<PlayerId>,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
-    ping_probe_state: &watch::Sender<PingProbeState>,
+    ping_probe_state: &lite_watch::Sender<PingProbeState>,
     max_sojourn: Duration,
 ) -> Result<(), QueueWriteError> {
     if selected.is_control() {
@@ -440,7 +448,7 @@ pub(super) async fn send_coalesced(
     player_id: &PlayerId,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
-    ping_probe_state: &watch::Sender<PingProbeState>,
+    ping_probe_state: &lite_watch::Sender<PingProbeState>,
     max_sojourn: Duration,
 ) -> Result<(), QueueWriteError> {
     let max_outbound_message_size = server.config().max_outbound_message_size;
@@ -790,7 +798,7 @@ pub(super) async fn send_queued(
     player_id: &PlayerId,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
-    ping_probe_state: &watch::Sender<PingProbeState>,
+    ping_probe_state: &lite_watch::Sender<PingProbeState>,
     max_sojourn: Duration,
     write_phase: WritePhase,
 ) -> Result<(), QueueWriteError> {
@@ -890,7 +898,7 @@ pub(super) async fn send_queued(
                 .await?
             }
             OutboundPayload::DeliveryReport(report) => {
-                let disposition = write_queued_report(receiver, report, |message| {
+                let disposition = write_queued_report(receiver, *report, |message| {
                     send_single_message(
                         sender,
                         message,
@@ -967,7 +975,7 @@ pub(super) async fn send_queued(
 fn finish_send_accounting(
     disposition: SendDisposition,
     accounting: &mut SendAccounting<'_>,
-    ping_probe_state: &watch::Sender<PingProbeState>,
+    ping_probe_state: &lite_watch::Sender<PingProbeState>,
     close_signal: &ConnectionCloseSignal,
     #[cfg(feature = "trace-validation")] trace_write: Option<u64>,
     write_phase: WritePhase,
@@ -1138,7 +1146,7 @@ mod tests {
     async fn written_report_with_resolved_accounting_is_not_traced_as_unsupported() {
         let server = test_server().await;
         let (_tx, receiver) = channel(1, 1);
-        let (probe_state, _probe_updates) = watch::channel(PingProbeState::default());
+        let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
         let trace = Arc::new(
             crate::trace_validation::DeliveryTraceRecorder::new("queued-report", 1)
                 .expect("valid trace recorder"),
@@ -1447,7 +1455,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         let control = QueuedOutbound::test_control(Arc::new(ServerMessage::RoomLeft));
         let mut report = control.clone();
-        report.payload = OutboundPayload::DeliveryReport(DeliveryReportPayload::default());
+        report.payload = OutboundPayload::DeliveryReport(Box::default());
         let mut selected = vec![("control", control, false), ("report", report, false)];
         let (selected_tx, mut selected_rx) = channel(4, 4);
         selected_tx.set_protocol_version(3);

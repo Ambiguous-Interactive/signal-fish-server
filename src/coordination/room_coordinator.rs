@@ -2337,7 +2337,7 @@ mod tests {
             is_ready: false,
             connected_at: Some(jiff::Timestamp::now()),
 
-            connection_info,
+            connection_info: connection_info.map(Box::new),
             epoch: None,
             seq: None,
             sender_index: None,
@@ -2916,7 +2916,7 @@ mod tests {
                 assert_eq!(finalized.members.len(), 1);
                 assert_eq!(finalized.members[0].id, actor);
                 assert!(
-                    matches!(&finalized.members[0].connection_info, Some(crate::protocol::ConnectionInfo::Custom { data }) if *data == serde_json::json!({"exact": "fresh"}))
+                    matches!(finalized.members[0].connection_info.as_deref(), Some(crate::protocol::ConnectionInfo::Custom { data }) if *data == serde_json::json!({"exact": "fresh"}))
                 );
             } else {
                 assert!(outcome.is_err(), "{change}: {outcome:?}");
