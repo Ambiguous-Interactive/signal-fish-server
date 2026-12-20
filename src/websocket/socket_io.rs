@@ -332,19 +332,23 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (accepted, _client) =
+        let (accepted, mut client) =
             tokio::join!(async { listener.accept().await.unwrap().0 }, async {
                 tokio::net::TcpStream::connect(address).await.unwrap()
             });
+        // try_io runs a callback only on a socket that tokio saw ready.
+        client.write_all(b"x").await.unwrap();
         let counters = leaked_counters();
         let socket = CountingIo::with_counters(accepted, counters);
 
+        socket.get_ref().writable().await.unwrap();
         assert_eq!(socket.try_write_with(&mut || Ok(2)).unwrap(), 2);
         assert_eq!(socket.try_write_with(&mut || Ok(0)).unwrap(), 0);
         let blocked = socket
             .try_write_with(&mut || Err(io::ErrorKind::WouldBlock.into()))
             .unwrap_err();
         assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+        socket.get_ref().readable().await.unwrap();
         assert_eq!(socket.try_read_with(&mut || Ok(7)).unwrap(), 7);
         assert!(socket
             .try_read_with(&mut || Err(io::Error::other("failed")))
