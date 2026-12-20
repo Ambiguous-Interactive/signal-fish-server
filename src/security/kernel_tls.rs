@@ -293,16 +293,21 @@ pub(super) fn record_budget(suite: SupportedCipherSuite, tx_sequence: u64) -> u6
         .saturating_sub(tx_sequence)
 }
 
-/// The socket under a kernel TLS stream. The stream sends `close_notify` with
-/// its own `sendmsg`, outside the socket's write path, so it waits on the
-/// socket's write readiness itself.
+/// The socket under a kernel TLS stream. The stream sends `close_notify` and
+/// reads control records with its own `sendmsg` and `recvmsg`, outside the
+/// socket's read and write paths. Each call returns the bytes it moved, so
+/// that a counting socket counts it like its own reads and writes.
 pub trait KernelTlsSocket: AsFd {
     /// Wait until the socket may take a write.
     fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 
     /// Run `write` on the socket. A `WouldBlock` from it clears the write
     /// readiness, so that the next [`Self::poll_write_ready`] waits.
-    fn try_write_with(&self, write: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>;
+    fn try_write_with(&self, write: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize>;
+
+    /// Run `read` on the socket. A `WouldBlock` from it clears the read
+    /// readiness.
+    fn try_read_with(&self, read: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize>;
 }
 
 impl KernelTlsSocket for tokio::net::TcpStream {
@@ -310,8 +315,12 @@ impl KernelTlsSocket for tokio::net::TcpStream {
         tokio::net::TcpStream::poll_write_ready(self, cx)
     }
 
-    fn try_write_with(&self, write: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+    fn try_write_with(&self, write: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> {
         self.try_io(Interest::WRITABLE, write)
+    }
+
+    fn try_read_with(&self, read: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> {
+        self.try_io(Interest::READABLE, read)
     }
 }
 
@@ -416,41 +425,44 @@ impl<IO> KernelTlsStream<IO> {
     }
 }
 
-impl<IO: AsFd> KernelTlsStream<IO> {
+impl<IO: KernelTlsSocket> KernelTlsStream<IO> {
     /// Read the record that is not application data, which the kernel holds
     /// at the front of the socket after a read failed with `EIO`.
     fn receive_control_record(&self) -> io::Result<Control> {
         let mut payload = [0_u8; 64];
         let mut control = [0_u8; 64];
-        let mut iov = [IoSliceMut::new(&mut payload)];
-        let received = recvmsg::<()>(
-            self.io.as_fd().as_raw_fd(),
-            &mut iov,
-            Some(&mut control),
-            MsgFlags::MSG_DONTWAIT,
-        )
-        .map_err(|errno| match errno {
-            Errno::EAGAIN => io::Error::other(
-                "kernel TLS reported a record that is not application data, but none waits",
-            ),
-            errno => io::Error::from(errno),
-        })?;
-        let bytes = received.bytes;
         let mut record_type = None;
-        for message in received.cmsgs().map_err(io::Error::from)? {
-            if let ControlMessageOwned::TlsGetRecordType(kind) = message {
-                record_type = Some(record_type_byte(kind));
-            }
-        }
+        let socket = self.io.as_fd().as_raw_fd();
+        let bytes = self
+            .io
+            .try_read_with(&mut || {
+                let mut iov = [IoSliceMut::new(&mut payload)];
+                let received =
+                    recvmsg::<()>(socket, &mut iov, Some(&mut control), MsgFlags::MSG_DONTWAIT)?;
+                for message in received.cmsgs().map_err(io::Error::from)? {
+                    if let ControlMessageOwned::TlsGetRecordType(kind) = message {
+                        record_type = Some(record_type_byte(kind));
+                    }
+                }
+                Ok(received.bytes)
+            })
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::other(
+                        "kernel TLS reported a record that is not application data, but none \
+                         waits",
+                    )
+                } else {
+                    error
+                }
+            })?;
         let record_type = record_type.ok_or_else(|| {
             io::Error::other("kernel TLS returned a record without its record type")
         })?;
         let payload = payload.get(..bytes).unwrap_or_default();
         classify(record_type, payload)
     }
-}
 
-impl<IO: KernelTlsSocket> KernelTlsStream<IO> {
     /// Send `close_notify`, and wait while the socket's send buffer is full.
     fn poll_send_close_notify(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
@@ -460,14 +472,15 @@ impl<IO: KernelTlsSocket> KernelTlsStream<IO> {
                 .try_write_with(&mut || send_close_notify(self.io.as_fd()))
             {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => return Poll::Ready(result),
+                result => return Poll::Ready(result.map(drop)),
             }
         }
     }
 }
 
-/// Send `close_notify` now: an alert record from the kernel.
-fn send_close_notify(socket: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+/// Send `close_notify` now: an alert record from the kernel. Returns the
+/// alert's bytes.
+fn send_close_notify(socket: std::os::fd::BorrowedFd<'_>) -> io::Result<usize> {
     let control = close_notify_control();
     let iov = [IoSlice::new(&CLOSE_NOTIFY)];
     let message = socket2::MsgHdr::new()
@@ -475,7 +488,7 @@ fn send_close_notify(socket: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
         .with_control(&control);
     let sent = socket2::SockRef::from(&socket).sendmsg(&message, libc::MSG_DONTWAIT)?;
     if sent == CLOSE_NOTIFY.len() {
-        Ok(())
+        Ok(sent)
     } else {
         Err(io::ErrorKind::WriteZero.into())
     }
@@ -543,7 +556,7 @@ const CMSG_HEADER_LEN: usize =
 const CLOSE_NOTIFY_CONTROL_LEN: usize =
     (CMSG_HEADER_LEN + 1).next_multiple_of(std::mem::size_of::<usize>());
 
-impl<IO: AsyncRead + AsFd + Unpin> AsyncRead for KernelTlsStream<IO> {
+impl<IO: AsyncRead + KernelTlsSocket + Unpin> AsyncRead for KernelTlsStream<IO> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

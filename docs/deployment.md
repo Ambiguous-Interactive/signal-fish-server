@@ -531,7 +531,7 @@ Socket I/O is exported as `signal_fish_socket_writes_total`, `signal_fish_socket
 They count read and write calls that move at least one byte on the TCP sockets that this process accepts, below TLS and WebSocket framing. End-of-stream reads and
 zero-byte writes do not count. All HTTP traffic counts, including metrics scrapes. A partial write counts once. Embedders that serve through `bind_serve_listener`
 and `axum::serve` are not counted. On a connection whose record layer moved to the kernel (`security.transport.tls.kernel_tls`), the calls are the same, but their
-bytes are plaintext: the kernel adds the TLS record bytes.
+bytes are plaintext: the kernel adds the TLS record bytes. The TLS alerts that such a connection sends or receives count as calls with their 2 plaintext bytes.
 
 Kernel TLS (experiment #2023) is exported as `signal_fish_tls_kernel_connections_total`, the TLS connections whose record layer moved to the kernel, and
 `signal_fish_tls_kernel_kept_total`, the TLS connections that stayed in user space although `security.transport.tls.kernel_tls` is on (a kernel without TLS
