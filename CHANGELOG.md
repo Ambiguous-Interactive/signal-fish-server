@@ -35,8 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   more 2-player rooms in a replay of captured browser play with `zstd_stream` (#2040, #2084). It also says that reconnection records, about 5.5 KB
   for each disconnect within `server.reconnection_window`, add to the server's memory beyond the connection cap (#2019).
 - Each connection holds less memory (#2019). On a t4g.micro, the first change below and a 4 KiB read buffer cut the RSS of each added open
-  connection from about 84 KB to about 36 KB, and the host held 6,640 near-idle 2-player rooms instead of 3,750 (#2014 window 22). The
-  later changes cut a local heap profile of 2,000 open connections from 39.8 KB to 19.5 KB per idle connection.
+  connection from about 84 KB to about 36 KB, and the host held 6,640 near-idle 2-player rooms instead of 3,750 (#2014 window 22). In a local
+  heap profile of 2,000 open connections, the later changes cut an idle connection from 39.8 KB (the code after the first change, with a 4 KiB
+  read buffer) to 19.5 KB.
   - The send task no longer holds nested copies of the write it bounds. The writes, their deadlines and their close reasons are unchanged.
   - The WebSocket read buffer starts at 1 KiB instead of 16 KiB, and the server zero-fills at most 1 KiB before each read. A larger frame
     still arrives whole: the buffer grows to fit it.
@@ -57,9 +58,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is 136 bytes instead of 208, and a copy of a player with peer metadata makes one more allocation. The JSON wire format is unchanged. Rust
   code that builds a `PlayerInfo` now wraps the value in a `Box` (#2019).
 - The built-in TLS listener holds no TLS buffer while a connection waits: it drives rustls's unbuffered API and frees each buffer when a read
-  or a write drains it, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. In a local heap profile of 2,000 open
-  connections, on the code before the other #2019 changes, each held 35.5 KB instead of 39.8 KB, and server CPU in a local replay of captured
-  browser play was the same. The output buffer for a slow client stays under 256 KiB, and the bytes on the wire do not change. Set the new
+  or a write drains it, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. Measured alone against the same 39.8 KB
+  baseline, it cut a connection to 35.5 KB in that heap profile, and server CPU in a local replay of captured browser play was the same. The
+  output buffer for a slow client stays under 256 KiB, and the bytes on the wire do not change. Set the new
   `security.transport.tls.lean_buffers` setting (`true` by default) to `false` to use tokio-rustls's buffered stream. `TlsServerConfig` has
   the new `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
 - **Breaking:** `TlsServerConfig` has two new public fields, `crypto_provider` (#2041) and `lean_buffers` (#2019). Rust code that builds it
