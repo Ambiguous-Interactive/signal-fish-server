@@ -716,3 +716,18 @@ async fn a_key_with_no_record_left_sends_no_close_notify() {
     client.read_to_end(&mut received).await.unwrap();
     assert!(received.is_empty(), "{received:?}");
 }
+
+/// A write larger than the records left can carry writes what fits, and the
+/// next write fails: the last record stays for `close_notify`.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_write_past_the_record_budget_writes_what_fits() {
+    let (mut server, _client) = stream_with_records(2).await;
+    let written = server.write(&[9; 40_000]).await.unwrap();
+    assert!(
+        (1..=16_384).contains(&written),
+        "one data record carries at most 16,384 bytes: {written}"
+    );
+    let refused = server.write(&[9]).await.unwrap_err();
+    assert!(refused.to_string().contains("record limit"), "{refused}");
+}

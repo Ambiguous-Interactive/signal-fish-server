@@ -618,12 +618,18 @@ impl<IO: AsyncWrite + KernelTlsSocket + Unpin> AsyncWrite for KernelTlsStream<IO
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // The last record stays for close_notify.
-        if records_for(data.len()) >= this.records_left {
+        // The last record stays for close_notify. A write takes what the
+        // other records can carry.
+        let data_records = this.records_left.saturating_sub(1);
+        if data_records == 0 {
             return Poll::Ready(Err(io::Error::other(
                 "the TLS keys reached their record limit, and kernel TLS cannot update them",
             )));
         }
+        let capacity = usize::try_from(data_records)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(MAX_FRAGMENT);
+        let data = data.get(..capacity).unwrap_or(data);
         let written = ready!(Pin::new(&mut this.io).poll_write(cx, data))?;
         this.records_left = this.records_left.saturating_sub(records_for(written));
         Poll::Ready(Ok(written))
