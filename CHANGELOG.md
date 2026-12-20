@@ -15,15 +15,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- `protocol.enable_compact_game_data` now defaults to `true`: the #2049 window 15 measurement accepted compact frames by the #2014 rule. A client that does not request
-  `compact_game_data` sees no change, `protocol.enable_game_data_codecs` alone now passes startup, and the v3 startup check of `protocol.room_code_length` against
-  `security.max_outbound_message_size` reserves 26 more bytes (#2049).
-- `protocol.enable_game_data_codecs` now defaults to `true`: #2051 windows 17 and 18 accepted `zstd_stream` by the #2014 rule (2.3x the sustained G2 games on a t4g.micro).
-  A client that does not request `game_data_codecs` never gets a codec frame, and the SDKs send without a codec to a room that has such a member. A codec frame sent before
-  its sender sees such a member join does not reach that member (see "Game-data codecs" in `docs/protocol.md`). When no source sets the switch, it takes the value of
-  `protocol.enable_compact_game_data`, so a config that turns compact off turns codecs off too and still starts. The v3 startup check of `protocol.room_code_length` against
-  `security.max_outbound_message_size` reserves 59 more bytes for the codec profile. Library code that builds a `ProtocolConfig` with `enable_compact_game_data: false` must
-  also set `enable_game_data_codecs: false`, or startup refuses it (#2051).
+- **Breaking:** `protocol.enable_compact_game_data` now defaults to `true`: the #2049 window 15 measurement accepted compact frames by the #2014 rule. A client that does
+  not request `compact_game_data` sees no change, `protocol.enable_game_data_codecs` alone now passes startup, and the v3 startup check of `protocol.room_code_length`
+  against `security.max_outbound_message_size` reserves 26 more bytes (#2049).
+- **Breaking:** `protocol.enable_game_data_codecs` now defaults to `true`: #2051 windows 17 and 18 accepted `zstd_stream` by the #2014 rule (2.3x the sustained G2 games on
+  a t4g.micro). A client that does not request `game_data_codecs` never gets a codec frame, and the SDKs send without a codec to a room that has such a member. A codec
+  frame sent before its sender sees such a member join does not reach that member (see "Game-data codecs" in `docs/protocol.md`). When no source sets the switch, it takes
+  the value of `protocol.enable_compact_game_data`, so a config that turns compact off turns codecs off too and still starts. The v3 startup check of
+  `protocol.room_code_length` against `security.max_outbound_message_size` reserves 59 more bytes for the codec profile. Library code that builds a `ProtocolConfig` with
+  `enable_compact_game_data: false` must also set `enable_game_data_codecs: false`, or startup refuses it (#2051).
 - Docs recommend SDK per-tick game-data batching for games that can let a message wait until the end of the tick: in #2050, a benchmark that replayed captured browser play,
   it cut the bytes that the server sends per room by 41% to 53% and doubled the sustained G32 games on a t4g.micro. `docs/development/games-per-server.md` has the results.
   Batching stays a client setting, off by default (#2050).
@@ -53,15 +53,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - In a local replay of captured browser play, server CPU fell about 3.6% with the watch channel, about 1.5% with the smaller rows and
     about 2% with the smaller players (next entry). A boxed step, each Ping probe, each delivery report and a lane's first burst of two
     rows make one more short-lived allocation.
-- `PlayerInfo::connection_info` (self-declared peer metadata, used only by peer-to-peer games) is boxed, so each stored player is 136 bytes
-  instead of 208, and a copy of a player with peer metadata makes one more allocation. The JSON wire format is unchanged. Rust code that
-  builds a `PlayerInfo` now wraps the value in a `Box` (#2019).
+- **Breaking:** `PlayerInfo::connection_info` (self-declared peer metadata, used only by peer-to-peer games) is boxed, so each stored player
+  is 136 bytes instead of 208, and a copy of a player with peer metadata makes one more allocation. The JSON wire format is unchanged. Rust
+  code that builds a `PlayerInfo` now wraps the value in a `Box` (#2019).
 - The built-in TLS listener holds no TLS buffer while a connection waits: it drives rustls's unbuffered API and frees each buffer when a read
   or a write drains it, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. In a local heap profile of 2,000 open
   connections, on the code before the other #2019 changes, each held 35.5 KB instead of 39.8 KB, and server CPU in a local replay of captured
   browser play was the same. The output buffer for a slow client stays under 256 KiB, and the bytes on the wire do not change. Set the new
   `security.transport.tls.lean_buffers` setting (`true` by default) to `false` to use tokio-rustls's buffered stream. `TlsServerConfig` has
   the new `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
+- **Breaking:** `TlsServerConfig` has two new public fields, `crypto_provider` (#2041) and `lean_buffers` (#2019). Rust code that builds it
+  with a struct literal must set them or end with `..Default::default()`.
 
 ## [0.16.3] - 2026-12-17
 
