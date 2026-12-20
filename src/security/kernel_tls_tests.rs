@@ -11,7 +11,7 @@ use tokio_rustls::{client::TlsStream as ClientTlsStream, TlsConnector};
 
 use super::{
     classify, close_notify_control, crypto_info, probe, records_for, startup_support, Control,
-    KernelTlsStream, KernelTlsSupport, TlsCryptoInfo, CMSG_HEADER_LEN, RECORD_ALERT,
+    KernelTlsStream, KernelTlsSupport, TlsCryptoInfo, CLOSE_NOTIFY, CMSG_HEADER_LEN, RECORD_ALERT,
 };
 use crate::security::lean_tls::LeanTlsStream;
 
@@ -668,4 +668,51 @@ async fn shutdown_with_a_full_send_buffer_still_sends_close_notify() {
         sent
     );
     assert!(received.iter().all(|&byte| byte == 7));
+}
+
+/// A kernel TLS stream over plain TCP with `records` left for its key. Plain
+/// TCP ignores the `SOL_TLS` control message, so a `close_notify` arrives as
+/// its 2 plaintext bytes: the tests see whether shutdown sent it. This runs
+/// on every kernel.
+async fn stream_with_records(records: u64) -> (KernelTlsStream<TcpStream>, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (server, client) = tokio::join!(async { listener.accept().await.unwrap().0 }, async {
+        TcpStream::connect(address).await.unwrap()
+    });
+    (
+        KernelTlsStream::new(server, Vec::new(), 0, None, records),
+        client,
+    )
+}
+
+/// Writes leave the key's last record for `close_notify`, so the alert never
+/// goes past the cipher suite's record limit.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn writes_leave_the_last_record_for_close_notify() {
+    let (mut server, mut client) = stream_with_records(3).await;
+    server.write_all(&[5; 1_000]).await.unwrap();
+    server.write_all(&[6]).await.unwrap();
+    let refused = server.write(&[7]).await.unwrap_err();
+    assert!(refused.to_string().contains("record limit"), "{refused}");
+    server.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    client.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received.len(), 1_000 + 1 + CLOSE_NOTIFY.len());
+    assert_eq!(received.get(1_001..), Some(&CLOSE_NOTIFY[..]));
+}
+
+/// A key with no record left sends no alert: shutdown ends TCP alone.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_key_with_no_record_left_sends_no_close_notify() {
+    let (mut server, mut client) = stream_with_records(0).await;
+    assert!(server.write(&[1]).await.is_err());
+    server.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    client.read_to_end(&mut received).await.unwrap();
+    assert!(received.is_empty(), "{received:?}");
 }

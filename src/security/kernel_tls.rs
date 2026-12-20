@@ -15,7 +15,8 @@
 //! - A key update from the peer fails the read. A kernel before Linux 6.14
 //!   cannot change its receive key, and browsers do not send key updates.
 //! - The stream does not update its own keys. It fails a write before the
-//!   cipher suite's record limit (2^24 records for AES-GCM).
+//!   cipher suite's record limit (2^24 records for AES-GCM), and keeps the
+//!   last record for `close_notify`.
 //!
 //! The behavior that the HTTP and WebSocket layers see is the same as with
 //! the lean stream: `close_notify` ends reads cleanly, TCP's end without it is
@@ -357,9 +358,11 @@ pub struct KernelTlsStream<IO> {
     read_state: ReadState,
     /// Shutdown started: writes fail.
     write_closed: bool,
-    /// The socket took `close_notify`: shutdown ends TCP's write side.
-    close_notify_sent: bool,
-    /// Records that the transmit key can still encrypt.
+    /// The socket took `close_notify`, or the key had no record left for it:
+    /// shutdown ends TCP's write side.
+    close_notify_done: bool,
+    /// Records that the transmit key can still encrypt. Writes leave the last
+    /// one for `close_notify`.
     records_left: u64,
 }
 
@@ -378,7 +381,7 @@ impl<IO> KernelTlsStream<IO> {
             peer_certificates,
             read_state: ReadState::Open,
             write_closed: false,
-            close_notify_sent: false,
+            close_notify_done: false,
             records_left,
         };
         if stream.plaintext_taken >= stream.plaintext.len() {
@@ -615,7 +618,8 @@ impl<IO: AsyncWrite + KernelTlsSocket + Unpin> AsyncWrite for KernelTlsStream<IO
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if records_for(data.len()) > this.records_left {
+        // The last record stays for close_notify.
+        if records_for(data.len()) >= this.records_left {
             return Poll::Ready(Err(io::Error::other(
                 "the TLS keys reached their record limit, and kernel TLS cannot update them",
             )));
@@ -630,13 +634,17 @@ impl<IO: AsyncWrite + KernelTlsSocket + Unpin> AsyncWrite for KernelTlsStream<IO
     }
 
     /// Send `close_notify`, then end TCP's write side. While the send buffer
-    /// is full, this waits: TCP's end must not overtake the alert.
+    /// is full, this waits: TCP's end must not overtake the alert. A key with
+    /// no record left sends no alert.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.write_closed = true;
-        if !this.close_notify_sent {
-            ready!(this.poll_send_close_notify(cx))?;
-            this.close_notify_sent = true;
+        if !this.close_notify_done {
+            if this.records_left > 0 {
+                ready!(this.poll_send_close_notify(cx))?;
+                this.records_left = this.records_left.saturating_sub(1);
+            }
+            this.close_notify_done = true;
         }
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
