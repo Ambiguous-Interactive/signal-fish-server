@@ -34,46 +34,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   12,000 there with this release, and about 7,000 with v0.16.3 and earlier), and an ENA interrupt moderation setting that gave a t4g.micro 33%
   more 2-player rooms in a replay of captured browser play with `zstd_stream` (#2040, #2084). It also says that reconnection records, about 5.5 KB
   for each disconnect within `server.reconnection_window`, add to the server's memory beyond the connection cap (#2019).
-- Each connection holds less memory (#2019):
-  - The writer's deadline and close helpers now borrow the write they bound instead of storing it, so the send task's future no longer
-    holds nested copies of the same write (37.8 KB before, 6.2 KB after). The writes, their deadlines and their close reasons are unchanged.
-  - The WebSocket read buffer starts at 1 KiB instead of 16 KiB, and the server zero-fills at most 1 KiB before each read. A frame larger
-    than the buffer still arrives whole: the buffer grows to fit it.
-  - On a t4g.micro, with the first change and a 4 KiB read buffer, each added open connection grew the server's RSS by about 36 KB instead
-    of about 84 KB, and the host held 6,640 near-idle 2-player rooms instead of 3,750 (#2014 window 22).
-  - A connection's supervisor, send and receive tasks now box the awaits that are large but brief (the write path, the message handlers,
-    the close sequence and the setup steps), so a waiting connection no longer reserves their state. Their futures fall from 2,720, 6,512
-    and 4,472 bytes to 2,192, 2,032 and 2,768 bytes in a release build. Each boxed handler or write makes one more short-lived allocation
-    when it runs.
-  - A connection's Ping ticker hands each probe to its writer through a one-slot mailbox instead of a tokio channel, which allocated a
-    32-slot block for each connection. The probes, their deadlines and their close reasons are unchanged.
-  - In a local heap profile of 2,000 open connections, the boxed awaits, the 1 KiB read buffer and the mailbox together hold 27.9 KB per
-    connection instead of 39.8 KB with a 4 KiB read buffer (32.9 KB with the boxed awaits alone).
-  - axum's upgrade task now ends when it starts the connection's supervisor instead of waiting for it. The supervisor takes its arguments
-    in a box that it frees before its first await, the receive task boxes its Authenticate step and its close sequence, and the writer's
-    sojourn guard no longer stores its timer twice. A queue lane of control replies or generation barriers gives back its capacity when it
-    drains; the data lanes keep theirs. The local heap profile now holds 22.7 KB per connection.
-  - A connection's tasks and queues hold less memory. The close signal and Ping probe state use a watch channel with one wait list
-    instead of tokio's nine, the tasks box their rare and brief steps, each task fits in a smaller tokio cell, and a queued row is 112
-    bytes instead of 208. In a local heap profile an idle connection holds 19.5 KB instead of 22.7 KB. In a local replay of captured
-    browser play, server CPU fell about 3.6% with the watch channel and about 1.5% with the smaller rows. Each Ping probe, each delivery
-    report and a lane's first burst of two rows make one more short-lived allocation. The close reasons and the Ping probes are
-    unchanged, and the first probe still waits one full interval after the Ping task starts.
-  - `PlayerInfo::connection_info` (self-declared peer metadata, used only by peer-to-peer games) is boxed, so each stored player is 136
-    bytes instead of 208, and server CPU in the local replay was about 2% lower. A copy of a player with peer metadata makes one more
-    allocation. The JSON wire format is unchanged. Rust code that builds a `PlayerInfo` now wraps the value in a `Box`.
-  - A closing connection frees its socket's TLS and WebSocket buffers, its queue and its staging batch when the socket's own close
-    steps end. Before, it kept them until its room cleanup ended, and that cleanup can wait behind every other closing connection.
-    Reconnection records are boxed, so a mass disconnect no longer allocates one large new table for them. The unregister task's cell
-    falls from 2,176 to 768 bytes, because its rare and large steps are boxed. In a local run where 6,000 connections closed at once,
-    the server's highest RSS fell from 25.3 KiB to 21.6 KiB per connection: it rose 3.8 KiB per connection after the close before,
-    and now about 0.1 KiB. Server CPU in a local replay of captured browser play was unchanged.
-- The built-in TLS listener holds no TLS buffer while a connection waits. It now drives rustls's unbuffered API and frees each buffer when a
-  read or a write drains it, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. In a local heap profile of 2,000
-  open connections, on the code before the other #2019 changes above, each held 35.5 KB instead of 39.8 KB, and server CPU in a local replay
-  of captured browser play was the same. The output buffer of a connection to a slow client stays under 256 KiB. The bytes on the wire do not
-  change. Set the new `security.transport.tls.lean_buffers` setting (`true` by default) to `false` to use tokio-rustls's buffered stream.
-  `TlsServerConfig` has the new `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
+- Each connection holds less memory (#2019). On a t4g.micro, the first change below and a 4 KiB read buffer cut the RSS of each added open
+  connection from about 84 KB to about 36 KB, and the host held 6,640 near-idle 2-player rooms instead of 3,750 (#2014 window 22). The
+  later changes cut a local heap profile of 2,000 open connections from 39.8 KB to 19.5 KB per idle connection.
+  - The send task no longer holds nested copies of the write it bounds. The writes, their deadlines and their close reasons are unchanged.
+  - The WebSocket read buffer starts at 1 KiB instead of 16 KiB, and the server zero-fills at most 1 KiB before each read. A larger frame
+    still arrives whole: the buffer grows to fit it.
+  - axum's upgrade task ends when it starts the connection's supervisor. The connection's tasks box their large but brief or rare steps,
+    so a waiting connection does not reserve their state, and each task fits in a smaller tokio cell.
+  - The Ping ticker hands each probe to the writer through a one-slot mailbox, and the close signal and probe state use a watch channel
+    with one wait list. The probes, their deadlines and the close reasons are unchanged, and the first probe still waits one full interval
+    after the Ping task starts.
+  - A queued row is 112 bytes instead of 208, and a queue lane of control replies or generation barriers gives back its capacity when it
+    drains.
+  - A closing connection frees its TLS and WebSocket buffers, its queue and its staging batch when the socket's own close steps end, not
+    after its room cleanup. Reconnection records are boxed, so a mass disconnect does not allocate one large new table for them. In a
+    local run where 6,000 connections closed at once, the server's highest RSS fell from 25.3 KiB to 21.6 KiB per connection.
+  - In a local replay of captured browser play, server CPU fell about 3.6% with the watch channel, about 1.5% with the smaller rows and
+    about 2% with the smaller players (next entry). A boxed step, each Ping probe, each delivery report and a lane's first burst of two
+    rows make one more short-lived allocation.
+- `PlayerInfo::connection_info` (self-declared peer metadata, used only by peer-to-peer games) is boxed, so each stored player is 136 bytes
+  instead of 208, and a copy of a player with peer metadata makes one more allocation. The JSON wire format is unchanged. Rust code that
+  builds a `PlayerInfo` now wraps the value in a `Box` (#2019).
+- The built-in TLS listener holds no TLS buffer while a connection waits: it drives rustls's unbuffered API and frees each buffer when a read
+  or a write drains it, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. In a local heap profile of 2,000 open
+  connections, on the code before the other #2019 changes, each held 35.5 KB instead of 39.8 KB, and server CPU in a local replay of captured
+  browser play was the same. The output buffer for a slow client stays under 256 KiB, and the bytes on the wire do not change. Set the new
+  `security.transport.tls.lean_buffers` setting (`true` by default) to `false` to use tokio-rustls's buffered stream. `TlsServerConfig` has
+  the new `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
 
 ## [0.16.3] - 2026-12-17
 
