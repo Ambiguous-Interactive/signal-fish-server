@@ -98,10 +98,6 @@ enum Want<'a, 'b> {
     Read(&'a mut ReadBuf<'b>),
     Write(&'a [u8]),
     CloseNotify,
-    /// Decrypt every whole record that waits, before the record layer moves
-    /// to the kernel (#2023).
-    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-    Drain,
 }
 
 /// Where [`LeanTlsStream::process`] stopped.
@@ -238,12 +234,11 @@ impl<IO> LeanTlsStream<IO> {
                     // rustls encrypts only after the decrypted records are
                     // taken: keep them for the reader.
                     Want::Write(_) | Want::CloseNotify => {
-                        drain_records(&mut traffic, plaintext, &mut discard)?;
-                        Step::Again
-                    }
-                    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-                    Want::Drain => {
-                        drain_records(&mut traffic, plaintext, &mut discard)?;
+                        while let Some(record) = traffic.next_record() {
+                            let record = record.map_err(tls_error)?;
+                            discard = discard.saturating_add(record.discard);
+                            plaintext.extend_from_slice(record.payload);
+                        }
                         Step::Again
                     }
                 },
@@ -268,16 +263,15 @@ impl<IO> LeanTlsStream<IO> {
                         close_notify_into(outgoing, &mut writer)?;
                         Step::Stop(Progress::Done)
                     }
-                    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-                    Want::Drain => Step::Stop(Progress::Done),
                 },
                 ConnectionState::BlockedHandshake => match want {
                     Want::Handshake => Step::Stop(Progress::NeedInput),
                     Want::Read(_) | Want::Write(_) | Want::CloseNotify => {
-                        return Err(handshake_incomplete());
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "the TLS handshake is not complete",
+                        ));
                     }
-                    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-                    Want::Drain => return Err(handshake_incomplete()),
                 },
                 ConnectionState::PeerClosed => {
                     if *read_state == ReadState::Open {
@@ -289,9 +283,6 @@ impl<IO> LeanTlsStream<IO> {
                         // rustls reports the peer's close_notify once, and
                         // then lets this side write until it sends its own.
                         Want::Write(_) | Want::CloseNotify => Step::Again,
-                        // A closing connection stays in user space.
-                        #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-                        Want::Drain => Step::Stop(Progress::PeerClosed),
                     }
                 }
                 // Both sides have sent close_notify (rustls also sends one
@@ -302,8 +293,6 @@ impl<IO> LeanTlsStream<IO> {
                     Want::Read(_) => Step::Stop(Progress::PeerClosed),
                     Want::Write(_) => return Err(io::ErrorKind::BrokenPipe.into()),
                     Want::CloseNotify => Step::Stop(Progress::Done),
-                    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-                    Want::Drain => Step::Stop(Progress::PeerClosed),
                 },
                 // The server config does not accept early data, so rustls
                 // does not report ReadEarlyData.
@@ -505,143 +494,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> LeanTlsStream<IO> {
     }
 }
 
-#[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-impl<IO: AsyncRead + AsyncWrite + std::os::fd::AsFd + Unpin> LeanTlsStream<IO> {
-    /// Move the record layer to the kernel (#2023).
-    ///
-    /// Call it after [`Self::accept`]. The stream decrypts the records that
-    /// came with the handshake, reads exactly to the end of a record that
-    /// came in part, and gives the traffic keys to the kernel. The plaintext
-    /// that waits goes to the kernel stream's first reads.
-    ///
-    /// The stream stays in user space, and comes back as `Ok(Err(self))`,
-    /// when the connection is not TLS 1.3, the kernel does not take its
-    /// cipher suite, the peer is closing, or the socket refuses the `tls`
-    /// upper-layer protocol. An error means that the connection failed.
-    pub async fn into_kernel(
-        mut self,
-        support: super::kernel_tls::KernelTlsSupport,
-    ) -> io::Result<Result<super::kernel_tls::KernelTlsStream<IO>, Self>> {
-        let Some(suite) = self.conn.negotiated_cipher_suite() else {
-            return Ok(Err(self));
-        };
-        let movable = !self.failed
-            && !self.close_notify_queued
-            && self.read_state == ReadState::Open
-            && self.conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3)
-            && support.takes(suite);
-        if !movable {
-            return Ok(Err(self));
-        }
-        if !std::future::poll_fn(|cx| self.poll_record_boundary(cx)).await? {
-            return Ok(Err(self));
-        }
-        if let Err(error) = super::kernel_tls::attach_upper_layer(&self.io) {
-            tracing::debug!(%error, "The socket refused kernel TLS");
-            return Ok(Err(self));
-        }
-        let Self {
-            io,
-            conn,
-            plaintext,
-            plaintext_taken,
-            ..
-        } = self;
-        let peer_certificates = conn
-            .peer_certificates()
-            .map(|chain| chain.to_vec().into_boxed_slice());
-        let (secrets, _kernel) = conn.dangerous_into_kernel_connection().map_err(tls_error)?;
-        super::kernel_tls::install_keys(&io, &secrets)?;
-        let records_left = super::kernel_tls::record_budget(suite, secrets.tx.0);
-        Ok(Ok(super::kernel_tls::KernelTlsStream::new(
-            io,
-            plaintext,
-            plaintext_taken,
-            peer_certificates,
-            records_left,
-        )))
-    }
-}
-
-#[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-impl<IO: AsyncRead + AsyncWrite + Unpin> LeanTlsStream<IO> {
-    /// Decrypt the whole records that wait, send what rustls makes on the
-    /// way, and read exactly to the end of a record that came in part.
-    /// Returns `true` at a record boundary with nothing left to send, and
-    /// `false` when the connection must stay in user space.
-    fn poll_record_boundary(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        loop {
-            match self.process(&mut Want::Drain) {
-                Ok(Progress::Done | Progress::NeedInput) => {}
-                Ok(Progress::PeerClosed) => return Poll::Ready(Ok(false)),
-                Err(error) => {
-                    self.fail(cx);
-                    return Poll::Ready(Err(error));
-                }
-            }
-            // rustls reports the peer's close_notify once: a read may have
-            // seen it already.
-            if self.read_state != ReadState::Open {
-                return Poll::Ready(Ok(false));
-            }
-            ready!(self.poll_send(cx))?;
-            let missing = self
-                .incoming
-                .get(self.incoming_start..self.incoming_len)
-                .map_or(0, missing_record_bytes);
-            if self.incoming_start >= self.incoming_len {
-                self.release_idle_input();
-                return Poll::Ready(Ok(true));
-            }
-            // A whole record that rustls did not take: leave it to rustls.
-            if missing == 0 {
-                return Poll::Ready(Ok(false));
-            }
-            // The end of TCP inside a record: the reads find it.
-            if ready!(self.poll_fill_exact(cx, missing))? == 0 {
-                return Poll::Ready(Ok(false));
-            }
-        }
-    }
-
-    /// Read at most `wanted` bytes after the filled bytes, so that no byte
-    /// after the record's end leaves the socket.
-    fn poll_fill_exact(&mut self, cx: &mut Context<'_>, wanted: usize) -> Poll<io::Result<usize>> {
-        let end = self.incoming_len.saturating_add(wanted);
-        if end > MAX_INCOMING {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "TLS input is larger than the buffer limit",
-            )));
-        }
-        if self.incoming.len() < end {
-            self.incoming.resize(end, 0);
-        }
-        let room = self
-            .incoming
-            .get_mut(self.incoming_len..end)
-            .ok_or_else(inconsistent)?;
-        let mut buf = ReadBuf::new(room);
-        ready!(Pin::new(&mut self.io).poll_read(cx, &mut buf))?;
-        let read = buf.filled().len();
-        self.incoming_len = self.incoming_len.saturating_add(read);
-        Poll::Ready(Ok(read))
-    }
-}
-
-/// The bytes that the record at the front of `waiting` still lacks: the rest
-/// of its 5-byte header, or the rest of its body. 0 when it is whole.
-#[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-fn missing_record_bytes(waiting: &[u8]) -> usize {
-    const HEADER: usize = 5;
-    match waiting.get(3..HEADER) {
-        Some(&[high, low]) => HEADER
-            .saturating_add(usize::from(u16::from_be_bytes([high, low])))
-            .saturating_sub(waiting.len()),
-        _ => HEADER.saturating_sub(waiting.len()),
-    }
-}
-
 impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for LeanTlsStream<IO> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -770,20 +622,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for LeanTlsStream<IO> {
     }
 }
 
-/// Move every decrypted record that rustls offers to `plaintext`.
-fn drain_records(
-    traffic: &mut rustls::unbuffered::ReadTraffic<'_, '_, ServerConnectionData>,
-    plaintext: &mut Vec<u8>,
-    discard: &mut usize,
-) -> io::Result<()> {
-    while let Some(record) = traffic.next_record() {
-        let record = record.map_err(tls_error)?;
-        *discard = discard.saturating_add(record.discard);
-        plaintext.extend_from_slice(record.payload);
-    }
-    Ok(())
-}
-
 /// Append the handshake record that rustls offers to `outgoing`.
 fn encode_into(
     outgoing: &mut Vec<u8>,
@@ -887,13 +725,6 @@ fn failed() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
         "the TLS connection failed earlier",
-    )
-}
-
-fn handshake_incomplete() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotConnected,
-        "the TLS handshake is not complete",
     )
 }
 

@@ -26246,9 +26246,8 @@ fn test_nextest_uses_the_cargo_ci_profile_for_every_build() {
         .collect();
     assert_eq!(
         commands.len(),
-        5,
-        "keep isolated spectator and refused-start allocation, kernel TLS, non-TLS, and H14 \
-         controls"
+        4,
+        "keep isolated spectator and refused-start allocation, non-TLS, and H14 controls"
     );
     for command in commands {
         assert!(
@@ -26260,40 +26259,6 @@ fn test_nextest_uses_the_cargo_ci_profile_for_every_build() {
             "keep nextest timeout tuning: {command}"
         );
     }
-}
-
-/// Kernel TLS (#2023): its tests skip on a kernel without the `tls` module,
-/// so CI loads the module and runs them with skipping turned into failure.
-#[test]
-fn the_kernel_tls_tests_run_with_the_tls_module_and_cannot_skip() {
-    let content = read_live_file(&repo_root().join(".github/workflows/ci.yml"));
-    let job = extract_workflow_job_block(&content, "nextest").expect("nextest job");
-    let step = extract_named_workflow_step(
-        &job,
-        "Run the kernel TLS tests with the kernel's tls module",
-    )
-    .expect("kernel TLS step");
-    for required in [
-        "if: matrix.os == 'ubuntu-latest'",
-        "SIGNAL_FISH_REQUIRE_KERNEL_TLS: \"1\"",
-        "sudo modprobe tls",
-        "--all-features",
-        "--no-tests fail",
-        "-E 'test(/^security::kernel_tls::/)'",
-    ] {
-        assert!(
-            step.contains(required),
-            "the kernel TLS step must keep `{required}`:\n{step}"
-        );
-    }
-    let module = step.find("sudo modprobe tls").expect("module load");
-    let tests = step.find("cargo nextest run").expect("test run");
-    assert!(module < tests, "load the module before the tests run");
-    let source = read_live_file(&repo_root().join("src/security/kernel_tls_tests.rs"));
-    assert!(
-        source.contains("const REQUIRE: &str = \"SIGNAL_FISH_REQUIRE_KERNEL_TLS\";"),
-        "the tests must read the variable that CI sets"
-    );
 }
 
 #[test]

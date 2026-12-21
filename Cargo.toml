@@ -64,13 +64,6 @@ tls = [
 # not build for every published target (see the rustls pin below), so official
 # artifacts do not enable this feature.
 tls-aws-lc-rs = ["tls", "rustls/aws_lc_rs"]
-# Experiment #2023: after the rustls handshake, Linux kernel TLS (kTLS) takes
-# the record layer when `security.transport.tls.kernel_tls = true`. nix sets
-# the TLS socket options and reads the type of a non-data record; socket2 sends
-# the close_notify alert. The crate forbids `unsafe`, and both crates give these
-# calls safe signatures. Other targets compile the feature without effect, and
-# startup refuses the setting there.
-tls-kernel = ["tls", "dep:nix", "dep:socket2"]
 # Internal verification seam for delivery-contract trace refinement. The feature
 # only exposes inert trace hooks; a caller must explicitly attach a recorder to a
 # connection.
@@ -220,15 +213,6 @@ rustls = { version = "0.23.47", default-features = false, features = [
 rustls-pki-types = { version = "1.15.1", optional = true }
 tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
 tower = { version = "0.5.3", optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# Optional: kernel TLS (the `tls-kernel` feature, experiment #2023).
-nix = { version = "0.32.0", default-features = false, features = [
-    "net",
-    "socket",
-    "uio",
-], optional = true }
-socket2 = { version = "0.6.5", optional = true }
 
 [dev-dependencies]
 # Test-only access to the current-span type used by the #1426 regression.

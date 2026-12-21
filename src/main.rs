@@ -556,21 +556,13 @@ async fn main() -> anyhow::Result<()> {
             tls_handle.clone(),
             post_drain_settle_budget,
         )?;
-        // Disable Nagle on the raw TCP stream before the TLS handshake (#197).
-        let acceptor = signal_fish_server::security::BuiltInTlsAcceptor::new(
-            websocket::ConfiguredAcceptor,
-            tls_config,
-            cfg.security.transport.tls.lean_buffers,
-        );
-        // Kernel TLS (#2023): probe the kernel once, and keep every
-        // connection in user space when it takes no TLS 1.3 suite.
-        #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-        let acceptor =
-            acceptor.kernel_tls(signal_fish_server::security::kernel_tls::startup_support(
-                cfg.security.transport.tls.kernel_tls,
-            ));
         let mut server = axum_server::Server::from_listener(listener)
-            .acceptor(acceptor)
+            // Disable Nagle on the raw TCP stream before the TLS handshake (#197).
+            .acceptor(signal_fish_server::security::BuiltInTlsAcceptor::new(
+                websocket::ConfiguredAcceptor,
+                tls_config,
+                cfg.security.transport.tls.lean_buffers,
+            ))
             .handle(tls_handle);
         // Arm the pre-upgrade header-read deadline on the TLS path too:
         // axum-server also leaves hyper's Timer unset, so its header-read

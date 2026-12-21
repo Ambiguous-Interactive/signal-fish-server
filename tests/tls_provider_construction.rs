@@ -20,7 +20,6 @@ fn m_tls_config_uses_an_explicit_crypto_provider() {
         client_auth: ClientAuthMode::Require,
         crypto_provider: TlsCryptoProvider::Ring,
         lean_buffers: true,
-        kernel_tls: false,
     };
 
     build_rustls_config(&tls)
@@ -49,7 +48,6 @@ fn reload_swaps_the_certificate_and_a_failed_reload_keeps_it() {
         client_auth: ClientAuthMode::None,
         crypto_provider: TlsCryptoProvider::Ring,
         lean_buffers: true,
-        kernel_tls: false,
     };
     let config = build_rustls_config(&tls).expect("the original certificate loads");
     let original = config.get_inner();
@@ -95,7 +93,6 @@ fn server_tls(provider: TlsCryptoProvider) -> (tempfile::TempDir, TlsServerConfi
         client_auth: ClientAuthMode::None,
         crypto_provider: provider,
         lean_buffers: true,
-        kernel_tls: false,
     };
     (workdir, tls)
 }
