@@ -95,42 +95,6 @@ impl<T> CountingIo<T> {
     }
 }
 
-/// Kernel TLS (#2023) reaches the socket through the counting wrapper.
-#[cfg(unix)]
-impl<T: std::os::fd::AsFd> std::os::fd::AsFd for CountingIo<T> {
-    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.inner.as_fd()
-    }
-}
-
-/// Kernel TLS sends `close_notify` and reads control records outside the
-/// stream's read and write paths (#2023). Those calls count like the others:
-/// once, with their bytes, when they move at least one byte.
-#[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-impl<T: crate::security::kernel_tls::KernelTlsSocket> crate::security::kernel_tls::KernelTlsSocket
-    for CountingIo<T>
-{
-    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.inner.poll_write_ready(cx)
-    }
-
-    fn try_write_with(&self, write: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> {
-        let written = self.inner.try_write_with(write)?;
-        if written > 0 {
-            self.counters.record_write(written);
-        }
-        Ok(written)
-    }
-
-    fn try_read_with(&self, read: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> {
-        let read = self.inner.try_read_with(read)?;
-        if read > 0 {
-            self.counters.record_read(read);
-        }
-        Ok(read)
-    }
-}
-
 impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -320,48 +284,5 @@ mod tests {
         let mut io = CountingIo::with_counters(local, counters);
         io.write(b"lost").await.expect_err("closed peer");
         assert_eq!(counters.sample(), SocketIoSample::default());
-    }
-
-    /// Kernel TLS's own socket calls count like the stream's reads and
-    /// writes: once, with their bytes, when they move a byte (#2023).
-    #[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-    #[tokio::test]
-    #[cfg_attr(miri, ignore)]
-    async fn kernel_tls_socket_calls_count_like_reads_and_writes() {
-        use crate::security::kernel_tls::KernelTlsSocket;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (accepted, mut client) =
-            tokio::join!(async { listener.accept().await.unwrap().0 }, async {
-                tokio::net::TcpStream::connect(address).await.unwrap()
-            });
-        // try_io runs a callback only on a socket that tokio saw ready.
-        client.write_all(b"x").await.unwrap();
-        let counters = leaked_counters();
-        let socket = CountingIo::with_counters(accepted, counters);
-
-        socket.get_ref().writable().await.unwrap();
-        assert_eq!(socket.try_write_with(&mut || Ok(2)).unwrap(), 2);
-        assert_eq!(socket.try_write_with(&mut || Ok(0)).unwrap(), 0);
-        let blocked = socket
-            .try_write_with(&mut || Err(io::ErrorKind::WouldBlock.into()))
-            .unwrap_err();
-        assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
-        socket.get_ref().readable().await.unwrap();
-        assert_eq!(socket.try_read_with(&mut || Ok(7)).unwrap(), 7);
-        assert!(socket
-            .try_read_with(&mut || Err(io::Error::other("failed")))
-            .is_err());
-
-        assert_eq!(
-            counters.sample(),
-            SocketIoSample {
-                writes: 1,
-                write_bytes: 2,
-                reads: 1,
-                read_bytes: 7,
-            }
-        );
     }
 }

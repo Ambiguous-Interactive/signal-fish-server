@@ -298,7 +298,6 @@ mod tls_write_history {
                     client_auth: crate::config::ClientAuthMode::Require,
                     crypto_provider: crate::config::TlsCryptoProvider::Ring,
                     lean_buffers: true,
-                    kernel_tls: false,
                 },
                 token_binding: crate::config::TokenBindingConfig {
                     enabled: true,

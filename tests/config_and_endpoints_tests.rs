@@ -505,11 +505,6 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("true"),
     },
     ConfigReferenceRow {
-        env: "SIGNAL_FISH__SECURITY__TRANSPORT__TLS__KERNEL_TLS",
-        path: "security.transport.tls.kernel_tls",
-        default: Some("false"),
-    },
-    ConfigReferenceRow {
         env: "SIGNAL_FISH__SECURITY__TRANSPORT__TOKEN_BINDING__ENABLED",
         path: "security.transport.token_binding.enabled",
         default: Some("false"),
@@ -1530,9 +1525,6 @@ fn is_documented_env_var_allowed(env_var: &str) -> bool {
         // not server configuration field overrides.
         "SIGNAL_FISH_SCRATCH_DIR",
         "SIGNAL_FISH_SKIP_STORAGE_CLEANUP",
-        // Test opt-in that turns skipped kernel TLS tests into failures (#2023),
-        // not a server configuration field override.
-        "SIGNAL_FISH_REQUIRE_KERNEL_TLS",
     ];
     env_var.starts_with("SIGNAL_FISH__") || allowed_single_underscore_vars.contains(&env_var)
 }

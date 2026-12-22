@@ -7,8 +7,6 @@
 /// - Optional tenant `connect_token` verification (issue #517)
 pub mod connect_token;
 pub mod crypto;
-#[cfg(all(feature = "tls-kernel", target_os = "linux"))]
-pub mod kernel_tls;
 #[cfg(feature = "tls")]
 pub mod lean_tls;
 pub mod origin;
@@ -38,12 +36,11 @@ pub use turn_credentials::{
 };
 
 // ClientCertificateFingerprint and CLIENT_FINGERPRINT_HEADER_CANDIDATES are always available
-pub(crate) use tls::KERNEL_TLS;
 pub use tls::{ClientCertificateFingerprint, CLIENT_FINGERPRINT_HEADER_CANDIDATES};
 
 #[cfg(feature = "tls")]
 pub use tls::{
-    build_rustls_config, reload_rustls_config, BuiltInTlsAcceptor, BuiltInTlsStream, LeanSlot,
+    build_rustls_config, reload_rustls_config, BuiltInTlsAcceptor, BuiltInTlsStream,
     VerifiedClientCertificate, VerifiedClientCertificateAcceptor,
 };
 

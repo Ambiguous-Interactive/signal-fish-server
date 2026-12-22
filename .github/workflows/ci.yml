@@ -422,19 +422,6 @@ jobs:
         shell: bash
         run: bash scripts/record-test-cpu-evidence.sh
 
-      # Kernel TLS (#2023): the runner's kernel builds `tls` as a module, which
-      # the main run above does not load, so its kernel tests skip there. Load
-      # it and require them here; the main run covers the user-space paths.
-      - name: Run the kernel TLS tests with the kernel's tls module
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
-        env:
-          SIGNAL_FISH_REQUIRE_KERNEL_TLS: "1"
-        run: |
-          sudo modprobe tls
-          cargo nextest run --profile ci --locked --all-features --cargo-profile ci \
-            --lib --no-tests fail -E 'test(/^security::kernel_tls::/)'
-
       - name: Reject TLS configuration in a non-TLS binary
         if: matrix.os == 'ubuntu-latest'
         run: >-
