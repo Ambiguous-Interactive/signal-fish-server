@@ -1,11 +1,11 @@
 {
-  "base": "e07fd8a51a076f6ce19cddcf020d40526927d648",
-  "reason": "Add a test-only zstd dev-dependency (default features off) for the #2058 capacity runner codec bodies: the runner encodes and decodes zstd and zstd_stream game-data bodies as the SDKs do. The server never decodes a codec body. The release binary, protocol, and runtime behavior do not change.",
+  "base": "444033e6fc74cbcc31876bad1beea51bcaa257cc",
+  "reason": "Register the idle_connection_footprint test (#2019), which has its own main function because it measures the process-global allocator. The release binary, dependencies, protocol, and runtime behavior do not change.",
   "files": [
     {
       "path": "Cargo.toml",
-      "before": "b4fb06df333abfe7fd2763a48f94527d857632e5",
-      "after": "2b7eccab4cc4b8b5cbf75e5202216bf5fdf1bda3"
+      "before": "e7099c2bdcb42b60dc1f22e5738e68250bbe12a9",
+      "after": "b878ebd949fddd5ce5d8fe9ac549f18d8fff1b61"
     }
   ]
 }

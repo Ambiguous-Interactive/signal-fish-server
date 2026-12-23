@@ -999,7 +999,22 @@ a 640 MB memory cgroup.
   difference in one cell now needs a second window.
 - Amazon Linux's `update-motd` timer ran `dnf` during one measured run on
   each t4g.micro. Later windows mask it.
-- #2019 stays open for the ping ticker task and the write buffer.
+- `tests/idle_connection_footprint.rs` now guards this gain. Over plain
+  TCP, an idle connection keeps 4 tasks and about 11 to 12 KB of heap. In
+  v0.16.3 it kept 5 tasks and 77 KB.
+
+#### Not done: the ping schedule and the write buffer
+
+A local heap profile of `main` at `92dee018` has about 15.4 KB per idle
+TLS connection.
+
+- **Ping schedule.** The Ping task and its timer hold about 0.5 KB of
+  that (3%). Moving the schedule into the writer cannot change a GP2 sweep
+  by one 5% step, so no code was written.
+- **Write buffer.** It holds about 0.8 KB (5%) per idle connection, and
+  tungstenite has no call to shrink it.
+- Reopen when a profile puts one of them at 10% or more of the memory per
+  connection, or when tungstenite can release its write buffer.
 
 ### #2020 writer per-frame work
 
