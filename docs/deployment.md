@@ -630,6 +630,9 @@ Measured on an AWS t4g.micro (2 vCPUs, 1 GiB) with v0.17.0:
   connections. A shorter window holds fewer records.
 - **Limit to set.** Set `security.max_connections` to about 20,000 on a t4g.micro. That is about 350 MiB with every connection open, and leaves memory for the operating system, for
   reconnection records and for bursts of messages. For v0.16.3 and earlier, use about 7,000: the host ran out of memory at 7,750 connections, which is below the default of 10,000.
+- **Open files.** Each connection uses one file descriptor, and many systems start a process with a limit of 1,024. Set the limit above `security.max_connections`, for example with
+  `LimitNOFILE=` in a systemd unit, `--ulimit nofile=` in Docker, or `ulimit -n` in a shell. At the limit, open connections continue, but a new connection or health check gets no
+  answer until another connection closes. The log then has `accept error` with `Too many open files`.
 - On another host, measure two things at a known connection count: the server's RSS plus kernel socket memory with the connections open, and the
   server's RSS after they close, with the records of a full window. Set the cap so that both fit in host memory.
 - On AWS instances with the ENA network driver, fixed interrupt moderation can let a small host serve more rooms. In a replay of captured browser play with the

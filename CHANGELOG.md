@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - The deployment guide has measured room counts for v0.17.0 on two AWS hosts, and its memory figures now match v0.17.0: about 18 KiB per near-idle connection, and a
-  `security.max_connections` of about 20,000 on a t4g.micro instead of 12,000 (#2024).
+  `security.max_connections` of about 20,000 on a t4g.micro instead of 12,000. It also tells operators to set the open-file limit above `security.max_connections` (#2024).
 
 ## [0.17.0] - 2026-12-20
 
