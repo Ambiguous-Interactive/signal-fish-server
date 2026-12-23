@@ -30,13 +30,12 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
 use futures_util::task::AtomicWaker;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
 
 use super::socket_child::Child;
 
@@ -142,13 +141,21 @@ pub(crate) enum RoomRole {
     Spectator,
 }
 
+/// What one connection costs besides its messages, as a number of messages.
+///
+/// A message from each seat goes to each connection, but one write carries
+/// several of them in a large room. Per tick of play, a server on two cores
+/// used 1 : 6.8 : 45 as much CPU time for a room of 2, 8 and 32 players
+/// (#2021). This value gives 1 : 5.7 : 50; without it, the ratio is 1 : 16 :
+/// 256, and one large room keeps far too many small ones off its core.
+const CONNECTION_COST: u64 = 12;
+
 impl RoomHome {
-    /// About as many messages as the room relays in one round of play: one
-    /// from each seat to each connection.
+    /// The CPU time that the room needs, in messages for each round of play.
     fn relay_load(&self) -> u64 {
         let seats = self.seats.load(Ordering::Relaxed);
-        let spectators = self.spectators.load(Ordering::Relaxed);
-        seats.saturating_mul(seats.saturating_add(spectators))
+        let connections = seats.saturating_add(self.spectators.load(Ordering::Relaxed));
+        connections.saturating_mul(seats.saturating_add(CONNECTION_COST))
     }
 
     fn count(&self, role: RoomRole) -> &AtomicU64 {
@@ -198,13 +205,42 @@ impl Drop for RoomPlace {
     }
 }
 
-/// What a runner must see on its next poll.
+/// What one child's runner and its [`ChildTask`] tell each other.
 #[derive(Debug, Default)]
 struct ChildSignal {
+    /// Wakes the runner.
     waker: AtomicWaker,
+    /// How the child ended: 0 while it runs, else an [`end_code`].
+    end: AtomicU8,
+    /// Wakes the task that waits for the end.
+    waiter: AtomicWaker,
     /// The server never aborts a child, but tests do.
     #[cfg(test)]
     aborted: AtomicBool,
+}
+
+fn end_code(end: Result<(), ChildError>) -> u8 {
+    match end {
+        Ok(()) => 1,
+        Err(ChildError::Panicked) => 2,
+        Err(ChildError::Cancelled) => 3,
+    }
+}
+
+impl ChildSignal {
+    fn report(&self, end: Result<(), ChildError>) {
+        self.end.store(end_code(end), Ordering::Release);
+        self.waiter.wake();
+    }
+
+    fn end(&self) -> Option<Result<(), ChildError>> {
+        match self.end.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(Ok(())),
+            2 => Some(Err(ChildError::Panicked)),
+            _ => Some(Err(ChildError::Cancelled)),
+        }
+    }
 }
 
 /// One signal for each [`Child`].
@@ -304,24 +340,20 @@ impl ConnectionHome {
         }
     }
 
-    /// Run one child task on the connection's home core.
+    /// Run one child task on the connection's home core. A connection starts
+    /// each kind of child once.
     pub(super) fn spawn<F>(self: &Arc<Self>, child: Child, task: F) -> ChildTask
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let (ended, end) = oneshot::channel();
         ChildRunner {
             task: Some(Box::pin(task)),
             home: Arc::clone(self),
             child,
-            ended: Some(ended),
         }
         .run_on(self.core());
         ChildTask {
-            end,
-            #[cfg(test)]
             home: Arc::clone(self),
-            #[cfg(test)]
             child,
         }
     }
@@ -368,10 +400,7 @@ impl From<tokio::task::JoinError> for ChildError {
 /// as with a tokio `JoinHandle`.
 #[derive(Debug)]
 pub(crate) struct ChildTask {
-    end: oneshot::Receiver<Result<(), ChildError>>,
-    #[cfg(test)]
     home: Arc<ConnectionHome>,
-    #[cfg(test)]
     child: Child,
 }
 
@@ -388,21 +417,39 @@ impl ChildTask {
 impl Future for ChildTask {
     type Output = Result<(), ChildError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.end)
-            .poll(cx)
-            // The runner is gone without a report: its runtime shut down.
-            .map(|end| end.unwrap_or(Err(ChildError::Cancelled)))
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let signal = self.home.signal(self.child);
+        // Register first: an end after this line wakes this task, and one
+        // before it is visible below.
+        signal.waiter.register(cx.waker());
+        signal.end().map_or(Poll::Pending, Poll::Ready)
     }
 }
 
 /// Polls one child task on its connection's home core.
-struct ChildRunner<F> {
+///
+/// Every idle connection has three runners. A tokio task takes a multiple of
+/// 128 bytes, and one with a future of at most 24 bytes takes only 128.
+struct ChildRunner<F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     /// Boxed, so a move hands over one pointer.
     task: Option<Pin<Box<F>>>,
     home: Arc<ConnectionHome>,
     child: Child,
-    ended: Option<oneshot::Sender<Result<(), ChildError>>>,
+}
+
+/// A runner that still has its task was cancelled: its runtime shut down.
+impl<F> Drop for ChildRunner<F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            self.finish(Err(ChildError::Cancelled));
+        }
+    }
 }
 
 impl<F> ChildRunner<F>
@@ -420,18 +467,14 @@ where
 
     /// Drop the task, then report how it ended. The order matters: whoever
     /// waits for the child may rely on its resources being free.
-    fn finish(&mut self, end: Result<(), ChildError>) -> Poll<()> {
+    fn finish(&mut self, end: Result<(), ChildError>) {
         let task = self.task.take();
         let dropped = std::panic::catch_unwind(AssertUnwindSafe(|| drop(task)));
         let end = match dropped {
             Ok(()) => end,
             Err(_) => Err(ChildError::Panicked),
         };
-        if let Some(ended) = self.ended.take() {
-            // An error means that nobody waits for this child.
-            let _ = ended.send(end);
-        }
-        Poll::Ready(())
+        self.home.signal(self.child).report(end);
     }
 }
 
@@ -449,7 +492,8 @@ where
         signal.waker.register(cx.waker());
         #[cfg(test)]
         if signal.aborted.load(Ordering::Acquire) {
-            return this.finish(Err(ChildError::Cancelled));
+            this.finish(Err(ChildError::Cancelled));
+            return Poll::Ready(());
         }
         let home = this.home.core();
         if CURRENT_CORE.get() != Some(home) {
@@ -457,7 +501,6 @@ where
                 task: this.task.take(),
                 home: Arc::clone(&this.home),
                 child: this.child,
-                ended: this.ended.take(),
             };
             moved.run_on(home);
             return Poll::Ready(());
@@ -469,10 +512,11 @@ where
         let polled = std::panic::catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx)));
         POLLED_CHILD_HOME.set(outer);
         match polled {
-            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Pending) => return Poll::Pending,
             Ok(Poll::Ready(())) => this.finish(Ok(())),
             Err(_) => this.finish(Err(ChildError::Panicked)),
         }
+        Poll::Ready(())
     }
 }
 
@@ -897,7 +941,8 @@ mod tests {
         assert_eq!(&read.expect("a read"), b"r");
     }
 
-    /// A spectator costs one message for each that a seat sends, and sends none.
+    /// Each connection costs a fixed part and one message from each seat; a
+    /// spectator sends none.
     #[test]
     fn spectators_count_only_as_receivers() {
         let cores = TestCores::start(2);
@@ -912,18 +957,37 @@ mod tests {
         for spectator in &homes[1..] {
             spectator.enter_room(&mut watched, RoomRole::Spectator);
         }
-        assert_eq!(load(0), 0, "nobody sends");
+        assert_eq!(load(0), 10 * 12, "nobody sends");
         homes[0].enter_room(&mut watched, RoomRole::Seat);
-        assert_eq!(load(0), 11, "one seat sends to all");
+        assert_eq!(load(0), 11 * 13, "one seat sends to all");
         homes[1].enter_room(&mut watched, RoomRole::Seat);
-        assert_eq!(load(0), 22, "a spectator that takes a seat");
+        assert_eq!(load(0), 11 * 14, "a spectator that takes a seat");
         let players = (0..4).map(|_| cores.home(1)).collect::<Vec<_>>();
         for player in &players {
             player.enter_room(&mut played, RoomRole::Seat);
         }
-        assert_eq!((load(0), load(1)), (22, 16));
+        assert_eq!((load(0), load(1)), (11 * 14, 4 * 16));
         drop(homes);
-        assert_eq!((load(0), load(1)), (0, 16));
+        assert_eq!((load(0), load(1)), (0, 4 * 16));
+    }
+
+    #[test]
+    fn a_runner_fits_the_smallest_tokio_task() {
+        fn runner_bytes<F>(_task: &F) -> usize
+        where
+            F: Future<Output = ()> + Send + 'static,
+        {
+            std::mem::size_of::<ChildRunner<F>>()
+        }
+        let large = [0_u8; 1_000];
+        let bytes = runner_bytes(&async move {
+            std::future::pending::<()>().await;
+            std::hint::black_box(&large);
+        });
+        assert!(
+            bytes <= 24,
+            "a runner is {bytes} bytes: a task takes 256 bytes"
+        );
     }
 
     /// Rooms that start and end at the same time leave an exact load behind,
@@ -952,7 +1016,7 @@ mod tests {
                         home.leave_room();
                         let loads = loads();
                         // All threads in one room are the largest load.
-                        let most = (THREADS * THREADS) as u64;
+                        let most = (THREADS * (THREADS + 12)) as u64;
                         assert!(loads.iter().all(|load| *load <= most), "{loads:?}");
                     }
                     home
@@ -966,7 +1030,34 @@ mod tests {
                 scope.spawn(|| home.enter_room(&mut None, RoomRole::Seat));
             }
         });
-        assert_eq!(loads(), [2; 4], "two rooms each");
+        assert_eq!(loads(), [2 * 13; 4], "two rooms each");
+    }
+
+    /// Small rooms fill the gap that one more large room leaves between two
+    /// cores, by CPU time and not by the messages alone.
+    #[test]
+    fn a_large_room_does_not_keep_too_many_small_rooms_away() {
+        let cores = TestCores::start(2);
+        let (mut large, mut homes) = (None, Vec::new());
+        for _ in 0..32 {
+            let home = cores.home(0);
+            home.enter_room(&mut large, RoomRole::Seat);
+            homes.push(home);
+        }
+        let mut pairs = [0_u32; 2];
+        for _ in 0..200 {
+            let mut room = None;
+            for _ in 0..2 {
+                let home = cores.home(0);
+                home.enter_room(&mut room, RoomRole::Seat);
+                homes.push(home);
+            }
+            let core = homes.last().expect("a home").core();
+            pairs[usize::from(core == cores.core(1))] += 1;
+        }
+        // The room of 32 needs the CPU time of about 45 pairs.
+        let ahead = pairs[1] - pairs[0];
+        assert!((40..=60).contains(&ahead), "{pairs:?}");
     }
 
     #[test]
@@ -990,26 +1081,26 @@ mod tests {
         let (mut big, mut small, mut next) = (None, None, None);
         // All cores are free, so the first room stays where its player is.
         let big_players = enter(&mut big, 4);
-        assert_eq!((load(0), load(1), load(2)), (0, 16, 0));
+        assert_eq!((load(0), load(1), load(2)), (0, 64, 0));
         let small_players = enter(&mut small, 2);
-        assert_eq!((load(0), load(1), load(2)), (4, 16, 0));
+        assert_eq!((load(0), load(1), load(2)), (28, 64, 0));
         assert!(small_players
             .iter()
             .all(|home| home.core() == cores.core(0)));
 
         // One of the big room's players opens a room. The player does not
-        // count for the old room any more, but 9 is still more than 0.
+        // count for the old room any more, but 45 is still more than 0.
         big_players[0].enter_room(&mut next, RoomRole::Seat);
         assert_eq!(big_players[0].core(), cores.core(2));
-        assert_eq!((load(0), load(1), load(2)), (4, 9, 1));
+        assert_eq!((load(0), load(1), load(2)), (28, 45, 13));
         big_players[0].enter_room(&mut next, RoomRole::Seat);
-        assert_eq!(load(2), 1, "the same room counts a player once");
+        assert_eq!(load(2), 13, "the same room counts a player once");
 
         // A player that leaves stays on its core, without a room.
         big_players[0].leave_room();
         assert_eq!(big_players[0].core(), cores.core(2));
         drop(small_players);
-        assert_eq!((load(0), load(1), load(2)), (0, 9, 0));
+        assert_eq!((load(0), load(1), load(2)), (0, 45, 0));
         drop(big_players);
         assert_eq!((load(0), load(1), load(2)), (0, 0, 0));
     }

@@ -1843,7 +1843,7 @@ async fn every_change_of_the_room_also_changes_the_core() {
         assert_eq!((home.core(), home.room_core()), (core, Some(core)));
     }
     let loads = || [first, second].map(|core| runtimes.relay_load(core).unwrap());
-    assert_eq!(loads(), [1, 1]);
+    assert_eq!(loads(), [13, 13]);
 
     let a = PlayerId::from_u128(1);
     let home = connect(a).await;
@@ -1851,12 +1851,12 @@ async fn every_change_of_the_room_also_changes_the_core() {
         .prepare_client_to_room(&a, other_room)
         .expect("prepared");
     assert_eq!((home.core(), home.room_core()), (second, Some(second)));
-    assert_eq!(loads(), [1, 4]);
+    assert_eq!(loads(), [13, 28]);
     assert!(manager
         .rollback_prepared_room_assignment(&a, other_room, stamp.epoch)
         .is_some());
     assert_eq!(home.room_core(), None, "an undone join");
-    assert_eq!(loads(), [1, 1]);
+    assert_eq!(loads(), [13, 13]);
 
     manager.assign_client_to_room(&a, room).await;
     assert_eq!((home.core(), home.room_core()), (first, Some(first)));
@@ -1866,14 +1866,14 @@ async fn every_change_of_the_room_also_changes_the_core() {
     assert_eq!((home.core(), home.room_core()), (second, Some(second)));
     assert!(manager.restore_uncommitted_room_assignment(&a, prepared));
     assert_eq!((home.core(), home.room_core()), (first, Some(first)));
-    assert_eq!(loads(), [4, 1]);
+    assert_eq!(loads(), [28, 13]);
 
     let tail = manager
         .clear_room_assignment_with_tail(&a, &room)
         .expect("leaves")
         .1;
     assert_eq!(home.room_core(), None, "a left room");
-    assert_eq!(loads(), [1, 1]);
+    assert_eq!(loads(), [13, 13]);
 
     // The player returns on another socket, and then the server undoes that.
     assert!(manager
@@ -1894,13 +1894,13 @@ async fn every_change_of_the_room_also_changes_the_core() {
     let home = connect(watcher).await;
     manager.follow_spectated_room_core(&watcher, other_room);
     assert_eq!((home.core(), home.room_core()), (second, Some(second)));
-    assert_eq!(loads(), [1, 2], "one seat, one spectator");
+    assert_eq!(loads(), [13, 26], "one seat, one spectator");
     manager.advance_delivery_generation(&watcher).await;
     assert_eq!(home.room_core(), None, "a spectator that left");
     manager.follow_spectated_room_core(&watcher, other_room);
     manager.rollback_delivery_generation(&watcher).await;
     assert_eq!(home.room_core(), None, "an undone spectator join");
-    assert_eq!(loads(), [1, 1]);
+    assert_eq!(loads(), [13, 13]);
 
     // A spectator can come to a room before its first seat here.
     let new_room = RoomId::from_u128(92);

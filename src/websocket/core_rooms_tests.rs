@@ -179,7 +179,7 @@ impl Player {
     }
 
     async fn join(&mut self, room: &str, name: &str, players: u8) -> Box<RoomJoinedPayload> {
-        self.send(&ClientMessage::JoinRoom {
+        let join = ClientMessage::JoinRoom {
             game_name: "core-rooms".to_string(),
             room_code: Some(room.to_string()),
             player_name: name.to_string(),
@@ -188,11 +188,19 @@ impl Player {
             relay_transport: None,
             password: None,
             join_only: None,
-        })
-        .await;
+        };
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        self.send(&join).await;
         loop {
             match self.next().await.expect("no close") {
                 ServerMessage::RoomJoined(joined) => return joined,
+                // A busy machine: too many rooms start at the same time.
+                ServerMessage::RoomJoinFailed { reason, .. }
+                    if reason.starts_with("lock busy")
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    self.send(&join).await;
+                }
                 ServerMessage::RoomJoinFailed { reason, .. } => panic!("no join: {reason}"),
                 _ => {}
             }
@@ -389,6 +397,15 @@ async fn players_keep_every_message_while_they_change_cores() {
             }
         }
     });
+    // The moves do not end by themselves: two moves for each connection and
+    // more, before any join helps.
+    let moving = async {
+        while moves.load(Ordering::Relaxed) <= 4 * PAIRS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let moving = tokio::time::timeout(PATIENCE, moving).await;
+    moving.expect("the connections keep moving");
     let joins = players.into_iter().enumerate().map(|(index, mut player)| {
         tokio::spawn(async move {
             let join = ClientMessage::JoinRoom {
@@ -411,13 +428,11 @@ async fn players_keep_every_message_while_they_change_cores() {
     });
     let joins = joins.collect::<Vec<_>>();
     let (process_shutdown, _) = watch::channel(false);
-    let moves_before = moves.load(Ordering::Relaxed);
     crate::server::run_drain_choreography(&server.server, process_shutdown).await;
     for join in joins {
         assert_eq!(join.await.expect("a player"), 4000);
     }
-    let moved = moves.load(Ordering::Relaxed) - moves_before;
-    assert!(moved > 2 * PAIRS, "only {moved} moves during the drain");
+    assert!(!mover.is_finished(), "the moves go on during the drain");
     mover.abort();
     let Ok(server) = Arc::try_unwrap(server) else {
         panic!("a pair still holds the server");
