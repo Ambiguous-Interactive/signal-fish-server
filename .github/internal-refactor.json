@@ -1,11 +1,26 @@
 {
-  "base": "444033e6fc74cbcc31876bad1beea51bcaa257cc",
-  "reason": "Register the idle_connection_footprint test (#2019), which has its own main function because it measures the process-global allocator. The release binary, dependencies, protocol, and runtime behavior do not change.",
+  "base": "7ad6401beba306bf8f52d868d7a4f170291b0be3",
+  "reason": "Add the parts that move a live connection between per-core runtimes, behind the core-runtimes Cargo feature (#2126). The feature is off by default and nothing uses the parts yet. Without the feature, the release binary has the same machine code and constants.",
   "files": [
     {
       "path": "Cargo.toml",
-      "before": "e7099c2bdcb42b60dc1f22e5738e68250bbe12a9",
-      "after": "b878ebd949fddd5ce5d8fe9ac549f18d8fff1b61"
+      "before": "b878ebd949fddd5ce5d8fe9ac549f18d8fff1b61",
+      "after": "f1637955211601135fecbfc02257981452bd7429"
+    },
+    {
+      "path": "src/websocket/core_home.rs",
+      "before": null,
+      "after": "26928cb63cfb3de9e40857d887125c82119c718d"
+    },
+    {
+      "path": "src/websocket/mod.rs",
+      "before": "80cc72e70f3b49a55927125a737762d901d53239",
+      "after": "cd708ab16f9245767c845826a87b48305a36092f"
+    },
+    {
+      "path": "src/websocket/socket_io.rs",
+      "before": "25952af55579a1e4aec4441cd495d99f2f1ef1a3",
+      "after": "f190554076d50e277e2234cdea0a81f80872a113"
     }
   ]
 }
