@@ -597,28 +597,39 @@ Typical resource usage per instance:
 - **Memory**: 128-512 MB (depends on room count)
 - **Network**: Low bandwidth (WebSocket messages are small)
 
-Scale based on:
+### Measured Capacity
 
-- Active rooms per instance (recommend < 500)
-- Active players per instance (recommend < 2000)
-- Messages per second (recommend < 10000)
+One v0.17.0 server process (the release binary, with built-in TLS) held these numbers of rooms at the same time, with a 99th percentile delivery latency of 50 ms or less:
+
+| Rooms | t4g.micro (2 vCPUs, 1 GiB) | c7g.xlarge (4 vCPUs, 8 GiB) |
+| --- | --- | --- |
+| 2 players, captured browser play, `zstd_stream` | 1,287 | 3,872 |
+| 32 players, captured browser play, `zstd_stream` | 24 | 72 |
+| 64 players, 256-byte messages at 10 per second | 10 | 26 |
+| 128 players, 256-byte messages at 10 per second | 2 | 5 |
+| 8-player lobbies that start at different times, one 256-byte message per player per second | 2,594 | 10,564 |
+| 2 players, near idle | 14,230 | Not measured |
+
+- These are the highest counts that passed, so plan for fewer rooms. Your message sizes and rates decide your own limit: run a load test.
+- The t4g.micro used the interrupt moderation setting in the next section.
+- **Network limit of the t4g.micro.** Its sustained rate is about 64 Mbit/s in each direction, and a higher rate is possible only for a short time. At the sustained rate, it holds
+  10 of the 32-player rooms, 532 of the lobbies, and none of the 64-player or 128-player rooms. The 2-player counts stay below the network limit.
+- The default limits stop a server before some of these counts: `security.max_connections` and `server.max_rooms` are 10,000, `server.max_rooms_per_game` is 1,000, and
+  `protocol.max_players_limit` is 100. Raise them for a host that has the capacity.
 
 ### Memory per Connection and Host Network Settings
 
-Measured on an AWS t4g.micro (2 vCPUs, 1 GiB):
+Measured on an AWS t4g.micro (2 vCPUs, 1 GiB) with v0.17.0:
 
-- From the release after v0.16.3, each added WebSocket connection grows the server's RSS by about 36 KB while it is open, even when its room sends no
-  game data (v0.16.3 and earlier: about 84 KB). Both figures are the growth between two connection counts. With the server's base memory, the average
-  at 7,505 open connections is 41 KB per connection (86 KB before). When connections close, the server keeps a record of each player for reconnection, which adds about 5.5 KB
-  per connection until the record expires. Kernel socket memory, the process's base memory and the operating system come on top.
-- On the t4g.micro (931 MB), near-idle rooms held 13,284 connections at 520 MB of server RSS, and 591 MB after they closed. At 14,608 connections the
-  server's RSS reached 665 MB after the close, and the host stalled. So set `security.max_connections` to about 12,000 on a t4g.micro: about 475 MB of
-  RSS with every connection open, and about 540 MB after they all close. For v0.16.3 and earlier, use about 7,000: the host ran out of memory at 7,750
-  connections. The default (10,000) is above what a 1 GiB host holds with those versions.
-- `security.max_connections` limits open connections, not reconnection records. Each player that disconnects keeps a record for
-  `server.reconnection_window` (300 s by default), and the number of records has no limit. So players who connect and disconnect again within one
-  window add about 5.5 KB each, on top of the open connections. On a t4g.micro, keep the server's RSS with the records of every disconnect in one window
-  at or below about 600 MB, the highest that held. A shorter window holds fewer records.
+- **Near-idle connections.** The server held 28,460 connections with 495 MiB of RSS plus kernel socket memory, or about 18 KiB per connection. At 31,306 connections it reached the
+  640 MiB memory limit of the test. v0.16.3 and earlier use about 86 KiB per connection.
+- **Active play.** A connection in a room that sends game data uses more: 25 KiB in 2-player rooms, and up to 97 KiB in 128-player rooms. In those rooms the CPU or the network is the
+  limit before the memory.
+- **After connections close.** The server keeps a record of each player for reconnection, for `server.reconnection_window` (300 s by default). `security.max_connections` does not limit
+  the number of records. A record and its room use about 3.2 KB of heap for each player, so players who connect and disconnect again within one window add to the memory of the open
+  connections. A shorter window holds fewer records.
+- **Limit to set.** Set `security.max_connections` to about 20,000 on a t4g.micro. That is about 350 MiB with every connection open, and leaves memory for the operating system, for
+  reconnection records and for bursts of messages. For v0.16.3 and earlier, use about 7,000: the host ran out of memory at 7,750 connections, which is below the default of 10,000.
 - On another host, measure two things at a known connection count: the server's RSS plus kernel socket memory with the connections open, and the
   server's RSS after they close, with the records of a full window. Set the cap so that both fit in host memory.
 - On AWS instances with the ENA network driver, fixed interrupt moderation can let a small host serve more rooms. In a replay of captured browser play with the
