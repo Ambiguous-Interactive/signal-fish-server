@@ -206,6 +206,10 @@ cargo build --features tls
 # C compiler). Select it with security.transport.tls.crypto_provider=aws-lc-rs.
 cargo build --features tls-aws-lc-rs
 
+# One runtime and one listener for each CPU (experiment #2021; Linux only).
+# Turn it on with server.core_runtimes=true.
+cargo build --features core-runtimes
+
 # Legacy full-mesh mode (UNAUTHENTICATED, unguarded; local interop testing only,
 # never expose to the public internet)
 cargo build --features legacy-fullmesh

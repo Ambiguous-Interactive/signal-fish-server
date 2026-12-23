@@ -117,15 +117,21 @@ impl<T> CountingIo<T> {
     }
 }
 
+impl CountingIo<tokio::net::TcpStream> {
+    /// Wrap a stream that the current runtime accepted.
+    pub(crate) fn accepted(stream: tokio::net::TcpStream) -> Self {
+        #[cfg(all(feature = "core-runtimes", unix))]
+        return Self::following_core(stream);
+        #[cfg(not(all(feature = "core-runtimes", unix)))]
+        return Self::new(stream);
+    }
+}
+
 #[cfg(all(feature = "core-runtimes", unix))]
 impl CountingIo<tokio::net::TcpStream> {
     /// Wrap a stream that a per-core runtime accepted, so that it can follow
     /// its connection to another core. Off a per-core runtime, the stream
     /// stays where it is.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the accept paths (#2127) use it")
-    )]
     pub(crate) fn following_core(stream: tokio::net::TcpStream) -> Self {
         let mut io = Self::new(stream);
         io.driver = core_home::current_core().map(|core| DriverCore {

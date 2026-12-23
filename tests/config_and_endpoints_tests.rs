@@ -240,6 +240,11 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
         default: Some("null"),
     },
     ConfigReferenceRow {
+        env: "SIGNAL_FISH__SERVER__CORE_RUNTIMES",
+        path: "server.core_runtimes",
+        default: Some("false"),
+    },
+    ConfigReferenceRow {
         env: "SIGNAL_FISH__RATE_LIMIT__MAX_ROOM_CREATIONS",
         path: "rate_limit.max_room_creations",
         default: Some("5"),

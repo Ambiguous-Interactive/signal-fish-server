@@ -79,12 +79,51 @@ pub fn bind_tcp_listener(
     addr: SocketAddr,
     socket_send_buffer_bytes: u32,
 ) -> std::io::Result<TcpListener> {
+    listen_on(reusable_socket(addr)?, addr, socket_send_buffer_bytes)
+}
+
+/// Bind `count` listeners that share one port, as [`bind_tcp_listener`] does
+/// for one. The kernel spreads new connections over them.
+///
+/// Another server that already listens on the port is an error, also when it
+/// shares its port in the same way.
+#[cfg(all(feature = "core-runtimes", unix))]
+pub fn bind_shared_tcp_listeners(
+    addr: SocketAddr,
+    socket_send_buffer_bytes: u32,
+    count: std::num::NonZeroUsize,
+) -> std::io::Result<Vec<std::net::TcpListener>> {
+    // The kernel lets two servers of one user share a port, and would then
+    // split the connections between them. A socket that does not share its
+    // port still sees the other server. This also picks the port for port 0.
+    let probe = reusable_socket(addr)?;
+    probe.bind(addr)?;
+    let addr = probe.local_addr()?;
+    drop(probe);
+    (0..count.get())
+        .map(|_| {
+            let socket = reusable_socket(addr)?;
+            socket.set_reuseport(true)?;
+            listen_on(socket, addr, socket_send_buffer_bytes)?.into_std()
+        })
+        .collect()
+}
+
+fn reusable_socket(addr: SocketAddr) -> std::io::Result<TcpSocket> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
+    Ok(socket)
+}
+
+fn listen_on(
+    socket: TcpSocket,
+    addr: SocketAddr,
+    socket_send_buffer_bytes: u32,
+) -> std::io::Result<TcpListener> {
     if socket_send_buffer_bytes > 0 {
         socket.set_send_buffer_size(socket_send_buffer_bytes)?;
     }
@@ -256,7 +295,7 @@ pub async fn serve_with_http_header_deadline(
 
                     tokio::pin!(connection_shutdown);
                     let conn = builder.serve_connection_with_upgrades(
-                        TokioIo::new(super::CountingIo::new(stream)),
+                        TokioIo::new(super::CountingIo::accepted(stream)),
                         hyper_service,
                     );
                     tokio::pin!(conn);
@@ -316,7 +355,7 @@ impl<S> axum_server::accept::Accept<TcpStream, S> for ConfiguredAcceptor {
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         configure_accepted_socket(&stream);
-        std::future::ready(Ok((super::CountingIo::new(stream), service)))
+        std::future::ready(Ok((super::CountingIo::accepted(stream), service)))
     }
 }
 

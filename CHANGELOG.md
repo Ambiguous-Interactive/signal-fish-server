@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The experimental `core-runtimes` Cargo feature and the new `server.core_runtimes` setting (`false` by default) run one runtime with its own listener for each CPU, on
+  Linux only. A binary without the feature refuses the setting at startup, and release artifacts do not enable the feature (#2021).
+
 ### Changed
 
 - The deployment guide has measured room counts for v0.17.0 on two AWS hosts, and its memory figures now match v0.17.0: about 18 KiB per near-idle connection, and a

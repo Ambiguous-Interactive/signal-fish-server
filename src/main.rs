@@ -545,23 +545,143 @@ async fn main() -> anyhow::Result<()> {
     // future open forever, hanging the process after a *successful* drain.
     let post_drain_settle_budget = websocket::registered_connection_shutdown_settle_timeout();
 
+    let serve_loop = ServeLoop {
+        cfg: Arc::clone(&cfg),
+        make_service,
+        #[cfg(feature = "tls")]
+        tls_config,
+        shutdown_rx: shutdown_rx.clone(),
+        drain_done_rx,
+        post_drain_settle_budget,
+    };
+
+    #[cfg(all(feature = "core-runtimes", unix))]
+    if cfg.server.core_runtimes {
+        let count = std::thread::available_parallelism()
+            .map_err(|error| anyhow::anyhow!("cannot count the CPUs: {error}"))?;
+        let listeners = websocket::bind_shared_tcp_listeners(
+            addr,
+            cfg.websocket.socket_send_buffer_bytes,
+            count,
+        )?;
+        let mut cores = websocket::CoreThreads::start(listeners, move |listener| {
+            serve_loop.clone().run(listener)
+        })
+        .await?;
+        log_server_started(addr, &cfg);
+        tracing::info!(count, "Each CPU has its own runtime and listener");
+        let serve_result = cores.served().await;
+        // The drain closes the connections, whose tasks run on the cores.
+        let finished =
+            finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task)
+                .await;
+        cores.stop().await;
+        finished?;
+        return serve_result;
+    }
+
+    let listener = websocket::bind_tcp_listener(addr, cfg.websocket.socket_send_buffer_bytes)?;
+    log_server_started(addr, &cfg);
+    let serve_result = serve_loop.run(listener).await;
+    finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task).await?;
+    serve_result
+}
+
+/// Log "started" only after the bind and TLS setup have actually succeeded: a
+/// log scraper reading an earlier line would see a successful start that never
+/// happened whenever the port was taken or the material invalid.
+fn log_server_started(addr: SocketAddr, cfg: &config::Config) {
+    if cfg.security.transport.tls.enabled {
+        tracing::info!(
+            %addr,
+            client_auth = ?cfg.security.transport.tls.client_auth,
+            "Server started over HTTPS with TLS enabled - Enhanced protocol: /v2/ws, Metrics: /v1/metrics"
+        );
+    } else {
+        tracing::info!(
+            %addr,
+            cors_origins = %cfg.security.cors_origins,
+            http_header_read_timeout_secs = cfg.websocket.http_header_read_timeout_secs,
+            "Server started over HTTP - Enhanced protocol: /v2/ws, Metrics: /v1/metrics"
+        );
+    }
+}
+
+/// What one listener's serve loop needs. With one runtime for each CPU, every
+/// runtime runs its own loop.
+#[derive(Clone)]
+struct ServeLoop {
+    cfg: Arc<config::Config>,
+    make_service: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<Router, SocketAddr>,
     #[cfg(feature = "tls")]
-    if let Some(tls_config) = tls_config {
+    tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
+    shutdown_rx: watch::Receiver<bool>,
+    drain_done_rx: watch::Receiver<bool>,
+    post_drain_settle_budget: std::time::Duration,
+}
+
+impl ServeLoop {
+    /// Serve the listener's connections on the current runtime until the
+    /// drain ends.
+    async fn run(self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+        #[cfg(feature = "tls")]
+        if let Some(tls_config) = self.tls_config.clone() {
+            return self.run_tls(listener, tls_config).await;
+        }
+        self.run_plain(listener).await
+    }
+
+    /// Serve over plain TCP (typically behind a reverse proxy).
+    ///
+    /// Accepted sockets are configured for low-latency relay (#197), and the
+    /// HTTP header-read deadline is armed explicitly: axum::serve leaves
+    /// hyper's Timer unset, silently disabling hyper's header-read timeout
+    /// (issue #518).
+    async fn run_plain(self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+        let timeouts = websocket::HttpServeTimeouts::production(std::time::Duration::from_secs(
+            self.cfg.websocket.http_header_read_timeout_secs,
+        ));
+        let settle_budget = self.post_drain_settle_budget;
+        let serve_result = serve_with_post_drain_bound(
+            websocket::serve_with_http_header_deadline(
+                listener,
+                self.make_service,
+                timeouts,
+                self.shutdown_rx,
+            ),
+            self.drain_done_rx,
+            settle_budget,
+        )
+        .await;
+        match serve_result {
+            Some(result) => result.map_err(|error| anyhow::anyhow!("server error: {error}")),
+            None => anyhow::bail!(
+                "forced exit: HTTP connections did not close within {settle_budget:?} \
+                 after the drain completed"
+            ),
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    async fn run_tls(
+        self,
+        listener: tokio::net::TcpListener,
+        tls_config: axum_server::tls_rustls::RustlsConfig,
+    ) -> anyhow::Result<()> {
         let tls_handle = axum_server::Handle::new();
-        let listener = websocket::bind_tcp_listener(addr, cfg.websocket.socket_send_buffer_bytes)?;
         let listener = tls_listener::DrainableTlsListener::new(
             listener,
-            shutdown_rx.clone(),
-            drain_done_rx,
+            self.shutdown_rx,
+            self.drain_done_rx,
             tls_handle.clone(),
-            post_drain_settle_budget,
+            self.post_drain_settle_budget,
         )?;
         let mut server = axum_server::Server::from_listener(listener)
             // Disable Nagle on the raw TCP stream before the TLS handshake (#197).
             .acceptor(signal_fish_server::security::BuiltInTlsAcceptor::new(
                 websocket::ConfiguredAcceptor,
                 tls_config,
-                cfg.security.transport.tls.lean_buffers,
+                self.cfg.security.transport.tls.lean_buffers,
             ))
             .handle(tls_handle);
         // Arm the pre-upgrade header-read deadline on the TLS path too:
@@ -578,7 +698,7 @@ async fn main() -> anyhow::Result<()> {
                 .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(std::time::Duration::from_secs(
-                    cfg.websocket.http_header_read_timeout_secs,
+                    self.cfg.websocket.http_header_read_timeout_secs,
                 ));
             // Keep-alive mirrors the plain path (routes.rs): h2 has no header
             // deadline, so parked pre-upgrade h2 connections are reaped by the
@@ -593,61 +713,9 @@ async fn main() -> anyhow::Result<()> {
                 .keep_alive_interval(Some(websocket::H2_KEEP_ALIVE_INTERVAL))
                 .keep_alive_timeout(websocket::H2_KEEP_ALIVE_TIMEOUT);
         }
-        // Log "started" only after the bind and TLS setup have actually
-        // succeeded: a log scraper reading the earlier placement would see a
-        // successful start that never happened whenever the port was taken or
-        // the material invalid. The plain path below already had this order.
-        tracing::info!(
-            %addr,
-            client_auth = ?cfg.security.transport.tls.client_auth,
-            "Server started over HTTPS with TLS enabled - Enhanced protocol: /v2/ws, Metrics: /v1/metrics"
-        );
-        let serve_result = server.serve(make_service).await;
-
-        finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task).await?;
-        serve_result?;
-
-        return Ok(());
+        server.serve(self.make_service).await?;
+        Ok(())
     }
-
-    // Start the server over plain TCP (typically behind a reverse proxy).
-    // Accepted sockets are configured for low-latency relay (#197), and the
-    // HTTP header-read deadline is armed explicitly: axum::serve leaves
-    // hyper's Timer unset, silently disabling hyper's header-read timeout
-    // (issue #518).
-    let listener = websocket::bind_tcp_listener(addr, cfg.websocket.socket_send_buffer_bytes)?;
-    let timeouts = websocket::HttpServeTimeouts::production(std::time::Duration::from_secs(
-        cfg.websocket.http_header_read_timeout_secs,
-    ));
-    tracing::info!(
-        %addr,
-        cors_origins = %cfg.security.cors_origins,
-        http_header_read_timeout_secs = cfg.websocket.http_header_read_timeout_secs,
-        "Server started over HTTP - Enhanced protocol: /v2/ws, Metrics: /v1/metrics"
-    );
-
-    let serve_result = serve_with_post_drain_bound(
-        websocket::serve_with_http_header_deadline(
-            listener,
-            make_service,
-            timeouts,
-            shutdown_rx.clone(),
-        ),
-        drain_done_rx,
-        post_drain_settle_budget,
-    )
-    .await;
-
-    finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task).await?;
-    match serve_result {
-        Some(result) => result.map_err(|error| anyhow::anyhow!("server error: {error}"))?,
-        None => anyhow::bail!(
-            "forced exit: HTTP connections did not close within {post_drain_settle_budget:?} \
-             after the drain completed"
-        ),
-    }
-
-    Ok(())
 }
 
 /// Resolves once the drain choreography has **completed** — or its task has
