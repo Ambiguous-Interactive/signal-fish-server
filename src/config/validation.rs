@@ -2157,11 +2157,11 @@ mod tests {
         config.security.max_outbound_message_size = 2 * 1024 * 1024;
         config.security.max_connection_info_bytes = 65_536;
         let err = validate_config_security(&config).expect_err(
-            "65536-byte entries x the 100-player ceiling must exceed a 2 MiB outbound cap",
+            "65536-byte entries x the 128-player ceiling must exceed a 2 MiB outbound cap",
         );
         assert!(
             err.to_string()
-                .contains("can produce a roster payload of 6553600 bytes"),
+                .contains("can produce a roster payload of 8388608 bytes"),
             "error must state the aggregate it rejects: {err}"
         );
     }
@@ -2564,7 +2564,7 @@ mod tests {
             assert_eq!(data["supports_authority"], false);
             assert_eq!(data["is_authority"], false);
             assert_eq!(player["is_authority"], false);
-            assert_eq!(data["max_players"], 100);
+            assert_eq!(data["max_players"], 128);
             assert_eq!(data["lobby_state"], "finalized");
             assert_eq!(
                 message.to_string().len(),

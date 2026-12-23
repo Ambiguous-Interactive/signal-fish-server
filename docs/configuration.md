@@ -53,7 +53,7 @@ SIGNAL_FISH__SERVER__DEFAULT_MAX_PLAYERS=16 cargo run
 
 {
   "server": {
-    "max_rooms_per_game": 1000,
+    "max_rooms_per_game": 5000,
     "max_rooms": 10000,
     "empty_room_timeout": 300,
     "inactive_room_timeout": 3600
@@ -114,7 +114,7 @@ Complete reference of all configuration options with environment variable overri
 | `SIGNAL_FISH__SERVER__PING_TIMEOUT` | `server.ping_timeout` | `30` | Seconds before a silent client is dropped (`0` disables the activity reaper) |
 | `SIGNAL_FISH__SERVER__ROOM_CLEANUP_INTERVAL` | `server.room_cleanup_interval` | `60` | Seconds between room cleanup sweeps (must be > 0) |
 | `SIGNAL_FISH__SERVER__DRAIN_GRACE_SECS` | `server.drain_grace_secs` | `30` | Seconds between shutdown drain start and forced close `4000`; `0` closes immediately |
-| `SIGNAL_FISH__SERVER__MAX_ROOMS_PER_GAME` | `server.max_rooms_per_game` | `1000` | Max rooms allowed per game name (must be > 0) |
+| `SIGNAL_FISH__SERVER__MAX_ROOMS_PER_GAME` | `server.max_rooms_per_game` | `5000` | Max rooms allowed per game name (must be > 0) |
 | `SIGNAL_FISH__SERVER__MAX_ROOMS` | `server.max_rooms` | `10000` | Server-wide ceiling on total live rooms across every game name (must be > 0) |
 | `SIGNAL_FISH__SERVER__EMPTY_ROOM_TIMEOUT` | `server.empty_room_timeout` | `300` | Seconds before an empty room is removed |
 | `SIGNAL_FISH__SERVER__INACTIVE_ROOM_TIMEOUT` | `server.inactive_room_timeout` | `3600` | Seconds before an inactive room is removed and assigned clients close with `4005 room_inactive` |
@@ -137,7 +137,7 @@ Complete reference of all configuration options with environment variable overri
 | `SIGNAL_FISH__PROTOCOL__MAX_GAME_NAME_LENGTH` | `protocol.max_game_name_length` | `64` | Max bytes (UTF-8) in a game name (must be > 0) |
 | `SIGNAL_FISH__PROTOCOL__ROOM_CODE_LENGTH` | `protocol.room_code_length` | `6` | Nonzero generated-code length; code and minimum room envelopes must fit both frame caps |
 | `SIGNAL_FISH__PROTOCOL__MAX_PLAYER_NAME_LENGTH` | `protocol.max_player_name_length` | `32` | Max bytes (UTF-8) in a player name (must be > 0) |
-| `SIGNAL_FISH__PROTOCOL__MAX_PLAYERS_LIMIT` | `protocol.max_players_limit` | `100` | Hard ceiling on players per room (must be > 0) |
+| `SIGNAL_FISH__PROTOCOL__MAX_PLAYERS_LIMIT` | `protocol.max_players_limit` | `128` | Hard ceiling on players per room (must be > 0) |
 | `SIGNAL_FISH__PROTOCOL__ENABLE_MESSAGE_PACK_GAME_DATA` | `protocol.enable_message_pack_game_data` | `true` | Enable MessagePack game-data frames |
 | `SIGNAL_FISH__PROTOCOL__ENABLE_RKYV_GAME_DATA` | `protocol.enable_rkyv_game_data` | `false` | Negotiate opaque rkyv game-data frames (issue #627) |
 | `SIGNAL_FISH__PROTOCOL__ENABLE_PROTOBUF_GAME_DATA` | `protocol.enable_protobuf_game_data` | `false` | Negotiate opaque protobuf game-data frames (issue #627) |
@@ -171,7 +171,7 @@ Complete reference of all configuration options with environment variable overri
 | `SIGNAL_FISH__SECURITY__MAX_CONNECTION_INFO_BYTES` | `security.max_connection_info_bytes` | `8192` | Max serialized size in bytes of one `ProvideConnectionInfo` peer-metadata entry (must be > 0, ≤ `max_message_size`, and its product with `max_players_limit` must not exceed `max_outbound_message_size`) |
 | `SIGNAL_FISH__SECURITY__MAX_GAME_DATA_BYTES` | `security.max_game_data_bytes` | (absent) | Optional per-encoding game-data payload ceilings, given as a JSON object keyed by encoding (`json`, `message_pack`, `rkyv`, `protobuf`), e.g. `{"rkyv":32768}`. Each cap must be > 0 and ≤ `max_message_size`; unlisted encodings keep the `max_message_size` cap. Absent keeps the default behavior |
 | `SIGNAL_FISH__SECURITY__MAX_CONNECTIONS_PER_IP` | `security.max_connections_per_ip` | `64` | Max concurrent connections from one IP. A fully seated room registers every seat (players plus the auto-derived 2× spectator capacity) from its source IP, so this must cover a full NAT/LAN roster with reconnect churn headroom: the documented 16-player use case needs 48 seats. Must be > 0 — a zero cap rejects every registration; must not exceed `max_connections` |
-| `SIGNAL_FISH__SECURITY__MAX_CONNECTIONS` | `security.max_connections` | `10000` | Max concurrent connections server-wide, regardless of how many distinct IPs are in use (must be > 0 — a zero cap rejects every registration) |
+| `SIGNAL_FISH__SECURITY__MAX_CONNECTIONS` | `security.max_connections` | `20000` | Max concurrent connections server-wide, regardless of how many distinct IPs are in use (must be > 0 — a zero cap rejects every registration) |
 | `SIGNAL_FISH__SECURITY__TRANSPORT__TLS__ENABLED` | `security.transport.tls.enabled` | `false` | Enable built-in TLS listener |
 | `SIGNAL_FISH__SECURITY__TRANSPORT__TLS__CERTIFICATE_PATH` | `security.transport.tls.certificate_path` | `null` | Path to PEM certificate chain |
 | `SIGNAL_FISH__SECURITY__TRANSPORT__TLS__PRIVATE_KEY_PATH` | `security.transport.tls.private_key_path` | `null` | Path to PEM private key |
@@ -283,7 +283,7 @@ available independently.
     "cors_origins": "https://yourgame.com",
     "enforce_app_id_allowlist": true,
     "max_connections_per_ip": 64,
-    "max_connections": 10000
+    "max_connections": 20000
   }
 }
 
@@ -329,7 +329,7 @@ count across a boundary). This is distinct from the per-application handshake li
     "max_game_name_length": 64,
     "room_code_length": 6,
     "max_player_name_length": 32,
-    "max_players_limit": 100,
+    "max_players_limit": 128,
     "enable_message_pack_game_data": true,
     "enable_rkyv_game_data": false,
     "enable_protobuf_game_data": false,

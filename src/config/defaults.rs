@@ -43,8 +43,14 @@ pub const fn default_drain_grace_secs() -> u64 {
     30
 }
 
+/// Default cap on live rooms with one game name.
+///
+/// 5,000: a server with one game must not stop below its measured capacity.
+/// The highest measured count of active 2-player rooms is 4,065, on a
+/// c7g.xlarge (#2014). Half of the server-wide ceiling, so that one game name
+/// cannot take every room.
 pub const fn default_max_rooms_per_game() -> usize {
-    1000
+    5_000
 }
 
 /// Per-connection inbound error-reply budget per 60-second window
@@ -61,8 +67,8 @@ pub const fn default_max_inbound_error_replies() -> u32 {
 /// Server-wide live-room ceiling across every game name (issue #518). In
 /// open/allowlist-disabled mode an attacker can mint arbitrarily many game
 /// names, so the per-game cap alone bounds total rooms only by memory. 10,000
-/// matches the default server-wide connection ceiling scale: generous for
-/// honest deployments, bounded for hostile ones.
+/// is the default connection ceiling in rooms of two: generous for honest
+/// deployments, bounded for hostile ones.
 pub const fn default_max_rooms() -> usize {
     10_000
 }
@@ -154,8 +160,10 @@ pub const fn default_max_player_name_length() -> usize {
     32
 }
 
+/// Default ceiling on the players of one room: 128, the largest measured room
+/// (#2014).
 pub const fn default_max_players_limit() -> u8 {
-    100
+    128
 }
 
 pub const fn default_enable_message_pack_game_data() -> bool {
@@ -355,7 +363,7 @@ pub const fn default_max_signal_bytes() -> usize {
 /// the aggregate payload past `security.max_outbound_message_size`, closing
 /// every recipient with `1009 outbound_message_too_large` (issue #524). The
 /// default keeps the worst-case aggregate at default ceilings tiny:
-/// 8 KiB x `protocol.max_players_limit` (100) = 800 KiB, a fraction of the
+/// 8 KiB x `protocol.max_players_limit` (128) = 1 MiB, a fraction of the
 /// 8 MiB outbound cap.
 pub const fn default_max_connection_info_bytes() -> usize {
     8192 // 8KB
@@ -371,21 +379,24 @@ pub const fn default_max_connection_info_bytes() -> usize {
 /// LAN-party/office NAT use case (16 players + 32 spectators = 48) with
 /// reconnect headroom. (This is the connection limiter only; the number of
 /// players in a single room is bounded separately by that room's
-/// `max_players`, default 8, and the server-wide ceiling stays 10,000.)
+/// `max_players`, default 8, and the server-wide ceiling is
+/// [`default_max_connections`].)
 pub const fn default_max_connections_per_ip() -> usize {
     64
 }
 
-/// Default server-wide concurrent-connection ceiling (10,000).
+/// Default server-wide concurrent-connection ceiling (20,000).
 ///
 /// The per-IP cap bounds one source; total ownership is still multiplied by
 /// the number of distinct source IPs (a botnet or a large NAT pool can
-/// multiply it, issue #502 item 2). 10,000 concurrent connections is
-/// generous headroom above any demonstrated single-node session while
-/// bounding worst-case per-connection queue memory; operators serving more
-/// should raise it deliberately with capacity evidence.
+/// multiply it, issue #502 item 2). The smallest measured host sets the
+/// default: a t4g.micro (1 GiB) held 28,460 near-idle connections with 495 MiB
+/// of server memory (#2014 window 29). 20,000 are about 350 MiB there, which
+/// leaves memory for the operating system, for reconnection records and for
+/// queued messages. A c7g.xlarge (8 GiB) held 84,512, so operators of a larger
+/// host should raise it deliberately with capacity evidence.
 pub const fn default_max_connections() -> usize {
-    10_000
+    20_000
 }
 
 /// The built-in TLS listener holds no TLS buffer while a connection waits

@@ -5,7 +5,7 @@
     "ping_timeout": 30,
     "room_cleanup_interval": 60,
     "drain_grace_secs": 30,
-    "max_rooms_per_game": 1000,
+    "max_rooms_per_game": 5000,
     "max_rooms": 10000,
     "empty_room_timeout": 300,
     "inactive_room_timeout": 3600,
@@ -30,7 +30,7 @@
     "max_game_name_length": 64,
     "room_code_length": 6,
     "max_player_name_length": 32,
-    "max_players_limit": 100,
+    "max_players_limit": 128,
     "enable_message_pack_game_data": true,
     "enable_rkyv_game_data": false,
     "enable_protobuf_game_data": false,
@@ -55,7 +55,7 @@
     "max_signal_bytes": 16384,
     "max_game_data_bytes": {"rkyv": 32768, "protobuf": 32768},
     "max_connections_per_ip": 64,
-    "max_connections": 10000,
+    "max_connections": 20000,
     "transport": {
       "tls": {
         "enabled": false

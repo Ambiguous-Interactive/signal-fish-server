@@ -1358,7 +1358,7 @@ impl Default for ServerConfig {
             ping_timeout: Duration::from_secs(30),
             room_cleanup_interval: Duration::from_secs(60),
             drain_grace: Duration::from_secs(30),
-            max_rooms_per_game: 1000,
+            max_rooms_per_game: crate::config::defaults::default_max_rooms_per_game(),
             max_rooms: crate::config::defaults::default_max_rooms(),
             rate_limit_config: RateLimitConfig::default(),
             empty_room_timeout: Duration::from_secs(300),

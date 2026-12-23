@@ -117,7 +117,7 @@ secret rotation, and why TURN is self-hosted only.
     "default_max_players": 8,
     "ping_timeout": 30,
     "room_cleanup_interval": 60,
-    "max_rooms_per_game": 1000,
+    "max_rooms_per_game": 5000,
     "max_rooms": 10000,
     "empty_room_timeout": 180,
     "inactive_room_timeout": 1800,
@@ -144,7 +144,7 @@ secret rotation, and why TURN is self-hosted only.
     "max_message_size": 65536,
     "max_outbound_message_size": 8388608,
     "max_connections_per_ip": 64,
-    "max_connections": 10000
+    "max_connections": 20000
   },
   "websocket": {
     "enable_batching": true,
@@ -614,8 +614,8 @@ One v0.17.0 server process (the release binary, with built-in TLS) held these nu
 - The t4g.micro used the interrupt moderation setting in the next section.
 - **Network limit of the t4g.micro.** Its sustained rate is about 64 Mbit/s in each direction, and a higher rate is possible only for a short time. At the sustained rate, it holds
   10 of the 32-player rooms, 532 of the lobbies, and none of the 64-player or 128-player rooms. The 2-player counts stay below the network limit.
-- The default limits stop a server before some of these counts: `security.max_connections` and `server.max_rooms` are 10,000, `server.max_rooms_per_game` is 1,000, and
-  `protocol.max_players_limit` is 100. Raise them for a host that has the capacity.
+- The default limits stop a server before some of these counts: `security.max_connections` is 20,000, `server.max_rooms` is 10,000, and `server.max_rooms_per_game` is 5,000.
+  Raise them for a host that has the capacity.
 
 ### Memory per Connection and Host Network Settings
 
@@ -628,8 +628,9 @@ Measured on an AWS t4g.micro (2 vCPUs, 1 GiB) with v0.17.0:
 - **After connections close.** The server keeps a record of each player for reconnection, for `server.reconnection_window` (300 s by default). `security.max_connections` does not limit
   the number of records. A record and its room use about 3.2 KB of heap for each player, so players who connect and disconnect again within one window add to the memory of the open
   connections. A shorter window holds fewer records.
-- **Limit to set.** Set `security.max_connections` to about 20,000 on a t4g.micro. That is about 350 MiB with every connection open, and leaves memory for the operating system, for
-  reconnection records and for bursts of messages. For v0.16.3 and earlier, use about 7,000: the host ran out of memory at 7,750 connections, which is below the default of 10,000.
+- **Limit to set.** The default `security.max_connections` of 20,000 is for a host of this size. That is about 350 MiB with every connection open, and leaves memory for the operating
+  system, for reconnection records and for bursts of messages. On a smaller host, set a lower limit. For v0.16.3 and earlier, use about 7,000 on a t4g.micro: the host ran out of
+  memory at 7,750 connections, which is below the default of those versions (10,000).
 - **Open files.** Each connection uses one file descriptor, and many systems start a process with a limit of 1,024. Set the limit above `security.max_connections`, for example with
   `LimitNOFILE=` in a systemd unit, `--ulimit nofile=` in Docker, or `ulimit -n` in a shell. At the limit, open connections continue, but a new connection or health check gets no
   answer until another connection closes. The log then has `accept error` with `Too many open files`.

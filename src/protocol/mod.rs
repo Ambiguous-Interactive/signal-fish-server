@@ -236,7 +236,7 @@ mod tests {
 
         assert!(validate_max_players(4).is_ok());
         assert!(validate_max_players(0).is_err());
-        assert!(validate_max_players(101).is_err());
+        assert!(validate_max_players(129).is_err());
     }
 
     #[test]

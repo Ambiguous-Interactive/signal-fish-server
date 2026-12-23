@@ -828,7 +828,7 @@ async fn test_custom_protocol_config() {
         max_game_name_length: 32,   // Reduced from default 64
         room_code_length: 4,        // Reduced from default 6
         max_player_name_length: 16, // Reduced from default 32
-        max_players_limit: 4,       // Reduced from default 100
+        max_players_limit: 4,       // Reduced from default 128
         ..signal_fish_server::config::ProtocolConfig::default()
     };
 
