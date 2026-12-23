@@ -15,12 +15,14 @@
 //! the wakers in its old registration are gone. The move wakes every runner, so
 //! every child is polled at least once on the new core, and that poll leaves a
 //! new waker. This needs children that poll their I/O again on every poll, as
-//! plain awaits and `select!` do.
+//! plain awaits and `select!` do. A poll that a move overtakes still runs on an
+//! older core, so it must leave the socket where it is: another child may
+//! already have left its waker on the new core.
 //!
 //! **Correctness does not depend on the core.** Locks, channels, timers and
 //! wakers work between runtimes. A task on another core is slower, not wrong.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -39,18 +41,19 @@ pub(crate) struct CoreId(u16);
 thread_local! {
     /// The core whose runtime this thread runs.
     static CURRENT_CORE: Cell<Option<CoreId>> = const { Cell::new(None) };
-    /// Whether this thread is polling a child task on the child's home core.
-    static POLLS_CHILD_AT_HOME: Cell<bool> = const { Cell::new(false) };
+    /// The home of the connection whose child task this thread is polling.
+    static POLLED_CHILD_HOME: RefCell<Option<Arc<ConnectionHome>>> =
+        const { RefCell::new(None) };
 }
 
-/// The core that is polling a connection's child task, when that core is the
-/// connection's home.
+/// The core that is polling a connection's child task, while that core is the
+/// connection's home. A move can end that during the poll.
 pub(super) fn home_core_of_this_poll() -> Option<CoreId> {
-    if POLLS_CHILD_AT_HOME.get() {
-        CURRENT_CORE.get()
-    } else {
-        None
-    }
+    let here = CURRENT_CORE.get()?;
+    POLLED_CHILD_HOME.with_borrow(|home| {
+        let home = home.as_ref()?.core();
+        (home == here).then_some(here)
+    })
 }
 
 /// The core whose runtime the current thread runs.
@@ -283,9 +286,9 @@ where
         let Some(task) = this.task.as_mut() else {
             return Poll::Ready(());
         };
-        let outer = POLLS_CHILD_AT_HOME.replace(true);
+        let outer = POLLED_CHILD_HOME.replace(Some(Arc::clone(&this.home)));
         let polled = std::panic::catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx)));
-        POLLS_CHILD_AT_HOME.set(outer);
+        POLLED_CHILD_HOME.set(outer);
         match polled {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(())) => this.finish(Ok(())),
@@ -302,7 +305,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{mpsc as std_mpsc, Mutex};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, watch};
 
@@ -569,6 +572,19 @@ mod tests {
         (client, accepted)
     }
 
+    /// Block a core until the returned sender drops.
+    fn block(cores: &TestCores, index: u16) -> std_mpsc::Sender<()> {
+        let (blocked, is_blocked) = std_mpsc::channel();
+        let (release, released) = std_mpsc::channel::<()>();
+        let runtime = cores.runtimes.handle(cores.core(index));
+        drop(runtime.expect("a runtime").spawn(async move {
+            let _ = blocked.send(());
+            let _ = released.recv_timeout(PATIENCE * 2);
+        }));
+        is_blocked.recv_timeout(PATIENCE).expect("a blocked core");
+        release
+    }
+
     #[test]
     fn a_moved_socket_does_not_need_its_old_core() {
         use std::io::{Read, Write};
@@ -598,21 +614,7 @@ mod tests {
         while moved.recv_timeout(PATIENCE).expect("a poll") != Some(cores.core(1)) {}
 
         // Core 0 stops here, so its I/O driver reports no event.
-        let (blocked, is_blocked) = std_mpsc::channel();
-        let (release, released) = std_mpsc::channel::<()>();
-        drop(
-            cores
-                .runtimes
-                .handle(cores.core(0))
-                .expect("a runtime")
-                .spawn(async move {
-                    let _ = blocked.send(());
-                    let _ = released.recv_timeout(PATIENCE * 2);
-                }),
-        );
-        is_blocked
-            .recv_timeout(PATIENCE)
-            .expect("core 0 is blocked");
+        let release = block(&cores, 0);
         for sent in 0..10 {
             client.write_all(&[sent]).expect("a write");
             let mut echoed = [u8::MAX];
@@ -657,6 +659,62 @@ mod tests {
         let read = received
             .recv_timeout(PATIENCE)
             .expect("the child still gets its wakeup");
+        assert_eq!(&read.expect("a read"), b"r");
+    }
+
+    #[test]
+    fn a_poll_that_a_move_overtakes_does_not_take_the_socket_away() {
+        use std::io::{Read, Write};
+
+        let cores = TestCores::start(3);
+        let home = cores.home(2);
+        let (mut client, accepted) = connect(&cores);
+        let (mut reader, mut writer) = tokio::io::split(accepted);
+        let (at_core, moved) = std_mpsc::channel();
+        let (got, received) = std_mpsc::channel();
+        let _receive = home.spawn(Child::Receive, async move {
+            let mut byte = [0];
+            let mut read = std::pin::pin!(reader.read_exact(&mut byte));
+            let read = std::future::poll_fn(|cx| {
+                let polled = read.as_mut().poll(cx);
+                let _ = at_core.send(current_core());
+                polled
+            })
+            .await;
+            let _ = got.send(read.map(|_| byte));
+        });
+        while moved.recv_timeout(PATIENCE).expect("a poll") != Some(cores.core(2)) {}
+
+        // The reader misses the move to core 0, because core 2 is blocked.
+        let release_core_2 = block(&cores, 2);
+        home.move_to(cores.core(0));
+        // The writer starts a poll on core 0, and the next move overtakes it.
+        let (polling, is_polling) = std_mpsc::channel();
+        let (go_on, may_go_on) = std_mpsc::channel::<()>();
+        let mut waits = Some(may_go_on);
+        let _send = home.spawn(
+            Child::Send,
+            std::future::poll_fn(move |cx| {
+                if let Some(may_go_on) = waits.take() {
+                    let _ = polling.send(current_core());
+                    let _ = may_go_on.recv_timeout(PATIENCE);
+                }
+                Pin::new(&mut writer).poll_write(cx, b"w").map(|_| ())
+            }),
+        );
+        assert_eq!(is_polling.recv_timeout(PATIENCE), Ok(Some(cores.core(0))));
+        home.move_to(cores.core(1));
+        drop(release_core_2);
+        while moved.recv_timeout(PATIENCE).expect("a poll") != Some(cores.core(1)) {}
+        drop(go_on);
+
+        let mut written = [0];
+        client.read_exact(&mut written).expect("the byte");
+        assert_eq!(&written, b"w");
+        client.write_all(b"r").expect("a write");
+        let read = received
+            .recv_timeout(PATIENCE)
+            .expect("the reader still gets its wakeup");
         assert_eq!(&read.expect("a read"), b"r");
     }
 

@@ -149,9 +149,12 @@ impl<T> CountingIo<T> {
     /// the connection polls it on the connection's new home core.
     ///
     /// Polls from anywhere else change nothing, so the socket cannot go back
-    /// while some children have not moved yet. If the socket cannot register
-    /// here, it keeps its old driver: that costs a wakeup between cores for
-    /// each event, but it stays correct.
+    /// while some children have not moved yet, or when a move overtakes a poll.
+    /// `&mut self` orders this check and the change with the other children's
+    /// polls of the socket.
+    ///
+    /// If the socket cannot register here, it keeps its old driver: that costs
+    /// a wakeup between cores for each event, but it stays correct.
     fn follow_core(&mut self) {
         let (Some(driver), Some(home)) = (&mut self.driver, core_home::home_core_of_this_poll())
         else {
