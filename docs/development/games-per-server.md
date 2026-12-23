@@ -869,8 +869,8 @@ plus kernel socket memory at most 75% of host memory.
 - The host held 3.9 times as many GP2 rooms as relayed G2 rooms (968 in
   window 18). The limits differ: memory for GP2, and CPU for relayed G2.
   The #2052 model put the memory cap at 3,236 rooms.
-- The default `security.max_connections` (10,000) is above what a
-  t4g.micro holds. signal-fish-cloud#1344 caps the origin.
+- The default `security.max_connections` of that version (10,000) was
+  above what a t4g.micro held. signal-fish-cloud#1344 caps the origin.
 - GP8 holds at least 950 rooms (7,600 connections), the registered
   ceiling, with the server in a 720 MB memory cgroup (window 21). Two of
   the three runs at 950 rooms passed, with p99 31.0 and 36.3 ms. The third

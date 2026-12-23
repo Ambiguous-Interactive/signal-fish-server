@@ -12,7 +12,7 @@ pub const DEFAULT_ROOM_CODE_LENGTH: usize = 6;
 #[allow(dead_code)]
 pub const DEFAULT_MAX_PLAYER_NAME_LENGTH: usize = 32;
 #[allow(dead_code)]
-pub const DEFAULT_MAX_PLAYERS_LIMIT: u8 = 100;
+pub const DEFAULT_MAX_PLAYERS_LIMIT: u8 = crate::config::defaults::default_max_players_limit();
 /// Default deployment region identifier when one is not configured.
 pub const DEFAULT_REGION_ID: &str = "default";
 

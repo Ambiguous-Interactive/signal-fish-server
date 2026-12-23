@@ -187,7 +187,7 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
     ConfigReferenceRow {
         env: "SIGNAL_FISH__SERVER__MAX_ROOMS_PER_GAME",
         path: "server.max_rooms_per_game",
-        default: Some("1000"),
+        default: Some("5000"),
     },
     ConfigReferenceRow {
         env: "SIGNAL_FISH__SERVER__MAX_ROOMS",
@@ -302,7 +302,7 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
     ConfigReferenceRow {
         env: "SIGNAL_FISH__PROTOCOL__MAX_PLAYERS_LIMIT",
         path: "protocol.max_players_limit",
-        default: Some("100"),
+        default: Some("128"),
     },
     ConfigReferenceRow {
         env: "SIGNAL_FISH__PROTOCOL__ENABLE_MESSAGE_PACK_GAME_DATA",
@@ -472,7 +472,7 @@ const CONFIG_REFERENCE_ROWS: &[ConfigReferenceRow] = &[
     ConfigReferenceRow {
         env: "SIGNAL_FISH__SECURITY__MAX_CONNECTIONS",
         path: "security.max_connections",
-        default: Some("10000"),
+        default: Some("20000"),
     },
     ConfigReferenceRow {
         env: "SIGNAL_FISH__SECURITY__TRANSPORT__TLS__ENABLED",
@@ -981,16 +981,61 @@ fn test_config_default_values() {
     assert_eq!(config.websocket.pong_timeout_secs, 5);
     assert_eq!(config.server.room_cleanup_interval, 60);
     assert_eq!(config.server.drain_grace_secs, 30);
-    assert_eq!(config.server.max_rooms_per_game, 1000);
+    assert_eq!(config.server.max_rooms_per_game, 5_000);
     assert_eq!(config.server.max_rooms, 10_000);
     assert_eq!(config.server.empty_room_timeout, 300);
     assert_eq!(config.server.inactive_room_timeout, 3600);
     assert_eq!(config.protocol.room_code_length, 6);
     assert_eq!(config.protocol.max_game_name_length, 64);
     assert_eq!(config.protocol.max_player_name_length, 32);
-    assert_eq!(config.protocol.max_players_limit, 100);
+    assert_eq!(config.protocol.max_players_limit, 128);
+    assert_eq!(config.security.max_connections, 20_000);
+    assert_eq!(config.security.max_connections_per_ip, 64);
     assert!(config.security.enforce_app_id_allowlist);
     assert!(config.security.require_metrics_auth);
+}
+
+/// The defaults admit the largest measured room (128 players, #2014), and the
+/// limit still refuses a larger one (#2024).
+#[tokio::test]
+async fn default_player_limit_admits_a_128_player_room_and_refuses_129() {
+    use signal_fish_server::protocol::{ErrorCode, ServerMessage};
+
+    let server = test_helpers::create_test_server_with_config(
+        test_helpers::test_server_config(),
+        signal_fish_server::config::ProtocolConfig::default(),
+    )
+    .await;
+    for (seed, max_players, admitted) in [(1, 128, true), (2, 129, false)] {
+        let player = uuid::Uuid::from_u128(seed);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        server.connect_client(player, sender).await;
+        server
+            .handle_join_room(
+                &player,
+                "large-room".into(),
+                None,
+                "Host".into(),
+                Some(max_players),
+                Some(true),
+                None,
+                None,
+                None,
+            )
+            .await;
+        let reply = receiver.try_recv().expect("the join must get a reply");
+        match reply.as_ref() {
+            ServerMessage::RoomJoined(joined) => {
+                assert!(admitted, "a {max_players}-player room must be refused");
+                assert_eq!(joined.max_players, max_players);
+            }
+            ServerMessage::RoomJoinFailed { error_code, .. } => {
+                assert!(!admitted, "a {max_players}-player room must be admitted");
+                assert_eq!(*error_code, Some(ErrorCode::InvalidMaxPlayers));
+            }
+            other => panic!("unexpected reply for {max_players} players: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -1745,7 +1790,7 @@ async fn client_config_is_browser_readable_before_v2_or_v3_websocket_setup() {
     config.max_signal_bytes = INBOUND_CAP;
     config.max_outbound_message_size =
         INBOUND_CAP + signal_fish_server::config::defaults::RELAY_ENVELOPE_HEADROOM_BYTES;
-    config.max_connection_info_bytes = 100;
+    config.max_connection_info_bytes = 64;
     let server =
         test_helpers::create_test_server_with_config(config, ProtocolConfig::default()).await;
     let enhanced_router = create_router("https://game.example").with_state(server.clone());

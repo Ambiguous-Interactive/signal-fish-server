@@ -92,7 +92,7 @@ mod tests {
         assert_eq!(config.server.default_max_players, 8);
         assert_eq!(config.server.ping_timeout, 30);
         assert_eq!(config.server.room_cleanup_interval, 60);
-        assert_eq!(config.server.max_rooms_per_game, 1000);
+        assert_eq!(config.server.max_rooms_per_game, 5_000);
         assert_eq!(config.server.empty_room_timeout, 300);
         assert_eq!(config.server.inactive_room_timeout, 3600);
 
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(config.protocol.max_game_name_length, 64);
         assert_eq!(config.protocol.room_code_length, 6);
         assert_eq!(config.protocol.max_player_name_length, 32);
-        assert_eq!(config.protocol.max_players_limit, 100);
+        assert_eq!(config.protocol.max_players_limit, 128);
         assert_eq!(config.security.max_outbound_message_size, 8 * 1024 * 1024);
 
         assert_eq!(config.logging.dir, "logs");

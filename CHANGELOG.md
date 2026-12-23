@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Breaking:** Three default limits now come from measured capacity: `security.max_connections` is 20,000 (was 10,000), `server.max_rooms_per_game` is 5,000 (was 1,000), and
+  `protocol.max_players_limit` is 128 (was 100). A config that keeps the default player limit now fails startup when 128 times `security.max_connection_info_bytes` is more
+  than `security.max_outbound_message_size` (#2024).
 - The deployment guide has measured room counts for v0.17.0 on two AWS hosts, and its memory figures now match v0.17.0: about 18 KiB per near-idle connection, and a
   `security.max_connections` of about 20,000 on a t4g.micro instead of 12,000. It also tells operators to set the open-file limit above `security.max_connections` (#2024).
 

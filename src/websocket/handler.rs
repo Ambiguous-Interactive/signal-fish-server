@@ -680,7 +680,7 @@ mod tests {
             // aggregate stays under the outbound cap (issue #524 guard).
             max_outbound_message_size: 12_345
                 + crate::config::defaults::RELAY_ENVELOPE_HEADROOM_BYTES,
-            max_connection_info_bytes: 100,
+            max_connection_info_bytes: 64,
             ..crate::server::ServerConfig::default()
         };
         let server = EnhancedGameServer::new(
