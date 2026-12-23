@@ -1126,6 +1126,69 @@ on new hosts.
   the t4g.micro depends on the combined p99: by its worst process alone, B
   would trip at 24 rooms.
 
+### #2021 room-per-core prototype (windows 33 and 34)
+
+The prototype is one server process with one current-thread runtime per CPU.
+Each runtime is on its own pinned thread and has its own port, so all players
+of a room are on one core. It does not merge. Arm A is the default runtime,
+from the same source. Both arms have a PGO profile, each trained in its own
+mode. Steps were at most 5%, and window 34 repeated window 33 on new hosts.
+Arm D is a follow-on on the window 34 hosts, with one sweep for each cell:
+the same runtimes on one shared port. There the kernel spreads the
+connections, no connection moves, and most rooms span cores.
+
+| Host | Cell | Window 33: A / B | Window 34: A / B | D |
+| --- | --- | --- | --- | --- |
+| t4g.micro | G2 | 1,287 / 1,488 (+16%) | 1,351 / 1,418 (+5%) | 1,073 |
+| t4g.micro | G8 | 158 / 208 (+32%) | 158 / 228 (+44%) | 189 |
+| t4g.micro | G32 | 24 / 30 (+25%) | 24 / 35 (+46%) | 27 |
+| c7g.xlarge | G2 | 4,065 / 4,268 (+5%) | 4,065 / 4,268 (+5%) | 4,116 |
+| c7g.xlarge | G8 | 478 / 736 (+54%) | 478 / 736 (+54%) | 687 |
+| c7g.xlarge | G32 | 78 / 111 (+42%) | 78 / 111 (+42%) | 75 |
+
+- **Decision.** B is higher in every cell in both windows. By the registered
+  rule, the feature follows. It gets its own two windows.
+- **Sustained games on the t4g.micro** (window 34, the network included): G2
+  1,351 to 1,418, G8 104 to 131, G32 10 to 11.
+- **Why B gains more than one process per CPU did** (windows 31 and 32). A
+  worker of the multi-thread runtime has a queue for 256 tasks. Under load
+  it overflows, and the newer half waits in a global queue. Writers then run
+  before their room's other senders, and each write carries fewer messages.
+  The current-thread scheduler has no such limit. In t4g.micro G8, B sends
+  33% fewer packets and 19% fewer bytes for each message.
+- **Why rooms must stay on one core.** D uses about as much CPU per message
+  as B in G8 (7.7 us and 7.8 us on the t4g.micro, A 10.4 us), but its tail
+  latency is worse. It is lower than A in t4g.micro G2, and it has no gain
+  in c7g.xlarge G32.
+- **Limit.** A full core cannot give work to another core. In one B run in
+  t4g.micro G32 at 35 rooms, the core with 18 rooms fell seconds behind,
+  and the core with 17 did not. That run is invalid, because messages were
+  still on their way when it ended. The server dropped none.
+- The windows have 195 and 216 runs, and D has 72. Three are invalid: the run
+  above, and two with `generator_saturated` (arm A at 81 rooms and D at 90
+  rooms, both in c7g.xlarge G32). None is void.
+
+### #2124 global queue first (window 35)
+
+This change sets `global_queue_interval(1)` on today's multi-thread runtime,
+so a worker takes the tasks that overflowed before its own. It has a part of
+the prototype's gain without a new design. Only the t4g.micro ran.
+
+| Cell | A: games (sustained) | B: games (sustained) |
+| --- | --- | --- |
+| G2 | 1,287 (1,287) | 1,226 (1,226) |
+| G8 | 158 (105) | 173 (132) |
+| G32 | 25 (10) | 25 (11) |
+| GP2 | 14,230 (14,230) | 14,230 (14,230) |
+
+- **Decision: not accepted.** G2 is lower. The worker now always runs the
+  newer half of its tasks first, so the older half waits longer. In G2 a
+  write has only one message, so nothing makes up for the longer wait.
+- Local runs near the limit show the same loss in G2, and intervals of 2 and
+  3 also have a worse G2 tail than today's runtime.
+- #2124 waits for the #2021 feature, which saves the same bytes without a
+  loss in G2.
+
 ### v0.17.0 re-baseline (windows 28 and 29)
 
 Windows 28 and 29 compared the released v0.16.3 (A) and v0.17.0 (B)
