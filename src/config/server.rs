@@ -82,8 +82,9 @@ pub struct ServerConfig {
     #[serde(default)]
     pub default_max_spectators: Option<u8>,
     /// Experiment #2021: run one runtime with its own listener for each CPU,
-    /// instead of one runtime for all CPUs. Needs Linux and a binary with the
-    /// `core-runtimes` Cargo feature (startup validation refuses it otherwise).
+    /// instead of one runtime for all CPUs, and all connections of a room on
+    /// the same one. Needs Linux and a binary with the `core-runtimes` Cargo
+    /// feature (startup validation refuses it otherwise).
     #[serde(default)]
     pub core_runtimes: bool,
 }

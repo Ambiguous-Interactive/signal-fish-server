@@ -3,9 +3,13 @@
 //! Every thread has its own listener on the same port, and the kernel spreads
 //! new connections over the listeners. All threads share one server.
 
+use std::convert::Infallible;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::stream::{FuturesUnordered, TryStreamExt as _};
+use futures_util::FutureExt as _;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
@@ -39,6 +43,8 @@ impl CoreThreads {
         F: Future<Output = anyhow::Result<()>> + 'static,
     {
         let (keep_running, running) = watch::channel(());
+        let (polls, all_stopped) = std::sync::mpsc::channel();
+        let all_stopped = Arc::new(Mutex::new(all_stopped));
         let mut cores = Self {
             serve_results: Vec::with_capacity(listeners.len()),
             keep_running,
@@ -58,6 +64,8 @@ impl CoreThreads {
                 start: on_start,
                 served,
                 running: running.clone(),
+                polls: polls.clone(),
+                all_stopped: Arc::clone(&all_stopped),
             };
             let thread = std::thread::Builder::new()
                 .name(format!("sf-core-{index}"))
@@ -76,7 +84,7 @@ impl CoreThreads {
         let runtimes = CoreRuntimes::new(handles);
         for start in starts {
             // An error means that the core ended; `served` reports that.
-            let _ = start.send(std::sync::Arc::clone(&runtimes));
+            let _ = start.send(Arc::clone(&runtimes));
         }
         Ok(cores)
     }
@@ -126,9 +134,12 @@ struct CoreThread<S> {
     listener: std::net::TcpListener,
     serve: S,
     ready: oneshot::Sender<std::io::Result<Handle>>,
-    start: oneshot::Receiver<std::sync::Arc<CoreRuntimes>>,
+    start: oneshot::Receiver<Arc<CoreRuntimes>>,
     served: oneshot::Sender<anyhow::Result<()>>,
     running: watch::Receiver<()>,
+    /// Every core has a clone, and drops it when it stops polling its tasks.
+    polls: std::sync::mpsc::Sender<Infallible>,
+    all_stopped: Arc<Mutex<std::sync::mpsc::Receiver<Infallible>>>,
 }
 
 impl<S, F> CoreThread<S>
@@ -163,14 +174,27 @@ where
             if let Some(core) = runtimes.core(self.index) {
                 runtimes.enter(core);
             }
-            let result = (self.serve)(listener).await;
             let index = self.index;
-            let result = result.map_err(|error| error.context(format!("core {index} failed")));
+            let serve = AssertUnwindSafe(async { (self.serve)(listener).await });
+            // A panic must not end this runtime: its connections still need it
+            // until the drain has closed them, and so do timers of tasks that
+            // moved to other cores. The panic hook has already reported it.
+            let result = match serve.catch_unwind().await {
+                Ok(result) => result.map_err(|error| error.context(format!("core {index} failed"))),
+                Err(_) => Err(anyhow::anyhow!("core {index} panicked")),
+            };
             let _ = self.served.send(result);
             // This runtime owns its connections' tasks. A drain closes the
             // connections after the listener, so the tasks must still run.
             let _ = self.running.changed().await;
         });
+        // A task that moved can hold a timer of another core's runtime, and
+        // panics if it polls the timer after that runtime ended. So wait until
+        // no core polls any more: then the last sender is gone.
+        drop(self.polls);
+        let all_stopped = self.all_stopped.lock();
+        let _ = all_stopped.unwrap_or_else(PoisonError::into_inner).recv();
+        drop(runtime);
     }
 }
 
@@ -194,6 +218,99 @@ mod tests {
     fn current_core_index() -> Option<String> {
         super::super::core_home::current_core()
             .and(std::thread::current().name().map(str::to_owned))
+    }
+
+    /// A timer belongs to the runtime that made it, and tokio panics when a
+    /// task polls one of a runtime that has ended.
+    #[tokio::test]
+    async fn the_end_does_not_break_the_timers_of_moved_children() {
+        for (stops, serve_panics) in [(true, false), (false, false), (true, true)] {
+            check_timers_of_moved_children(stops, serve_panics).await;
+        }
+    }
+
+    async fn check_timers_of_moved_children(stops: bool, serve_panics: bool) {
+        use super::super::core_home::{current_core, ChildError, ConnectionHome};
+        use super::super::socket_child::Child;
+
+        const CORES: usize = 4;
+        let (seen, mut cores_seen) = tokio::sync::mpsc::unbounded_channel();
+        let cores = CoreThreads::start(listeners(CORES), move |_listener| {
+            let home = ConnectionHome::here().expect("a home");
+            let (polled, on_poll) = oneshot::channel();
+            let child = home.spawn(Child::Ping, async move {
+                let mut timer = Box::pin(tokio::time::sleep(Duration::from_secs(5)));
+                let mut polled = Some(polled);
+                while futures_util::poll!(&mut timer).is_pending() {
+                    if let Some(polled) = polled.take() {
+                        let _ = polled.send(());
+                    }
+                    // Many polls run between two looks at the stop signal.
+                    std::thread::sleep(Duration::from_millis(1));
+                    tokio::task::yield_now().await;
+                }
+            });
+            let _ = seen.send((current_core().expect("a core"), home, on_poll, child));
+            async move {
+                if serve_panics {
+                    std::panic::resume_unwind(Box::new("injected panic"));
+                }
+                Ok(())
+            }
+        })
+        .await
+        .expect("the cores start");
+        let mut children = Vec::new();
+        for _ in 0..CORES {
+            children.push(cores_seen.recv().await.expect("a core"));
+        }
+        let ids = children.iter().map(|child| child.0).collect::<Vec<_>>();
+        let mut tasks = Vec::new();
+        for ((_, home, on_poll, task), next) in children.into_iter().zip(ids.iter().cycle().skip(1))
+        {
+            on_poll.await.expect("the child has its timer");
+            home.move_to(*next);
+            tasks.push(task);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for task in &mut tasks {
+            let end = futures_util::poll!(task);
+            assert!(end.is_pending(), "a child must not end before its cores");
+        }
+        if stops {
+            cores.stop().await;
+        } else {
+            drop(cores);
+        }
+        for task in tasks {
+            assert_eq!(task.await, Err(ChildError::Cancelled), "stops: {stops}");
+        }
+    }
+
+    /// A failed start drops the threads without a stop, on an async thread,
+    /// where tokio panics when a runtime drops.
+    #[tokio::test]
+    async fn ended_threads_can_drop_without_a_stop() {
+        let mut cores = CoreThreads::start(listeners(2), |_listener| async { Ok(()) })
+            .await
+            .expect("the cores start");
+        cores.served().await.expect("every core serves");
+        drop(std::mem::replace(
+            &mut cores.keep_running,
+            watch::channel(()).0,
+        ));
+        let ended = async {
+            while !cores
+                .threads
+                .iter()
+                .all(std::thread::JoinHandle::is_finished)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let ended = tokio::time::timeout(PATIENCE, ended).await;
+        ended.expect("the threads end");
+        drop(cores);
     }
 
     #[tokio::test]
@@ -238,7 +355,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("one of {count} cores failed, and the wait goes on"))
                 .expect_err("a core failed");
             let expected = if panics {
-                "the thread of core 2 ended"
+                "core 2 panicked"
             } else {
                 "core 2 failed: injected failure"
             };

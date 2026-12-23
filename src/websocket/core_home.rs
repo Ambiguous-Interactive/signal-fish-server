@@ -10,6 +10,8 @@
 //! - [`ConnectionHome::move_to`] stores the new core and wakes every runner.
 //!   Each runner then hands its task over instead of polling it.
 //! - The socket follows on its own: see `CountingIo::follow_core`.
+//! - [`RoomHome`] is the core of one room. A connection moves there when it
+//!   enters the room.
 //!
 //! **Why no wakeup is lost.** When the socket registers with a new I/O driver,
 //! the wakers in its old registration are gone. The move wakes every runner, so
@@ -26,13 +28,17 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
 use futures_util::task::AtomicWaker;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+
+use super::socket_child::Child;
 
 /// One of the process's per-core runtimes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +47,8 @@ pub(crate) struct CoreId(u16);
 thread_local! {
     /// The core whose runtime this thread runs.
     static CURRENT_CORE: Cell<Option<CoreId>> = const { Cell::new(None) };
+    /// All cores of the process, on the threads that run one.
+    static RUNTIMES: RefCell<Option<Arc<CoreRuntimes>>> = const { RefCell::new(None) };
     /// The home of the connection whose child task this thread is polling.
     static POLLED_CHILD_HOME: RefCell<Option<Arc<ConnectionHome>>> =
         const { RefCell::new(None) };
@@ -65,13 +73,17 @@ pub(super) fn current_core() -> Option<CoreId> {
 #[derive(Debug)]
 pub(crate) struct CoreRuntimes {
     handles: Box<[Handle]>,
+    /// For each core, the sum of [`RoomHome::relay_load`] over its rooms.
+    relay_loads: Mutex<Box<[u64]>>,
 }
 
 impl CoreRuntimes {
     /// The runtimes in core order.
     pub(crate) fn new(handles: impl IntoIterator<Item = Handle>) -> Arc<Self> {
+        let handles = handles.into_iter().collect::<Box<[_]>>();
         Arc::new(Self {
-            handles: handles.into_iter().collect(),
+            relay_loads: Mutex::new(vec![0; handles.len()].into_boxed_slice()),
+            handles,
         })
     }
 
@@ -81,28 +93,117 @@ impl CoreRuntimes {
     }
 
     /// Mark the current thread as the one that runs this core's runtime.
-    pub(crate) fn enter(&self, core: CoreId) {
+    pub(crate) fn enter(self: &Arc<Self>, core: CoreId) {
         CURRENT_CORE.set(Some(core));
+        RUNTIMES.set(Some(Arc::clone(self)));
     }
 
     fn handle(&self, core: CoreId) -> Option<&Handle> {
         self.handles.get(usize::from(core.0))
     }
+
+    fn relay_loads(&self) -> MutexGuard<'_, Box<[u64]>> {
+        self.relay_loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relay_load(&self, core: CoreId) -> Option<u64> {
+        self.relay_loads().get(usize::from(core.0)).copied()
+    }
 }
 
-/// A connection's child tasks.
+/// The core with the least relay work, and `near` if several have it.
+fn least_loaded(relay_loads: &[u64], near: CoreId) -> CoreId {
+    (0..)
+        .map(CoreId)
+        .zip(relay_loads)
+        .min_by_key(|(core, load)| (**load, *core != near))
+        .map_or(near, |(core, _)| core)
+}
+
+/// The core on which one room's connections run.
+#[derive(Debug)]
+pub(crate) struct RoomHome {
+    runtimes: Arc<CoreRuntimes>,
+    core: CoreId,
+    // These change only under the lock of `relay_loads`, so all always agree.
+    seats: AtomicU64,
+    spectators: AtomicU64,
+}
+
+/// What a connection does in its room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Child {
-    Send,
-    Receive,
-    Ping,
-    Stats,
+pub(crate) enum RoomRole {
+    /// Sends messages to all others, and receives.
+    Seat,
+    /// Only receives.
+    Spectator,
+}
+
+impl RoomHome {
+    /// About as many messages as the room relays in one round of play: one
+    /// from each seat to each connection.
+    fn relay_load(&self) -> u64 {
+        let seats = self.seats.load(Ordering::Relaxed);
+        let spectators = self.spectators.load(Ordering::Relaxed);
+        seats.saturating_mul(seats.saturating_add(spectators))
+    }
+
+    fn count(&self, role: RoomRole) -> &AtomicU64 {
+        match role {
+            RoomRole::Seat => &self.seats,
+            RoomRole::Spectator => &self.spectators,
+        }
+    }
+
+    /// Change the room's connections, and its core's load with them.
+    fn change(&self, relay_loads: &mut [u64], change: impl FnOnce(&Self)) {
+        let before = self.relay_load();
+        change(self);
+        if let Some(load) = relay_loads.get_mut(usize::from(self.core.0)) {
+            *load = load
+                .saturating_sub(before)
+                .saturating_add(self.relay_load());
+        }
+    }
+}
+
+/// One connection's part of its room's load, which ends when this drops.
+#[derive(Debug)]
+struct RoomPlace {
+    room: Arc<RoomHome>,
+    role: RoomRole,
+}
+
+impl RoomPlace {
+    fn take(room: &Arc<RoomHome>, role: RoomRole, relay_loads: &mut [u64]) -> Self {
+        room.change(relay_loads, |room| {
+            room.count(role).fetch_add(1, Ordering::Relaxed);
+        });
+        Self {
+            room: Arc::clone(room),
+            role,
+        }
+    }
+}
+
+impl Drop for RoomPlace {
+    fn drop(&mut self) {
+        let mut relay_loads = self.room.runtimes.relay_loads();
+        self.room.change(&mut relay_loads, |room| {
+            room.count(self.role).fetch_sub(1, Ordering::Relaxed);
+        });
+    }
 }
 
 /// What a runner must see on its next poll.
 #[derive(Debug, Default)]
 struct ChildSignal {
     waker: AtomicWaker,
+    /// The server never aborts a child, but tests do.
+    #[cfg(test)]
     aborted: AtomicBool,
 }
 
@@ -121,15 +222,67 @@ pub(crate) struct ConnectionHome {
     runtimes: Arc<CoreRuntimes>,
     core: AtomicU16,
     children: ChildSignals,
+    /// The connection's place in the room that it is in.
+    place: Mutex<Option<RoomPlace>>,
 }
 
 impl ConnectionHome {
+    /// A home on the current core, if this thread runs one.
+    pub(crate) fn here() -> Option<Arc<Self>> {
+        let core = CURRENT_CORE.get()?;
+        let runtimes = RUNTIMES.with_borrow(Option::clone)?;
+        Some(Self::new(runtimes, core))
+    }
+
     pub(crate) fn new(runtimes: Arc<CoreRuntimes>, core: CoreId) -> Arc<Self> {
         Arc::new(Self {
             runtimes,
             core: AtomicU16::new(core.0),
             children: ChildSignals::default(),
+            place: Mutex::new(None),
         })
+    }
+
+    /// Move to the core of the room that the connection enters. The first
+    /// connection of a room gives it the core with the least relay work.
+    pub(crate) fn enter_room(&self, room: &mut Option<Arc<RoomHome>>, role: RoomRole) {
+        let mut place = self.place.lock().unwrap_or_else(PoisonError::into_inner);
+        let same_place = |place: &RoomPlace| {
+            place.role == role && room.as_ref().is_some_and(|r| Arc::ptr_eq(r, &place.room))
+        };
+        if place.as_ref().is_some_and(same_place) {
+            return;
+        }
+        // Leave the old room first, so that it does not count below.
+        drop(place.take());
+        // One lock for the choice and the claim: rooms that start together
+        // must not all choose the same core.
+        let mut relay_loads = self.runtimes.relay_loads();
+        let room = room.get_or_insert_with(|| {
+            Arc::new(RoomHome {
+                core: least_loaded(&relay_loads, self.core()),
+                runtimes: Arc::clone(&self.runtimes),
+                seats: AtomicU64::new(0),
+                spectators: AtomicU64::new(0),
+            })
+        });
+        *place = Some(RoomPlace::take(room, role, &mut relay_loads));
+        drop(relay_loads);
+        drop(place);
+        self.move_to(room.core);
+    }
+
+    /// Stay on this core, without a room.
+    pub(crate) fn leave_room(&self) {
+        let mut place = self.place.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(place.take());
+    }
+
+    /// The core of the room that the connection is in.
+    #[cfg(test)]
+    pub(crate) fn room_core(&self) -> Option<CoreId> {
+        let place = self.place.lock().unwrap_or_else(PoisonError::into_inner);
+        place.as_ref().map(|place| place.room.core)
     }
 
     /// The connection's home core.
@@ -152,7 +305,7 @@ impl ConnectionHome {
     }
 
     /// Run one child task on the connection's home core.
-    pub(crate) fn spawn<F>(self: &Arc<Self>, child: Child, task: F) -> ChildTask
+    pub(super) fn spawn<F>(self: &Arc<Self>, child: Child, task: F) -> ChildTask
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -166,7 +319,9 @@ impl ConnectionHome {
         .run_on(self.core());
         ChildTask {
             end,
+            #[cfg(test)]
             home: Arc::clone(self),
+            #[cfg(test)]
             child,
         }
     }
@@ -189,15 +344,38 @@ pub(crate) enum ChildError {
     Cancelled,
 }
 
+impl ChildError {
+    pub(super) fn is_panic(self) -> bool {
+        self == Self::Panicked
+    }
+
+    pub(super) fn is_cancelled(self) -> bool {
+        self == Self::Cancelled
+    }
+}
+
+impl From<tokio::task::JoinError> for ChildError {
+    fn from(error: tokio::task::JoinError) -> Self {
+        if error.is_panic() {
+            Self::Panicked
+        } else {
+            Self::Cancelled
+        }
+    }
+}
+
 /// Waits for a child task, wherever it runs. Dropping it detaches the child,
 /// as with a tokio `JoinHandle`.
 #[derive(Debug)]
 pub(crate) struct ChildTask {
     end: oneshot::Receiver<Result<(), ChildError>>,
+    #[cfg(test)]
     home: Arc<ConnectionHome>,
+    #[cfg(test)]
     child: Child,
 }
 
+#[cfg(test)]
 impl ChildTask {
     /// End the child at its next await.
     pub(crate) fn abort(&self) {
@@ -266,9 +444,10 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = &mut *self;
         let signal = this.home.signal(this.child);
-        // Register first: a move or an abort after this line wakes this runner,
-        // and one before it is visible below.
+        // Register first: a move after this line wakes this runner, and one
+        // before it is visible below.
         signal.waker.register(cx.waker());
+        #[cfg(test)]
         if signal.aborted.load(Ordering::Acquire) {
             return this.finish(Err(ChildError::Cancelled));
         }
@@ -716,6 +895,123 @@ mod tests {
             .recv_timeout(PATIENCE)
             .expect("the reader still gets its wakeup");
         assert_eq!(&read.expect("a read"), b"r");
+    }
+
+    /// A spectator costs one message for each that a seat sends, and sends none.
+    #[test]
+    fn spectators_count_only_as_receivers() {
+        let cores = TestCores::start(2);
+        let load = |index| {
+            cores
+                .runtimes
+                .relay_load(cores.core(index))
+                .expect("a core")
+        };
+        let (mut watched, mut played) = (None, None);
+        let homes = (0..11).map(|_| cores.home(0)).collect::<Vec<_>>();
+        for spectator in &homes[1..] {
+            spectator.enter_room(&mut watched, RoomRole::Spectator);
+        }
+        assert_eq!(load(0), 0, "nobody sends");
+        homes[0].enter_room(&mut watched, RoomRole::Seat);
+        assert_eq!(load(0), 11, "one seat sends to all");
+        homes[1].enter_room(&mut watched, RoomRole::Seat);
+        assert_eq!(load(0), 22, "a spectator that takes a seat");
+        let players = (0..4).map(|_| cores.home(1)).collect::<Vec<_>>();
+        for player in &players {
+            player.enter_room(&mut played, RoomRole::Seat);
+        }
+        assert_eq!((load(0), load(1)), (22, 16));
+        drop(homes);
+        assert_eq!((load(0), load(1)), (0, 16));
+    }
+
+    /// Rooms that start and end at the same time leave an exact load behind,
+    /// and rooms that start together spread evenly.
+    #[test]
+    fn the_relay_load_stays_exact_while_rooms_start_and_end() {
+        const THREADS: usize = 8;
+        let cores = TestCores::start(4);
+        let loads = || {
+            [0, 1, 2, 3].map(|index| {
+                let load = cores.runtimes.relay_load(cores.core(index));
+                load.expect("a core")
+            })
+        };
+        let shared = Mutex::new(None);
+        let kept = std::thread::scope(|scope| {
+            let threads = [(); THREADS].map(|()| {
+                scope.spawn(|| {
+                    let home = cores.home(0);
+                    for _ in 0..5_000 {
+                        home.enter_room(
+                            &mut shared.lock().expect("the shared room"),
+                            RoomRole::Seat,
+                        );
+                        home.enter_room(&mut None, RoomRole::Seat);
+                        home.leave_room();
+                        let loads = loads();
+                        // All threads in one room are the largest load.
+                        let most = (THREADS * THREADS) as u64;
+                        assert!(loads.iter().all(|load| *load <= most), "{loads:?}");
+                    }
+                    home
+                })
+            });
+            threads.map(|thread| thread.join().expect("a thread"))
+        });
+        assert_eq!(loads(), [0; 4]);
+        std::thread::scope(|scope| {
+            for home in &kept {
+                scope.spawn(|| home.enter_room(&mut None, RoomRole::Seat));
+            }
+        });
+        assert_eq!(loads(), [2; 4], "two rooms each");
+    }
+
+    #[test]
+    fn a_new_room_goes_to_the_core_with_the_least_relay_work() {
+        let cores = TestCores::start(3);
+        let load = |index| {
+            cores
+                .runtimes
+                .relay_load(cores.core(index))
+                .expect("a core")
+        };
+        let enter = |room: &mut Option<Arc<RoomHome>>, count: usize| {
+            (0..count)
+                .map(|_| {
+                    let home = cores.home(1);
+                    home.enter_room(room, RoomRole::Seat);
+                    home
+                })
+                .collect::<Vec<_>>()
+        };
+        let (mut big, mut small, mut next) = (None, None, None);
+        // All cores are free, so the first room stays where its player is.
+        let big_players = enter(&mut big, 4);
+        assert_eq!((load(0), load(1), load(2)), (0, 16, 0));
+        let small_players = enter(&mut small, 2);
+        assert_eq!((load(0), load(1), load(2)), (4, 16, 0));
+        assert!(small_players
+            .iter()
+            .all(|home| home.core() == cores.core(0)));
+
+        // One of the big room's players opens a room. The player does not
+        // count for the old room any more, but 9 is still more than 0.
+        big_players[0].enter_room(&mut next, RoomRole::Seat);
+        assert_eq!(big_players[0].core(), cores.core(2));
+        assert_eq!((load(0), load(1), load(2)), (4, 9, 1));
+        big_players[0].enter_room(&mut next, RoomRole::Seat);
+        assert_eq!(load(2), 1, "the same room counts a player once");
+
+        // A player that leaves stays on its core, without a room.
+        big_players[0].leave_room();
+        assert_eq!(big_players[0].core(), cores.core(2));
+        drop(small_players);
+        assert_eq!((load(0), load(1), load(2)), (0, 9, 0));
+        drop(big_players);
+        assert_eq!((load(0), load(1), load(2)), (0, 0, 0));
     }
 
     /// Byte `index` of connection `connection`'s stream.

@@ -327,6 +327,10 @@ pub(crate) struct ClientLifecycle {
     gate: Arc<tokio::sync::Mutex<()>>,
     player_id: std::sync::Mutex<PlayerId>,
     admission_pending: std::sync::atomic::AtomicBool,
+    /// The core of this socket's tasks (#2128), if the server runs one runtime
+    /// for each CPU.
+    #[cfg(all(feature = "core-runtimes", unix))]
+    home: std::sync::OnceLock<Arc<crate::websocket::ConnectionHome>>,
     #[cfg(test)]
     lock_attempts: AtomicUsize,
     #[cfg(test)]
@@ -368,11 +372,25 @@ impl ClientLifecycle {
             gate: Arc::new(tokio::sync::Mutex::new(())),
             player_id: std::sync::Mutex::new(player_id),
             admission_pending: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(feature = "core-runtimes", unix))]
+            home: std::sync::OnceLock::new(),
             #[cfg(test)]
             lock_attempts: AtomicUsize::new(0),
             #[cfg(test)]
             lock_attempt_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Let the socket's rooms choose the core of its tasks. A socket has one
+    /// home for its whole life.
+    #[cfg(all(feature = "core-runtimes", unix))]
+    pub(crate) fn set_home(&self, home: Arc<crate::websocket::ConnectionHome>) {
+        let _ = self.home.set(home);
+    }
+
+    #[cfg(all(test, feature = "core-runtimes", unix))]
+    pub(crate) fn home(&self) -> Option<&Arc<crate::websocket::ConnectionHome>> {
+        self.home.get()
     }
 
     pub(super) fn unregister_departure(
@@ -796,6 +814,9 @@ struct RoomSenderIndexes {
     /// An entry can outlive its incarnation; a lookup checks the player's
     /// current index.
     owners: std::collections::HashMap<u32, PlayerId>,
+    /// The core of the room's connections (#2128). The first one chooses it.
+    #[cfg(all(feature = "core-runtimes", unix))]
+    home: Option<Arc<crate::websocket::RoomHome>>,
 }
 
 /// Admission owns its budgets until the caller accepts the returned identity.
@@ -1298,12 +1319,49 @@ impl ConnectionManager {
         // Joins publish through the coordinator's atomic initial-message path,
         // so they never retain a pending assignment marker.
         client.pending_room_assignment = None;
-        Ok(Self::prepare_client_to_room_locked(
-            player_id,
-            room_id,
-            sender_index,
-            &mut client,
-        ))
+        let prepared =
+            Self::prepare_client_to_room_locked(player_id, room_id, sender_index, &mut client);
+        self.follow_room_core(&client);
+        Ok(prepared)
+    }
+
+    /// Keep the socket's tasks on the core of its room (#2128). Every change of
+    /// a connection's room calls this after the change, also when it undoes
+    /// one. Without a room, the socket stays where it is.
+    fn follow_room_core(&self, client: &ClientConnection) {
+        self.enter_room_core(client, client.room_id);
+    }
+
+    /// Move a new spectator to the core of the room that it watches (#2128).
+    /// The next generation change ends its stay there, as it ends the role.
+    pub(super) fn follow_spectated_room_core(&self, player_id: &PlayerId, room_id: RoomId) {
+        if cfg!(all(feature = "core-runtimes", unix)) {
+            if let Some(client) = self.clients.get(player_id) {
+                self.enter_room_core(&client, Some(room_id));
+            }
+        }
+    }
+
+    fn enter_room_core(&self, client: &ClientConnection, room_id: Option<RoomId>) {
+        #[cfg(all(feature = "core-runtimes", unix))]
+        if let Some(home) = client.lifecycle.home.get() {
+            match room_id {
+                // A spectator can be the first here. Like the entry of a room
+                // whose players all left, `prune_sender_indexes` removes a new
+                // entry when storage no longer holds the room.
+                Some(room_id) => {
+                    let role = match client.room_id {
+                        Some(_) => crate::websocket::RoomRole::Seat,
+                        None => crate::websocket::RoomRole::Spectator,
+                    };
+                    let mut room = self.sender_indexes.entry(room_id).or_default();
+                    home.enter_room(&mut room.home, role);
+                }
+                None => home.leave_room(),
+            }
+        }
+        #[cfg(not(all(feature = "core-runtimes", unix)))]
+        let _ = (self, client, room_id);
     }
 
     /// Prepare a room transition and retain the exact state it replaced.
@@ -1320,6 +1378,7 @@ impl ConnectionManager {
         let (delivery, stamp) =
             Self::prepare_client_to_room_locked(player_id, room_id, sender_index, &mut client);
         client.pending_room_assignment = Some(stamp.epoch);
+        self.follow_room_core(&client);
         let prepared = PreparedRoomAssignment {
             room_id,
             epoch: stamp.epoch,
@@ -1655,6 +1714,7 @@ impl ConnectionManager {
         if let Some(index) = restored_index {
             client.sender.record_member_index(index);
         }
+        self.follow_room_core(&client);
         drop(client);
         // The undone incarnation never published: retire its index. A
         // restored index in the same room is a different key and stays.
@@ -1710,6 +1770,7 @@ impl ConnectionManager {
         Self::rollback_membership_generation(&mut client);
         client.game_data_seq = 0;
         client.sender = client.sender.previous_generation();
+        self.follow_room_core(&client);
         let delivery = client.delivery_handle();
         let abandoned_index = client.game_data_sender_index;
         drop(client);
@@ -2068,6 +2129,7 @@ impl ConnectionManager {
             // fresh stamp stream (see the `game_data_seq` field doc).
             client.game_data_seq = 0;
             client.sender = client.sender.next_generation();
+            self.follow_room_core(&client);
             Some((client.delivery_handle(), tail, left_room))
         });
         let (delivery, tail, left_room) = cleared?;
@@ -2096,6 +2158,7 @@ impl ConnectionManager {
             // A spectator transition ends the spectator incarnation (#2057);
             // a spectator join assigns a new index after this advance.
             client.codecs.spectator_index = None;
+            self.follow_room_core(&client);
             client.delivery_handle()
         })
     }
@@ -2129,6 +2192,7 @@ impl ConnectionManager {
             client.sender = client.sender.previous_generation();
             // The rolled-back spectator incarnation never published (#2057).
             client.codecs.spectator_index = None;
+            self.follow_room_core(&client);
             client.delivery_handle()
         });
         if let Some(delivery) = delivery {
@@ -2546,6 +2610,7 @@ impl ConnectionManager {
             // accounting exact.
             error_reply_gate: old_connection.error_reply_gate,
         };
+        self.follow_room_core(&new_client);
 
         // IP slot is already reserved from the old entry -- no need to
         // release and re-reserve for the same IP address.
@@ -2614,6 +2679,7 @@ impl ConnectionManager {
             game_data_epoch: 0,
             error_reply_gate: reassigned_connection.error_reply_gate,
         };
+        self.follow_room_core(&restored_client);
 
         self.clients.insert(*current_player_id, restored_client);
         // The undone reconnect never published: retire its index.
