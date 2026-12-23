@@ -1093,6 +1093,39 @@ have, such as a runtime and a listener each.
 - That proposal used the 15% threshold, which no longer applies to
   feature-gated experiments (see [Measure](#measure)).
 
+### #2021 room-per-core stand-in (windows 31 and 32)
+
+The owner chose to measure before any new code. Both arms ran the released
+v0.17.0 binary. Arm A is one process with the default runtime. Arm B is one
+process per CPU, each pinned to its CPU, with one tokio worker, its own port
+and an equal share of the rooms. A B run is judged by the p99 of all its
+latencies together. Steps were at most 5%, and window 32 repeated window 31
+on new hosts.
+
+| Host | Cell | Window 31: A / B | Window 32: A / B |
+| --- | --- | --- | --- |
+| t4g.micro | G2 | 1,287 / 1,113 (-14%) | 1,287 / 1,287 (0%) |
+| t4g.micro | G8 | 132 / 138 (+5%) | 151 / 165 (+9%) |
+| t4g.micro | G32 | 24 / 27 (+12%) | 27 / 26 (-4%) |
+| c7g.xlarge | G2 | 3,688 / 4,065 (+10%) | 4,065 / 4,268 (+5%) |
+| c7g.xlarge | G8 | 435 / 456 (+5%) | 478 / 526 (+10%) |
+| c7g.xlarge | G32 | 69 / 78 (+13%) | 75 / 89 (+19%) |
+
+- **Decision.** B is higher in G8 on the t4g.micro in both windows, and no
+  cell is lower in both. So by the registered rule, a design note follows.
+  This does not accept room-per-core.
+- **Value on the t4g.micro.** The network (64 Mbit/s each way) sets the
+  sustained G8 games there: 103 to 108 rooms in both arms. So the G8 gain
+  does not raise them. In G2, which the CPU limits, B has no gain.
+- **CPU per delivered frame on the c7g.xlarge** (window 32): B uses 8% less
+  in G2, 7% less in G8 and 17% less in G32.
+- **Tail latency.** B cannot move work to an idle CPU. Two of its three runs
+  at 27 G32 rooms on the t4g.micro in window 32 had a p99 of 883 and
+  2,519 ms.
+- All 240 runs are valid, and none is void. In window 31, B's G32 count on
+  the t4g.micro depends on the combined p99: by its worst process alone, B
+  would trip at 24 rooms.
+
 ### v0.17.0 re-baseline (windows 28 and 29)
 
 Windows 28 and 29 compared the released v0.16.3 (A) and v0.17.0 (B)
@@ -1127,6 +1160,19 @@ has the #2019 memory changes.
   table has window 29's counts for them.
 - Most gains are one sweep step in one window. GP2 and GIS are far above
   the noise.
+
+Windows 28 and 29 did not run G4, G8 and G16. Windows 31 and 32 give these
+v0.17.0 counts, with captured browser play and `zstd_stream`:
+
+| Cell | t4g.micro | Sustained on the t4g.micro | c7g.xlarge | Source |
+| --- | --- | --- | --- | --- |
+| G4 | 394 | 330 | 1,102 | One-arm sweep after window 31 |
+| G8 | 132 and 151 | 104 and 105 | 435 and 478 | Arm A of windows 31 and 32 |
+| G16 | 68 | 35 | 189 | One-arm sweep after window 31 |
+
+The one-arm sweeps used 5% steps with three runs for each count, from a
+start count that single probe runs in 20% steps found. All their runs are
+valid, and none is void.
 
 ### #2023 kernel TLS (experiment)
 
