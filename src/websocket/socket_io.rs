@@ -5,6 +5,9 @@
 //! are process-wide: socket I/O is a process resource, like CPU time, and the
 //! accept paths have no handle to a server instance. Every HTTP request on an
 //! accepted socket counts, including metrics scrapes.
+//!
+//! With the `core-runtimes` feature, the wrapper also moves the socket to the
+//! I/O driver of its connection's new home core (issue #2126).
 
 use std::io;
 use std::pin::Pin;
@@ -12,6 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[cfg(all(feature = "core-runtimes", unix))]
+use super::core_home::{self, CoreId};
 
 /// Successful socket read and write calls, and their bytes.
 ///
@@ -78,6 +84,17 @@ pub(crate) static ACCEPTED_SOCKET_IO: SocketIoCounters = SocketIoCounters::new()
 pub struct CountingIo<T> {
     inner: T,
     counters: &'static SocketIoCounters,
+    #[cfg(all(feature = "core-runtimes", unix))]
+    driver: Option<DriverCore<T>>,
+}
+
+/// The core whose I/O driver watches a stream.
+#[cfg(all(feature = "core-runtimes", unix))]
+#[derive(Debug)]
+struct DriverCore<T> {
+    core: CoreId,
+    /// Makes the same socket again, watched by the current runtime's driver.
+    watch_here: fn(&T) -> io::Result<T>,
 }
 
 impl<T> CountingIo<T> {
@@ -86,12 +103,73 @@ impl<T> CountingIo<T> {
     }
 
     pub(crate) fn with_counters(inner: T, counters: &'static SocketIoCounters) -> Self {
-        Self { inner, counters }
+        Self {
+            inner,
+            counters,
+            #[cfg(all(feature = "core-runtimes", unix))]
+            driver: None,
+        }
     }
 
     /// The wrapped stream.
     pub fn get_ref(&self) -> &T {
         &self.inner
+    }
+}
+
+#[cfg(all(feature = "core-runtimes", unix))]
+impl CountingIo<tokio::net::TcpStream> {
+    /// Wrap a stream that a per-core runtime accepted, so that it can follow
+    /// its connection to another core. Off a per-core runtime, the stream
+    /// stays where it is.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the accept paths (#2127) use it")
+    )]
+    pub(crate) fn following_core(stream: tokio::net::TcpStream) -> Self {
+        let mut io = Self::new(stream);
+        io.driver = core_home::current_core().map(|core| DriverCore {
+            core,
+            watch_here: |stream: &tokio::net::TcpStream| {
+                use std::os::fd::AsFd;
+
+                // Tokio cannot move a stream out of a borrow, so make a second
+                // descriptor of the same socket. The caller drops the first.
+                let socket = stream.as_fd().try_clone_to_owned()?;
+                tokio::net::TcpStream::from_std(std::net::TcpStream::from(socket))
+            },
+        });
+        io
+    }
+}
+
+#[cfg(all(feature = "core-runtimes", unix))]
+impl<T> CountingIo<T> {
+    /// Let the current core's I/O driver watch the stream, if a child task of
+    /// the connection polls it on the connection's new home core.
+    ///
+    /// Polls from anywhere else change nothing, so the socket cannot go back
+    /// while some children have not moved yet, or when a move overtakes a poll.
+    /// `&mut self` orders this check and the change with the other children's
+    /// polls of the socket.
+    ///
+    /// If the socket cannot register here, it keeps its old driver: that costs
+    /// a wakeup between cores for each event, but it stays correct.
+    fn follow_core(&mut self) {
+        let (Some(driver), Some(home)) = (&mut self.driver, core_home::home_core_of_this_poll())
+        else {
+            return;
+        };
+        if driver.core == home {
+            return;
+        }
+        driver.core = home;
+        match (driver.watch_here)(&self.inner) {
+            Ok(stream) => self.inner = stream,
+            Err(error) => {
+                tracing::warn!(%error, "A socket stays with its old core's I/O driver");
+            }
+        }
     }
 }
 
@@ -101,6 +179,8 @@ impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        #[cfg(all(feature = "core-runtimes", unix))]
+        self.follow_core();
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
         let read = buf.filled().len().saturating_sub(before);
@@ -117,6 +197,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        #[cfg(all(feature = "core-runtimes", unix))]
+        self.follow_core();
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
         self.count_write(&result);
         result
@@ -127,6 +209,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        #[cfg(all(feature = "core-runtimes", unix))]
+        self.follow_core();
         let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         self.count_write(&result);
         result

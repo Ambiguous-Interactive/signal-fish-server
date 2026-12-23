@@ -5,6 +5,7 @@
 //
 // - handler: WebSocket upgrade handler (entry point)
 // - connection: Main WebSocket connection handling logic
+// - core_home: Moves a connection's tasks between per-core runtimes (feature `core-runtimes`)
 // - ping_mailbox: One-slot mailbox from a connection's Ping ticker to its writer
 // - batching: Message batching for performance optimization
 // - sending: Message serialization and sending functions
@@ -19,6 +20,12 @@ use tokio::time::Instant;
 
 mod batching;
 mod connection;
+#[cfg(all(feature = "core-runtimes", unix))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the per-core runtimes (#2127, #2128) use it")
+)]
+mod core_home;
 mod handler;
 mod metrics;
 mod ping_mailbox;
