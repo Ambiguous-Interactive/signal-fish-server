@@ -21,7 +21,13 @@ build holds on one host.
   holds.
 
 The parent issue holds the accept rules for code changes and for
-feature-gated experiments.
+feature-gated experiments. Two rules changed during the campaign:
+
+- Since 2026-12-19, a difference in one cell counts only when a second
+  window, on new hosts, repeats it.
+- Since 2026-12-21, a feature-gated experiment uses the code-change rule
+  with sweep steps of at most 5% and a second window, instead of a gain of
+  15% or more. A protocol change still needs 15%.
 
 ## Cells
 
@@ -39,9 +45,12 @@ server's own TLS.
 | G64 | 64 | 10 Hz | 40,320 |
 | G128 | 128 | 10 Hz | 162,560 |
 | GI (idle or lobby) | 8 | 1 Hz | 56 |
+| GIS (GI, spread phases) | 8 | 1 Hz | 56 |
 
-In GI, a run also trips when server RSS plus kernel socket memory exceeds
-75% of host memory, or when the server refuses a connection.
+GI starts every room's tick in the first tenth of each second. GIS spreads
+the ticks over the whole second (`SEND_ALIGNMENT=tick-spread`). In both, a
+run also trips when server RSS plus kernel socket memory exceeds 75% of
+host memory, or when the server refuses a connection.
 
 ## Runner settings
 
@@ -950,8 +959,47 @@ the server in a 720 MB memory cgroup.
   rule's 699 MB and the cgroup's 720 MB, but the host stalled and needed
   a reboot. The kernel ended no process. So on a t4g.micro, the memory
   rule's limit is too high for the host itself.
-- #2019 stays open for its other items: the ping ticker task, tasks that
-  only wait for another task, and the write buffer.
+
+#### Windows 24 to 26: task state, watch channels and TLS buffers
+
+Five more PRs cut what an idle connection holds:
+
+- #2092 boxes the large, brief awaits of a connection's tasks.
+- #2093 ends the upgrade task early and trims task and queue state.
+- #2095 replaces two tokio watch channels and trims queue rows.
+- #2096 frees a closing socket before its room cleanup waits.
+- #2094 holds no TLS buffer while a connection waits.
+
+Each window had its own hosts, and all three ran at the same time. Window
+24 compared #2092 with `main`, and window 25 compared #2094 with `main`.
+Window 26 compared #2093, #2095 and #2096 together with #2092. GP2 ran in
+a 640 MB memory cgroup.
+
+| Host | Cell | Window 24 | Window 25 | Window 26 |
+| --- | --- | --- | --- | --- |
+| t4g.micro | GP2 | 6,640 to 8,034 | 6,640 to 6,640 | 8,034 to 10,692 or more |
+| t4g.micro | G2 (corpus, `zstd_stream`) | 968 to 1,064 | 968 to 1,064 | 1,287 to 1,170 |
+| t4g.micro | GI | 470 to 428 | 517 to 470 | 568 to 568 |
+| c7g.xlarge | G2 | 3,520 to 3,520 | 3,200 to 3,200 | 3,520 to 3,520 |
+| c7g.xlarge | GI | 1,430 to 1,430 | 1,430 to 1,430 | 1,430 to 1,573 |
+
+| Window | RSS per connection, 13,280 open | Highest RSS of the run |
+| --- | --- | --- |
+| 24 (#2092) | 39.2 to 28.0 KiB | 44.5 to 33.4 KiB |
+| 25 (#2094) | 39.2 to 35.3 KiB | 44.7 to 40.4 KiB |
+| 26 (#2093, #2095, #2096) | 28.0 to 19.9 KiB | 33.3 to 20.3 KiB |
+
+- By the rule as written, windows 24 and 25 did not accept their change,
+  because B was one step lower in GI. Window 26 then decided nothing.
+- The owner accepted all five PRs: the memory gain is large, and CPU per
+  delivered frame is equal or almost equal (GI in window 25: 7.0 and
+  7.1 µs).
+- An A/A check after the windows ran the same binary in both arms. G2
+  differed by one or two steps on two of three hosts. This is why a
+  difference in one cell now needs a second window.
+- Amazon Linux's `update-motd` timer ran `dnf` during one measured run on
+  each t4g.micro. Later windows mask it.
+- #2019 stays open for the ping ticker task and the write buffer.
 
 ### #2020 writer per-frame work
 
@@ -997,6 +1045,11 @@ t4g.micro.
   without it. The producer's enqueue for each recipient is 7.7%: the
   global attempted counter, which it increments under the queue lock, is
   2.7%, and the queue lock is 1.5%.
+- Window 27 repeated window 23 on new hosts with the same binaries. Both
+  arms held the same count in every cell: 22, 9 and 2 rooms on the
+  t4g.micro, and 66, 24 and 5 on the c7g.xlarge. So none of window 23's
+  differences repeats, and the change has no measured gain or cost. It
+  stays not accepted.
 
 ### #2021 room-per-core comparison (development)
 
@@ -1022,3 +1075,86 @@ have, such as a runtime and a listener each.
   the check did not measure B's room limit. #2021 has the proposal to
   park it for the t4g.micro and to reopen it for hosts with 4 or more
   vCPUs.
+- That proposal used the 15% threshold, which no longer applies to
+  feature-gated experiments (see [Measure](#measure)).
+
+### v0.17.0 re-baseline (windows 28 and 29)
+
+Windows 28 and 29 compared the released v0.16.3 (A) and v0.17.0 (B)
+binaries, both with their PGO profiles. They decide no change. v0.17.0
+has the #2019 memory changes.
+
+| Cell | t4g.micro A | t4g.micro B | c7g.xlarge A | c7g.xlarge B |
+| --- | --- | --- | --- | --- |
+| G2 (corpus, `zstd_stream`) | 1,170 | 1,287 (+10%) | 3,520 | 3,872 (+10%) |
+| G32 (corpus, `zstd_stream`) | 22 | 24 (+9%) | 72 | 72 |
+| G64 | 9 | 10 (+11%) | 24 | 26 (+8%) |
+| G128 | 2 | 2 | 5 | 5 |
+| GI | 517 | 568 (+10%) | 1,573 | 1,730 (+10%) |
+| GIS | 1,102 | 2,594 (+135%) | 7,938 | 10,564 (+33%) |
+| GP2 | 3,410 | 14,230 (+317%) | not run | not run |
+
+- **What ends each sweep.** GP2 ends when the kernel kills the server at
+  its 640 MB memory cgroup limit. GIS ends on the memory rule in A and on
+  p99 in B. Every other cell ends on p99.
+- **Memory per GP2 connection** (RSS plus socket memory, at the highest
+  count that each arm held): 86 KiB in A and 18 KiB in B.
+- **CPU per delivered G2 frame** at B's count: 34.8 and 30.0 µs on the
+  t4g.micro, and 23.7 and 21.3 µs on the c7g.xlarge.
+- **Sustained games on the t4g.micro** (64 Mbit/s each way) are 1,287 in
+  G2, 536 in GI, 532 in GIS, 10 in G32, and 0 in G64 and G128 for B. So
+  the network, and not the server, now limits GIS on this host.
+- **GI against GIS.** A GI room costs little on average, but all GI rooms
+  send within the same 100 ms. Spreading them holds 4.6 times as many
+  rooms in B on the t4g.micro and 6.1 times as many on the c7g.xlarge.
+- **Window 29** repeated GIS on both hosts and GP2, because the runner's
+  payload budget, not the server, had ended those window 28 sweeps. The
+  table has window 29's counts for them.
+- Most gains are one sweep step in one window. GP2 and GIS are far above
+  the noise.
+
+### #2023 kernel TLS (experiment)
+
+PR #2103 added kernel TLS behind a Cargo feature. After the rustls
+handshake, a TLS 1.3 connection gave its record layer to the Linux kernel,
+which then encrypted and decrypted inside the socket calls.
+
+Window 30 compared one `main` commit without the feature (A) and with it
+(B), both without PGO, in steps of at most 5%. B handed every connection
+to the kernel. For GP2, the memory rule also counted the growth of
+unreclaimable kernel slab, because kernel TLS keeps its state there.
+
+| Host | Cell | A | B |
+| --- | --- | --- | --- |
+| t4g.micro | G2 (corpus, `zstd_stream`) | 1,168 | 1,168 |
+| t4g.micro | G8 (corpus, `zstd_stream`) | 151 | 132 (−13%) |
+| t4g.micro | G32 (corpus, `zstd_stream`) | 24 | 22 (−8%) |
+| t4g.micro | GP2 | 14,230 | 14,230 |
+| c7g.xlarge | G2 | 3,688 | 3,346 (−9%) |
+| c7g.xlarge | G8 | 435 | 396 (−9%) |
+| c7g.xlarge | G32 | 69 | 66 (−4%) |
+
+- The experiment is not accepted: B is higher in no cell. That alone
+  decides it, so no second window ran. The lower cells come from one
+  window. No release contained the feature, and PR #2114 removed it.
+- CPU per delivered frame on the t4g.micro is 6% to 7% higher in B. User
+  time falls, but kernel time rises by more. Bytes on the wire are equal
+  within about 2%.
+- At 14,230 GP2 rooms, B's server holds 3.0 KiB less per connection and
+  the kernel holds 3.8 KiB more, so B needs about 0.8 KiB more in total.
+- Reopen only with evidence that the kernel's TLS path costs less CPU per
+  small record than rustls does on these hosts.
+
+### #2022 io_uring (parked)
+
+A design note on the issue compared the options before any code. The owner
+parked the slice on 2026-12-22.
+
+- io_uring can save at most the syscall share of server CPU: in window 19,
+  2.5% (G32) to 6.0% (G2) on the t4g.micro. The TCP stack and the
+  per-packet network work stay.
+- tokio has no io_uring sockets. The other runtimes need each connection
+  to move to them after the upgrade. A ring thread beside tokio adds two
+  handoffs between threads to each read and write.
+- Reopen when tokio supports io_uring for TCP sockets in its own runtime,
+  or when a t4g.micro profile puts the syscall share at 10% or more.

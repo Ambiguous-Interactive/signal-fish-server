@@ -220,7 +220,8 @@ See [Rust Idioms And Patterns](../rust-idioms-and-patterns/SKILL.md) for `clone_
 ## Measured Decisions (#1921)
 
 Server CPU per receipt, local aarch64 and AWS (c6g.large, c6i.large). The
-[evaluation record](../../../docs/development/json-io-evaluation.md) has each method.
+[evaluation record](../../../docs/development/json-io-evaluation.md) has each method, and
+[games per server](../../../docs/development/games-per-server.md) has the #2014 slices.
 
 | Change | Result | Status |
 |--------|--------|--------|
@@ -232,6 +233,10 @@ Server CPU per receipt, local aarch64 and AWS (c6g.large, c6i.large). The
 | `target-cpu=neoverse-n1` or `x86-64-v3` (#1931) | Inside the noise | Rejected |
 | sonic-rs on the relay path (#1930) | +2.0% C2, -0.8% C4 c6g | Rejected |
 | Timer and wakeup churn (#1927) | Timer at most 4.8% of CPU | Rejected |
+| Less memory per idle connection (#2019) | t4g.micro near-idle rooms 3,410 to 14,230 (v0.16.3 to v0.17.0) | Kept |
+| aws-lc-rs as the TLS provider (#2041) | t4g.micro G2 880 against 968 rooms | Rejected |
+| Kernel TLS (#2023) | +6% to +7% CPU per frame on the t4g.micro; more games in no cell | Rejected and removed |
+| io_uring sockets (#2022) | At most 2.5% to 6.0% of t4g.micro CPU to save | Parked before any code |
 
 A new dependency needs a gain of 5% or more in one aarch64 cell. A WebSocket
 library swap needs tungstenite at 15% or more of server CPU; the AWS profiles
