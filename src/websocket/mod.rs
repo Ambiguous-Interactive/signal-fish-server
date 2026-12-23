@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 mod batching;
 mod connection;
-#[cfg(feature = "core-runtimes")]
+#[cfg(all(feature = "core-runtimes", unix))]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the per-core runtimes (#2127, #2128) use it")

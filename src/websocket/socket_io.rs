@@ -16,7 +16,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[cfg(feature = "core-runtimes")]
+#[cfg(all(feature = "core-runtimes", unix))]
 use super::core_home::{self, CoreId};
 
 /// Successful socket read and write calls, and their bytes.
@@ -84,12 +84,12 @@ pub(crate) static ACCEPTED_SOCKET_IO: SocketIoCounters = SocketIoCounters::new()
 pub struct CountingIo<T> {
     inner: T,
     counters: &'static SocketIoCounters,
-    #[cfg(feature = "core-runtimes")]
+    #[cfg(all(feature = "core-runtimes", unix))]
     driver: Option<DriverCore<T>>,
 }
 
 /// The core whose I/O driver watches a stream.
-#[cfg(feature = "core-runtimes")]
+#[cfg(all(feature = "core-runtimes", unix))]
 #[derive(Debug)]
 struct DriverCore<T> {
     core: CoreId,
@@ -106,7 +106,7 @@ impl<T> CountingIo<T> {
         Self {
             inner,
             counters,
-            #[cfg(feature = "core-runtimes")]
+            #[cfg(all(feature = "core-runtimes", unix))]
             driver: None,
         }
     }
@@ -143,7 +143,7 @@ impl CountingIo<tokio::net::TcpStream> {
     }
 }
 
-#[cfg(feature = "core-runtimes")]
+#[cfg(all(feature = "core-runtimes", unix))]
 impl<T> CountingIo<T> {
     /// Let the current core's I/O driver watch the stream, if a child task of
     /// the connection polls it on the connection's new home core.
@@ -179,7 +179,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        #[cfg(feature = "core-runtimes")]
+        #[cfg(all(feature = "core-runtimes", unix))]
         self.follow_core();
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
@@ -197,7 +197,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        #[cfg(feature = "core-runtimes")]
+        #[cfg(all(feature = "core-runtimes", unix))]
         self.follow_core();
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
         self.count_write(&result);
@@ -209,7 +209,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        #[cfg(feature = "core-runtimes")]
+        #[cfg(all(feature = "core-runtimes", unix))]
         self.follow_core();
         let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         self.count_write(&result);

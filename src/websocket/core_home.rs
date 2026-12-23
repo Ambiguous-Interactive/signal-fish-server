@@ -297,7 +297,7 @@ where
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::websocket::socket_io::CountingIo;
