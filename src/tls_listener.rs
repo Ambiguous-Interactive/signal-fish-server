@@ -36,22 +36,24 @@ pub(super) struct DrainableTlsListener {
 }
 
 impl DrainableTlsListener {
+    /// `local_addr` is the listener's own address. The caller reads it before
+    /// it logs the start, because that is the last step that can fail.
     pub(super) fn new(
         listener: TcpListener,
+        local_addr: SocketAddr,
         shutdown_rx: watch::Receiver<bool>,
         drain_done_rx: watch::Receiver<bool>,
         handle: Handle<TlsAddress>,
         settle_budget: Duration,
-    ) -> io::Result<Self> {
-        let local_addr = TlsAddress(listener.local_addr()?);
-        Ok(Self {
+    ) -> Self {
+        Self {
             listener: Mutex::new(Some(listener)),
-            local_addr,
+            local_addr: TlsAddress(local_addr),
             shutdown_rx,
             drain_done_rx,
             handle,
             settle_budget,
-        })
+        }
     }
 }
 

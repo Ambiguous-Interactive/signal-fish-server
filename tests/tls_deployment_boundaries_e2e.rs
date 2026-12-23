@@ -284,6 +284,21 @@ async fn spawn_ready_tls_server(make_config: impl Fn() -> Value) -> SpawnedServe
     );
 }
 
+async fn spawn_ready_plain_server(config: Value) -> SpawnedServer {
+    let server = spawn_server(config);
+    tokio::time::timeout(CONNECT_DEADLINE, async {
+        while TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("plain listener readiness");
+    server
+}
+
 async fn connect_tls(port: u16, config: Arc<ClientConfig>) -> TlsStream<TcpStream> {
     let tcp = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -739,18 +754,7 @@ async fn authenticate_binary_aliases(tls: bool) {
         })
         .await
     } else {
-        let server = spawn_server(plain_server_config(reserve_port()));
-        tokio::time::timeout(CONNECT_DEADLINE, async {
-            loop {
-                if TcpStream::connect(("127.0.0.1", server.port)).await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("plain listener readiness");
-        server
+        spawn_ready_plain_server(plain_server_config(reserve_port())).await
     };
     for path in ["/v2/ws", "/v3/ws"] {
         if tls {
@@ -813,6 +817,140 @@ async fn http2_extended_connect_rejects_missing_required_token_binding() {
     })
     .await
     .expect("required binding rejection deadline");
+}
+
+/// `server.core_runtimes`: one runtime and one listener for each CPU (#2127).
+#[cfg(all(feature = "core-runtimes", target_os = "linux"))]
+mod core_runtimes {
+    use super::*;
+
+    fn on_core_runtimes(mut config: Value) -> Value {
+        config["server"]["core_runtimes"] = json!(true);
+        config["server"]["drain_grace_secs"] = json!(1);
+        config["security"]["max_connections_per_ip"] = json!(10_000);
+        config
+    }
+
+    fn cpus() -> usize {
+        std::thread::available_parallelism()
+            .expect("count the CPUs")
+            .get()
+    }
+
+    /// How many of the server's threads run a core's runtime.
+    fn core_threads(server: &SpawnedServer) -> usize {
+        let pid = server.child.id().expect("server child pid");
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("list the server's threads")
+            .filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+            .filter(|name| name.starts_with("sf-core-"))
+            .count()
+    }
+
+    /// How many sockets listen on the port.
+    fn listeners(port: u16) -> usize {
+        const LISTEN: &str = "0A";
+        let port = format!(":{port:04X}");
+        std::fs::read_to_string("/proc/net/tcp")
+            .expect("list the TCP sockets")
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|fields| fields[1].ends_with(&port) && fields[3] == LISTEN)
+            .count()
+    }
+
+    /// Every connection, on whichever core, gets the drain's coded close, and
+    /// the process then ends in time.
+    async fn drain_closes_every_core<S>(
+        mut server: SpawnedServer,
+        connect: impl AsyncFn(u16) -> WebSocketStream<S>,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        // The port accepts connections before the cores serve them.
+        server
+            .wait_for_log("Each CPU has its own runtime", CONNECT_DEADLINE)
+            .await;
+        assert_eq!(
+            core_threads(&server),
+            cpus(),
+            "one core thread for each CPU"
+        );
+        assert_eq!(listeners(server.port), cpus(), "one listener for each CPU");
+        // The kernel picks a core for each connection. With this many, a core
+        // without one is rare.
+        let mut sockets = Vec::new();
+        for _ in 0..(4 * cpus()).clamp(8, 64) {
+            let mut socket = connect(server.port).await;
+            authenticate_v3(&mut socket).await;
+            sockets.push(socket);
+        }
+        join_room(&mut sockets[0]).await;
+
+        server.send_sigterm();
+        for (index, socket) in sockets.iter_mut().enumerate() {
+            assert_eq!(
+                read_close_frame(socket, &format!("connection {index}")).await,
+                (4000, "server_shutdown".to_string())
+            );
+            // Send the close reply, so that the server does not wait for it.
+            let _ = socket.flush().await;
+        }
+        drop(sockets);
+        let status = server.wait_for_exit(EXIT_BOUND).await;
+        assert!(
+            status.success(),
+            "a completed drain exits cleanly: {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drain_closes_the_connections_of_every_core() {
+        let config = on_core_runtimes(plain_server_config(reserve_port()));
+        let server = spawn_ready_plain_server(config).await;
+        drain_closes_every_core(server, async |port| {
+            let tcp = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect plain socket");
+            let request = format!("ws://localhost:{port}/v2/ws");
+            let (socket, _) = tokio_tungstenite::client_async(request, tcp)
+                .await
+                .expect("plain WebSocket upgrade");
+            socket
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_drain_closes_the_tls_connections_of_every_core() {
+        let server = spawn_ready_tls_server(|| {
+            on_core_runtimes(tls_server_config(
+                &fixture("server-cert.pem"),
+                &fixture("server-key.pem"),
+            ))
+        })
+        .await;
+        drain_closes_every_core(server, connect_wss).await;
+    }
+
+    /// The kernel lets processes of one user share a port. Two servers must
+    /// not, or each would get a part of the other's connections.
+    #[tokio::test]
+    async fn a_second_server_on_the_port_does_not_start() {
+        let config = on_core_runtimes(plain_server_config(reserve_port()));
+        let first = spawn_ready_plain_server(config.clone()).await;
+        let mut second = spawn_server(config);
+        let status = second.wait_for_exit(FAILURE_EXIT_BOUND).await;
+        assert!(!status.success(), "the port is taken: {status}");
+        let log = format!("{}{}", second.stdout(), second.stderr());
+        assert!(log.contains("Address already in use"), "{log}");
+        assert!(!log.contains("Server started"), "{log}");
+        assert_eq!(
+            listeners(first.port),
+            cpus(),
+            "only the first server listens"
+        );
+    }
 }
 
 fn unix_epoch_ms_now() -> u64 {

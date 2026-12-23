@@ -1010,6 +1010,14 @@ pub fn validate_config_security(config: &Config) -> anyhow::Result<()> {
         );
     }
 
+    if let Some(error) = core_runtimes_error(
+        config.server.core_runtimes,
+        cfg!(feature = "core-runtimes"),
+        cfg!(target_os = "linux"),
+    ) {
+        anyhow::bail!(error);
+    }
+
     // TLS validation
     if config.security.transport.tls.enabled {
         if !cfg!(feature = "tls") {
@@ -1218,6 +1226,26 @@ fn crypto_provider_error(
              with the `tls-aws-lc-rs` Cargo feature (rebuild with `--features tls-aws-lc-rs`)",
         ),
         TlsCryptoProvider::Ring | TlsCryptoProvider::AwsLcRs => None,
+    }
+}
+
+/// The startup error for per-CPU runtimes that this binary cannot run
+/// (#2127), with the build made explicit so tests cover every build.
+fn core_runtimes_error(enabled: bool, compiled: bool, linux: bool) -> Option<&'static str> {
+    if !enabled {
+        None
+    } else if !compiled {
+        Some(
+            "server.core_runtimes=true requires a binary compiled with the `core-runtimes` \
+             Cargo feature (rebuild with `--features core-runtimes`)",
+        )
+    } else if !linux {
+        Some(
+            "server.core_runtimes=true requires Linux: other systems do not spread new \
+             connections over listeners that share a port",
+        )
+    } else {
+        None
     }
 }
 
@@ -1858,6 +1886,29 @@ mod tests {
                 .contains("must not carry leading or trailing whitespace"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn core_runtimes_need_linux_and_their_cargo_feature() {
+        for (compiled, linux) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(core_runtimes_error(false, compiled, linux), None);
+        }
+        assert_eq!(core_runtimes_error(true, true, true), None);
+        let not_compiled = core_runtimes_error(true, false, true).expect("no feature");
+        assert!(not_compiled.contains("`core-runtimes`"), "{not_compiled}");
+        let not_linux = core_runtimes_error(true, true, false).expect("not Linux");
+        assert!(not_linux.contains("requires Linux"), "{not_linux}");
+
+        let mut config = Config::default();
+        config.security.require_metrics_auth = false;
+        config.server.core_runtimes = true;
+        let result = validate_config_security(&config).map_err(|error| error.to_string());
+        let expected = core_runtimes_error(
+            true,
+            cfg!(feature = "core-runtimes"),
+            cfg!(target_os = "linux"),
+        );
+        assert_eq!(result.err().as_deref(), expected);
     }
 
     #[test]

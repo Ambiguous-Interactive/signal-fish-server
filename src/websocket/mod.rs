@@ -6,6 +6,7 @@
 // - handler: WebSocket upgrade handler (entry point)
 // - connection: Main WebSocket connection handling logic
 // - core_home: Moves a connection's tasks between per-core runtimes (feature `core-runtimes`)
+// - core_threads: One thread, runtime and listener for each CPU (feature `core-runtimes`)
 // - ping_mailbox: One-slot mailbox from a connection's Ping ticker to its writer
 // - batching: Message batching for performance optimization
 // - sending: Message serialization and sending functions
@@ -23,9 +24,11 @@ mod connection;
 #[cfg(all(feature = "core-runtimes", unix))]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the per-core runtimes (#2127, #2128) use it")
+    expect(dead_code, reason = "the connections (#2128) use the rest of it")
 )]
 mod core_home;
+#[cfg(all(feature = "core-runtimes", unix))]
+mod core_threads;
 mod handler;
 mod metrics;
 mod ping_mailbox;
@@ -204,6 +207,8 @@ pub mod allocation_benchmark {
 }
 
 // Re-export public API to maintain backward compatibility
+#[cfg(all(feature = "core-runtimes", unix))]
+pub use core_threads::CoreThreads;
 pub use handler::{
     websocket_handler, websocket_handler_v3, WEBSOCKET_MAX_OUTBOUND_MESSAGE_SIZE_HEADER,
     WEBSOCKET_REQUEST_ID_HEADER, WEBSOCKET_UPGRADE_OUTCOME_HEADER,
@@ -213,6 +218,8 @@ pub use metrics::{
     metrics_handler, prometheus_metrics_handler, room_lookup_handler, sessions_metrics_handler,
     MetricsQuery,
 };
+#[cfg(all(feature = "core-runtimes", unix))]
+pub use routes::bind_shared_tcp_listeners;
 #[cfg(feature = "tls")]
 pub use routes::ConfiguredAcceptor;
 pub use routes::{
