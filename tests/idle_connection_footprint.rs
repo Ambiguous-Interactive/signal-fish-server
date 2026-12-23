@@ -8,12 +8,14 @@ mod test_helpers;
 mod allocation_harness;
 
 use signal_fish_server::config::{ProtocolConfig, WebSocketConfig};
-use signal_fish_server::server::ServerConfig;
+use signal_fish_server::server::{EnhancedGameServer, ServerConfig};
 use signal_fish_server::websocket::create_standalone_router;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use test_helpers::{create_test_server_with_config, RunningTestServer};
+use tokio::runtime::Handle;
 
 #[global_allocator]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
@@ -132,13 +134,17 @@ fn live_heap_bytes() -> usize {
 }
 
 /// The live heap and task count, once neither has changed for a while.
-fn settled_footprint(runtime: &tokio::runtime::Handle) -> (usize, usize) {
+fn settled_footprint(runtimes: &[Handle]) -> (usize, usize) {
+    let footprint = || {
+        let tasks = runtimes.iter().map(|on| on.metrics().num_alive_tasks());
+        (live_heap_bytes(), tasks.sum())
+    };
     let started = Instant::now();
-    let mut last = (live_heap_bytes(), runtime.metrics().num_alive_tasks());
+    let mut last = footprint();
     let mut unchanged_since = started;
     loop {
         std::thread::sleep(Duration::from_millis(20));
-        let now = (live_heap_bytes(), runtime.metrics().num_alive_tasks());
+        let now = footprint();
         if now != last {
             last = now;
             unchanged_since = Instant::now();
@@ -152,41 +158,33 @@ fn settled_footprint(runtime: &tokio::runtime::Handle) -> (usize, usize) {
     }
 }
 
-/// An idle connection keeps four tasks and a bounded heap.
-fn idle_connection_keeps_four_tasks_and_a_bounded_heap() {
-    // The server has its own worker thread: the clients block this one.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let running = runtime.block_on(async {
-        let config = ServerConfig {
-            app_id_allowlist_enabled: false,
-            max_connections_per_ip: WARMUP_CONNECTIONS + MEASURED_CONNECTIONS,
-            ping_timeout: Duration::from_secs(3_600),
-            websocket_config: WebSocketConfig {
-                // On, as in production, but with no Ping during the test.
-                server_ping_interval_secs: 3_600,
-                ..WebSocketConfig::default()
-            },
-            ..ServerConfig::default()
-        };
-        let server = create_test_server_with_config(config, ProtocolConfig::default()).await;
-        let router = create_standalone_router("http://localhost:3000").with_state(server.clone());
-        RunningTestServer::spawn(server, router).await
-    });
+async fn idle_server() -> Arc<EnhancedGameServer> {
+    let config = ServerConfig {
+        app_id_allowlist_enabled: false,
+        max_connections_per_ip: WARMUP_CONNECTIONS + MEASURED_CONNECTIONS,
+        ping_timeout: Duration::from_secs(3_600),
+        websocket_config: WebSocketConfig {
+            // On, as in production, but with no Ping during the test.
+            server_ping_interval_secs: 3_600,
+            ..WebSocketConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    create_test_server_with_config(config, ProtocolConfig::default()).await
+}
 
+/// Check the footprint of idle rooms on a server whose tasks run on `runtimes`.
+fn check_footprint(name: &str, addr: SocketAddr, runtimes: &[Handle]) -> Vec<IdleClient> {
     let mut clients = Vec::with_capacity(WARMUP_CONNECTIONS + MEASURED_CONNECTIONS);
-    open_rooms(running.addr(), &mut clients, WARMUP_CONNECTIONS);
-    let (heap_before, tasks_before) = settled_footprint(runtime.handle());
-    open_rooms(running.addr(), &mut clients, MEASURED_CONNECTIONS);
-    let (heap_after, tasks_after) = settled_footprint(runtime.handle());
+    open_rooms(addr, &mut clients, WARMUP_CONNECTIONS);
+    let (heap_before, tasks_before) = settled_footprint(runtimes);
+    open_rooms(addr, &mut clients, MEASURED_CONNECTIONS);
+    let (heap_after, tasks_after) = settled_footprint(runtimes);
 
     let heap_per_connection = (heap_after - heap_before) / MEASURED_CONNECTIONS;
     let tasks = tasks_after - tasks_before;
     println!(
-        "IDLE_CONNECTION_FOOTPRINT connections={MEASURED_CONNECTIONS} tasks={tasks} \
+        "{name} connections={MEASURED_CONNECTIONS} tasks={tasks} \
          heap_per_connection={heap_per_connection}"
     );
     assert_eq!(
@@ -199,14 +197,92 @@ fn idle_connection_keeps_four_tasks_and_a_bounded_heap() {
         "an idle connection holds {heap_per_connection} heap bytes, over its \
          {HEAP_BYTES_PER_CONNECTION_CEILING}-byte ceiling"
     );
+    clients
+}
 
-    drop(clients);
+/// The server has its own worker thread: the clients block the test's thread.
+fn server_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// An idle connection keeps four tasks and a bounded heap.
+fn idle_connection_keeps_four_tasks_and_a_bounded_heap() {
+    let runtime = server_runtime();
+    let running = runtime.block_on(async {
+        let server = idle_server().await;
+        let router = create_standalone_router("http://localhost:3000").with_state(server.clone());
+        RunningTestServer::spawn(server, router).await
+    });
+    drop(check_footprint(
+        "IDLE_CONNECTION_FOOTPRINT",
+        running.addr(),
+        &[runtime.handle().clone()],
+    ));
     runtime.block_on(running.shutdown());
 }
 
+/// The same holds with one runtime for each CPU, also for the connections that
+/// moved to their room's core.
+#[cfg(all(feature = "core-runtimes", unix))]
+fn idle_connection_on_core_runtimes_keeps_the_same_footprint() {
+    use signal_fish_server::websocket::{
+        bind_shared_tcp_listeners, serve_with_http_header_deadline, CoreThreads, HttpServeTimeouts,
+    };
+
+    let runtime = server_runtime();
+    let (shutdown, on_shutdown) = tokio::sync::watch::channel(false);
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let (server, addr, mut cores) = runtime.block_on(async {
+        let server = idle_server().await;
+        let app = create_standalone_router("http://localhost:3000").with_state(server.clone());
+        let service = app.into_make_service_with_connect_info::<SocketAddr>();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listeners = bind_shared_tcp_listeners(any, 0, 2.try_into().unwrap()).unwrap();
+        let addr = listeners[0].local_addr().unwrap();
+        let cores = CoreThreads::start(listeners, move |listener| {
+            started.send(Handle::current()).unwrap();
+            let serve = serve_with_http_header_deadline(
+                listener,
+                service.clone(),
+                HttpServeTimeouts::production(DEADLINE),
+                on_shutdown.clone(),
+            );
+            async move { Ok(serve.await?) }
+        });
+        (server, addr, cores.await.unwrap())
+    });
+    let mut runtimes = vec![runtime.handle().clone()];
+    runtimes.extend((0..2).map(|_| starts.blocking_recv().unwrap()));
+
+    drop(check_footprint(
+        "IDLE_CONNECTION_FOOTPRINT_ON_CORES",
+        addr,
+        &runtimes,
+    ));
+
+    server.begin_shutdown_drain();
+    server.close_connections_for_shutdown();
+    shutdown.send_replace(true);
+    runtime.block_on(async {
+        cores.served().await.unwrap();
+        cores.stop().await;
+    });
+}
+
 fn main() {
-    allocation_harness::run(
-        "idle_connection_keeps_four_tasks_and_a_bounded_heap",
-        idle_connection_keeps_four_tasks_and_a_bounded_heap,
-    );
+    allocation_harness::run_trials(vec![
+        allocation_harness::trial(
+            "idle_connection_keeps_four_tasks_and_a_bounded_heap",
+            idle_connection_keeps_four_tasks_and_a_bounded_heap,
+        ),
+        #[cfg(all(feature = "core-runtimes", unix))]
+        allocation_harness::trial(
+            "idle_connection_on_core_runtimes_keeps_the_same_footprint",
+            idle_connection_on_core_runtimes_keeps_the_same_footprint,
+        ),
+    ]);
 }

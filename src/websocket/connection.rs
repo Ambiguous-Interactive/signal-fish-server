@@ -44,6 +44,7 @@ use super::ping_mailbox::ping_mailbox;
 use super::sending::{
     send_immediate_server_message, write_pending_unsupported_report, ImmediateSendError,
 };
+use super::socket_child::{Child, ChildError, ChildHandle, ChildSpawner};
 use super::token_binding::{
     parse_binary_message, parse_client_text_frame, parse_compact_binary_message,
     TokenBindingHandshake,
@@ -1517,13 +1518,11 @@ fn log_failed_socket_supervisor(panicked: bool, canceled: bool) {
 struct SocketSupervisorState {
     lifecycle: Option<Arc<ClientLifecycle>>,
     close_signal: Option<ConnectionCloseSignal>,
-    socket_tasks: [Option<tokio::task::JoinHandle<()>>; 2],
-    background_tasks: [Option<tokio::task::JoinHandle<()>>; 2],
+    socket_tasks: [Option<ChildHandle>; 2],
+    background_tasks: [Option<ChildHandle>; 2],
 }
 
-async fn wait_socket_child(
-    task: &mut Option<tokio::task::JoinHandle<()>>,
-) -> Result<(), tokio::task::JoinError> {
+async fn wait_socket_child(task: &mut Option<ChildHandle>) -> Result<(), ChildError> {
     match task {
         Some(task) => task.await,
         None => std::future::pending().await,
@@ -1812,6 +1811,7 @@ async fn handle_socket_supervised(
         return;
     };
     supervision.lifecycle = Some(Arc::clone(&connection_lifecycle));
+    let children = ChildSpawner::new(&connection_lifecycle);
     #[cfg(test)]
     let socket_failure_injection = SOCKET_FAILURE_INJECTIONS.remove(&request_id);
     #[cfg(test)]
@@ -2111,7 +2111,7 @@ async fn handle_socket_supervised(
         };
         #[cfg(all(test, signal_fish_repository_tests))]
         record_long_lived_task_future(request_id.clone(), LongLivedTask::Ping, &ping_future);
-        supervision.background_tasks[0] = Some(tokio::spawn(ping_future));
+        supervision.background_tasks[0] = Some(children.spawn(Child::Ping, ping_future));
     } else {
         drop(ping_task_close);
         drop(ping_probe_state_rx);
@@ -2133,7 +2133,7 @@ async fn handle_socket_supervised(
         let effective_player_id_for_stats = Arc::clone(&effective_player_id);
         let protocol_handshake_complete_for_stats = Arc::clone(&protocol_handshake_complete);
         let mut stats_task_close = stats_task_close;
-        supervision.background_tasks[1] = Some(tokio::spawn(async move {
+        supervision.background_tasks[1] = Some(children.spawn(Child::Stats, async move {
             let mut ticker =
                 crate::deadline::interval(Duration::from_secs(delivery_stats_interval_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2506,7 +2506,7 @@ async fn handle_socket_supervised(
     };
     #[cfg(all(test, signal_fish_repository_tests))]
     record_long_lived_task_future(request_id.clone(), LongLivedTask::Send, &send_future);
-    let send_task = tokio::spawn(send_future);
+    let send_task = children.spawn(Child::Send, send_future);
 
     supervision.socket_tasks[0] = Some(send_task);
 
@@ -3590,7 +3590,7 @@ async fn handle_socket_supervised(
     };
     #[cfg(all(test, signal_fish_repository_tests))]
     record_long_lived_task_future(receive_sizes_key, LongLivedTask::Receive, &receive_future);
-    let receive_task = tokio::spawn(receive_future);
+    let receive_task = children.spawn(Child::Receive, receive_future);
 
     supervision.socket_tasks[1] = Some(receive_task);
     #[cfg(test)]
@@ -7581,10 +7581,47 @@ mod tests {
         .await;
     }
 
+    /// The children of a connection on a per-core runtime report through
+    /// their runners (#2128), and the supervisor must see the same ends.
+    #[cfg(all(feature = "core-runtimes", unix))]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn socket_failures_on_a_core_runtime_close_registration_and_retain_tracking() {
+        use crate::websocket::core_home::{current_core, CoreRuntimes};
+
+        // Threads of their own, because each stays a core for all its life.
+        let cores = [
+            SocketFailureKind::SupervisorPanic,
+            SocketFailureKind::SupervisorReconnected,
+            SocketFailureKind::ReaderAbort,
+            SocketFailureKind::WriterAbort,
+            SocketFailureKind::PingAbort,
+            SocketFailureKind::StatsAbort,
+        ]
+        .map(|kind| {
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                let runtimes = CoreRuntimes::new([runtime.handle().clone()]);
+                runtimes.enter(runtimes.core(0).expect("the only core"));
+                assert!(current_core().is_some());
+                runtime
+                    .block_on(assert_socket_failure_closes_registration_and_retains_tracking(kind));
+            })
+        });
+        for core in cores {
+            core.join().expect("the failure is contained");
+        }
+    }
+
     async fn assert_socket_failure_closes_registration_and_retains_tracking(
         kind: SocketFailureKind,
     ) {
-        let request_id = format!("socket-failure-audit-{kind:?}");
+        // Unique, also when several tests run in one process.
+        let thread = std::thread::current().id();
+        let request_id = format!("socket-failure-audit-{kind:?}-{thread:?}");
         let injection = Arc::new(SocketFailureInjection {
             kind,
             player_id: std::sync::Mutex::new(None),
@@ -7626,6 +7663,12 @@ mod tests {
         let physical_lifecycle = server
             .client_lifecycle(&transient_id)
             .expect("physical lifecycle");
+        #[cfg(all(feature = "core-runtimes", unix))]
+        assert_eq!(
+            physical_lifecycle.home().is_some(),
+            crate::websocket::core_home::current_core().is_some(),
+            "a connection has a home core exactly on a core runtime"
+        );
         let player_id = if matches!(kind, SocketFailureKind::SupervisorReconnected) {
             let UpgradedSocketPair {
                 server_sink,

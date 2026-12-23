@@ -688,6 +688,8 @@ impl SpectatorService {
                 self.connection_manager
                     .advance_delivery_generation(player_id)
                     .await;
+                self.connection_manager
+                    .follow_spectated_room_core(player_id, room.id);
                 // Published generation state: the compensation must now roll
                 // the advance back alongside the row.
                 *pending_rollback

@@ -14,6 +14,7 @@
 // - routes: HTTP route setup (health, metrics, etc.)
 // - metrics: Metrics endpoints and authentication
 // - prometheus: Prometheus metrics rendering
+// - socket_child: A connection's child tasks, and the runtime of each
 // - socket_io: Socket read and write counters for accepted connections
 
 use std::{future::Future, pin::Pin, time::Duration};
@@ -22,11 +23,9 @@ use tokio::time::Instant;
 mod batching;
 mod connection;
 #[cfg(all(feature = "core-runtimes", unix))]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the connections (#2128) use the rest of it")
-)]
 mod core_home;
+#[cfg(all(test, feature = "core-runtimes", unix))]
+mod core_rooms_tests;
 #[cfg(all(feature = "core-runtimes", unix))]
 mod core_threads;
 mod handler;
@@ -35,10 +34,15 @@ mod ping_mailbox;
 pub(crate) mod prometheus;
 mod routes;
 mod sending;
+mod socket_child;
 mod socket_io;
 mod token_binding;
 mod upgrade_rejection_log;
 
+#[cfg(all(test, feature = "core-runtimes", unix))]
+pub(crate) use core_home::CoreRuntimes;
+#[cfg(all(feature = "core-runtimes", unix))]
+pub(crate) use core_home::{ConnectionHome, RoomHome, RoomRole};
 pub(crate) use sending::{
     project_reconnect_payload_for_v3, strip_spectator_codec_profile, RelayFrameCache,
 };
