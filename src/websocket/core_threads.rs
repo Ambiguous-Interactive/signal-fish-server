@@ -283,7 +283,8 @@ mod tests {
             drop(cores);
         }
         for task in tasks {
-            assert_eq!(task.await, Err(ChildError::Cancelled), "stops: {stops}");
+            let end = tokio::time::timeout(PATIENCE, task).await;
+            assert_eq!(end, Ok(Err(ChildError::Cancelled)), "stops: {stops}");
         }
     }
 
