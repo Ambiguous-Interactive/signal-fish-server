@@ -94,12 +94,18 @@ pub fn bind_shared_tcp_listeners(
     count: std::num::NonZeroUsize,
 ) -> std::io::Result<Vec<std::net::TcpListener>> {
     // The kernel lets two servers of one user share a port, and would then
-    // split the connections between them. A socket that does not share its
-    // port still sees the other server. This also picks the port for port 0.
-    let probe = reusable_socket(addr)?;
-    probe.bind(addr)?;
-    let addr = probe.local_addr()?;
-    drop(probe);
+    // split the connections between them. So first claim the port: only one
+    // socket can listen on it without `SO_REUSEPORT`, and none can while
+    // another server listens. The claim also picks the port for port 0.
+    let claim = reusable_socket(addr)?;
+    claim.bind(addr)?;
+    let claim = claim.listen(1)?;
+    let addr = claim.local_addr()?;
+    // Now this server's own listeners may join. Another server still fails at
+    // its claim, now because of this one and later because of the listeners.
+    socket2::SockRef::from(&claim).set_reuse_port(true)?;
+    // A connection that reaches the claim itself is reset at the end. That is
+    // possible only during these few system calls, before the server starts.
     (0..count.get())
         .map(|_| {
             let socket = reusable_socket(addr)?;
@@ -666,6 +672,45 @@ pub async fn run_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Servers that start together must not share a port: one of them starts.
+    #[cfg(all(feature = "core-runtimes", target_os = "linux"))]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn one_of_several_servers_gets_a_shared_port() {
+        const SERVERS: usize = 3;
+        const ROUNDS: usize = 1_500;
+        let count = std::num::NonZeroUsize::MIN.saturating_add(1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let free_port = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            listener.local_addr().expect("its address")
+        };
+        let mut started = [0; SERVERS + 1];
+        for _ in 0..ROUNDS {
+            let address = free_port();
+            let barrier = std::sync::Barrier::new(SERVERS);
+            let servers = std::thread::scope(|scope| {
+                let starts = [(); SERVERS].map(|()| {
+                    scope.spawn(|| {
+                        let _runtime = runtime.enter();
+                        barrier.wait();
+                        bind_shared_tcp_listeners(address, 0, count)
+                    })
+                });
+                // Every result lives until all servers have tried.
+                starts.map(|start| start.join().expect("a start"))
+            });
+            for error in servers.iter().filter_map(|server| server.as_ref().err()) {
+                assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+            }
+            started[servers.iter().filter(|server| server.is_ok()).count()] += 1;
+        }
+        assert_eq!(started, [0, ROUNDS, 0, 0], "rounds by servers that started");
+    }
 
     async fn hold_owner_forever<T>(_owner: T) {
         std::future::pending::<()>().await;

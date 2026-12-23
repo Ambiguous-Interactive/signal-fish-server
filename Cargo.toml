@@ -66,7 +66,7 @@ tls = [
 tls-aws-lc-rs = ["tls", "rustls/aws_lc_rs"]
 # Experiment #2021: one current-thread runtime per CPU, with each room's
 # connections on one of them. Official artifacts do not enable this feature.
-core-runtimes = []
+core-runtimes = ["dep:socket2"]
 # Internal verification seam for delivery-contract trace refinement. The feature
 # only exposes inert trace hooks; a caller must explicitly attach a recorder to a
 # connection.
@@ -216,6 +216,9 @@ rustls = { version = "0.23.47", default-features = false, features = [
 rustls-pki-types = { version = "1.15.1", optional = true }
 tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
 tower = { version = "0.5.3", optional = true }
+# Lets listeners join a port after the server has claimed it (#2127). Tokio
+# already uses this crate.
+socket2 = { version = "0.6.5", optional = true }
 
 [dev-dependencies]
 # Test-only access to the current-span type used by the #1426 regression.

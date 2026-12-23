@@ -158,6 +158,8 @@ where
                 runtimes.enter(core);
             }
             let result = (self.serve)(listener).await;
+            let index = self.index;
+            let result = result.map_err(|error| error.context(format!("core {index} failed")));
             let _ = self.served.send(result);
             // This runtime owns its connections' tasks. A drain closes the
             // connections after the listener, so the tasks must still run.
@@ -216,8 +218,15 @@ mod tests {
     async fn one_failed_core_ends_the_wait_while_the_others_still_serve() {
         for panics in [false, true] {
             let turn = Arc::new(AtomicUsize::new(0));
+            let failed_core = Arc::new(AtomicUsize::new(usize::MAX));
+            let failing_core = Arc::clone(&failed_core);
             let mut cores = CoreThreads::start(listeners(3), move |_listener| {
                 let turn = turn.fetch_add(1, Ordering::Relaxed);
+                if turn == 2 {
+                    let name = current_core_index().expect("a core");
+                    let index = name.trim_start_matches("sf-core-").parse();
+                    failing_core.store(index.expect("its index"), Ordering::Relaxed);
+                }
                 async move {
                     match (turn, panics) {
                         (2, false) => anyhow::bail!("injected failure"),
@@ -231,14 +240,14 @@ mod tests {
             let error = tokio::time::timeout(PATIENCE, cores.served())
                 .await
                 .expect("the wait ends")
-                .expect_err("a core failed")
-                .to_string();
+                .expect_err("a core failed");
+            let failed = failed_core.load(Ordering::Relaxed);
             let expected = if panics {
-                "the thread of core"
+                format!("the thread of core {failed} ended")
             } else {
-                "injected failure"
+                format!("core {failed} failed: injected failure")
             };
-            assert!(error.contains(expected), "{error}");
+            assert_eq!(format!("{error:#}"), expected);
         }
     }
 

@@ -564,8 +564,11 @@ async fn main() -> anyhow::Result<()> {
             cfg.websocket.socket_send_buffer_bytes,
             count,
         )?;
+        let local_addr = listeners
+            .first()
+            .map_or(Ok(addr), std::net::TcpListener::local_addr)?;
         let mut cores = websocket::CoreThreads::start(listeners, move |listener| {
-            serve_loop.clone().run(listener)
+            serve_loop.clone().run(listener, local_addr)
         })
         .await?;
         log_server_started(addr, &cfg);
@@ -581,14 +584,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let listener = websocket::bind_tcp_listener(addr, cfg.websocket.socket_send_buffer_bytes)?;
+    let local_addr = listener.local_addr()?;
     log_server_started(addr, &cfg);
-    let serve_result = serve_loop.run(listener).await;
+    let serve_result = serve_loop.run(listener, local_addr).await;
     finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task).await?;
     serve_result
 }
 
-/// Log "started" only after the bind and TLS setup have actually succeeded: a
-/// log scraper reading an earlier line would see a successful start that never
+/// Log "started" only after the bind and TLS setup have actually succeeded, so
+/// that nothing before the first connection can fail any more: a log scraper reading an earlier line would see a successful start that never
 /// happened whenever the port was taken or the material invalid.
 fn log_server_started(addr: SocketAddr, cfg: &config::Config) {
     if cfg.security.transport.tls.enabled {
@@ -623,11 +627,17 @@ struct ServeLoop {
 impl ServeLoop {
     /// Serve the listener's connections on the current runtime until the
     /// drain ends.
-    async fn run(self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    async fn run(
+        self,
+        listener: tokio::net::TcpListener,
+        local_addr: SocketAddr,
+    ) -> anyhow::Result<()> {
         #[cfg(feature = "tls")]
         if let Some(tls_config) = self.tls_config.clone() {
-            return self.run_tls(listener, tls_config).await;
+            return self.run_tls(listener, local_addr, tls_config).await;
         }
+        #[cfg(not(feature = "tls"))]
+        let _ = local_addr;
         self.run_plain(listener).await
     }
 
@@ -666,16 +676,18 @@ impl ServeLoop {
     async fn run_tls(
         self,
         listener: tokio::net::TcpListener,
+        local_addr: SocketAddr,
         tls_config: axum_server::tls_rustls::RustlsConfig,
     ) -> anyhow::Result<()> {
         let tls_handle = axum_server::Handle::new();
         let listener = tls_listener::DrainableTlsListener::new(
             listener,
+            local_addr,
             self.shutdown_rx,
             self.drain_done_rx,
             tls_handle.clone(),
             self.post_drain_settle_budget,
-        )?;
+        );
         let mut server = axum_server::Server::from_listener(listener)
             // Disable Nagle on the raw TCP stream before the TLS handshake (#197).
             .acceptor(signal_fish_server::security::BuiltInTlsAcceptor::new(
