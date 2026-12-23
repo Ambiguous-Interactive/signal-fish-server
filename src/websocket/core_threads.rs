@@ -5,6 +5,7 @@
 
 use std::future::Future;
 
+use futures_util::stream::{FuturesUnordered, TryStreamExt as _};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
@@ -86,14 +87,19 @@ impl CoreThreads {
     ///
     /// The first error of a core, or a core whose thread panicked.
     pub async fn served(&mut self) -> anyhow::Result<()> {
-        futures_util::future::try_join_all(self.serve_results.drain(..).zip(0_u16..).map(
-            |(served, index)| async move {
+        let mut ends = self
+            .serve_results
+            .drain(..)
+            .zip(0_u16..)
+            .map(|(served, index)| async move {
                 served
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("the thread of core {index} ended")))
-            },
-        ))
-        .await?;
+            })
+            .collect::<FuturesUnordered<_>>();
+        // In the order in which the cores end, so that no healthy core can
+        // hold back the failure of another.
+        while ends.try_next().await?.is_some() {}
         Ok(())
     }
 
@@ -171,8 +177,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use std::time::Duration;
 
     const PATIENCE: Duration = Duration::from_secs(10);
@@ -216,36 +220,27 @@ mod tests {
 
     #[tokio::test]
     async fn one_failed_core_ends_the_wait_while_the_others_still_serve() {
-        for panics in [false, true] {
-            let turn = Arc::new(AtomicUsize::new(0));
-            let failed_core = Arc::new(AtomicUsize::new(usize::MAX));
-            let failing_core = Arc::clone(&failed_core);
-            let mut cores = CoreThreads::start(listeners(3), move |_listener| {
-                let turn = turn.fetch_add(1, Ordering::Relaxed);
-                if turn == 2 {
-                    let name = current_core_index().expect("a core");
-                    let index = name.trim_start_matches("sf-core-").parse();
-                    failing_core.store(index.expect("its index"), Ordering::Relaxed);
-                }
-                async move {
-                    match (turn, panics) {
-                        (2, false) => anyhow::bail!("injected failure"),
-                        (2, true) => std::panic::resume_unwind(Box::new("injected panic")),
-                        _ => std::future::pending().await,
+        // `try_join_all` can hide a failure when it waits for more than 30.
+        for (count, panics) in [(3, false), (3, true), (40, false), (40, true)] {
+            let mut cores = CoreThreads::start(listeners(count), move |_listener| async move {
+                match (current_core_index().as_deref(), panics) {
+                    (Some("sf-core-2"), false) => anyhow::bail!("injected failure"),
+                    (Some("sf-core-2"), true) => {
+                        std::panic::resume_unwind(Box::new("injected panic"))
                     }
+                    _ => std::future::pending().await,
                 }
             })
             .await
             .expect("the cores start");
             let error = tokio::time::timeout(PATIENCE, cores.served())
                 .await
-                .expect("the wait ends")
+                .unwrap_or_else(|_| panic!("one of {count} cores failed, and the wait goes on"))
                 .expect_err("a core failed");
-            let failed = failed_core.load(Ordering::Relaxed);
             let expected = if panics {
-                format!("the thread of core {failed} ended")
+                "the thread of core 2 ended"
             } else {
-                format!("core {failed} failed: injected failure")
+                "core 2 failed: injected failure"
             };
             assert_eq!(format!("{error:#}"), expected);
         }
