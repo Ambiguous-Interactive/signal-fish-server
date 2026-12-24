@@ -6,8 +6,8 @@
 #
 # Example, with a profile from scripts/pgo-train.sh:
 #
-#   scripts/pgo-build.sh x86_64.profdata --locked --release --features tls \
-#     --target x86_64-unknown-linux-gnu
+#   scripts/pgo-build.sh x86_64.profdata --locked --release \
+#     --features tls,core-runtimes --target x86_64-unknown-linux-gnu
 #
 # The script runs `cargo build` with RUSTFLAGS="-Cprofile-use=<profile>
 # -Cllvm-args=-pgo-warn-missing-function

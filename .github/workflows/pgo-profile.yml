@@ -324,7 +324,11 @@ jobs:
 
       - name: Build with the profile
         shell: bash
-        run: bash scripts/pgo-build.sh "$RUNNER_TEMP/pgo/$TARGET.profdata" --locked --release --features tls --target "$TARGET"
+        run: |
+          set -euo pipefail
+          args=$(bash scripts/release-binary-features.sh Cargo.toml)
+          read -r -a features <<<"$args"
+          bash scripts/pgo-build.sh "$RUNNER_TEMP/pgo/$TARGET.profdata" --locked --release "${features[@]}" --target "$TARGET"
 
   verify-image:
     name: Verify images

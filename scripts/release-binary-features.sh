@@ -13,30 +13,41 @@ if [ ! -f "$1" ]; then
     exit 2
 fi
 
+MANIFEST=$1
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-# Exit 1 is an absent marker (historical releases keep the default feature
-# contract). Any other failure (usage, missing file, invalid TOML, non-scalar)
-# must stop the selector instead of silently disabling the marker.
-set +e
-MARKER=$(bash "$SCRIPT_DIR/read-toml-string.sh" \
-    "$1" built-in-tls package.metadata.signal-fish-release)
-STATUS=$?
-set -e
-if [ "$STATUS" -eq 1 ]; then
-    MARKER=""
-elif [ "$STATUS" -ne 0 ]; then
-    exit "$STATUS"
-fi
+FEATURES=""
 
-case "$MARKER" in
-    true)
-        printf '%s\n' '--features tls'
-        ;;
-    "" | false)
-        printf '\n'
-        ;;
-    *)
-        echo "ERROR: unsupported package.metadata.signal-fish-release built-in-tls value: $MARKER" >&2
-        exit 1
-        ;;
-esac
+# add_feature <marker> <Cargo feature>: add the feature when the source sets the
+# marker to true.
+add_feature() {
+    local marker status
+    # Exit 1 is an absent marker (historical releases keep the default feature
+    # contract). Any other failure (usage, missing file, invalid TOML,
+    # non-scalar) must stop the selector instead of silently disabling the
+    # marker.
+    set +e
+    marker=$(bash "$SCRIPT_DIR/read-toml-string.sh" \
+        "$MANIFEST" "$1" package.metadata.signal-fish-release)
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        marker=""
+    elif [ "$status" -ne 0 ]; then
+        exit "$status"
+    fi
+
+    case "$marker" in
+        true)
+            FEATURES="${FEATURES:+$FEATURES,}$2"
+            ;;
+        "" | false) ;;
+        *)
+            echo "ERROR: unsupported package.metadata.signal-fish-release $1 value: $marker" >&2
+            exit 1
+            ;;
+    esac
+}
+
+add_feature built-in-tls tls
+add_feature core-runtimes core-runtimes
+printf '%s\n' "${FEATURES:+--features $FEATURES}"

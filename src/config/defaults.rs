@@ -29,7 +29,8 @@ pub const fn default_ping_timeout() -> u64 {
     30
 }
 
-/// Default smallest room that gets a CPU with `server.core_runtimes` (#2021).
+/// Default smallest room that gets a core thread with `server.core_runtimes`
+/// (#2021).
 pub const fn default_core_runtimes_min_connections() -> std::num::NonZeroU16 {
     std::num::NonZeroU16::MIN.saturating_add(2)
 }

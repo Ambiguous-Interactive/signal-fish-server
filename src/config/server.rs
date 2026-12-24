@@ -83,13 +83,13 @@ pub struct ServerConfig {
     /// unreachable.
     #[serde(default)]
     pub default_max_spectators: Option<u8>,
-    /// Experiment #2021: also run one runtime for each CPU, and all connections
-    /// of a larger room on the same one. Needs a Unix system and a binary with
-    /// the `core-runtimes` Cargo feature (startup validation refuses it
-    /// otherwise).
+    /// Also run one runtime for each CPU, and all connections of a larger room
+    /// on the same one (#2021). Needs a Unix system and a binary with the
+    /// `core-runtimes` Cargo feature, as release builds have (startup
+    /// validation refuses it otherwise).
     #[serde(default)]
     pub core_runtimes: bool,
-    /// With `core_runtimes`: a room gets a CPU when it has this many
+    /// With `core_runtimes`: a room gets a core thread when it has this many
     /// connections. `2` suits CPUs that no other machine shares. On shared CPUs,
     /// as in a t4g.micro, a room of two is better off without one.
     #[serde(default = "default_core_runtimes_min_connections")]

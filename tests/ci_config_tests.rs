@@ -8117,7 +8117,7 @@ fn test_release_binary_builds_use_dispatch_tooling_with_exact_source() {
 }
 
 #[test]
-fn test_official_binaries_compile_built_in_tls_support() {
+fn test_official_binaries_compile_built_in_tls_and_core_runtimes_support() {
     let root = repo_root();
     let release = read_live_file(&root.join(".github/workflows/release.yml"));
     let binaries = extract_workflow_job_block(&release, "build-binaries")
@@ -8137,13 +8137,21 @@ fn test_official_binaries_compile_built_in_tls_support() {
 
     let dockerfile = read_live_file(&root.join("Dockerfile"));
     for command in [
-        "cargo chef cook --release --locked --features tls",
-        "cargo build --release --locked --features tls",
+        "cargo chef cook --release --locked --features tls,core-runtimes --target",
+        "cargo build --release --locked --features tls,core-runtimes --target",
     ] {
         assert!(
             dockerfile.contains(command),
-            "the official container must compile built-in TLS in both dependency and \
-             application layers; missing `{command}`"
+            "the official container must compile built-in TLS and the per-CPU runtimes in both \
+             dependency and application layers; missing `{command}`"
+        );
+    }
+    for path in ["scripts/pgo-train.sh", ".github/workflows/pgo-profile.yml"] {
+        assert!(
+            read_live_file(&root.join(path))
+                .contains("bash scripts/release-binary-features.sh Cargo.toml"),
+            "{path} must read the release features from the source marker: a profile covers only \
+             a build with the same features"
         );
     }
 
@@ -8151,6 +8159,7 @@ fn test_official_binaries_compile_built_in_tls_support() {
     for required in [
         "[package.metadata.signal-fish-release]",
         "built-in-tls = true",
+        "core-runtimes = true",
         "\"tls-rustls-no-provider\"",
         "\"ring\"",
     ] {
@@ -8447,6 +8456,24 @@ fn test_release_binary_feature_selection_preserves_historical_sources() {
             "[package]\nversion = \"0.7.0\"\n\n[package.metadata.signal-fish-release]\nbuilt-in-tls = true\n",
             true,
             "--features tls",
+        ),
+        (
+            "opted-in-twice",
+            "[package]\nversion = \"0.18.0\"\n\n[package.metadata.signal-fish-release]\nbuilt-in-tls = true\ncore-runtimes = true\n",
+            true,
+            "--features tls,core-runtimes",
+        ),
+        (
+            "second-disabled",
+            "[package]\nversion = \"0.18.0\"\n\n[package.metadata.signal-fish-release]\nbuilt-in-tls = true\ncore-runtimes = false\n",
+            true,
+            "--features tls",
+        ),
+        (
+            "second-invalid",
+            "[package]\nversion = \"0.18.0\"\n\n[package.metadata.signal-fish-release]\nbuilt-in-tls = true\ncore-runtimes = \"maybe\"\n",
+            false,
+            "",
         ),
         (
             "explicitly-disabled",
