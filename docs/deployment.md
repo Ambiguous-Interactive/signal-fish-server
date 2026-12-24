@@ -611,11 +611,30 @@ One v0.17.0 server process (the release binary, with built-in TLS) held these nu
 | 2 players, near idle | 14,230 | Not measured |
 
 - These are the highest counts that passed, so plan for fewer rooms. Your message sizes and rates decide your own limit: run a load test.
-- The t4g.micro used the interrupt moderation setting in the next section.
+- The t4g.micro used the interrupt moderation setting in
+  [Memory per Connection and Host Network Settings](#memory-per-connection-and-host-network-settings).
 - **Network limit of the t4g.micro.** Its sustained rate is about 64 Mbit/s in each direction, and a higher rate is possible only for a short time. At the sustained rate, it holds
   10 of the 32-player rooms, 532 of the lobbies, and none of the 64-player or 128-player rooms. The 2-player counts stay below the network limit.
 - The default limits stop a server before some of these counts: `security.max_connections` is 20,000, `server.max_rooms` is 10,000, and `server.max_rooms_per_game` is 5,000.
   Raise them for a host that has the capacity.
+
+### A CPU for Each Larger Room
+
+With `server.core_runtimes` set to `true`, the server runs each larger room on one CPU, so that the room's messages do not move between CPUs. Release builds for Unix systems have
+this setting, and it is off by default. In two test windows with captured browser play, it changed the number of rooms that a host can serve:
+
+| Rooms | t4g.micro (2 vCPUs, 1 GiB) | c7g.xlarge (4 vCPUs, 8 GiB) |
+| --- | --- | --- |
+| 2 players | -9% and 0% | +5% and +5% |
+| 8 players | +26% and +20% | +46% and +54% |
+| 32 players | +19% and +12% | +8% and +4% |
+| Mix of 2, 8 and 32 players | +34% and +16% | +28% and +34% |
+
+- **Turn it on** when most of your traffic comes from rooms of three or more players. The server then also merges more messages into one packet: 8-player rooms on the t4g.micro
+  sent 23% fewer bytes in the second window.
+- **Leave it off** when most rooms have two players and the host shares its CPUs, as a t4g.micro does. Such a host gains nothing for these rooms, and can hold fewer.
+- **Dedicated CPUs:** set `server.core_runtimes_min_connections` to `2`, as on the c7g.xlarge here, so that rooms of two also get a CPU. Keep the default of `3` on shared CPUs.
+- **Memory:** in lobbies of eight players, the server process used 12% to 13% more memory on the t4g.micro. Near-idle rooms of two used 2% to 3% more.
 
 ### Memory per Connection and Host Network Settings
 

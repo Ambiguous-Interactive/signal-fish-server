@@ -153,13 +153,18 @@ profile on a native host of the target, then build with it:
 
 ```bash
 scripts/pgo-train.sh x86_64-unknown-linux-gnu pgo/x86_64.profdata
-scripts/pgo-build.sh pgo/x86_64.profdata --locked --release --features tls \
-  --target x86_64-unknown-linux-gnu
+scripts/pgo-build.sh pgo/x86_64.profdata --locked --release \
+  --features tls,core-runtimes --target x86_64-unknown-linux-gnu
 ```
+
+Build with the features of the release. `Cargo.toml` names them in
+`[package.metadata.signal-fish-release]`, and
+`scripts/release-binary-features.sh Cargo.toml` prints them as Cargo arguments.
 
 `pgo-train.sh` needs the `llvm-tools-preview` rustup component, `curl` and
 `jq`. It runs the capacity runner cells C2, C4 and C16 of issue #1921 against
-an instrumented server. That server listens on port 3536 with authentication
+an instrumented server, first with `server.core_runtimes` off and then with it
+on. That server listens on port 3536 with authentication
 off, so run the script where other machines cannot reach that port. The
 runner's test build also writes a test build of the server to
 `target/release/`, so build again before you use that binary.
@@ -206,8 +211,8 @@ cargo build --features tls
 # C compiler). Select it with security.transport.tls.crypto_provider=aws-lc-rs.
 cargo build --features tls-aws-lc-rs
 
-# One more runtime for each CPU, for larger rooms (experiment #2021; Unix only).
-# Turn it on with server.core_runtimes=true.
+# One more runtime for each CPU, for larger rooms (#2021; Unix only). Release
+# builds have this feature. Turn it on with server.core_runtimes=true.
 cargo build --features core-runtimes
 
 # Legacy full-mesh mode (UNAUTHENTICATED, unguarded; local interop testing only,

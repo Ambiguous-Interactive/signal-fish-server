@@ -1186,7 +1186,8 @@ the prototype's gain without a new design. Only the t4g.micro ran.
   write has only one message, so nothing makes up for the longer wait.
 - Local runs near the limit show the same loss in G2, and intervals of 2 and
   3 also have a worse G2 tail than today's runtime.
-- #2124 waits for the decision on the #2021 feature.
+- #2124 is closed, because #2021 is accepted. A core's runtime has one queue,
+  so its tasks run in the order in which they became ready.
 
 ### #2021 core runtimes, a core for every room (windows 36 and 37)
 
@@ -1226,9 +1227,9 @@ most 5%, and window 37 repeated window 36 on new hosts. GM mixes rooms of
 - The windows have 258 and 249 registered runs. One is invalid: B in GM on
   the c7g.xlarge at 4,077 points, with all four cores full. None is void.
 
-### #2021 core runtimes, a core for larger rooms (windows 38 and 39)
+### #2021 core runtimes, a core for larger rooms (windows 38 to 40)
 
-This is the form that `main` has. Arm B runs a room on one core when it has
+**Decision: accepted.** This is the form that `main` has. Arm B runs a room on one core when it has
 at least `server.core_runtimes_min_connections` connections. Arm A is the
 same commit without the feature.
 
@@ -1239,33 +1240,47 @@ same commit without the feature.
   host, B passed 0 of 15 runs with a limit of 3, 8 of 8 with a limit of 2,
   and A passed 8 of 14. The c7g.xlarge does not share its CPUs with other
   machines.
-- **Window 39** ran to its end with a limit of 3 on the t4g.micro and 2 on
-  the c7g.xlarge.
+- **Windows 39 and 40** ran to their ends with a limit of 3 on the t4g.micro
+  and 2 on the c7g.xlarge. Window 40 repeated window 39 on new hosts, with
+  the same binaries.
 
-| Cell | t4g.micro A / B | c7g.xlarge A / B |
-| --- | --- | --- |
-| G2 | 1,351 / 1,226 (-9%) | 3,872 / 4,065 (+5%) |
-| G8 | 165 / 208 (+26%) | 435 / 637 (+46%) |
-| G32 | 26 / 31 (+19%) | 72 / 78 (+8%) |
-| GM | 900 / 1,204 (+34%) | 3,045 / 3,883 (+28%) |
-| GP2 | 14,230 / 14,230 (0%) | - |
-| GIS | 3,308 / 3,473 (+5%) | - |
+| Host | Cell | Window 39: A / B | Window 40: A / B |
+| --- | --- | --- | --- |
+| t4g.micro | G2 | 1,351 / 1,226 (-9%) | 1,287 / 1,287 (0%) |
+| t4g.micro | G8 | 165 / 208 (+26%) | 158 / 190 (+20%) |
+| t4g.micro | G32 | 26 / 31 (+19%) | 25 / 28 (+12%) |
+| t4g.micro | GM | 900 / 1,204 (+34%) | 1,041 / 1,204 (+16%) |
+| t4g.micro | GP2 | 14,230 / 14,230 (0%) | 14,230 / 14,230 (0%) |
+| t4g.micro | GIS | 3,308 / 3,473 (+5%) | 3,473 / 3,473 (0%) |
+| c7g.xlarge | G2 | 3,872 / 4,065 (+5%) | 3,872 / 4,065 (+5%) |
+| c7g.xlarge | G8 | 435 / 637 (+46%) | 456 / 701 (+54%) |
+| c7g.xlarge | G32 | 72 / 78 (+8%) | 75 / 78 (+4%) |
+| c7g.xlarge | GM | 3,045 / 3,883 (+28%) | 3,045 / 4,077 (+34%) |
 
-- **No decision yet.** By the registered rule, window 40 repeats window 39
-  on new hosts. B must be higher again in one of these t4g.micro cells, and
-  no cell may be lower in both windows.
-- **Sustained games on the t4g.micro** (the network included): G8 104 to
-  134, G32 10 to 11.
-- **The risk is t4g.micro G2.** Rooms of two stay on the shared runtime
-  there, so B cannot gain. Its CPU time per message at 1,351 rooms was 11%
-  higher in this window, and 3% higher in the exploratory runs before it.
-- **CPU time per message elsewhere:** 24% less in t4g.micro G8, 22% less in
-  t4g.micro G32, 25% less in c7g.xlarge G8 and 19% less in c7g.xlarge G32.
+- **Why accepted.** The registered rule asks that B is higher in the same
+  t4g.micro cell in both windows, and that no cell on either host is lower
+  in both. G8, G32 and GM are higher in both, and none is lower in both.
+- **Release builds have the feature, and the setting is off by default.**
+  After window 40, a build with the feature and the setting off ran against
+  A on the t4g.micro: 1,351 against 1,226 rooms in G2, 158 against 151 in
+  G8, and 14,230 in both for GP2. Its CPU time per message was within about
+  1% of A, so the higher counts are noise.
+- **Sustained games on the t4g.micro** (the network included, both
+  windows): G8 104 to 134 and 105 to 137, G32 10 to 11.
+- **Rooms of two on the t4g.micro.** They stay on the shared runtime there,
+  so B cannot gain. Its CPU time per message at 1,351 rooms was 11% higher
+  in window 39 and 3% higher in window 40. A local test found the cause of
+  about 2%: a task that can move keeps its state in a separate allocation.
+- **CPU time per message elsewhere** (window 39 / 40): 24% / 25% less in
+  t4g.micro G8, 22% / 23% less in t4g.micro G32, 25% / 28% less in
+  c7g.xlarge G8 and 19% / 20% less in c7g.xlarge G32.
 - **Memory on the t4g.micro.** The server process of B needs 2% to 3% more
-  in GP2, and 13% more in GIS at 3,308 rooms (536 MB against 476 MB).
+  in GP2, and 12% to 13% more in GIS.
 - Window 39 has 267 runs. Three are invalid, all of them B one step above
   its count: two with `generator_saturated` in c7g.xlarge G32, and one in
-  GIS in which the server ran out of memory. None is void.
+  GIS in which the server ran out of memory. Window 40 has 258 runs. One is
+  invalid: B in GIS one step above its count, in which the host ran out of
+  memory. No run is void.
 
 ### v0.17.0 re-baseline (windows 28 and 29)
 

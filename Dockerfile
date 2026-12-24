@@ -115,7 +115,7 @@ RUN --mount=type=bind,from=pgo,target=/pgo \
     elif [ -f "/pgo/$triple.profdata" ]; then \
       export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function -Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false"; \
     fi; \
-    SIGNAL_FISH_CARGO_CHEF_SKELETON=1 cargo chef cook --release --locked --features tls --target "$triple" --recipe-path recipe.json
+    SIGNAL_FISH_CARGO_CHEF_SKELETON=1 cargo chef cook --release --locked --features tls,core-runtimes --target "$triple" --recipe-path recipe.json
 
 # Copy actual source code
 COPY Cargo.toml Cargo.lock build.rs ./
@@ -136,10 +136,10 @@ RUN --mount=type=bind,from=pgo,target=/pgo \
     profile="/pgo/$triple.profdata"; \
     if [ -n "$PGO_GENERATE" ]; then \
       export RUSTFLAGS="-Cprofile-generate=/tmp/pgo-raw"; \
-      cargo build --release --locked --features tls --target "$triple"; \
+      cargo build --release --locked --features tls,core-runtimes --target "$triple"; \
     elif [ -f "$profile" ]; then \
       export RUSTFLAGS="-Cprofile-use=/pgo/$triple.profdata -Cllvm-args=-pgo-warn-missing-function -Cllvm-args=-no-pgo-warn-mismatch-comdat-weak=false"; \
-      if ! cargo build --release --locked --features tls --target "$triple" 2> /tmp/cargo-build.log; then \
+      if ! cargo build --release --locked --features tls,core-runtimes --target "$triple" 2> /tmp/cargo-build.log; then \
         cat /tmp/cargo-build.log >&2; \
         exit 1; \
       fi; \
@@ -150,7 +150,7 @@ RUN --mount=type=bind,from=pgo,target=/pgo \
       fi; \
       echo "PGO: built $triple with $profile"; \
     else \
-      cargo build --release --locked --features tls --target "$triple"; \
+      cargo build --release --locked --features tls,core-runtimes --target "$triple"; \
     fi; \
     cp "target/$triple/release/signal-fish-server" /app/signal-fish-server
 

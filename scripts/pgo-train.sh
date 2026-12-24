@@ -4,13 +4,15 @@
 # Usage: scripts/pgo-train.sh <rust-target-triple> <output.profdata>
 #
 # Run it on a native host of the triple. It builds an instrumented release
-# server with the Dockerfile's flags (--release --features tls), runs the
-# capacity runner cells C2, C4 and C16 of issue #1921 at seed 2 against that
+# server with the release features (scripts/release-binary-features.sh), runs
+# the capacity runner cells C2, C4 and C16 of issue #1921 at seed 2 against that
 # server, and merges the profiles with llvm-profdata from the toolchain's
-# llvm-tools-preview component. Then build with the profile:
+# llvm-tools-preview component. Each cell runs with server.core_runtimes off and
+# on, so that the profile covers both (issue #2021). Then build with the
+# profile:
 #
-#   scripts/pgo-build.sh <output.profdata> --locked --release --features tls \
-#     --target <triple>
+#   scripts/pgo-build.sh <output.profdata> --locked --release \
+#     --features tls,core-runtimes --target <triple>
 #
 # A profile matches only a build with the same source, target, rustc release,
 # and build host architecture: train it again for every release, and build on
@@ -55,6 +57,8 @@ for tool in curl jq; do
     command -v "$tool" >/dev/null || { printf 'pgo-train: %s is required\n' "$tool" >&2; exit 2; }
 done
 
+feature_args=$(bash scripts/release-binary-features.sh Cargo.toml)
+read -r -a features <<<"$feature_args"
 target_dir=${PGO_TRAIN_TARGET_DIR:-target/pgo-instrumented}
 port=${PGO_TRAIN_PORT:-3536}
 work=$(mktemp -d)
@@ -99,7 +103,7 @@ else
     # RUSTFLAGS replaces any [target] rustflags from Cargo config; with --target,
     # build scripts and proc macros stay uninstrumented.
     env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="-Cprofile-generate=$raw" CARGO_TARGET_DIR="$target_dir" \
-        cargo build --locked --release --features tls --target "$triple" --bin signal-fish-server
+        cargo build --locked --release "${features[@]}" --target "$triple" --bin signal-fish-server
     server="$target_dir/$triple/release/signal-fish-server"
 fi
 
@@ -139,18 +143,22 @@ wait_for_server() {
     return 1
 }
 
-# The #1921 cells: name, rooms, players, payload bytes, payload shape, sends
-# per sender per second, send alignment. C16 runs at 250/s, the rate a host
-# with 2 vCPUs carries (#1939).
+# The #1921 cells: name, server.core_runtimes, rooms, players, payload bytes,
+# payload shape, sends per sender per second, send alignment. C16 runs at 250/s,
+# the rate a host with 2 vCPUs carries (#1939).
 cells=(
-    "C2 50 2 256 padding 60 tick-aligned"
-    "C4 25 4 256 float-heavy 30 tick-aligned"
-    "C16 2 16 1024 padding 250 jittered"
+    "C2 false 50 2 256 padding 60 tick-aligned"
+    "C4 false 25 4 256 float-heavy 30 tick-aligned"
+    "C16 false 2 16 1024 padding 250 jittered"
+    "C2-cores true 50 2 256 padding 60 tick-aligned"
+    "C4-cores true 25 4 256 float-heavy 30 tick-aligned"
+    "C16-cores true 2 16 1024 padding 250 jittered"
 )
 for cell in "${cells[@]}"; do
-    read -r name rooms players bytes shape rate alignment <<<"$cell"
+    read -r name core_runtimes rooms players bytes shape rate alignment <<<"$cell"
     printf 'pgo-train: cell %s\n' "$name"
     env -u RUST_BACKTRACE RUST_LOG=info SIGNAL_FISH_CONFIG_PATH="$work/config.json" \
+        SIGNAL_FISH__SERVER__CORE_RUNTIMES="$core_runtimes" \
         LLVM_PROFILE_FILE="$raw/$name-%p.profraw" "$server" >"$work/server-$name.log" 2>&1 &
     server_pid=$!
     if ! wait_for_server; then
