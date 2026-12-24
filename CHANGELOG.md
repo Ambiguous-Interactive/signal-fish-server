@@ -8,9 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The experimental `core-runtimes` Cargo feature and the new `server.core_runtimes` setting (`false` by default) run one runtime with its own listener for each CPU, and
-  all connections of a room on the least busy of these runtimes, on Linux only; a second server on the same port still does not start, and one failed runtime stops the
-  whole server. A binary without the feature refuses the setting at startup, and release artifacts do not enable the feature (#2021).
+- The experimental `core-runtimes` Cargo feature and the new `server.core_runtimes` setting (`false` by default) run each room with at least
+  `server.core_runtimes_min_connections` connections (`3` by default) on one CPU, the one with the least load, on Unix systems. A binary without the feature refuses the setting
+  at startup, and release artifacts do not enable the feature (#2021).
 
 ### Changed
 

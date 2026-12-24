@@ -129,13 +129,12 @@ impl CountingIo<tokio::net::TcpStream> {
 
 #[cfg(all(feature = "core-runtimes", unix))]
 impl CountingIo<tokio::net::TcpStream> {
-    /// Wrap a stream that a per-core runtime accepted, so that it can follow
-    /// its connection to another core. Off a per-core runtime, the stream
-    /// stays where it is.
+    /// Wrap a stream that the current runtime accepted, so that it can follow
+    /// its connection to another one.
     pub(crate) fn following_core(stream: tokio::net::TcpStream) -> Self {
         let mut io = Self::new(stream);
-        io.driver = core_home::current_core().map(|core| DriverCore {
-            core,
+        io.driver = Some(DriverCore {
+            core: core_home::current_core(),
             watch_here: |stream: &tokio::net::TcpStream| {
                 use std::os::fd::AsFd;
 
@@ -151,8 +150,8 @@ impl CountingIo<tokio::net::TcpStream> {
 
 #[cfg(all(feature = "core-runtimes", unix))]
 impl<T> CountingIo<T> {
-    /// Let the current core's I/O driver watch the stream, if a child task of
-    /// the connection polls it on the connection's new home core.
+    /// Let the current runtime's I/O driver watch the stream, if a child task
+    /// of the connection polls it at the connection's new home.
     ///
     /// Polls from anywhere else change nothing, so the socket cannot go back
     /// while some children have not moved yet, or when a move overtakes a poll.
@@ -160,16 +159,16 @@ impl<T> CountingIo<T> {
     /// polls of the socket.
     ///
     /// If the socket cannot register here, it keeps its old driver: that costs
-    /// a wakeup between cores for each event, but it stays correct.
+    /// a wakeup between threads for each event, but it stays correct.
     fn follow_core(&mut self) {
-        let (Some(driver), Some(home)) = (&mut self.driver, core_home::home_core_of_this_poll())
-        else {
+        let Some(driver) = &mut self.driver else {
             return;
         };
-        if driver.core == home {
+        let here = core_home::current_core();
+        if driver.core == here || !core_home::is_home_of_this_poll() {
             return;
         }
-        driver.core = home;
+        driver.core = here;
         match (driver.watch_here)(&self.inner) {
             Ok(stream) => self.inner = stream,
             Err(error) => {

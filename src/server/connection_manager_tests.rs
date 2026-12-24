@@ -1814,9 +1814,9 @@ async fn rollbacks_retire_the_abandoned_sender_index() {
 async fn every_change_of_the_room_also_changes_the_core() {
     use crate::websocket::{ConnectionHome, CoreRuntimes};
 
-    let manager = make_manager(8);
+    let manager = make_manager(16);
     let here = tokio::runtime::Handle::current();
-    let runtimes = CoreRuntimes::new([here.clone(), here]);
+    let runtimes = CoreRuntimes::new(here.clone(), [here.clone(), here], 3.try_into().unwrap());
     let (first, second) = (runtimes.core(0).unwrap(), runtimes.core(1).unwrap());
     let mut receivers = Vec::new();
     let mut connect = |player: PlayerId| {
@@ -1834,16 +1834,20 @@ async fn every_change_of_the_room_also_changes_the_core() {
             home
         }
     };
-    // One player holds each room, so the rooms are on different cores.
+    // Three players hold each room, so each room has a core, and not the same.
     let (room, other_room) = (RoomId::from_u128(90), RoomId::from_u128(91));
-    for (player, room, core) in [(8, room, first), (9, other_room, second)] {
-        let player = PlayerId::from_u128(player);
-        let home = connect(player).await;
-        manager.assign_client_to_room(&player, room).await;
-        assert_eq!((home.core(), home.room_core()), (core, Some(core)));
+    for (first_player, room, core) in [(10, room, first), (20, other_room, second)] {
+        let mut homes = Vec::new();
+        for player in (first_player..).take(3).map(PlayerId::from_u128) {
+            homes.push(connect(player).await);
+            manager.assign_client_to_room(&player, room).await;
+        }
+        for home in homes {
+            assert_eq!((home.core(), home.room_core()), (core, Some(core)));
+        }
     }
     let loads = || [first, second].map(|core| runtimes.relay_load(core).unwrap());
-    assert_eq!(loads(), [13, 13]);
+    assert_eq!(loads(), [45, 45]);
 
     let a = PlayerId::from_u128(1);
     let home = connect(a).await;
@@ -1851,12 +1855,12 @@ async fn every_change_of_the_room_also_changes_the_core() {
         .prepare_client_to_room(&a, other_room)
         .expect("prepared");
     assert_eq!((home.core(), home.room_core()), (second, Some(second)));
-    assert_eq!(loads(), [13, 28]);
+    assert_eq!(loads(), [45, 64]);
     assert!(manager
         .rollback_prepared_room_assignment(&a, other_room, stamp.epoch)
         .is_some());
     assert_eq!(home.room_core(), None, "an undone join");
-    assert_eq!(loads(), [13, 13]);
+    assert_eq!(loads(), [45, 45]);
 
     manager.assign_client_to_room(&a, room).await;
     assert_eq!((home.core(), home.room_core()), (first, Some(first)));
@@ -1866,14 +1870,14 @@ async fn every_change_of_the_room_also_changes_the_core() {
     assert_eq!((home.core(), home.room_core()), (second, Some(second)));
     assert!(manager.restore_uncommitted_room_assignment(&a, prepared));
     assert_eq!((home.core(), home.room_core()), (first, Some(first)));
-    assert_eq!(loads(), [28, 13]);
+    assert_eq!(loads(), [64, 45]);
 
     let tail = manager
         .clear_room_assignment_with_tail(&a, &room)
         .expect("leaves")
         .1;
     assert_eq!(home.room_core(), None, "a left room");
-    assert_eq!(loads(), [13, 13]);
+    assert_eq!(loads(), [45, 45]);
 
     // The player returns on another socket, and then the server undoes that.
     assert!(manager
@@ -1894,22 +1898,28 @@ async fn every_change_of_the_room_also_changes_the_core() {
     let home = connect(watcher).await;
     manager.follow_spectated_room_core(&watcher, other_room);
     assert_eq!((home.core(), home.room_core()), (second, Some(second)));
-    assert_eq!(loads(), [13, 26], "one seat, one spectator");
+    assert_eq!(loads(), [45, 60], "three seats, one spectator");
     manager.advance_delivery_generation(&watcher).await;
     assert_eq!(home.room_core(), None, "a spectator that left");
     manager.follow_spectated_room_core(&watcher, other_room);
     manager.rollback_delivery_generation(&watcher).await;
     assert_eq!(home.room_core(), None, "an undone spectator join");
-    assert_eq!(loads(), [13, 13]);
+    assert_eq!(loads(), [45, 45]);
 
     // A spectator can come to a room before its first seat here.
     let new_room = RoomId::from_u128(92);
     manager.follow_spectated_room_core(&watcher, new_room);
-    let core = home.room_core().expect("a place in the new room");
-    let late = PlayerId::from_u128(4);
-    let late_home = connect(late).await;
-    manager.assign_client_to_room(&late, new_room).await;
-    assert_eq!(late_home.room_core(), Some(core), "one core for the room");
+    assert_eq!(loads(), [45, 45], "too small for a core");
+    let mut late_homes = Vec::new();
+    for late in [4, 5].map(PlayerId::from_u128) {
+        late_homes.push(connect(late).await);
+        manager.assign_client_to_room(&late, new_room).await;
+    }
+    let core = home.core();
+    assert!([first, second].contains(&core), "the new room has a core");
+    for late_home in late_homes {
+        assert_eq!(late_home.core(), core, "one core for the room");
+    }
     drop(receivers);
 }
 

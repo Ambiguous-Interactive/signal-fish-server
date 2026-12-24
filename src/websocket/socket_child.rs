@@ -5,7 +5,7 @@
 
 use std::future::Future;
 
-use crate::server::ClientLifecycle;
+use crate::server::{ClientLifecycle, EnhancedGameServer};
 
 /// A connection's child tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub(super) enum Child {
 
 #[cfg(not(all(feature = "core-runtimes", unix)))]
 mod plain {
-    use super::{Child, ClientLifecycle, Future};
+    use super::{Child, ClientLifecycle, EnhancedGameServer, Future};
 
     /// Waits for a child task. Dropping it detaches the child.
     pub(in crate::websocket) type ChildHandle = tokio::task::JoinHandle<()>;
@@ -28,7 +28,10 @@ mod plain {
     pub(in crate::websocket) struct ChildSpawner;
 
     impl ChildSpawner {
-        pub(in crate::websocket) fn new(_lifecycle: &ClientLifecycle) -> Self {
+        pub(in crate::websocket) fn new(
+            _server: &EnhancedGameServer,
+            _lifecycle: &ClientLifecycle,
+        ) -> Self {
             Self
         }
 
@@ -49,8 +52,8 @@ mod movable {
     use std::sync::Arc;
     use std::task::{Context, Poll};
 
-    use super::{Child, ClientLifecycle, Future};
-    use crate::websocket::core_home::{ChildTask, ConnectionHome};
+    use super::{Child, ClientLifecycle, EnhancedGameServer, Future};
+    use crate::websocket::core_home::{current_core, ChildTask, ConnectionHome};
 
     pub(in crate::websocket) use crate::websocket::core_home::ChildError;
 
@@ -89,13 +92,17 @@ mod movable {
     }
 
     impl ChildSpawner {
-        /// On a per-core runtime, the current core becomes the connection's
-        /// home. The lifecycle keeps it, so that a room can move it.
-        pub(in crate::websocket) fn new(lifecycle: &ClientLifecycle) -> Self {
-            let home = ConnectionHome::here();
-            if let Some(home) = &home {
-                lifecycle.set_home(Arc::clone(home));
-            }
+        /// With per-core runtimes, the connection starts at home on the current
+        /// runtime. The lifecycle keeps the home, so that a room can move it.
+        pub(in crate::websocket) fn new(
+            server: &EnhancedGameServer,
+            lifecycle: &ClientLifecycle,
+        ) -> Self {
+            let home = server.core_runtimes().map(|runtimes| {
+                let home = ConnectionHome::new(Arc::clone(runtimes), current_core());
+                lifecycle.set_home(Arc::clone(&home));
+                home
+            });
             Self { home }
         }
 

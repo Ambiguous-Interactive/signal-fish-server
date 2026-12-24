@@ -556,38 +556,34 @@ async fn main() -> anyhow::Result<()> {
     };
 
     #[cfg(all(feature = "core-runtimes", unix))]
-    if cfg.server.core_runtimes {
+    let cores = if cfg.server.core_runtimes {
         let count = std::thread::available_parallelism()
             .map_err(|error| anyhow::anyhow!("cannot count the CPUs: {error}"))?;
-        let listeners = websocket::bind_shared_tcp_listeners(
-            addr,
-            cfg.websocket.socket_send_buffer_bytes,
+        let min_connections = cfg.server.core_runtimes_min_connections;
+        let cores = websocket::CoreThreads::start(count, min_connections).await?;
+        game_server.run_larger_rooms_on(&cores);
+        tracing::info!(
             count,
-        )?;
-        let local_addr = listeners
-            .first()
-            .map_or(Ok(addr), std::net::TcpListener::local_addr)?;
-        let mut cores = websocket::CoreThreads::start(listeners, move |listener| {
-            serve_loop.clone().run(listener, local_addr)
-        })
-        .await?;
-        log_server_started(addr, &cfg);
-        tracing::info!(count, "Each CPU has its own runtime and listener");
-        let serve_result = cores.served().await;
-        // The drain closes the connections, whose tasks run on the cores.
-        let finished =
-            finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task)
-                .await;
-        cores.stop().await;
-        finished?;
-        return serve_result;
-    }
+            min_connections,
+            "Each CPU has a runtime for larger rooms"
+        );
+        Some(cores)
+    } else {
+        None
+    };
 
     let listener = websocket::bind_tcp_listener(addr, cfg.websocket.socket_send_buffer_bytes)?;
     let local_addr = listener.local_addr()?;
     log_server_started(addr, &cfg);
     let serve_result = serve_loop.run(listener, local_addr).await;
-    finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task).await?;
+    let finished =
+        finish_background_shutdown(&game_server, shutdown_tx, shutdown_task, cleanup_task).await;
+    // The drain has closed the connections, whose tasks run on the cores.
+    #[cfg(all(feature = "core-runtimes", unix))]
+    if let Some(cores) = cores {
+        cores.stop().await;
+    }
+    finished?;
     serve_result
 }
 
@@ -611,9 +607,7 @@ fn log_server_started(addr: SocketAddr, cfg: &config::Config) {
     }
 }
 
-/// What one listener's serve loop needs. With one runtime for each CPU, every
-/// runtime runs its own loop.
-#[derive(Clone)]
+/// What the listener's serve loop needs.
 struct ServeLoop {
     cfg: Arc<config::Config>,
     make_service: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<Router, SocketAddr>,

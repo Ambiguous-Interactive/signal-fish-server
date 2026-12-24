@@ -5,8 +5,8 @@
 //
 // - handler: WebSocket upgrade handler (entry point)
 // - connection: Main WebSocket connection handling logic
-// - core_home: Moves a connection's tasks between per-core runtimes (feature `core-runtimes`)
-// - core_threads: One thread, runtime and listener for each CPU (feature `core-runtimes`)
+// - core_home: Moves a larger room's connections to one core (feature `core-runtimes`)
+// - core_threads: One thread and runtime for each CPU (feature `core-runtimes`)
 // - ping_mailbox: One-slot mailbox from a connection's Ping ticker to its writer
 // - batching: Message batching for performance optimization
 // - sending: Message serialization and sending functions
@@ -39,10 +39,8 @@ mod socket_io;
 mod token_binding;
 mod upgrade_rejection_log;
 
-#[cfg(all(test, feature = "core-runtimes", unix))]
-pub(crate) use core_home::CoreRuntimes;
 #[cfg(all(feature = "core-runtimes", unix))]
-pub(crate) use core_home::{ConnectionHome, RoomHome, RoomRole};
+pub(crate) use core_home::{ConnectionHome, CoreRuntimes, RoomHome, RoomRole};
 pub(crate) use sending::{
     project_reconnect_payload_for_v3, strip_spectator_codec_profile, RelayFrameCache,
 };
@@ -222,8 +220,6 @@ pub use metrics::{
     metrics_handler, prometheus_metrics_handler, room_lookup_handler, sessions_metrics_handler,
     MetricsQuery,
 };
-#[cfg(all(feature = "core-runtimes", unix))]
-pub use routes::bind_shared_tcp_listeners;
 #[cfg(feature = "tls")]
 pub use routes::ConfiguredAcceptor;
 pub use routes::{
