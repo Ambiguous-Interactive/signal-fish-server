@@ -5,6 +5,45 @@ asks how many concurrent games one server process can hold, and how to
 raise that number. This record keeps the method, results, and decision of
 each slice. Line references are at `0b5beae7`.
 
+## Result
+
+The campaign ended on 2026-12-24. #2022 (io_uring) stays parked. These are
+the room counts of v0.17.0, with fixed interrupt moderation (#2040) on the
+t4g.micro. G2 to G32 replay captured browser play with `zstd_stream`. The
+other cells send 256 B messages in compact frames. The sustained count
+includes the t4g.micro's network limit of 64 Mbit/s each way.
+
+| Cell | t4g.micro | Sustained on the t4g.micro | c7g.xlarge |
+| --- | --- | --- | --- |
+| G2 | 1,287 | 1,287 | 3,872 |
+| G4 | 394 | 330 | 1,102 |
+| G8 | 132 and 151 | 104 and 105 | 435 and 478 |
+| G16 | 68 | 35 | 189 |
+| G32 | 24 | 10 | 72 |
+| G64 | 10 | 0 | 26 |
+| G128 | 2 | 0 | 5 |
+| GI | 568 | 536 | 1,730 |
+| GIS | 2,594 | 532 | 10,564 |
+| GP2 | 14,230 | 14,230 | not run |
+
+- **Against the start.** Four cells sent the same game data at the start
+  (v0.16.2, or v0.16.3 for GP2). On the t4g.micro, with its host setting, G64
+  rose from 5 to 10, G128 from 1 to 2, GI from 313 to 568, and GP2 from 3,410
+  to 14,230. On the c7g.xlarge, G64 rose from 13 to 26, G128 from 3 to 5, and
+  GI from 782 to 1,730. The other cells sent other traffic at the start, so
+  their counts do not compare.
+- **What gave the most rooms.** Relay without server-wide locks (#2017), less
+  memory per connection (#2019), compact frames and `zstd_stream` (#2049,
+  #2051), and fixed interrupt moderation on the host (#2040).
+- **More with a setting.** `server.core_runtimes` (#2021) gave 20% to 26%
+  more t4g.micro G8 rooms and 46% to 54% more on the c7g.xlarge, and up to 9%
+  fewer t4g.micro G2 rooms. Per-tick batching in the SDK (#2050) gave 17%
+  more sustained G8 rooms and twice the sustained G32 rooms. Both are off by
+  default.
+- **Tested and not used.** Inline LSE atomics (#2043), aws-lc-rs (#2041),
+  kernel TLS (#2023), fan-out changes (#2020) and the global queue first
+  (#2124).
+
 ## Measure
 
 Games per server is the largest room count of one cell that a server
@@ -660,6 +699,29 @@ client's by 36 bytes. WebSocket and TLS bytes do not change.
   voided 5 G2 runs under the registered rule. G2 493 ran 3 times, and all
   18 of its runs passed, so no decision depends on these runs. #2042 has
   the full result.
+
+### #2049 compact relay frames
+
+A compact frame replaces the MessagePack map around a relayed message with a
+room-local sender index and varint stamps. Window 15 (2026-12-17) compared
+it (arm B, `v3-compact`) with the best format before it (arm A,
+`v3-msgpack`), with 256 B payloads and one server build (sha256
+`306184a62efabbe9...`).
+
+| t4g.micro cell | Out per room, B/s | Games, A / B | Sustained games, A / B |
+| --- | --- | --- | --- |
+| G2 | 51,776 → 42,919 (-17%) | 493 / 493 | 154 / 185 (+20%) |
+| G8 | 399,651 → 318,704 (-20%) | 135 / 148 | 19 / 25 (+32%) |
+| GI | 17,682 → 14,080 (-20%) | 428 / 428 | 428 / 428 |
+
+- **Decision: accepted.** Sustained G2 and G8 games are more than 15% higher,
+  and no cell is lower. On the c7g.xlarge, both arms held 1,683 G2 and 475
+  G8 rooms. So `protocol.enable_compact_game_data` is on by default (#2075),
+  and every SDK requests compact frames.
+- The envelope of a relayed message is about 4 B, against about 77 B in the
+  MessagePack map. The bytes that the server receives do not change.
+- All 90 runs are valid, with exact delivery, and none is void. #2049 has
+  the full results.
 
 ### #2051 automatic SDK codecs
 
@@ -1362,6 +1424,14 @@ unreclaimable kernel slab, because kernel TLS keeps its state there.
   the kernel holds 3.8 KiB more, so B needs about 0.8 KiB more in total.
 - Reopen only with evidence that the kernel's TLS path costs less CPU per
   small record than rustls does on these hosts.
+
+### #2024 default limits
+
+The default limits now come from these measurements (#2134):
+`security.max_connections` is 20,000, `server.max_rooms_per_game` is 5,000,
+and `protocol.max_players_limit` is 128. The
+[deployment guide](../deployment.md#measured-capacity) has the measured
+capacity and says when to change them.
 
 ### #2022 io_uring (parked)
 
