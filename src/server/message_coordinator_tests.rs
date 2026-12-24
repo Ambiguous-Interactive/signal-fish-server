@@ -2265,10 +2265,8 @@ async fn warm_room_relays_take_no_server_wide_route_lock() {
         })
         .collect();
     for relay in relays {
-        let blocked = tokio::time::timeout(Duration::from_secs(5), relay)
-            .await
-            .expect("a warm relay must not wait")
-            .expect("the relay task finishes");
+        // `relay_now` polls once and never waits, so no time limit is needed.
+        let blocked = relay.await.expect("the relay task finishes");
         assert_eq!(blocked, None, "a warm relay must start at once");
     }
     drop(clients);

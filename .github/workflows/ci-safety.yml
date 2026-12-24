@@ -122,10 +122,11 @@ jobs:
     # The scheduled run at bff212da exhausted both 45-minute interpreter lanes.
     # Keep every test, remove substring overlap, and split heavy owners.
     # Run 45926929392 (2026-11-27) passed all twelve lanes. The remaining lane
-    # ran 37m33s of tests in a 41m50s job. Its metrics tests used 10.1 minutes,
-    # so metrics owns its own lane. Split a lane before its measured test step
-    # exceeds 35 minutes; setup and runner variance use the rest of the
-    # 45-minute job limit.
+    # ran 37m33s of tests in a 41m50s job. Its metrics and security tests now
+    # own a separate lane. Split a lane before its measured test step exceeds
+    # 35 minutes; setup and runner variance use the rest of the 45-minute job
+    # limit. A test that uses minutes for its data size alone needs a smaller
+    # size under Miri instead (issue #2142).
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -161,13 +162,14 @@ jobs:
             modules: "server::ready_state_tests"
           - name: websocket
             modules: "websocket"
-          # The two heaviest remaining tests used 330.4s and 190.9s here.
-          - name: metrics
-            modules: "metrics"
+          # Security used 10.4 of the 32.0 minutes of tests in the remaining lane
+          # of run 51489035105.
+          - name: metrics-security
+            modules: "metrics security"
           - name: remaining
             modules:
               "auth config database deadline distributed logging reconnection
-              rate_limit retry security session_records trace_validation wall_time"
+              rate_limit retry session_records trace_validation wall_time"
     env:
       CARGO_TARGET_DIR: target/miri
     steps:

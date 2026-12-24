@@ -437,7 +437,8 @@ mod tests {
     async fn receivers_on_other_threads_see_every_last_value() {
         // Each receiver waits for changes until it has seen the final value.
         // A lost wakeup would leave a receiver waiting until the timeout.
-        const LAST: u64 = 5_000;
+        // Miri switches threads between single steps, so it needs fewer rounds.
+        const LAST: u64 = if cfg!(miri) { 250 } else { 5_000 };
         let (sender, receiver) = channel(0_u64);
         let mut waiters = Vec::new();
         for _ in 0..4 {

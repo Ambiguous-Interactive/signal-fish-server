@@ -247,10 +247,6 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn leaked_counters() -> &'static SocketIoCounters {
-        Box::leak(Box::new(SocketIoCounters::new()))
-    }
-
     /// A writer that accepts at most `limit` bytes per call.
     struct ShortWriter {
         limit: usize,
@@ -284,14 +280,14 @@ mod tests {
 
     #[tokio::test]
     async fn partial_writes_count_each_successful_call_and_its_bytes() {
-        let counters = leaked_counters();
+        static COUNTERS: SocketIoCounters = SocketIoCounters::new();
         let mut io = CountingIo::with_counters(
             ShortWriter {
                 limit: 4,
                 written: Vec::new(),
                 vectored: true,
             },
-            counters,
+            &COUNTERS,
         );
         assert!(io.is_write_vectored(), "the wrapper keeps vectored support");
         io.write_all(b"0123456789").await.expect("write all");
@@ -304,7 +300,7 @@ mod tests {
         assert_eq!(written, 2);
         assert_eq!(io.get_ref().written, b"0123456789ab");
         assert_eq!(
-            counters.sample(),
+            COUNTERS.sample(),
             SocketIoSample {
                 writes: 4,
                 write_bytes: 12,
@@ -318,16 +314,16 @@ mod tests {
 
     #[tokio::test]
     async fn reads_count_data_and_ignore_end_of_stream() {
-        let counters = leaked_counters();
+        static COUNTERS: SocketIoCounters = SocketIoCounters::new();
         let (mut peer, local) = tokio::io::duplex(64);
-        let mut io = CountingIo::with_counters(local, counters);
+        let mut io = CountingIo::with_counters(local, &COUNTERS);
         peer.write_all(b"hello").await.expect("peer write");
         let mut buf = [0_u8; 64];
         assert_eq!(io.read(&mut buf).await.expect("read"), 5);
         drop(peer);
         assert_eq!(io.read(&mut buf).await.expect("eof"), 0);
         assert_eq!(
-            counters.sample(),
+            COUNTERS.sample(),
             SocketIoSample {
                 writes: 0,
                 write_bytes: 0,
@@ -340,12 +336,12 @@ mod tests {
     #[test]
     fn a_sample_sums_concurrent_threads() {
         const THREADS: usize = 8;
-        let counters = leaked_counters();
+        static COUNTERS: SocketIoCounters = SocketIoCounters::new();
         let threads = (0..THREADS)
             .map(|_| {
-                std::thread::spawn(move || {
-                    counters.record_write(10);
-                    counters.record_read(3);
+                std::thread::spawn(|| {
+                    COUNTERS.record_write(10);
+                    COUNTERS.record_read(3);
                 })
             })
             .collect::<Vec<_>>();
@@ -354,7 +350,7 @@ mod tests {
         }
         let count = THREADS as u64;
         assert_eq!(
-            counters.sample(),
+            COUNTERS.sample(),
             SocketIoSample {
                 writes: count,
                 write_bytes: count * 10,
@@ -367,11 +363,11 @@ mod tests {
 
     #[tokio::test]
     async fn failed_writes_do_not_count() {
-        let counters = leaked_counters();
+        static COUNTERS: SocketIoCounters = SocketIoCounters::new();
         let (peer, local) = tokio::io::duplex(64);
         drop(peer);
-        let mut io = CountingIo::with_counters(local, counters);
+        let mut io = CountingIo::with_counters(local, &COUNTERS);
         io.write(b"lost").await.expect_err("closed peer");
-        assert_eq!(counters.sample(), SocketIoSample::default());
+        assert_eq!(COUNTERS.sample(), SocketIoSample::default());
     }
 }

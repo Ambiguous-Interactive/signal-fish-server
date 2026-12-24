@@ -4506,7 +4506,8 @@ mod tests {
     // #1155: draining a full lane must not rescan its tail on every pop.
     #[tokio::test(start_paused = true)]
     async fn batching_phase_work_is_linear_in_queued_rows() {
-        const DEPTH: usize = 1_024;
+        // The visit count is exact at each depth, so Miri uses a shallow queue.
+        const DEPTH: usize = if cfg!(miri) { 128 } else { 1_024 };
         for (mode, fixed_class) in [
             ("reliable", Some(DeliveryClass::Reliable)),
             ("volatile", Some(DeliveryClass::Volatile)),
@@ -6784,7 +6785,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reliable_deadline_lookup_stops_at_each_lanes_first_reliable_row() {
-        const DEPTH: usize = 1_024;
+        // The visit count is exact at each depth, so Miri uses a shallow queue.
+        const DEPTH: usize = if cfg!(miri) { 128 } else { 1_024 };
         for version in [2, 3] {
             let (tx, mut rx) = channel(DEPTH, 4);
             tx.set_protocol_version(version);

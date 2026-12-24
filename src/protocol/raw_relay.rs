@@ -885,6 +885,10 @@ mod tests {
     /// The key check gives the same result for objects of 0 to 20 keys, on
     /// both sides of the inline limit: no repeat, or one repeated pair at
     /// any two positions. A nested object can use the keys of its parent.
+    ///
+    /// Miri took 36 minutes for every pair at every length. It checks the
+    /// lengths next to the inline limit and the longest one, with the repeats
+    /// that have the first or the last key.
     #[test]
     fn wide_payload_objects_are_checked_for_repeated_keys() {
         fn object(keys: &[String]) -> String {
@@ -900,7 +904,8 @@ mod tests {
             parse_raw_relay(&frame).is_some()
         }
         const { assert!(2 * INLINE_OBJECT_KEYS < 20) };
-        for len in 0..=20usize {
+        let miri_lens = [0, 1, INLINE_OBJECT_KEYS, INLINE_OBJECT_KEYS + 1, 20];
+        for len in (0..=20usize).filter(|len| !cfg!(miri) || miri_lens.contains(len)) {
             let keys: Vec<String> = (0..len).map(|index| format!("k{index}")).collect();
             let payload = object(&keys);
             assert!(
@@ -910,6 +915,9 @@ mod tests {
             assert!(!repeats_a_key(&payload));
             for first in 0..len {
                 for second in first + 1..len {
+                    if cfg!(miri) && first != 0 && second != len - 1 {
+                        continue;
+                    }
                     let mut keys = keys.clone();
                     let repeat = keys.get(first).cloned().expect("first is in range");
                     *keys.get_mut(second).expect("second is in range") = repeat;
