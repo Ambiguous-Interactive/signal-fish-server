@@ -2812,7 +2812,6 @@ dependencies = [
  "sha1 0.11.0",
  "sha2",
  "simd-json",
- "socket2",
  "sonic-rs",
  "stats_alloc",
  "subtle",

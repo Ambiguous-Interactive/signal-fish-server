@@ -435,10 +435,17 @@ async fn join_room<S>(socket: &mut WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    join_room_as(socket, "TLSDRN", "drain-peer").await;
+}
+
+async fn join_room_as<S>(socket: &mut WebSocketStream<S>, room_code: &str, player_name: &str)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let join = ClientMessage::JoinRoom {
         game_name: "tls-drain-game".to_string(),
-        room_code: Some("TLSDRN".to_string()),
-        player_name: "drain-peer".to_string(),
+        room_code: Some(room_code.to_string()),
+        player_name: player_name.to_string(),
         max_players: Some(4),
         supports_authority: Some(false),
         relay_transport: None,
@@ -819,10 +826,14 @@ async fn http2_extended_connect_rejects_missing_required_token_binding() {
     .expect("required binding rejection deadline");
 }
 
-/// `server.core_runtimes`: one runtime and one listener for each CPU (#2127).
+/// `server.core_runtimes`: one runtime for each CPU, which run the larger rooms
+/// (#2127).
 #[cfg(all(feature = "core-runtimes", target_os = "linux"))]
 mod core_runtimes {
     use super::*;
+
+    /// Enough for a core of its own.
+    const PLAYERS: usize = 3;
 
     fn on_core_runtimes(mut config: Value) -> Value {
         config["server"]["core_runtimes"] = json!(true);
@@ -847,45 +858,31 @@ mod core_runtimes {
             .count()
     }
 
-    /// How many sockets listen on the port.
-    fn listeners(port: u16) -> usize {
-        const LISTEN: &str = "0A";
-        let port = format!(":{port:04X}");
-        std::fs::read_to_string("/proc/net/tcp")
-            .expect("list the TCP sockets")
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .filter(|fields| fields[1].ends_with(&port) && fields[3] == LISTEN)
-            .count()
-    }
-
-    /// Every connection, on whichever core, gets the drain's coded close, and
+    /// Every connection, on whichever runtime, gets the drain's coded close, and
     /// the process then ends in time.
-    async fn drain_closes_every_core<S>(
+    async fn drain_closes_every_connection<S>(
         mut server: SpawnedServer,
         connect: impl AsyncFn(u16) -> WebSocketStream<S>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        // The port accepts connections before the cores serve them.
-        server
-            .wait_for_log("Each CPU has its own runtime", CONNECT_DEADLINE)
-            .await;
         assert_eq!(
             core_threads(&server),
             cpus(),
             "one core thread for each CPU"
         );
-        assert_eq!(listeners(server.port), cpus(), "one listener for each CPU");
-        // The kernel picks a core for each connection. With this many, a core
-        // without one is rare.
+        // One room for each core, and some connections without a room.
+        let rooms = cpus().min(16);
         let mut sockets = Vec::new();
-        for _ in 0..(4 * cpus()).clamp(8, 64) {
+        for index in 0..rooms * PLAYERS + 4 {
             let mut socket = connect(server.port).await;
             authenticate_v3(&mut socket).await;
+            if index < rooms * PLAYERS {
+                let room = format!("CORE{:02}", index / PLAYERS);
+                join_room_as(&mut socket, &room, &format!("peer-{index}")).await;
+            }
             sockets.push(socket);
         }
-        join_room(&mut sockets[0]).await;
 
         server.send_sigterm();
         for (index, socket) in sockets.iter_mut().enumerate() {
@@ -908,7 +905,7 @@ mod core_runtimes {
     async fn a_drain_closes_the_connections_of_every_core() {
         let config = on_core_runtimes(plain_server_config(reserve_port()));
         let server = spawn_ready_plain_server(config).await;
-        drain_closes_every_core(server, async |port| {
+        drain_closes_every_connection(server, async |port| {
             let tcp = TcpStream::connect(("127.0.0.1", port))
                 .await
                 .expect("connect plain socket");
@@ -930,26 +927,7 @@ mod core_runtimes {
             ))
         })
         .await;
-        drain_closes_every_core(server, connect_wss).await;
-    }
-
-    /// The kernel lets processes of one user share a port. Two servers must
-    /// not, or each would get a part of the other's connections.
-    #[tokio::test]
-    async fn a_second_server_on_the_port_does_not_start() {
-        let config = on_core_runtimes(plain_server_config(reserve_port()));
-        let first = spawn_ready_plain_server(config.clone()).await;
-        let mut second = spawn_server(config);
-        let status = second.wait_for_exit(FAILURE_EXIT_BOUND).await;
-        assert!(!status.success(), "the port is taken: {status}");
-        let log = format!("{}{}", second.stdout(), second.stderr());
-        assert!(log.contains("Address already in use"), "{log}");
-        assert!(!log.contains("Server started"), "{log}");
-        assert_eq!(
-            listeners(first.port),
-            cpus(),
-            "only the first server listens"
-        );
+        drain_closes_every_connection(server, connect_wss).await;
     }
 }
 

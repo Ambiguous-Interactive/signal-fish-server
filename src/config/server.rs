@@ -1,15 +1,17 @@
 //! Server behavior configuration types.
 
 use super::defaults::{
-    default_drain_grace_secs, default_empty_room_timeout, default_enable_reconnection,
-    default_event_buffer_size, default_heartbeat_throttle_secs, default_inactive_room_timeout,
-    default_max_inbound_error_replies, default_max_join_attempts, default_max_players,
-    default_max_relay_bytes, default_max_room_creations, default_max_room_relay_bytes,
-    default_max_rooms, default_max_rooms_per_game, default_max_signal_errors, default_max_signals,
-    default_ping_timeout, default_rate_limit_time_window, default_reconnection_window,
-    default_region_id, default_room_cleanup_interval,
+    default_core_runtimes_min_connections, default_drain_grace_secs, default_empty_room_timeout,
+    default_enable_reconnection, default_event_buffer_size, default_heartbeat_throttle_secs,
+    default_inactive_room_timeout, default_max_inbound_error_replies, default_max_join_attempts,
+    default_max_players, default_max_relay_bytes, default_max_room_creations,
+    default_max_room_relay_bytes, default_max_rooms, default_max_rooms_per_game,
+    default_max_signal_errors, default_max_signals, default_ping_timeout,
+    default_rate_limit_time_window, default_reconnection_window, default_region_id,
+    default_room_cleanup_interval,
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
 
 /// Operational ceiling for a room's reconnection replay ring.
 pub const MAX_EVENT_BUFFER_SIZE: usize = 65_536;
@@ -81,12 +83,17 @@ pub struct ServerConfig {
     /// unreachable.
     #[serde(default)]
     pub default_max_spectators: Option<u8>,
-    /// Experiment #2021: run one runtime with its own listener for each CPU,
-    /// instead of one runtime for all CPUs, and all connections of a room on
-    /// the same one. Needs Linux and a binary with the `core-runtimes` Cargo
-    /// feature (startup validation refuses it otherwise).
+    /// Experiment #2021: also run one runtime for each CPU, and all connections
+    /// of a larger room on the same one. Needs a Unix system and a binary with
+    /// the `core-runtimes` Cargo feature (startup validation refuses it
+    /// otherwise).
     #[serde(default)]
     pub core_runtimes: bool,
+    /// With `core_runtimes`: a room gets a CPU when it has this many
+    /// connections. `2` suits CPUs that no other machine shares. On shared CPUs,
+    /// as in a t4g.micro, a room of two is better off without one.
+    #[serde(default = "default_core_runtimes_min_connections")]
+    pub core_runtimes_min_connections: NonZeroU16,
 }
 
 impl Default for ServerConfig {
@@ -108,6 +115,7 @@ impl Default for ServerConfig {
             room_code_prefix: None,
             default_max_spectators: None,
             core_runtimes: false,
+            core_runtimes_min_connections: default_core_runtimes_min_connections(),
         }
     }
 }

@@ -23,7 +23,7 @@ static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::I
 /// Connections that open before the measurement, so that one-time state (the
 /// maps' first tables, the runtime's registries) is not in the result.
 const WARMUP_CONNECTIONS: usize = 16;
-/// Measured connections, in rooms of two. Client and server ends together stay
+/// Measured connections. Client and server ends together stay
 /// below a 256-descriptor limit.
 const MEASURED_CONNECTIONS: usize = 64;
 /// The supervisor, the send task, the receive task and the Ping task.
@@ -113,15 +113,15 @@ impl IdleClient {
     }
 }
 
-/// Open `count` authenticated connections, two in each room.
-fn open_rooms(addr: SocketAddr, clients: &mut Vec<IdleClient>, count: usize) {
+/// Open `count` authenticated connections, with `players` in each room.
+fn open_rooms(addr: SocketAddr, clients: &mut Vec<IdleClient>, count: usize, players: usize) {
     for index in clients.len()..clients.len() + count {
         let mut client = IdleClient::connect(addr);
         client.send(r#"{"type":"Authenticate","data":{"app_id":"idle-footprint"}}"#);
         client.wait_for("Authenticated");
-        let room = index / 2;
+        let room = index / players;
         client.send(&format!(
-            r#"{{"type":"JoinRoom","data":{{"game_name":"idle","room_code":"IDL{room:03}","player_name":"P{index}","max_players":2,"supports_authority":false}}}}"#
+            r#"{{"type":"JoinRoom","data":{{"game_name":"idle","room_code":"IDL{room:03}","player_name":"P{index}","max_players":{players},"supports_authority":false}}}}"#
         ));
         client.wait_for("RoomJoined");
         clients.push(client);
@@ -173,12 +173,18 @@ async fn idle_server() -> Arc<EnhancedGameServer> {
     create_test_server_with_config(config, ProtocolConfig::default()).await
 }
 
-/// Check the footprint of idle rooms on a server whose tasks run on `runtimes`.
-fn check_footprint(name: &str, addr: SocketAddr, runtimes: &[Handle]) -> Vec<IdleClient> {
+/// Check the footprint of idle rooms with `players` each on a server whose tasks
+/// run on `runtimes`.
+fn check_footprint(
+    name: &str,
+    addr: SocketAddr,
+    runtimes: &[Handle],
+    players: usize,
+) -> Vec<IdleClient> {
     let mut clients = Vec::with_capacity(WARMUP_CONNECTIONS + MEASURED_CONNECTIONS);
-    open_rooms(addr, &mut clients, WARMUP_CONNECTIONS);
+    open_rooms(addr, &mut clients, WARMUP_CONNECTIONS, players);
     let (heap_before, tasks_before) = settled_footprint(runtimes);
-    open_rooms(addr, &mut clients, MEASURED_CONNECTIONS);
+    open_rooms(addr, &mut clients, MEASURED_CONNECTIONS, players);
     let (heap_after, tasks_after) = settled_footprint(runtimes);
 
     let heap_per_connection = (heap_after - heap_before) / MEASURED_CONNECTIONS;
@@ -221,54 +227,44 @@ fn idle_connection_keeps_four_tasks_and_a_bounded_heap() {
         "IDLE_CONNECTION_FOOTPRINT",
         running.addr(),
         &[runtime.handle().clone()],
+        2,
     ));
     runtime.block_on(running.shutdown());
 }
 
-/// The same holds with one runtime for each CPU, also for the connections that
-/// moved to their room's core.
+/// The same holds for the connections of a room that has a core of its own.
 #[cfg(all(feature = "core-runtimes", unix))]
 fn idle_connection_on_core_runtimes_keeps_the_same_footprint() {
-    use signal_fish_server::websocket::{
-        bind_shared_tcp_listeners, serve_with_http_header_deadline, CoreThreads, HttpServeTimeouts,
-    };
+    use signal_fish_server::websocket::CoreThreads;
 
     let runtime = server_runtime();
-    let (shutdown, on_shutdown) = tokio::sync::watch::channel(false);
-    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let (server, addr, mut cores) = runtime.block_on(async {
+    let (running, cores) = runtime.block_on(async {
         let server = idle_server().await;
-        let app = create_standalone_router("http://localhost:3000").with_state(server.clone());
-        let service = app.into_make_service_with_connect_info::<SocketAddr>();
-        let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let listeners = bind_shared_tcp_listeners(any, 0, 2.try_into().unwrap()).unwrap();
-        let addr = listeners[0].local_addr().unwrap();
-        let cores = CoreThreads::start(listeners, move |listener| {
-            started.send(Handle::current()).unwrap();
-            let serve = serve_with_http_header_deadline(
-                listener,
-                service.clone(),
-                HttpServeTimeouts::production(DEADLINE),
-                on_shutdown.clone(),
-            );
-            async move { Ok(serve.await?) }
-        });
-        (server, addr, cores.await.unwrap())
+        let (count, min_connections) = (2.try_into().unwrap(), 3.try_into().unwrap());
+        let cores = CoreThreads::start(count, min_connections).await.unwrap();
+        server.run_larger_rooms_on(&cores);
+        let router = create_standalone_router("http://localhost:3000").with_state(server.clone());
+        (RunningTestServer::spawn(server, router).await, cores)
     });
     let mut runtimes = vec![runtime.handle().clone()];
-    runtimes.extend((0..2).map(|_| starts.blocking_recv().unwrap()));
+    runtimes.extend(cores.handles().iter().cloned());
 
-    drop(check_footprint(
+    let clients = check_footprint(
         "IDLE_CONNECTION_FOOTPRINT_ON_CORES",
-        addr,
+        running.addr(),
         &runtimes,
-    ));
-
-    server.begin_shutdown_drain();
-    server.close_connections_for_shutdown();
-    shutdown.send_replace(true);
+        4,
+    );
+    let on_cores = cores.handles().iter();
+    let on_cores = on_cores.map(|core| core.metrics().num_alive_tasks());
+    assert_eq!(
+        on_cores.sum::<usize>(),
+        (TASKS_PER_CONNECTION - 1) * clients.len(),
+        "every task but the supervisor moved to its room's core"
+    );
+    drop(clients);
     runtime.block_on(async {
-        cores.served().await.unwrap();
+        running.shutdown().await;
         cores.stop().await;
     });
 }

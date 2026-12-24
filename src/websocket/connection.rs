@@ -1811,7 +1811,7 @@ async fn handle_socket_supervised(
         return;
     };
     supervision.lifecycle = Some(Arc::clone(&connection_lifecycle));
-    let children = ChildSpawner::new(&connection_lifecycle);
+    let children = ChildSpawner::new(&server, &connection_lifecycle);
     #[cfg(test)]
     let socket_failure_injection = SOCKET_FAILURE_INJECTIONS.remove(&request_id);
     #[cfg(test)]
@@ -7581,43 +7581,65 @@ mod tests {
         .await;
     }
 
-    /// The children of a connection on a per-core runtime report through
-    /// their runners (#2128), and the supervisor must see the same ends.
+    /// With per-core runtimes, the children of a connection report through their
+    /// runners (#2128), and the supervisor must see the same ends, also from
+    /// children that moved to a core.
     #[cfg(all(feature = "core-runtimes", unix))]
-    #[test]
+    #[tokio::test]
     #[cfg_attr(miri, ignore)]
-    fn socket_failures_on_a_core_runtime_close_registration_and_retain_tracking() {
-        use crate::websocket::core_home::{current_core, CoreRuntimes};
-
-        // Threads of their own, because each stays a core for all its life.
-        let cores = [
+    async fn socket_failures_on_a_core_close_registration_and_retain_tracking() {
+        let kinds = [
             SocketFailureKind::SupervisorPanic,
             SocketFailureKind::SupervisorReconnected,
             SocketFailureKind::ReaderAbort,
             SocketFailureKind::WriterAbort,
             SocketFailureKind::PingAbort,
             SocketFailureKind::StatsAbort,
-        ]
-        .map(|kind| {
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("a runtime");
-                let runtimes = CoreRuntimes::new([runtime.handle().clone()]);
-                runtimes.enter(runtimes.core(0).expect("the only core"));
-                assert!(current_core().is_some());
-                runtime
-                    .block_on(assert_socket_failure_closes_registration_and_retains_tracking(kind));
-            })
+        ];
+        let count = kinds.len().try_into().unwrap();
+        let min_connections = 3.try_into().unwrap();
+        let cores = crate::websocket::CoreThreads::start(count, min_connections);
+        let cores = cores.await.expect("a core for each kind");
+        let failures = kinds.into_iter().zip(0..).map(|(kind, index)| {
+            let core = cores.runtimes().core(index).expect("a core");
+            let tasks = cores.handles()[usize::from(index)].metrics();
+            check_socket_failure(
+                kind,
+                |server| server.run_larger_rooms_on(&cores),
+                async move |lifecycle| {
+                    // The room is too small for a core.
+                    lifecycle.home().expect("a home").move_to(core);
+                    let children = if matches!(kind, SocketFailureKind::StatsAbort) {
+                        4
+                    } else {
+                        3
+                    };
+                    let moved = async {
+                        while tasks.num_alive_tasks() < children {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    };
+                    let moved = tokio::time::timeout(Duration::from_secs(5), moved).await;
+                    moved.unwrap_or_else(|_| panic!("{kind:?}: some children did not move"));
+                },
+            )
         });
-        for core in cores {
-            core.join().expect("the failure is contained");
-        }
+        futures_util::future::join_all(failures).await;
+        cores.stop().await;
     }
 
     async fn assert_socket_failure_closes_registration_and_retains_tracking(
         kind: SocketFailureKind,
+    ) {
+        check_socket_failure(kind, |_| {}, async |_| {}).await;
+    }
+
+    /// `prepare` runs before the first connection, and `before_failure` when the
+    /// connection that will fail is in its room.
+    async fn check_socket_failure(
+        kind: SocketFailureKind,
+        prepare: impl FnOnce(&EnhancedGameServer),
+        before_failure: impl AsyncFnOnce(&crate::server::ClientLifecycle),
     ) {
         // Unique, also when several tests run in one process.
         let thread = std::thread::current().id();
@@ -7637,6 +7659,7 @@ mod tests {
             config.websocket_config.delivery_stats_interval_secs = 1;
         }
         let server = test_server_with_config(config).await;
+        prepare(&server);
         let UpgradedSocketPair {
             server_sink,
             _server_stream: server_stream,
@@ -7666,8 +7689,8 @@ mod tests {
         #[cfg(all(feature = "core-runtimes", unix))]
         assert_eq!(
             physical_lifecycle.home().is_some(),
-            crate::websocket::core_home::current_core().is_some(),
-            "a connection has a home core exactly on a core runtime"
+            server.core_runtimes().is_some(),
+            "a connection has a home exactly when the server has core runtimes"
         );
         let player_id = if matches!(kind, SocketFailureKind::SupervisorReconnected) {
             let UpgradedSocketPair {
@@ -7737,6 +7760,7 @@ mod tests {
                 .await
                 .player_id
         };
+        before_failure(&physical_lifecycle).await;
         #[cfg(signal_fish_repository_tests)]
         let lifecycle_guard = if matches!(
             kind,
@@ -7830,9 +7854,10 @@ mod tests {
                 "supervisor must join the held reader before returning"
             );
         }
-        tokio::time::timeout(Duration::from_secs(5), handler)
+        // The client never answers the Close, so the server waits 4 s for it.
+        tokio::time::timeout(Duration::from_secs(8), handler)
             .await
-            .expect("failure cleanup deadline")
+            .unwrap_or_else(|_| panic!("{kind:?}: failure cleanup deadline"))
             .expect("caller completed");
         let registered = server.client_lifecycle(&player_id).is_some();
         let tracked = server.has_active_socket_tasks();

@@ -1072,6 +1072,9 @@ pub struct EnhancedGameServer {
     dashboard_metrics_cache: Arc<DashboardMetricsCache>,
     /// Shared drain state with the advisory timestamp and local close deadline.
     shutdown_drain_timing: Arc<OnceLock<shutdown::ShutdownDrainTiming>>,
+    /// The runtimes for the larger rooms, if the server has them (#2021).
+    #[cfg(all(feature = "core-runtimes", unix))]
+    core_runtimes: OnceLock<Arc<crate::websocket::CoreRuntimes>>,
     /// Serializes the reconnect baseline enqueue with the drain transition.
     shutdown_drain_commit_gate: StdMutex<()>,
     /// Wakes drain-sensitive delivery paths so they can cancel backpressured
@@ -1590,6 +1593,8 @@ impl EnhancedGameServer {
             transport_security,
             dashboard_metrics_cache: dashboard_metrics_cache.clone(),
             shutdown_drain_timing,
+            #[cfg(all(feature = "core-runtimes", unix))]
+            core_runtimes: OnceLock::new(),
             shutdown_drain_commit_gate: StdMutex::new(()),
             shutdown_drain_tx,
             metrics_rejection_log: crate::websocket::RejectionLogThrottle::new(),
@@ -1629,6 +1634,18 @@ impl EnhancedGameServer {
 
     pub async fn dashboard_metrics_view(&self) -> DashboardMetricsView {
         self.dashboard_metrics_cache.view().await
+    }
+
+    /// Run each larger room on one of these cores (#2021). Call it before the
+    /// first connection; only the first call counts.
+    #[cfg(all(feature = "core-runtimes", unix))]
+    pub fn run_larger_rooms_on(&self, cores: &crate::websocket::CoreThreads) {
+        let _ = self.core_runtimes.set(Arc::clone(cores.runtimes()));
+    }
+
+    #[cfg(all(feature = "core-runtimes", unix))]
+    pub(crate) fn core_runtimes(&self) -> Option<&Arc<crate::websocket::CoreRuntimes>> {
+        self.core_runtimes.get()
     }
 
     /// Per-session record registry when the database backend tracks one

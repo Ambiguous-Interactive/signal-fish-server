@@ -1013,7 +1013,7 @@ pub fn validate_config_security(config: &Config) -> anyhow::Result<()> {
     if let Some(error) = core_runtimes_error(
         config.server.core_runtimes,
         cfg!(feature = "core-runtimes"),
-        cfg!(target_os = "linux"),
+        cfg!(unix),
     ) {
         anyhow::bail!(error);
     }
@@ -1231,7 +1231,7 @@ fn crypto_provider_error(
 
 /// The startup error for per-CPU runtimes that this binary cannot run
 /// (#2127), with the build made explicit so tests cover every build.
-fn core_runtimes_error(enabled: bool, compiled: bool, linux: bool) -> Option<&'static str> {
+fn core_runtimes_error(enabled: bool, compiled: bool, unix: bool) -> Option<&'static str> {
     if !enabled {
         None
     } else if !compiled {
@@ -1239,10 +1239,10 @@ fn core_runtimes_error(enabled: bool, compiled: bool, linux: bool) -> Option<&'s
             "server.core_runtimes=true requires a binary compiled with the `core-runtimes` \
              Cargo feature (rebuild with `--features core-runtimes`)",
         )
-    } else if !linux {
+    } else if !unix {
         Some(
-            "server.core_runtimes=true requires Linux: other systems do not spread new \
-             connections over listeners that share a port",
+            "server.core_runtimes=true requires a Unix system: on others, the server cannot \
+             move a live connection to another runtime",
         )
     } else {
         None
@@ -1889,25 +1889,21 @@ mod tests {
     }
 
     #[test]
-    fn core_runtimes_need_linux_and_their_cargo_feature() {
-        for (compiled, linux) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert_eq!(core_runtimes_error(false, compiled, linux), None);
+    fn core_runtimes_need_unix_and_their_cargo_feature() {
+        for (compiled, unix) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(core_runtimes_error(false, compiled, unix), None);
         }
         assert_eq!(core_runtimes_error(true, true, true), None);
         let not_compiled = core_runtimes_error(true, false, true).expect("no feature");
         assert!(not_compiled.contains("`core-runtimes`"), "{not_compiled}");
-        let not_linux = core_runtimes_error(true, true, false).expect("not Linux");
-        assert!(not_linux.contains("requires Linux"), "{not_linux}");
+        let not_unix = core_runtimes_error(true, true, false).expect("not Unix");
+        assert!(not_unix.contains("requires a Unix system"), "{not_unix}");
 
         let mut config = Config::default();
         config.security.require_metrics_auth = false;
         config.server.core_runtimes = true;
         let result = validate_config_security(&config).map_err(|error| error.to_string());
-        let expected = core_runtimes_error(
-            true,
-            cfg!(feature = "core-runtimes"),
-            cfg!(target_os = "linux"),
-        );
+        let expected = core_runtimes_error(true, cfg!(feature = "core-runtimes"), cfg!(unix));
         assert_eq!(result.err().as_deref(), expected);
     }
 

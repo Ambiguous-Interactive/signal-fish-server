@@ -1,9 +1,7 @@
 //! Rooms on per-core runtimes, over real sockets (#2128).
-//!
-//! Each core has a port of its own here, so a test chooses the core that
-//! accepts a connection.
 
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,24 +9,52 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
-use super::core_home::{current_core, CoreId};
+use super::core_home::CoreId;
 use super::{ConnectionHome, CoreThreads, HttpServeTimeouts};
 use crate::protocol::{ClientMessage, PlayerId, RoomJoinedPayload, ServerMessage};
 use crate::server::{EnhancedGameServer, ServerConfig};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// A server on per-core runtimes, with one port for each core.
+/// A runtime that a test can drop on an async thread, also when it fails.
+struct SharedRuntime(Option<tokio::runtime::Runtime>);
+
+impl SharedRuntime {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build();
+        Self(Some(runtime.expect("a shared runtime")))
+    }
+
+    fn handle(&self) -> &Handle {
+        self.0.as_ref().expect("the runtime").handle()
+    }
+}
+
+impl Drop for SharedRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// A server with per-core runtimes. Its shared runtime is not the test's, so
+/// that a test can see who wakes up.
 struct CoreServer {
     server: Arc<EnhancedGameServer>,
-    addresses: Vec<SocketAddr>,
+    address: SocketAddr,
+    /// The shared runtime, and then the cores.
     ids: Vec<CoreId>,
-    runtimes: Vec<Handle>,
+    shared: SharedRuntime,
     cores: CoreThreads,
+    served: tokio::task::JoinHandle<std::io::Result<()>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -54,57 +80,40 @@ impl CoreServer {
         )
         .await
         .expect("a server");
-        let listeners = (0..cores)
-            .map(|_| {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
-                listener.set_nonblocking(true).expect("non-blocking");
-                listener
-            })
-            .collect::<Vec<_>>();
-        let addresses = listeners
-            .iter()
-            .map(|listener| listener.local_addr().expect("an address"))
-            .collect::<Vec<_>>();
+        let shared = SharedRuntime::start();
+        let count = NonZeroUsize::new(cores).expect("a core");
+        let min_connections = crate::config::ServerConfig::default().core_runtimes_min_connections;
+        let cores = CoreThreads::start(count, min_connections);
+        let cores = shared.handle().spawn(cores).await;
+        let cores = cores.expect("a start").expect("the cores start");
+        server.run_larger_rooms_on(&cores);
+        let ids = (0..).map_while(|index| cores.runtimes().core(index));
+        let ids = std::iter::once(CoreId::SHARED).chain(ids).collect();
+
         let (shutdown, on_shutdown) = watch::channel(false);
-        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
         let app = super::create_standalone_router("*").with_state(Arc::clone(&server));
         let service = app.into_make_service_with_connect_info::<SocketAddr>();
-        let cores = CoreThreads::start(listeners, move |listener| {
-            let address = listener.local_addr().expect("an address");
-            let core = current_core().expect("a core");
-            let _ = started.send((address, (core, Handle::current())));
-            let serve = super::serve_with_http_header_deadline(
-                listener,
-                service.clone(),
-                HttpServeTimeouts::production(PATIENCE),
-                on_shutdown.clone(),
-            );
-            async move { Ok(serve.await?) }
-        })
-        .await
-        .expect("the cores start");
-        let mut handles = std::collections::HashMap::new();
-        while handles.len() < addresses.len() {
-            let (address, core) = starts.recv().await.expect("a core");
-            handles.insert(address, core);
-        }
-        let (ids, runtimes) = addresses
-            .iter()
-            .map(|address| handles[address].clone())
-            .unzip();
+        let (address, on_address) = oneshot::channel();
+        let served = shared.handle().spawn(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let _ = address.send(listener.local_addr()?);
+            let timeouts = HttpServeTimeouts::production(PATIENCE);
+            super::serve_with_http_header_deadline(listener, service, timeouts, on_shutdown).await
+        });
+        let address = on_address.await.expect("an address");
         Self {
             server,
-            addresses,
+            address,
             ids,
-            runtimes,
+            shared,
             cores,
+            served,
             shutdown,
         }
     }
 
-    /// Connect to the listener of one core.
-    async fn connect(&self, core: usize) -> Player {
-        let address = self.addresses[core];
+    async fn connect(&self) -> Player {
+        let address = self.address;
         let tcp = TcpStream::connect(address).await.expect("a connection");
         tcp.set_nodelay(true).expect("no delay");
         let (socket, _) = tokio_tungstenite::client_async(format!("ws://{address}/v3/ws"), tcp)
@@ -118,31 +127,35 @@ impl CoreServer {
         Arc::clone(lifecycle.home().expect("a home"))
     }
 
-    /// How often the runtime of a core went to sleep.
-    fn parks(&self, core: usize) -> u64 {
-        self.runtimes[core].metrics().worker_park_count(0)
+    /// How often each thread of the shared runtime and each core went to sleep.
+    fn parks(&self) -> Vec<u64> {
+        let runtimes = std::iter::once(self.shared.handle()).chain(self.cores.handles());
+        runtimes
+            .map(Handle::metrics)
+            .flat_map(|metrics| {
+                let workers = 0..metrics.num_workers();
+                workers.map(move |worker| metrics.worker_park_count(worker))
+            })
+            .collect()
     }
 
-    /// Wait until every core sleeps and stays asleep.
-    async fn settle(&self) {
-        let parks = || {
-            (0..self.runtimes.len())
-                .map(|core| self.parks(core))
-                .collect::<Vec<_>>()
-        };
+    /// Wait until every thread sleeps and stays asleep.
+    async fn settle(&self) -> Vec<u64> {
         for _ in 0..100 {
-            let before = parks();
+            let before = self.parks();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if parks() == before {
-                return;
+            if self.parks() == before {
+                return before;
             }
         }
-        panic!("the cores do not come to rest");
+        panic!("the server does not come to rest");
     }
 
-    async fn stop(mut self) {
+    async fn stop(self) {
         self.shutdown.send_replace(true);
-        self.cores.served().await.expect("a clean end");
+        let served = tokio::time::timeout(PATIENCE, self.served).await;
+        let served = served.expect("the listener ends").expect("no panic");
+        served.expect("a clean end");
         self.cores.stop().await;
     }
 }
@@ -216,65 +229,95 @@ impl Player {
         .await;
     }
 
-    /// The turn of the next game message.
-    async fn receive_turn(&mut self) -> Result<u64, u16> {
+    /// The sender and the turn of the next game message.
+    async fn receive_turn(&mut self) -> Result<(PlayerId, u64), u16> {
         loop {
-            if let ServerMessage::GameData { data, .. } = self.next().await? {
-                return Ok(data["turn"].as_u64().expect("a turn"));
+            if let ServerMessage::GameData {
+                from_player, data, ..
+            } = self.next().await?
+            {
+                return Ok((from_player, data["turn"].as_u64().expect("a turn")));
             }
         }
     }
 }
 
 /// The reason for per-core runtimes: relaying a message costs no wakeup of
-/// another core.
+/// another thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_message_in_a_two_player_room_wakes_no_other_core() {
+async fn a_message_in_a_room_with_a_core_wakes_no_other_thread() {
     const TURNS: u64 = 200;
     let server = CoreServer::start(2).await;
-    let mut host = server.connect(0).await;
-    let mut guest = server.connect(1).await;
-    let host_id = host.join("CORE01", "host", 2).await.player_id;
-    let guest_id = guest.join("CORE01", "guest", 2).await.player_id;
-    let core = server.home(host_id).core();
-    assert_eq!(server.home(guest_id).core(), core, "one core for the room");
-    server.settle().await;
-
-    let (room_before, other_before) = (server.parks(0), server.parks(1));
-    for turn in 0..TURNS {
-        host.play(turn).await;
-        assert_eq!(guest.receive_turn().await, Ok(turn));
-        guest.play(turn).await;
-        assert_eq!(host.receive_turn().await, Ok(turn));
+    let mut players = Vec::new();
+    let mut ids = Vec::new();
+    for name in ["host", "second", "third"] {
+        let mut player = server.connect().await;
+        ids.push(player.join("CORE01", name, 3).await.player_id);
+        players.push(player);
     }
-    assert!(server.parks(0) >= room_before + TURNS, "core 0 relays");
-    assert_eq!(server.parks(1), other_before, "core 1 must sleep on");
-    drop((host, guest));
+    let cores = ids.iter().map(|id| server.home(*id).core());
+    let cores = cores.collect::<Vec<_>>();
+    assert_eq!(cores, [server.ids[1]; 3], "one core for the room");
+    let before = server.settle().await;
+
+    for turn in 0..TURNS {
+        for sender in 0..players.len() {
+            players[sender].play(turn).await;
+            for (receiver, player) in players.iter_mut().enumerate() {
+                if receiver != sender {
+                    assert_eq!(player.receive_turn().await, Ok((ids[sender], turn)));
+                }
+            }
+        }
+    }
+    let woken = server.parks().into_iter().zip(before);
+    let woken = woken.map(|(after, before)| after - before);
+    let [shared_1, shared_2, room_core, other_core] = woken.collect::<Vec<_>>()[..] else {
+        panic!("two shared threads and two cores");
+    };
+    // One wakeup can serve several messages when this test's thread is faster.
+    assert!(
+        room_core > TURNS / 10,
+        "the room's core woke {room_core} times"
+    );
+    assert_eq!(other_core, 0, "the other core must sleep on");
+    // The server's own timers, but nothing for each message.
+    let shared = shared_1 + shared_2;
+    assert!(
+        shared < TURNS / 10,
+        "the shared runtime woke {shared} times"
+    );
+    drop(players);
     server.stop().await;
 }
 
-/// Rooms spread over the cores by their relay work, and spectators and
-/// reconnecting players also go to the room's core.
+/// A room of two stays on the shared runtime. The third connection gives the
+/// room a core, and the rooms spread over the cores by their relay work.
+/// Spectators and reconnecting players also go to the room's core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_way_into_a_room_leads_to_its_core() {
     let server = CoreServer::start(2).await;
     let mut players = Vec::new();
-    // Two rooms that start on core 0: the second one goes to core 1.
     for room in ["CORE01", "CORE02"] {
-        let mut first = server.connect(0).await;
-        let mut second = server.connect(0).await;
-        let first_joined = first.join(room, "first", 4).await;
+        let mut first = server.connect().await;
+        let mut second = server.connect().await;
+        let mut third = server.connect().await;
+        let first_home = server.home(first.join(room, "first", 4).await.player_id);
         let second_joined = second.join(room, "second", 4).await;
-        let core = server.home(first_joined.player_id).core();
-        assert_eq!(server.home(second_joined.player_id).core(), core);
-        players.push((first, second, second_joined, core));
+        let second_home = server.home(second_joined.player_id);
+        let two = [first_home.core(), second_home.core()];
+        assert_eq!(two, [CoreId::SHARED; 2], "a room of two");
+        let core = server.home(third.join(room, "third", 4).await.player_id);
+        let core = core.core();
+        assert_ne!(core, CoreId::SHARED);
+        assert_eq!([first_home.core(), second_home.core()], [core; 2]);
+        players.push(([first, third], second, second_joined, core));
     }
     assert_ne!(players[0].3, players[1].3, "the rooms share the work");
 
-    for (entered, room) in ["CORE01", "CORE02"].into_iter().enumerate() {
-        let (first, second, seat, core) = players.remove(0);
-        // A spectator that core 1 - `entered` accepted.
-        let mut spectator = server.connect(1 - entered).await;
+    for room in ["CORE01", "CORE02"] {
+        let (others, second, seat, core) = players.remove(0);
+        let mut spectator = server.connect().await;
         spectator
             .send(&ClientMessage::JoinAsSpectator {
                 game_name: "core-rooms".to_string(),
@@ -292,9 +335,9 @@ async fn every_way_into_a_room_leads_to_its_core() {
         };
         assert_eq!(server.home(spectator_id).core(), core, "a spectator");
 
-        // The second player loses the connection, and comes back elsewhere.
+        // The second player loses the connection, and comes back on another.
         drop(second);
-        let mut returned = server.connect(1 - entered).await;
+        let mut returned = server.connect().await;
         let mut refusal = None;
         let reconnect = async {
             loop {
@@ -326,58 +369,75 @@ async fn every_way_into_a_room_leads_to_its_core() {
         let restored = restored.unwrap_or_else(|_| panic!("no reconnect: {refusal:?}"));
         assert_eq!(restored, seat.player_id);
         assert_eq!(server.home(restored).core(), core, "a reconnected player");
-        drop((first, spectator, returned));
+        drop((others, spectator, returned));
     }
     server.stop().await;
 }
 
-/// Connections change the core all the time, more often than their rooms ask
+/// Connections change the runtime all the time, more often than their rooms ask
 /// for. Every message arrives once and in order, and a drain in the middle
 /// closes every connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn players_keep_every_message_while_they_change_cores() {
     const CORES: usize = 4;
-    const PAIRS: usize = 12;
+    const GROUPS: usize = 8;
+    const PLAYERS: usize = 3;
     const ROUNDS: usize = 30;
     const TURNS: u64 = 10;
     let server = Arc::new(CoreServer::start(CORES).await);
-    let pairs = (0..PAIRS)
-        .map(|pair| {
+    let groups = (0..GROUPS)
+        .map(|group| {
             let server = Arc::clone(&server);
             tokio::spawn(async move {
-                let mut host = server.connect(pair % CORES).await;
-                let mut guest = server.connect((pair + 1) % CORES).await;
+                let mut players = Vec::new();
+                for _ in 0..PLAYERS {
+                    players.push(server.connect().await);
+                }
                 let mut homes = Vec::new();
                 for round in 0..ROUNDS {
-                    let room = format!("P{pair:02}R{round:02}");
-                    let host_id = host.join(&room, "host", 2).await.player_id;
-                    let guest_id = guest.join(&room, "guest", 2).await.player_id;
-                    homes = vec![server.home(host_id), server.home(guest_id)];
-                    assert_eq!(homes[0].core(), homes[1].core(), "{room}");
-                    for (turn, step) in (0..TURNS).zip(pair + round..) {
-                        host.play(turn).await;
-                        guest.play(turn).await;
-                        homes[step % 2].move_to(server.ids[step % CORES]);
+                    let room = format!("G{group:02}R{round:02}");
+                    let mut ids = Vec::new();
+                    for (index, player) in players.iter_mut().enumerate() {
+                        let name = format!("player-{index}");
+                        ids.push(player.join(&room, &name, 3).await.player_id);
                     }
-                    for turn in 0..TURNS {
-                        assert_eq!(guest.receive_turn().await, Ok(turn), "{room}");
-                        assert_eq!(host.receive_turn().await, Ok(turn), "{room}");
+                    homes = ids.iter().map(|id| server.home(*id)).collect::<Vec<_>>();
+                    let core = homes[0].core();
+                    assert_ne!(core, CoreId::SHARED, "{room}");
+                    assert!(homes.iter().all(|home| home.core() == core), "{room}");
+                    for (turn, step) in (0..TURNS).zip(group + round..) {
+                        for player in &mut players {
+                            player.play(turn).await;
+                        }
+                        homes[step % PLAYERS].move_to(server.ids[step % server.ids.len()]);
                     }
-                    host.send(&ClientMessage::LeaveRoom).await;
-                    guest.send(&ClientMessage::LeaveRoom).await;
-                    for player in [&mut host, &mut guest] {
+                    for (receiver, player) in players.iter_mut().enumerate() {
+                        let mut next = [0; PLAYERS];
+                        next[receiver] = TURNS;
+                        while next != [TURNS; PLAYERS] {
+                            let (from, turn) = player.receive_turn().await.expect("no close");
+                            let sender = ids.iter().position(|id| *id == from);
+                            let next = &mut next[sender.expect("a player of the room")];
+                            assert_eq!(turn, *next, "{room}");
+                            *next += 1;
+                        }
+                    }
+                    for player in &mut players {
+                        player.send(&ClientMessage::LeaveRoom).await;
+                    }
+                    for player in &mut players {
                         while !matches!(player.next().await, Ok(ServerMessage::RoomLeft)) {}
                     }
                 }
-                ([host, guest], homes)
+                (players, homes)
             })
         })
         .collect::<Vec<_>>();
     let (mut players, mut homes) = (Vec::new(), Vec::new());
-    for pair in pairs {
-        let (pair_players, pair_homes) = pair.await.expect("a pair");
-        players.extend(pair_players);
-        homes.extend(pair_homes);
+    for group in groups {
+        let (group_players, group_homes) = group.await.expect("a group");
+        players.extend(group_players);
+        homes.extend(group_homes);
     }
 
     // Every player joins again, and the drain meets the moves.
@@ -389,7 +449,7 @@ async fn players_keep_every_message_while_they_change_cores() {
             // Each visit gives a connection another core than its last visit.
             for pass in 0.. {
                 for (index, home) in homes.iter().enumerate() {
-                    let core = ids[(index + pass) % CORES];
+                    let core = ids[(index + pass) % ids.len()];
                     moves.fetch_add(usize::from(home.core() != core), Ordering::Relaxed);
                     home.move_to(core);
                     tokio::task::yield_now().await;
@@ -400,7 +460,7 @@ async fn players_keep_every_message_while_they_change_cores() {
     // The moves do not end by themselves: two moves for each connection and
     // more, before any join helps.
     let moving = async {
-        while moves.load(Ordering::Relaxed) <= 4 * PAIRS {
+        while moves.load(Ordering::Relaxed) <= 2 * GROUPS * PLAYERS {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
@@ -435,7 +495,7 @@ async fn players_keep_every_message_while_they_change_cores() {
     assert!(!mover.is_finished(), "the moves go on during the drain");
     mover.abort();
     let Ok(server) = Arc::try_unwrap(server) else {
-        panic!("a pair still holds the server");
+        panic!("a group still holds the server");
     };
     server.stop().await;
 }
