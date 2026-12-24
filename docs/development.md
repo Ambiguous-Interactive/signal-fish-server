@@ -211,7 +211,7 @@ cargo build --features tls
 # C compiler). Select it with security.transport.tls.crypto_provider=aws-lc-rs.
 cargo build --features tls-aws-lc-rs
 
-# One more runtime for each CPU, for larger rooms (#2021; Unix only). Release
+# One more thread for each CPU, for larger rooms (#2021; Unix only). Release
 # builds have this feature. Turn it on with server.core_runtimes=true.
 cargo build --features core-runtimes
 

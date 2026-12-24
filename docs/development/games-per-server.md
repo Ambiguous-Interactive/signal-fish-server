@@ -1186,8 +1186,9 @@ the prototype's gain without a new design. Only the t4g.micro ran.
   write has only one message, so nothing makes up for the longer wait.
 - Local runs near the limit show the same loss in G2, and intervals of 2 and
   3 also have a worse G2 tail than today's runtime.
-- #2124 is closed, because #2021 is accepted. A core's runtime has one queue,
-  so its tasks run in the order in which they became ready.
+- #2124 is closed, because #2021 is accepted. A room's tasks wake each other
+  on one core thread, and that thread's local queue has no size limit, so none
+  of them overflows. Only wakes from other threads use a second queue.
 
 ### #2021 core runtimes, a core for every room (windows 36 and 37)
 

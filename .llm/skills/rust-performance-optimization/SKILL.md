@@ -237,7 +237,7 @@ Server CPU per receipt, local aarch64 and AWS (c6g.large, c6i.large). The
 | aws-lc-rs as the TLS provider (#2041) | t4g.micro G2 880 against 968 rooms | Rejected |
 | Kernel TLS (#2023) | +6% to +7% CPU per frame on the t4g.micro; more games in no cell | Rejected and removed |
 | io_uring sockets (#2022) | At most 2.5% to 6.0% of t4g.micro CPU to save | Parked before any code |
-| One CPU for each larger room (#2021, `server.core_runtimes`) | t4g.micro G8 +20% to +26%, G2 -9% to 0%; c7g.xlarge G8 +46% to +54% | Accepted: in release builds, off by default |
+| One thread for each larger room (#2021, `server.core_runtimes`) | t4g.micro G8 +20% to +26%, G2 -9% to 0%; c7g.xlarge G8 +46% to +54% | Accepted: in release builds, off by default |
 | `global_queue_interval(1)` on the tokio runtime (#2124) | t4g.micro G8 158 to 173 rooms, G2 1,287 to 1,226 | Not accepted: worse G2 tail |
 
 A new dependency needs a gain of 5% or more in one aarch64 cell. A WebSocket

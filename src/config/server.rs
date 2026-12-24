@@ -89,7 +89,7 @@ pub struct ServerConfig {
     /// validation refuses it otherwise).
     #[serde(default)]
     pub core_runtimes: bool,
-    /// With `core_runtimes`: a room gets a CPU when it has this many
+    /// With `core_runtimes`: a room gets a core thread when it has this many
     /// connections. `2` suits CPUs that no other machine shares. On shared CPUs,
     /// as in a t4g.micro, a room of two is better off without one.
     #[serde(default = "default_core_runtimes_min_connections")]

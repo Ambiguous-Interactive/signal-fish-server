@@ -8,8 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The new `server.core_runtimes` setting (`false` by default) runs each room with at least `server.core_runtimes_min_connections` connections (`3` by default) on one CPU, the one
-  with the least load. In tests it gave 20% to 54% more 8-player rooms; it needs a Unix system and the new `core-runtimes` Cargo feature, which release builds have (#2021).
+- The new `server.core_runtimes` setting (`false` by default) starts one more thread for each CPU, and runs each room with at least `server.core_runtimes_min_connections`
+  connections (`3` by default) in one of them. In tests it gave 20% to 54% more 8-player rooms; it needs a Unix system and the new `core-runtimes` Cargo feature, which release
+  builds have (#2021).
 
 ### Changed
 
