@@ -705,7 +705,8 @@ client's by 36 bytes. WebSocket and TLS bytes do not change.
 A compact frame replaces the MessagePack map around a relayed message with a
 room-local sender index and varint stamps. Window 15 (2026-12-17) compared
 it (arm B, `v3-compact`) with the best format before it (arm A,
-`v3-msgpack`), with 256 B payloads and one server build from `c95caf89`.
+`v3-msgpack`), with 256 B payloads and one server build (sha256
+`306184a62efabbe9...`).
 
 | t4g.micro cell | Out per room, B/s | Games, A / B | Sustained games, A / B |
 | --- | --- | --- | --- |
