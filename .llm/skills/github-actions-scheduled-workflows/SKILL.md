@@ -172,32 +172,11 @@ schedule:
 
 ## 6. Failure Notifications for Scheduled Runs
 
-```yaml
-jobs:
-  security-audit:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2.0.15
-        with:
-          arguments: --all-features
-
-      # Send notification on failure (scheduled runs only)
-      - name: Notify on failure
-        if: failure() && github.event_name == 'schedule'
-        uses: actions/github-script@v8.0.0
-        with:
-          script: |
-            github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title: 'Scheduled security audit failed',
-              body: 'Daily security audit detected new vulnerabilities.\n\n' +
-                    'Workflow: ${{ github.server_url }}/${{ github.repository }}/' +
-                    'actions/runs/${{ github.run_id }}',
-              labels: ['security', 'automated']
-            })
-```
+`.github/workflows/scheduled-run-report.yml` runs daily. It keeps one open
+issue for each scheduled workflow that fails on `main`, and closes the issue
+when a scheduled run passes. It finds the workflows by their `cron:` line, so a
+new schedule needs no change. Do not add a notification step to a workflow: each
+failed run would open one more issue.
 
 ---
 

@@ -1,0 +1,41 @@
+# Scheduled Run Report
+#
+# A failed scheduled run is visible only on the Actions page. This job keeps one
+# open issue for each scheduled workflow that fails on main, and closes it when
+# a scheduled run passes (#2147). It finds the workflows by their cron line, so
+# a new scheduled workflow needs no change here. It also reports itself.
+
+name: Scheduled Run Report
+
+on:
+  schedule:
+    # After the nightly runs (02:00-07:00 UTC) and the noon CI run.
+    - cron: "40 14 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: Report scheduled runs
+    # The issues describe main, so only the script on main can write them.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Update the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/report_scheduled_runs.py
