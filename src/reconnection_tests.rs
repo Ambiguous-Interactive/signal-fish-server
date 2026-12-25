@@ -1719,12 +1719,12 @@ async fn same_room_reregistration_preserves_disconnect_snapshot() {
             host: "old-network.example".to_string(),
             port: 7777,
         })),
-        epoch: None,
-        seq: None,
-        sender_index: None,
+        epoch: Some(5),
+        seq: Some(9),
+        sender_index: Some(2),
         region_id: "test".to_string(),
-        game_data_codecs: None,
-        game_data_format: None,
+        game_data_codecs: Some(crate::protocol::compact::GameDataCodecSet::default()),
+        game_data_format: Some(crate::protocol::GameDataEncoding::Json),
     };
 
     let token = manager.pre_issue_token(player, room).await;
@@ -1750,6 +1750,17 @@ async fn same_room_reregistration_preserves_disconnect_snapshot() {
     assert!(
         saved_info.connection_info.is_none(),
         "the old socket's endpoint must not survive either registration"
+    );
+    // A failed publication registers its wire snapshot (#2167).
+    assert_eq!(
+        (saved_info.epoch, saved_info.seq, saved_info.sender_index),
+        (None, None, None),
+        "the old connection's relay position must not survive"
+    );
+    assert_eq!(
+        (saved_info.game_data_codecs, saved_info.game_data_format),
+        (None, None),
+        "the old connection's codecs must not survive"
     );
     assert!(
         claim.disconnected.was_authority,

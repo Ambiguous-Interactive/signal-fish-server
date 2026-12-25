@@ -1001,9 +1001,7 @@ impl EnhancedGameServer {
                                     &ready_players,
                                 );
                                 for player in &mut current_players {
-                                    player.epoch = None;
-                                    player.seq = None;
-                                    player.sender_index = None;
+                                    player.clear_connection_fields();
                                 }
                                 if recipient_is_v3 {
                                     current_players.retain_mut(|player| {

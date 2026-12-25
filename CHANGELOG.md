@@ -33,6 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a player that it never saw (#2163).
 - `StartGame`, `PromoteToMesh`, and the endpoint update of a running Direct host now also succeed when another player's connection ends at the same moment. Before, they could
   fail with an error, although all players that stayed in the room were ready (#2165).
+- A room snapshot no longer has `game_data_codecs` and `game_data_format` for a client that did not negotiate codecs. Before, protocol v2 and v3 clients could get these
+  fields for a player that reconnected after its connection failed during a join (#2167).
 
 ## [0.17.0] - 2026-12-20
 

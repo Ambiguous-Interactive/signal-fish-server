@@ -808,9 +808,7 @@ impl SpectatorService {
                                         if !is_published {
                                             return None;
                                         }
-                                        player.epoch = None;
-                                        player.seq = None;
-                                        player.sender_index = None;
+                                        player.clear_connection_fields();
                                         if !recipient_is_v3 {
                                             return Some(player);
                                         }

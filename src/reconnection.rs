@@ -1034,9 +1034,12 @@ impl ReconnectionManager {
         };
         // Peer metadata describes the old socket's reachable endpoint. A new
         // socket may be on another network, so it must advertise fresh info
-        // before peers or a Direct SessionPlan can use it again.
+        // before peers or a Direct SessionPlan can use it again. A failed
+        // publication registers its wire snapshot, which also names the old
+        // connection's epoch and codecs.
         if let Some(info) = player_info.as_mut() {
             info.connection_info = None;
+            info.clear_connection_fields();
         }
 
         let record = ReconnectionRecord {

@@ -20703,38 +20703,48 @@ async fn missing_room_batch_default_preserves_order_duplicates_and_errors() {
     assert_eq!(inner.get_room_by_id_calls_for_test(), 0);
 }
 
-/// A dead recipient loses its delivery route before its own teardown sends
-/// `PlayerLeft`. Until then it holds its seat, so each new baseline must list
-/// it: a client cannot apply a `PlayerLeft` for a player it never saw.
-#[tokio::test(start_paused = true)]
-#[cfg_attr(miri, ignore)]
-async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
-    #[derive(Clone, Copy, Debug)]
-    enum Arrival {
-        Join,
-        Spectate,
-        Reconnect,
-    }
+/// The three ways that a client gets a room snapshot.
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    Join,
+    Spectate,
+    Reconnect,
+}
 
-    async fn connect(
-        server: &EnhancedGameServer,
-        version: u16,
-    ) -> (PlayerId, mpsc::Receiver<Arc<ServerMessage>>) {
-        let client = register_client(server, "127.0.0.1:48190".parse().unwrap()).await;
+impl Arrival {
+    /// Each arrival with the protocol versions that support it. A v2 client
+    /// gets no reconnection token.
+    const CASES: [(u16, Self); 5] = [
+        (2, Self::Join),
+        (2, Self::Spectate),
+        (3, Self::Join),
+        (3, Self::Spectate),
+        (3, Self::Reconnect),
+    ];
+}
+
+/// Clients of one room that only negotiate a protocol version.
+struct ArrivalRoom {
+    server: Arc<EnhancedGameServer>,
+}
+
+impl ArrivalRoom {
+    async fn connect(&self, version: u16) -> (PlayerId, mpsc::Receiver<Arc<ServerMessage>>) {
+        let client = register_client(&self.server, "127.0.0.1:48190".parse().unwrap()).await;
         let protocol = NegotiatedProtocol {
             version,
             ..NegotiatedProtocol::default()
         };
-        server.set_client_protocol(&client.0, protocol);
+        self.server.set_client_protocol(&client.0, protocol);
         client
     }
 
-    async fn join(server: &Arc<EnhancedGameServer>, player: &PlayerId, name: &str) {
-        server
+    async fn join(&self, player: &PlayerId, name: &str) {
+        self.server
             .handle_join_room(
                 player,
-                "pruned-baseline".into(),
-                Some("PRUNE1".into()),
+                "arrivals".into(),
+                Some("ARRIVE".into()),
                 name.into(),
                 Some(8),
                 Some(false),
@@ -20745,83 +20755,123 @@ async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
             .await;
     }
 
-    // A v2 client gets no reconnection token.
-    for (version, arrival) in [
-        (2, Arrival::Join),
-        (2, Arrival::Spectate),
-        (3, Arrival::Join),
-        (3, Arrival::Spectate),
-        (3, Arrival::Reconnect),
-    ] {
-        let case = format!("v{version} {arrival:?}");
-        let server = create_test_server().await;
-        let (host, mut host_rx) = connect(&server, 3).await;
-        join(&server, &host, "Host").await;
-        let (closing, closing_rx) = connect(&server, 3).await;
-        join(&server, &closing, "Closing").await;
-        let (returning, mut returning_rx) = connect(&server, 3).await;
-        join(&server, &returning, "Returning").await;
-        let joined = returning_rx.recv().await.unwrap();
-        let ServerMessage::RoomJoined(joined) = joined.as_ref() else {
-            panic!("{case}: expected RoomJoined, got {joined:?}");
+    /// Seat a new v3 client and return its join baseline.
+    async fn seat(
+        &self,
+        name: &str,
+    ) -> (
+        crate::protocol::RoomJoinedPayload,
+        mpsc::Receiver<Arc<ServerMessage>>,
+    ) {
+        let (player, mut receiver) = self.connect(3).await;
+        self.join(&player, name).await;
+        let baseline = receiver.recv().await.unwrap();
+        let ServerMessage::RoomJoined(baseline) = baseline.as_ref() else {
+            panic!("{name}: expected RoomJoined, got {baseline:?}");
         };
-        let room_id = joined.room_id;
-        server.unregister_client(&returning).await;
+        (baseline.as_ref().clone(), receiver)
+    }
 
-        // One member's socket dies. The room transaction of a peer's reconnect
-        // prunes its route before its own teardown starts.
-        drop(closing_rx);
-        let (socket, mut socket_rx) = connect(&server, 3).await;
-        let token = joined.reconnection_token.as_deref().unwrap();
+    /// Restore a disconnected seat on a new v3 socket. Return the token for
+    /// the next reconnect.
+    async fn restore(
+        &self,
+        seat: &crate::protocol::RoomJoinedPayload,
+    ) -> (String, mpsc::Receiver<Arc<ServerMessage>>) {
+        let (socket, mut receiver) = self.connect(3).await;
+        let token = seat.reconnection_token.as_deref().unwrap();
         assert!(
-            server
-                .handle_reconnect(&socket, &returning, &room_id, token)
+            self.server
+                .handle_reconnect(&socket, &seat.player_id, &seat.room_id, token)
                 .await
         );
-        let restored = socket_rx.recv().await.unwrap();
-        let ServerMessage::Reconnected(restored) = restored.as_ref() else {
-            panic!("{case}: expected Reconnected, got {restored:?}");
+        let baseline = receiver.recv().await.unwrap();
+        let ServerMessage::Reconnected(baseline) = baseline.as_ref() else {
+            panic!("expected Reconnected, got {baseline:?}");
         };
-        server.unregister_client(&returning).await;
-        let routed = server
-            .message_coordinator
-            .routed_player_ids(&room_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(routed, [host], "{case}: the dead route must be pruned");
-        drain_queued_messages(&mut host_rx);
+        (baseline.reconnection_token.clone().unwrap(), receiver)
+    }
 
-        let (arriving, mut arriving_rx) = connect(&server, version).await;
+    /// Bring one more client into the room and return the players that its
+    /// snapshot lists. `returning` is the disconnected seat and the token that
+    /// [`Arrival::Reconnect`] restores.
+    async fn arrive(
+        &self,
+        version: u16,
+        arrival: Arrival,
+        returning: (&crate::protocol::RoomJoinedPayload, &str),
+    ) -> (Vec<PlayerInfo>, mpsc::Receiver<Arc<ServerMessage>>) {
+        let (arriving, mut receiver) = self.connect(version).await;
         match arrival {
-            Arrival::Join => join(&server, &arriving, "Arriving").await,
+            Arrival::Join => self.join(&arriving, "Arriving").await,
             Arrival::Spectate => {
-                server
+                self.server
                     .handle_join_as_spectator(
                         &arriving,
-                        "pruned-baseline".into(),
-                        "PRUNE1".into(),
+                        "arrivals".into(),
+                        "ARRIVE".into(),
                         "Arriving".into(),
                         None,
                     )
                     .await;
             }
             Arrival::Reconnect => {
-                let token = restored.reconnection_token.as_deref().unwrap();
+                let (seat, token) = returning;
                 assert!(
-                    server
-                        .handle_reconnect(&arriving, &returning, &room_id, token)
+                    self.server
+                        .handle_reconnect(&arriving, &seat.player_id, &seat.room_id, token)
                         .await
                 );
             }
         }
-        let baseline = arriving_rx.recv().await.unwrap();
+        let baseline = receiver.recv().await.unwrap();
         let players = match baseline.as_ref() {
-            ServerMessage::RoomJoined(payload) => &payload.current_players,
-            ServerMessage::SpectatorJoined(payload) => &payload.current_players,
-            ServerMessage::Reconnected(payload) => &payload.current_players,
-            other => panic!("{case}: expected a baseline, got {other:?}"),
+            ServerMessage::RoomJoined(payload) => payload.current_players.clone(),
+            ServerMessage::SpectatorJoined(payload) => payload.current_players.clone(),
+            ServerMessage::Reconnected(payload) => payload.current_players.clone(),
+            other => panic!("v{version} {arrival:?}: expected a baseline, got {other:?}"),
         };
+        (players, receiver)
+    }
+}
+
+/// A dead recipient loses its delivery route before its own teardown sends
+/// `PlayerLeft`. Until then it holds its seat, so each new baseline must list
+/// it: a client cannot apply a `PlayerLeft` for a player it never saw.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
+    for (version, arrival) in Arrival::CASES {
+        let case = format!("v{version} {arrival:?}");
+        let room = ArrivalRoom {
+            server: create_test_server().await,
+        };
+        let server = &room.server;
+        let (host, mut host_rx) = room.seat("Host").await;
+        let (closing, closing_rx) = room.seat("Closing").await;
+        let closing = closing.player_id;
+        let (returning, _returning_rx) = room.seat("Returning").await;
+        server.unregister_client(&returning.player_id).await;
+
+        // One member's socket dies. The room transaction of a peer's reconnect
+        // prunes its route before its own teardown starts.
+        drop(closing_rx);
+        let (token, _restored_rx) = room.restore(&returning).await;
+        server.unregister_client(&returning.player_id).await;
+        let routed = server
+            .message_coordinator
+            .routed_player_ids(&returning.room_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            routed,
+            [host.player_id],
+            "{case}: the dead route must be pruned"
+        );
+        drain_queued_messages(&mut host_rx);
+
+        let (players, mut arriving_rx) = room.arrive(version, arrival, (&returning, &token)).await;
         let listed = players
             .iter()
             .find(|player| player.id == closing)
@@ -20856,5 +20906,47 @@ async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
         if version == 3 {
             assert_eq!(*epoch, listed.epoch, "{case}: the baseline names the epoch");
         }
+    }
+}
+
+/// #2167: a join whose publication fails keeps its opening event as the
+/// reconnect record. That event names the codecs of the dead connection. The
+/// next reconnect stores the record, and no client without
+/// `game_data_codecs` may read those fields in a later snapshot.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_failed_join_publication_leaves_no_codec_fields_in_later_snapshots() {
+    for (version, arrival) in Arrival::CASES {
+        let case = format!("v{version} {arrival:?}");
+        let room = ArrivalRoom {
+            server: create_test_server().await,
+        };
+        let server = &room.server;
+        let (_host, _host_rx) = room.seat("Host").await;
+        let (returning, _returning_rx) = room.seat("Returning").await;
+        server.unregister_client(&returning.player_id).await;
+
+        server.panic_owned_room_operation_for_test(OwnedRoomOperationPanicPoint::JoinAfterTerminal);
+        let (failed, _failed_rx) = room.seat("Failed").await;
+        timeout(Duration::from_secs(1), async {
+            while server.connection_manager.has_client(&failed.player_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the failed publication must close the socket"));
+        let (_, _restored_rx) = room.restore(&failed).await;
+
+        let token = returning.reconnection_token.as_deref().unwrap();
+        let (players, _arriving_rx) = room.arrive(version, arrival, (&returning, token)).await;
+        let listed = players
+            .iter()
+            .find(|player| player.id == failed.player_id)
+            .unwrap_or_else(|| panic!("{case}: the baseline omits the restored player"));
+        assert_eq!(
+            (&listed.game_data_codecs, &listed.game_data_format),
+            (&None, &None),
+            "{case}: the recipient did not negotiate codecs"
+        );
     }
 }
