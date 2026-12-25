@@ -801,6 +801,35 @@ mod tests {
         ));
     }
 
+    /// A signed payload with a serde_json private key is refused like an
+    /// unsigned one, with the key first or later in its object (#1960).
+    #[test]
+    fn signed_payloads_with_a_serde_json_private_key_are_refused() {
+        let secret: Arc<[u8]> = Arc::from([8_u8; 32]);
+        let handshake = handshake_with_secret(Arc::clone(&secret), false, None);
+        let payloads = [
+            json!({"$serde_json::private::RawValue": "[1]"}),
+            json!({"!": 1, "$serde_json::private::RawValue": "[1]"}),
+            json!([{"a": {"$serde_json::private::RawValue": "not json"}}]),
+        ];
+        for (sequence, data) in (1..).zip(payloads) {
+            let message = ClientMessage::GameData {
+                data,
+                class: None,
+                key: None,
+            };
+            let signed = signed_client_message(secret.as_ref(), &message, sequence, None);
+            let violation = parse_client_text_frame(&signed, Some(&handshake))
+                .expect_err("a private key is refused");
+            assert!(
+                matches!(&violation, TokenBindingViolation::InvalidJson(error)
+                    if error.to_string().contains("serde_json private key")),
+                "{signed}: {violation:?}"
+            );
+            assert!(!violation.should_disconnect());
+        }
+    }
+
     #[test]
     fn token_binding_rfc8785_safe_integer_goldens_are_feature_independent() {
         for (input, expected) in [

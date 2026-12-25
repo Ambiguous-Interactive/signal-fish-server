@@ -20,6 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The deployment guide has measured room counts for v0.17.0 on two AWS hosts, and its memory figures now match v0.17.0: about 18 KiB per near-idle connection, and a
   `security.max_connections` of about 20,000 on a t4g.micro instead of 12,000. It also tells operators to set the open-file limit above `security.max_connections` (#2024).
 
+### Fixed
+
+- The server now refuses a `GameData`, `Signal`, or custom `connection_info` payload that has an object key starting with `$serde_json::private::`, with an `INVALID_INPUT`
+  error. Before, a Rust client that turns on serde_json's `raw_value` feature could read the text of such a key as embedded JSON, and get a value that the sender did not send.
+  A MessagePack payload with such a key still reaches MessagePack recipients unchanged, and a JSON recipient gets an `unsupported_format` gap (#1960).
+
 ## [0.17.0] - 2026-12-20
 
 ### Added

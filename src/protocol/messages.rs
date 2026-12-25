@@ -155,6 +155,7 @@ pub enum ClientMessage {
     LeaveRoom,
     /// Send game data to other players in the room.
     GameData {
+        #[serde(deserialize_with = "super::relay_value::deserialize")]
         data: serde_json::Value,
         /// Protocol-v3 delivery policy. Omission preserves the reliable v2
         /// contract; `latest` requires `key`, while the other classes forbid it.
@@ -200,6 +201,7 @@ pub enum ClientMessage {
         /// Generation copied from the sender's latest authoritative
         /// `SessionPlan`.
         generation: SessionGeneration,
+        #[serde(deserialize_with = "super::relay_value::deserialize")]
         signal: serde_json::Value,
     },
     /// Request to become or connect to authoritative server

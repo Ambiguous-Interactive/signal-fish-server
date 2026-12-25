@@ -251,7 +251,10 @@ pub enum ConnectionInfo {
     },
     /// Custom connection data (extensible for other types)
     #[serde(rename = "custom")]
-    Custom { data: serde_json::Value },
+    Custom {
+        #[serde(deserialize_with = "super::relay_value::deserialize")]
+        data: serde_json::Value,
+    },
 }
 
 // Legacy metadata can contain relay credentials or arbitrary integration secrets.

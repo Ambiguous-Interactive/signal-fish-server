@@ -1533,6 +1533,111 @@ async fn opaque_opt_in_encodings_relay_directly_and_report_cross_format() {
     running_server.shutdown().await;
 }
 
+/// A MessagePack payload with a serde_json private key relays as untouched
+/// bytes to a MessagePack recipient. The JSON conversion refuses it, with the
+/// key first or later in its object, so a JSON recipient gets an
+/// `unsupported_format` gap and never a payload that serde_json reads as
+/// embedded JSON (#1960). The next payload converts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_pack_payloads_with_a_serde_json_private_key_are_not_converted_to_json() {
+    let mut protocol = ProtocolConfig::default();
+    protocol.sdk_compatibility.enforce = false;
+    let server = create_test_server_with_config(test_server_config(), protocol).await;
+    let metrics = server.metrics();
+    let router = create_router("http://localhost:3000").with_state(server.clone());
+    let running_server = RunningTestServer::spawn(server, router).await;
+    let addr = running_server.addr();
+
+    let mut peers = Vec::new();
+    for (encoding, player_name) in [
+        (GameDataEncoding::MessagePack, "mp-sender"),
+        (GameDataEncoding::MessagePack, "mp-twin"),
+        (GameDataEncoding::Json, "json"),
+    ] {
+        let mut ws = connect(addr).await;
+        authenticate_with_encoding(&mut ws, 3, Some(encoding)).await;
+        let handle = try_join(ws, "private-key-relay", "PKEY01", Some(3), player_name)
+            .await
+            .unwrap_or_else(|(reason, code)| {
+                panic!("{player_name} failed to join: {reason} ({code:?})")
+            });
+        peers.push(handle);
+    }
+    let [mut sender, mut twin, mut json_peer] =
+        <[PlayerHandle; 3]>::try_from(peers).unwrap_or_else(|_| panic!("three peers joined"));
+    assert_eq!(json_peer.room_player_count, 3);
+
+    let raw_value_key = "$serde_json::private::RawValue";
+    let encode = |members: &[(&str, &str)]| {
+        let mut bytes = vec![0x80 | u8::try_from(members.len()).expect("a small map")];
+        for text in members.iter().flat_map(|(key, value)| [key, value]) {
+            bytes.extend(rmp_serde::to_vec(text).expect("encode a string"));
+        }
+        bytes
+    };
+    let payloads = [
+        encode(&[(raw_value_key, "[1]")]),
+        encode(&[("a", "b"), (raw_value_key, "[1]")]),
+        encode(&[("a", "b")]),
+    ];
+    for payload in &payloads {
+        sender
+            .ws
+            .send(Message::Binary(payload.clone().into()))
+            .await
+            .expect("send a MessagePack payload");
+    }
+
+    let deadline = tokio::time::Instant::now() + FRAME_DEADLINE;
+    let mut relayed = Vec::new();
+    while relayed.len() < payloads.len() {
+        let frame = tokio::time::timeout_at(deadline, twin.ws.next())
+            .await
+            .expect("the MessagePack recipient timed out")
+            .expect("the MessagePack recipient closed")
+            .expect("the MessagePack recipient socket failed");
+        if let Message::Binary(bytes) = frame {
+            let frame = decode_v3_binary_game_data(&bytes).expect("a v3 envelope");
+            relayed.push(frame.payload);
+        }
+    }
+    assert_eq!(relayed, payloads, "same-format relay keeps the bytes");
+
+    let mut withheld = Vec::new();
+    let converted = loop {
+        let frame = tokio::time::timeout_at(deadline, json_peer.ws.next())
+            .await
+            .expect("the JSON recipient timed out")
+            .expect("the JSON recipient closed")
+            .expect("the JSON recipient socket failed");
+        let text = match frame {
+            Message::Text(text) => text,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("the JSON recipient got an unexpected frame: {other:?}"),
+        };
+        match serde_json::from_str::<ServerMessage>(&text).expect("a ServerMessage") {
+            ServerMessage::GameData { data, seq, .. } => break (data, seq),
+            ServerMessage::DeliveryReport(report) => {
+                for gap in report.gaps {
+                    assert_eq!(gap.from_player, sender.player_id);
+                    assert_eq!(gap.reason, DeliveryGapReason::UnsupportedFormat);
+                    withheld.extend(gap.from_seq..=gap.to_seq);
+                }
+            }
+            ServerMessage::Error { error_code, .. } => {
+                assert_eq!(error_code, Some(ErrorCode::UnsupportedGameDataFormat));
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(converted, (serde_json::json!({"a": "b"}), Some(3)));
+    assert_eq!(withheld, [1, 2], "both refused payloads are reported gaps");
+
+    websocket_test_helpers::assert_message_conservation(&metrics).await;
+    drop((sender, twin, json_peer));
+    running_server.shutdown().await;
+}
+
 /// Pre-v3 recipients of an unconvertible opaque payload stay accountable
 /// without any v3-only frame: no payload in any shape, the rate-limited
 /// `UnsupportedGameDataFormat` advisory, never a `DeliveryReport` (v2 queues

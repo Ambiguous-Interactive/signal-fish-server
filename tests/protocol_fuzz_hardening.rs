@@ -23,11 +23,11 @@
 //! deep-nesting bombs with `Err`, never undefined behavior —
 //!   - serde_json caps recursion at 128 (`remaining_depth`, de.rs); the limit
 //!     is shallow enough that deep JSON errs cleanly even on tiny stacks
-//!     (measured: `Err` on a 64 KiB release thread). Exception: a
-//!     `$serde_json::private::RawValue` key as the first key of an object
-//!     holds one embedded JSON document with its own 128-level limit, so a
-//!     decoded `Value` can nest about 252 levels. serde_json 1.0.157 refuses
-//!     a second embedded layer (#1958); #1960 tracks refusing the key.
+//!     (measured: `Err` on a 64 KiB release thread). serde_json reads a
+//!     `$serde_json::private::RawValue` key as an embedded JSON document with
+//!     its own 128-level limit. The server refuses that key in each relayed
+//!     payload (#1960), so a decoded `ClientMessage` nests at most 127 levels
+//!     in total, and a relayed payload at most 125.
 //!   - rmp_serde caps recursion at 1024 (`depth: 1024`, decode.rs:213 in
 //!     1.3.1); reaching the limit recurses ~1024 frames of rmp_serde driving
 //!     `serde_json::Value`'s visitor. MEASURED, decoding the 100k-deep
@@ -339,13 +339,13 @@ fn json_nested_raw_value_frame(layers: usize) -> String {
     format!(r#"{{"type":"GameData","data":{{"data":{nested}}}}}"#)
 }
 
-/// serde_json's `Value` decode reads the string of a
+/// serde_json's own `Value` decode reads the string of a
 /// `$serde_json::private::RawValue` key as embedded JSON, with a new
 /// recursion limit. Before serde_json 1.0.157, each nested key added up to
 /// 127 levels. One frame within the 64 KiB inbound limit then overflowed
-/// tokio's default 2 MiB worker stack, and the server process aborted.
-/// serde_json 1.0.157 refuses a nested key, so the decode returns `Err` on
-/// that stack in debug and release builds. One embedded layer still decodes.
+/// tokio's default 2 MiB worker stack, and the server process aborted
+/// (#1958). The server refuses the key itself (#1960), so every layer count
+/// returns `Err` on that stack in debug and release builds.
 #[test]
 fn json_nested_raw_value_keys_err_on_the_worker_stack() {
     const TOKIO_DEFAULT_WORKER_STACK: usize = 2 * 1024 * 1024;
@@ -361,13 +361,16 @@ fn json_nested_raw_value_keys_err_on_the_worker_stack() {
         .stack_size(TOKIO_DEFAULT_WORKER_STACK)
         .spawn(move || {
             assert!(
-                serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(1)).is_ok(),
-                "one embedded raw-value layer decodes"
+                serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(0)).is_ok(),
+                "the frame without a raw-value key decodes"
             );
-            assert!(
-                serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(2)).is_err(),
-                "a nested raw-value key must be refused"
-            );
+            for layers in [1, 2] {
+                assert!(
+                    serde_json::from_str::<ClientMessage>(&json_nested_raw_value_frame(layers))
+                        .is_err(),
+                    "{layers} embedded raw-value layers must be refused"
+                );
+            }
             assert!(
                 serde_json::from_str::<ClientMessage>(&bomb).is_err(),
                 "a frame of nested raw-value keys must be refused"
@@ -376,6 +379,61 @@ fn json_nested_raw_value_keys_err_on_the_worker_stack() {
         .expect("spawn the raw-value nesting probe thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// The server writes the keys of a relayed payload in sorted order, so a
+/// serde_json private key that is not the first key at ingress can be the
+/// first key at the recipient, which then reads its text as JSON (#1960).
+/// Every relayed payload refuses the key at every position and depth, and for
+/// both envelope key orders.
+#[test]
+fn relayed_payloads_refuse_serde_json_private_keys_at_every_position() {
+    const UUID: &str = "00000000-0000-4000-8000-000000000001";
+    let carriers = |payload: &str| {
+        [
+            format!(r#"{{"type":"GameData","data":{{"data":{payload}}}}}"#),
+            format!(r#"{{"data":{{"data":{payload}}},"type":"GameData"}}"#),
+            format!(
+                r#"{{"type":"Signal","data":{{"to":"{UUID}","generation":"{UUID}","signal":{payload}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"ProvideConnectionInfo","data":{{"connection_info":{{"type":"custom","data":{payload}}}}}}}"#
+            ),
+        ]
+    };
+    for key in [
+        "$serde_json::private::RawValue",
+        "$serde_json::private::Number",
+        r"\u0024serde_json::private::RawValue",
+    ] {
+        for payload in [
+            format!(r#"{{"{key}":"[1]"}}"#),
+            format!(r#"{{"{key}":"[1]","a":1}}"#),
+            format!(r#"{{"a":1,"{key}":"[1]"}}"#),
+            format!(r#"{{"a":1,"{key}":"not json"}}"#),
+            format!(r#"{{"a":1,"{key}":7}}"#),
+            format!(r#"[0,{{"a":{{"b":1,"{key}":"[1]"}}}}]"#),
+        ] {
+            for frame in carriers(&payload) {
+                assert!(
+                    serde_json::from_str::<ClientMessage>(&frame).is_err(),
+                    "the server must refuse {frame}"
+                );
+            }
+        }
+    }
+    // The same text as a value, or as part of a longer key, is plain data.
+    for payload in [
+        r#"{"a":"$serde_json::private::RawValue"}"#,
+        r#"["$serde_json::private::RawValue"]"#,
+        r#"{"x$serde_json::private::RawValue":"[1]"}"#,
+        r#"{"$serde_json":1}"#,
+    ] {
+        for frame in carriers(payload) {
+            serde_json::from_str::<ClientMessage>(&frame)
+                .unwrap_or_else(|error| panic!("the server must accept {frame}: {error}"));
+        }
+    }
 }
 
 /// Hand-rolled MessagePack `{"type":"Signal","data":{"to":<bin8 uuid>,

@@ -7,6 +7,7 @@ use crate::protocol::compact::{
     encode_compact_server_frame, CompactCodecRelay, CompactCodecSection, CompactDelivery,
     CompactServerFrame,
 };
+use crate::protocol::relay_value::RelayValue;
 use crate::protocol::{
     msgpack_depth_within, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
     ServerMessage, SpectatorInfo, MSGPACK_MAX_NESTING_DEPTH,
@@ -3522,9 +3523,13 @@ fn decode_binary_to_json(
                     "MessagePack nesting exceeds the {MSGPACK_MAX_NESTING_DEPTH}-level decode limit"
                 ));
             }
-            from_slice(payload).map_err(|err| err.to_string())
+            from_slice(payload)
+                .map(|RelayValue(value)| value)
+                .map_err(|err| err.to_string())
         }
-        GameDataEncoding::Json => serde_json::from_slice(payload).map_err(|err| err.to_string()),
+        GameDataEncoding::Json => serde_json::from_slice(payload)
+            .map(|RelayValue(value)| value)
+            .map_err(|err| err.to_string()),
         // Opaque byte-oriented encodings (rkyv, protobuf) cannot be converted
         // to JSON without their schema. Cross-format delivery reports these as
         // `unsupported_format` gaps instead of guessing a lossy shape.
@@ -3774,39 +3779,46 @@ mod tests {
     }
 
     /// The JSON conversion of a binary payload refuses a
-    /// `$serde_json::private::RawValue` key whose string nests another such
-    /// key, for both encodings (#1958). serde_json 1.0.154 decoded each layer
-    /// with a new recursion limit, so enough layers overflowed the stack.
+    /// `$serde_json::private::RawValue` key at every position, for both
+    /// encodings (#1960). The recipient gets an `unsupported_format` gap.
+    /// serde_json 1.0.154 decoded each nested key with a new recursion limit,
+    /// so enough layers overflowed the stack (#1958).
     #[test]
-    fn binary_conversion_refuses_nested_raw_value_keys() {
-        const KEY: &str = "$serde_json::private::RawValue";
-        let one_layer = std::collections::BTreeMap::from([(KEY, "[1]".to_owned())]);
-        let nested = std::collections::BTreeMap::from([(
-            KEY,
-            serde_json::to_string(&one_layer).expect("encode one layer"),
-        )]);
-        for (encoding, encode) in [
-            (
-                GameDataEncoding::MessagePack,
-                (|value: &std::collections::BTreeMap<&str, String>| {
-                    rmp_serde::to_vec(value).expect("encode MessagePack")
-                }) as fn(&std::collections::BTreeMap<&str, String>) -> Vec<u8>,
-            ),
-            (GameDataEncoding::Json, |value| {
-                serde_json::to_vec(value).expect("encode JSON")
-            }),
-        ] {
-            let decoded = decode_binary_to_json(encoding, &encode(&one_layer));
-            assert_eq!(
-                decoded.ok(),
-                Some(serde_json::json!([1])),
-                "{encoding:?}: one embedded layer decodes"
-            );
-            let refused = decode_binary_to_json(encoding, &encode(&nested));
-            assert!(
-                refused.is_err(),
-                "{encoding:?}: a nested raw-value key must be refused, got {refused:?}"
-            );
+    fn binary_conversion_refuses_raw_value_keys_at_every_position() {
+        #[derive(serde::Serialize)]
+        struct Probe<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            before: Option<u8>,
+            #[serde(rename = "$serde_json::private::RawValue")]
+            key: &'a str,
+        }
+        let nested = serde_json::to_string(&Probe {
+            before: None,
+            key: "[1]",
+        })
+        .expect("encode one layer");
+        for before in [None, Some(1)] {
+            for key in ["[1]", "not json", nested.as_str()] {
+                let probe = Probe { before, key };
+                for (encoding, payload) in [
+                    (
+                        GameDataEncoding::MessagePack,
+                        rmp_serde::to_vec_named(&probe).expect("encode MessagePack"),
+                    ),
+                    (
+                        GameDataEncoding::Json,
+                        serde_json::to_vec(&probe).expect("encode JSON"),
+                    ),
+                ] {
+                    let refused = decode_binary_to_json(encoding, &payload);
+                    assert!(
+                        refused
+                            .as_ref()
+                            .is_err_and(|error| error.contains("serde_json private key")),
+                        "{encoding:?} before={before:?} key={key}: got {refused:?}"
+                    );
+                }
+            }
         }
     }
 
