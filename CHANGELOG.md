@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fields for a player that reconnected after its connection failed during a join (#2167).
 - Token-bound JSON and binary frames now verify their signature over the exact payload bytes. Before, a proof fingerprint could absorb a suffix of the payload in
   non-fingerprint mode, so the server accepted a modified payload (#2169).
+- Compact JSON frames over the effective JSON payload cap, configured or `security.max_message_size`, are refused with `MESSAGE_TOO_LARGE` without relay or budget charge (#2170).
 
 ## [0.17.0] - 2026-12-20
 

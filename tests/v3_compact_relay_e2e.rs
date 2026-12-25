@@ -14,6 +14,7 @@ use signal_fish_server::protocol::{
     PlayerId, RoomId, ServerMessage, ADDRESSED_BINARY_GAME_DATA_CAPABILITY,
     COMPACT_GAME_DATA_CAPABILITY,
 };
+use signal_fish_server::server::ServerConfig;
 use signal_fish_server::websocket::create_router;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -83,18 +84,22 @@ struct Client {
     indexes: BTreeMap<u32, PlayerId>,
 }
 
-async fn start(enable_compact: bool) -> RunningTestServer {
+async fn start_with(server_config: ServerConfig, enable_compact: bool) -> RunningTestServer {
     let mut protocol = test_protocol_config();
     protocol.enable_compact_game_data = enable_compact;
     // Codec frames are compact frames: codecs (on by default, #2051) go
     // off with compact, as the loader does for an unset codec switch.
     protocol.enable_game_data_codecs = enable_compact;
-    let server = create_test_server_with_config(test_server_config(), protocol).await;
+    let server = create_test_server_with_config(server_config, protocol).await;
     let router = axum::Router::new().nest(
         "/v2",
         create_router("http://localhost:3000").with_state(server.clone()),
     );
     RunningTestServer::spawn(server, router).await
+}
+
+async fn start(enable_compact: bool) -> RunningTestServer {
+    start_with(test_server_config(), enable_compact).await
 }
 
 async fn next_frame(ws: &mut WsStream, context: &str) -> Frame {
@@ -1257,4 +1262,97 @@ async fn switch_off_or_no_request_keeps_every_frame_byte_identical() {
         baseline,
         "switch on, compact not requested"
     );
+}
+
+/// #2170: a compact JSON frame over the effective JSON cap is refused with
+/// `MESSAGE_TOO_LARGE` and relays nothing. Without
+/// `security.max_game_data_bytes`, the effective cap is
+/// `security.max_message_size`; a payload exactly at the cap still relays
+/// byte for byte.
+#[tokio::test]
+async fn compact_json_over_the_effective_cap_is_refused() {
+    let mut config = test_server_config();
+    let cap = 512;
+    config.max_message_size = cap;
+    config.max_signal_bytes = cap;
+    config.max_connection_info_bytes = cap;
+    config.max_game_data_bytes = None;
+    let server = start_with(config, true).await;
+    let addr = server.addr();
+    let profile = Profile::new(3, GameDataEncoding::Json, true);
+    let mut sender = join(addr, profile, "CCAP", "sender").await;
+    let mut peer = join(addr, profile, "CCAP", "peer").await;
+    sender.await_joins(1).await;
+
+    let payload_of_len = |len: usize| -> Vec<u8> {
+        let prefix = b"{\"d\":\"";
+        let suffix = b"\"}";
+        let mut payload = Vec::with_capacity(len);
+        payload.extend_from_slice(prefix);
+        payload.resize(len - suffix.len(), b'x');
+        payload.extend_from_slice(suffix);
+        assert_eq!(payload.len(), len);
+        payload
+    };
+    let at_cap = payload_of_len(cap);
+    send_compact(
+        &mut sender.ws,
+        CompactClientFrame::Broadcast {
+            encoding: GameDataEncoding::Json,
+            delivery: CompactDelivery::Reliable,
+            payload: &at_cap,
+            codec: None,
+        },
+    )
+    .await;
+    let frame = peer.next_game_data("at the cap").await;
+    assert_eq!(
+        compact(&peer, &frame, "at the cap"),
+        Compact {
+            from: sender.id,
+            encoding: GameDataEncoding::Json,
+            delivery: CompactDelivery::Reliable,
+            seq: 1,
+            payload: at_cap.clone(),
+        }
+    );
+
+    let over_cap = payload_of_len(cap + 1);
+    send_compact(
+        &mut sender.ws,
+        CompactClientFrame::Broadcast {
+            encoding: GameDataEncoding::Json,
+            delivery: CompactDelivery::Reliable,
+            payload: &over_cap,
+            codec: None,
+        },
+    )
+    .await;
+    peer.assert_quiet("over the cap").await;
+    let (message, code) = sender.next_error("over the cap").await;
+    assert_eq!(code, Some(ErrorCode::MessageTooLarge), "{message}");
+
+    send_compact(
+        &mut sender.ws,
+        CompactClientFrame::Broadcast {
+            encoding: GameDataEncoding::Json,
+            delivery: CompactDelivery::Reliable,
+            payload: &at_cap,
+            codec: None,
+        },
+    )
+    .await;
+    let frame = peer.next_game_data("after the refusal").await;
+    assert_eq!(
+        compact(&peer, &frame, "after the refusal"),
+        Compact {
+            from: sender.id,
+            encoding: GameDataEncoding::Json,
+            delivery: CompactDelivery::Reliable,
+            seq: 2,
+            payload: at_cap,
+        }
+    );
+    drop((sender, peer));
+    server.shutdown().await;
 }
