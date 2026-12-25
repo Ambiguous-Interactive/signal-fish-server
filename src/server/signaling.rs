@@ -138,8 +138,7 @@ impl EnhancedGameServer {
         else {
             return;
         };
-        if source_close.requested_reason().is_some()
-            || lifecycle.player_id() != *from
+        if lifecycle.player_id() != *from
             || !self.connection_manager.lifecycle_matches(from, &lifecycle)
         {
             return;

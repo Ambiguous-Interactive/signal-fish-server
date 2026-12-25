@@ -7334,6 +7334,311 @@ async fn concurrent_departure_repairs_publish_one_current_generation() {
     assert_plan_queue_empty(&mut successor_rx);
 }
 
+/// Each plan names the seats that its recipient can address with binary game
+/// data: the other seats of the room that negotiated the same encoding.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_plan_lists_the_other_addressed_seats_with_the_same_encoding() {
+    use crate::protocol::GameDataEncoding::{MessagePack, Rkyv};
+
+    let server = create_server_with_session(mesh_config()).await;
+    let room = RoomId::new_v4();
+    let mut players = Vec::new();
+    let mut receivers = Vec::new();
+    for (format, addressed) in [
+        (MessagePack, true),
+        (MessagePack, true),
+        (MessagePack, true),
+        (Rkyv, true),
+        (MessagePack, false),
+    ] {
+        let (player, receiver) = register_client(&server).await;
+        server.set_client_protocol(&player, v3_webrtc());
+        server.set_client_game_data_format(&player, format);
+        server
+            .connection_manager
+            .set_addressed_binary(&player, addressed);
+        players.push(player);
+        receivers.push(receiver);
+    }
+    publish_room_members(&server, &room, &players).await;
+
+    let decision = SessionPlanDecision {
+        generation: crate::protocol::SessionGeneration::new_v4(),
+        topology: Topology::Mesh,
+        transport: Transport::WebRtc,
+        host: None,
+        members: players.iter().map(|id| v3_full(*id, "seat")).collect(),
+    };
+    let projection = decision
+        .projection()
+        .with_addressed_seats(&server.connection_manager, &room);
+    for (recipient, expected) in [
+        (0, Some(vec![1, 2])),
+        (1, Some(vec![0, 2])),
+        (2, Some(vec![0, 1])),
+        (3, Some(vec![])),
+        (4, None),
+    ] {
+        let expected = expected.map(|peers: Vec<usize>| {
+            let mut peers: Vec<PlayerId> = peers.into_iter().map(|peer| players[peer]).collect();
+            peers.sort_unstable();
+            peers
+        });
+        let plan = projection.plan_for_member(&decision.members[recipient], Vec::new());
+        let actual = plan
+            .addressed_binary_peers
+            .map(|peers| peers.iter().map(|peer| peer.player_id).collect());
+        assert_eq!(actual, expected, "recipient {recipient}");
+    }
+}
+
+fn active_plan(topology: Topology, host: Option<PlayerId>) -> ActiveSessionPlan {
+    ActiveSessionPlan {
+        topology,
+        transport: Transport::WebRtc,
+        host,
+    }
+}
+
+/// #1889: each refused promotion sends one correlated reply to the requester,
+/// tells the other player nothing, and leaves the session unchanged.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn each_refused_mesh_promotion_answers_the_requester_and_changes_nothing() {
+    use crate::protocol::ErrorCode;
+
+    let webrtc_off = SessionConfig {
+        enable_webrtc: false,
+        ..mesh_config()
+    };
+    for (case, config, code, reason) in [
+        (
+            "requester has no room",
+            mesh_config(),
+            ErrorCode::NotInRoom,
+            "Not currently in a room",
+        ),
+        (
+            "deleted room",
+            mesh_config(),
+            ErrorCode::RoomNotFound,
+            "Room no longer exists",
+        ),
+        (
+            "waiting room",
+            mesh_config(),
+            ErrorCode::InvalidRoomState,
+            "The room must be finalized before it can be promoted",
+        ),
+        (
+            "running host session",
+            mesh_config(),
+            ErrorCode::InvalidRoomState,
+            "The room already runs a peer-to-peer session",
+        ),
+        (
+            "host ceiling",
+            host_config(),
+            ErrorCode::InvalidRoomState,
+            "This game's session ceiling does not allow mesh",
+        ),
+        (
+            "WebRTC off",
+            webrtc_off,
+            ErrorCode::UnsupportedTransport,
+            "WebRTC is disabled for this server",
+        ),
+        (
+            "requester has no route",
+            mesh_config(),
+            ErrorCode::NotInRoom,
+            "Not currently routed in the room",
+        ),
+        (
+            "relay-only seat",
+            mesh_config(),
+            ErrorCode::RoomSessionIncompatible,
+            "Every seated player must support mesh over WebRTC; incompatible: B",
+        ),
+    ] {
+        let server = create_server_with_session(config).await;
+        let (a, mut a_rx) = register_client(&server).await;
+        let (b, mut b_rx) = register_client(&server).await;
+        for player in [a, b] {
+            server.set_client_protocol(&player, v3_webrtc());
+        }
+        let room = if case == "waiting room" {
+            let owner = a;
+            server
+                .database
+                .create_room(
+                    "host-game".to_string(),
+                    None,
+                    2,
+                    true,
+                    owner,
+                    "udp".to_string(),
+                    "region-a".to_string(),
+                    None,
+                )
+                .await
+                .expect("create room")
+                .id
+        } else {
+            finalized_db_room_with(&server, a, &[(b, "B")]).await
+        };
+        let mut before = None;
+        match case {
+            "requester has no room" => publish_room_members(&server, &room, &[b]).await,
+            "requester has no route" => {
+                publish_room_members(&server, &room, &[a, b]).await;
+                // Remove the coordinator route and keep the room assignment.
+                let delivery = server
+                    .connection_manager
+                    .client_delivery_handle(&a)
+                    .expect("the requester is connected");
+                server
+                    .message_coordinator
+                    .register_local_client(a, None, delivery)
+                    .await
+                    .expect("the route is removed");
+                assert_eq!(server.get_client_room(&a).await, Some(room));
+            }
+            _ => publish_room_members(&server, &room, &[a, b]).await,
+        }
+        match case {
+            "deleted room" => {
+                assert!(server.database.delete_room(&room).await.expect("delete"));
+            }
+            "running host session" => {
+                before = Some(active_plan(Topology::Host, Some(a)));
+                server
+                    .active_session_plans
+                    .insert(room, active_plan(Topology::Host, Some(a)));
+            }
+            "relay-only seat" => server.set_client_protocol(&b, v3_relay_only()),
+            _ => {}
+        }
+
+        let operation_id = uuid::Uuid::new_v4();
+        server
+            .handle_promote_to_mesh_from_lifecycle(&a, operation_id, None)
+            .await;
+
+        let expected = ServerMessage::room_operation_failed(operation_id, reason, Some(code));
+        assert_eq!(
+            serde_json::to_value(recv(&mut a_rx).await.as_ref()).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "{case}"
+        );
+        assert_plan_queue_empty(&mut a_rx);
+        assert_plan_queue_empty(&mut b_rx);
+        assert_eq!(server.active_session_plan(&room), before, "{case}");
+        assert_eq!(
+            server
+                .metrics
+                .session_replans_emitted
+                .load(Ordering::Relaxed),
+            0,
+            "{case}"
+        );
+    }
+}
+
+/// #1889: an accepted promotion gives each seat one plan of the same new mesh
+/// generation, stores it, and then answers the requester.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn an_accepted_mesh_promotion_publishes_one_generation_and_answers() {
+    let server = create_server_with_session(mesh_config()).await;
+    let (a, mut a_rx) = register_client(&server).await;
+    let (b, mut b_rx) = register_client(&server).await;
+    for player in [a, b] {
+        server.set_client_protocol(&player, v3_webrtc());
+    }
+    let room = finalized_db_room_with(&server, a, &[(b, "B")]).await;
+    publish_room_members(&server, &room, &[a, b]).await;
+
+    let operation_id = uuid::Uuid::new_v4();
+    server
+        .handle_promote_to_mesh_from_lifecycle(&a, operation_id, None)
+        .await;
+
+    let plan = expect_plan(&mut a_rx, "requester").await;
+    let peer_plan = expect_plan(&mut b_rx, "peer").await;
+    for (plan, peer) in [(&plan, b), (&peer_plan, a)] {
+        assert_eq!(plan.topology, Topology::Mesh);
+        assert_eq!(plan.transport, Transport::WebRtc);
+        assert_eq!(plan.peers.len(), 1);
+        assert_eq!(plan.peers[0].player_id, peer);
+    }
+    assert_eq!(plan.generation, peer_plan.generation);
+    assert!(matches!(
+        recv(&mut a_rx).await.as_ref(),
+        ServerMessage::RoomOperationResult { operation_id: id, result }
+            if *id == operation_id && matches!(
+                result.as_ref(),
+                crate::protocol::RoomOperationResult::SessionPromoted { generation }
+                    if *generation == plan.generation
+            )
+    ));
+    assert_plan_queue_empty(&mut a_rx);
+    assert_plan_queue_empty(&mut b_rx);
+    assert_eq!(
+        server.active_session_plan(&room),
+        Some(active_plan(Topology::Mesh, None))
+    );
+}
+
+/// A promotion that waited behind a connection replacement must not act for
+/// the replacement.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_mesh_promotion_from_a_replaced_connection_changes_nothing() {
+    let server = create_server_with_session(mesh_config()).await;
+    let (a, _a_rx) = register_client(&server).await;
+    let (b, mut b_rx) = register_client(&server).await;
+    for player in [a, b] {
+        server.set_client_protocol(&player, v3_webrtc());
+    }
+    let room = finalized_db_room_with(&server, a, &[(b, "B")]).await;
+    publish_room_members(&server, &room, &[a, b]).await;
+
+    let lifecycle = server.connection_manager.client_lifecycle(&a).unwrap();
+    let held = lifecycle.lock().await;
+    let references = Arc::strong_count(&lifecycle);
+    let promotion = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server
+                .handle_promote_to_mesh_from_lifecycle(&a, uuid::Uuid::new_v4(), None)
+                .await;
+        })
+    };
+    timeout(Duration::from_secs(1), async {
+        while Arc::strong_count(&lifecycle) <= references {
+            assert!(!promotion.is_finished(), "the promotion must wait");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the promotion captures the old connection");
+    let (replacement, mut replacement_rx) = mpsc::channel(16);
+    server
+        .connection_manager
+        .connect_test_client(a, replacement, next_addr())
+        .await;
+    server.set_client_protocol(&a, v3_webrtc());
+    server.assign_client_to_room(&a, room).await;
+    drop(held);
+    promotion.await.expect("the promotion task finishes");
+
+    assert_plan_queue_empty(&mut replacement_rx);
+    assert_plan_queue_empty(&mut b_rx);
+    assert!(server.active_session_plan(&room).is_none());
+}
+
 /// #1889: an incomplete promotion (concurrent leave or capability-downgrading
 /// reconnect after the roster snapshot) publishes nothing and stores nothing.
 #[tokio::test(start_paused = true)]

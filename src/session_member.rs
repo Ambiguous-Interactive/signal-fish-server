@@ -222,6 +222,21 @@ pub(crate) fn elect_eligible_host<'a>(
     )
 }
 
+/// Whether a Direct host endpoint can change the selected pair: `Host + Direct`
+/// is enabled, within the ceiling and supported by every member, and no other
+/// upgrade fits. Finalization reads the players' endpoints only in this case.
+pub(crate) fn direct_endpoint_decides(
+    members: &[SessionMember],
+    desired: Topology,
+    enable_direct: bool,
+    enable_webrtc: bool,
+) -> bool {
+    enable_direct
+        && desired != Topology::Relay
+        && all_support(members, Topology::Host, Transport::Direct)
+        && select_session_pair(members, desired, false, enable_webrtc) == RELAY_FLOOR
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +314,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Finalization reads Direct endpoints only when `Host + Direct` is the one
+    /// upgrade that is left (#1550).
+    #[test]
+    fn a_direct_endpoint_decides_only_when_no_other_upgrade_fits() {
+        let member = |webrtc, direct| SessionMember {
+            player_id: Uuid::from_u128(1),
+            player_name: String::new(),
+            is_authority: false,
+            joined_at: jiff::Timestamp::UNIX_EPOCH,
+            direct_endpoint: None,
+            capabilities: SessionCapabilities {
+                version: 3,
+                relay_transport: true,
+                direct_transport: direct,
+                webrtc_transport: webrtc,
+                relay_topology: true,
+                host_topology: true,
+                mesh_topology: true,
+            },
+        };
+        let direct_only = [member(false, true), member(false, true)];
+        let both = [member(true, true), member(true, true)];
+        let one_without_direct = [member(false, true), member(false, false)];
+        for (case, members, desired, direct, webrtc, expected) in [
+            (
+                "host ceiling",
+                &direct_only,
+                Topology::Host,
+                true,
+                true,
+                true,
+            ),
+            (
+                "mesh ceiling",
+                &direct_only,
+                Topology::Mesh,
+                true,
+                true,
+                true,
+            ),
+            ("WebRTC is off", &both, Topology::Host, true, false, true),
+            (
+                "Direct is off",
+                &direct_only,
+                Topology::Host,
+                false,
+                true,
+                false,
+            ),
+            (
+                "relay ceiling",
+                &direct_only,
+                Topology::Relay,
+                true,
+                true,
+                false,
+            ),
+            ("WebRTC fits", &both, Topology::Host, true, true, false),
+            (
+                "one member lacks Direct",
+                &one_without_direct,
+                Topology::Host,
+                true,
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                direct_endpoint_decides(members, desired, direct, webrtc),
+                expected,
+                "{case}"
+            );
+        }
+        assert!(!direct_endpoint_decides(&[], Topology::Host, true, true));
     }
 
     /// #1464: authority, version, both axes and Direct readiness use an independent set oracle.

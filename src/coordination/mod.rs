@@ -4518,6 +4518,13 @@ mod tests {
         }
     }
 
+    /// The WebSocket handshake offers addressed game data only when the
+    /// coordinator says that it can deliver it.
+    #[test]
+    fn a_coordinator_does_not_support_addressed_game_data_by_default() {
+        assert!(!FallbackCoordinator::default().supports_addressed_game_data());
+    }
+
     #[test]
     fn outbound_classification_requires_complete_valid_metadata() {
         #[derive(Debug)]
@@ -4544,7 +4551,38 @@ mod tests {
             epoch: 4,
             seq: 12,
         };
+        let addressed_binary = || {
+            Arc::new(ServerMessage::AddressedGameDataBinary {
+                from_player: test_player(),
+                recipient: PlayerId::from_u128(2),
+                room_id,
+                encoding: GameDataEncoding::MessagePack,
+                payload: bytes::Bytes::from_static(b"payload"),
+                receipt: 1,
+                epoch: 1,
+                sender_index: 0,
+                codec: None,
+            })
+        };
         let cases = [
+            (
+                "addressed binary in its room",
+                addressed_binary(),
+                Some(room_id),
+                ExpectedClassification::Unstamped,
+            ),
+            (
+                "addressed binary in another room",
+                addressed_binary(),
+                Some(RoomId::from_u128(4)),
+                ExpectedClassification::Rejected,
+            ),
+            (
+                "addressed binary without a room",
+                addressed_binary(),
+                None,
+                ExpectedClassification::Rejected,
+            ),
             (
                 "stamped JSON",
                 game_data_message(Some(11), Some(3), Some(DeliveryClass::Latest), Some(9)),

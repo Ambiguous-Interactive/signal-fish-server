@@ -1739,7 +1739,7 @@ async fn signal_from_a_replaced_connection_lifecycle_is_discarded() {
     .await
     .expect("signal handler must capture the old lifecycle before replacement");
 
-    let (replacement_tx, _replacement_rx) = mpsc::channel(16);
+    let (replacement_tx, mut replacement_rx) = mpsc::channel(16);
     server
         .connection_manager
         .connect_test_client(alice, replacement_tx, next_addr())
@@ -1753,6 +1753,12 @@ async fn signal_from_a_replaced_connection_lifecycle_is_discarded() {
     signal_task.await.expect("stale signal task must not panic");
 
     assert_silent(&mut bob_rx).await;
+    assert_silent(&mut replacement_rx).await;
+    assert_eq!(
+        server.metrics.signals_relayed.load(Ordering::Relaxed),
+        0,
+        "a stale signal must stop before dispatch"
+    );
 }
 
 // ---------------------------------------------------------------------------
