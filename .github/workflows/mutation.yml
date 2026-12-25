@@ -148,13 +148,13 @@ jobs:
     if: ${{ !cancelled() && needs.baseline.result == 'success' }}
     runs-on: ubuntu-latest
     # Per-shard timeout. With the warm shared cache + --in-place there is no cold
-    # dependency build, so a shard is well under 5 min; 10 min is generous
-    # headroom for a loaded runner / occasional cache miss. (Was 20 min, when
-    # every shard rebuilt all deps from scratch and was cancelled.) The
+    # dependency build. The median shard takes 5-6 min, but in each run from
+    # 2026-11-30 to 2026-12-25 the slowest took 8-10 min, and a slow package
+    # install added 3 min more (#2146). A 10-min limit cancelled that shard. The
     # feasibility of {mutant-count, shard-count, this timeout, per-mutant budget}
     # is locked by
     # tests/ci_config_tests.rs::test_mutation_shard_budget_is_feasible_vs_timeout.
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       # Run every shard even if one finds a survivor (or fails), so a single
       # surviving mutant never masks survivors in other shards and all gaps
