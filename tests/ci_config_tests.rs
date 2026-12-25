@@ -2548,8 +2548,14 @@ fn test_ci_nextest_lane_installs_cargo_mutants_for_inventory_guard() {
     let workflow = read_live_file(&repo_root().join(".github/workflows/ci.yml"));
     let job =
         extract_workflow_job_block(&workflow, "repository-checks").expect("repository checks");
-    assert!(job.contains("cargo-mutants@27.1.0"));
-    assert!(job.contains("if: github.event_name != 'pull_request'"));
+    let install = extract_named_workflow_step(&job, "Install mutation inventory tool")
+        .expect("the inventory guard needs cargo-mutants");
+    assert!(install.contains("tool: cargo-mutants@27.1.0"));
+    assert!(
+        !install.contains("if:"),
+        "the inventory guard skips without cargo-mutants, so each event must install it: \
+         a pull request that skips it breaks the next scheduled run on main"
+    );
     assert!(job.contains("--manifest-path tools/repo-checks/Cargo.toml"));
     let runtime = extract_workflow_job_block(&workflow, "nextest").expect("runtime checks");
     assert!(
@@ -3075,10 +3081,10 @@ fn test_relay_timing_observations_workflow_is_bounded_complete_and_retainable() 
         upload.as_mapping_get("if").and_then(Yaml::as_str),
         Some("always()")
     );
-    assert_eq!(
-        upload.as_mapping_get("uses").and_then(Yaml::as_str),
-        Some("actions/upload-artifact@v7.0.2")
-    );
+    assert!(upload
+        .as_mapping_get("uses")
+        .and_then(Yaml::as_str)
+        .is_some_and(|uses| is_versioned_action(uses, "actions/upload-artifact")));
     let with = upload.as_mapping_get("with").expect("upload settings");
     let paths = with
         .as_mapping_get("path")
@@ -3316,10 +3322,10 @@ fn test_verification_nightly_retains_h14_hosted_attempt_evidence() {
         upload.as_mapping_get("if").and_then(Yaml::as_str),
         Some("always() && github.event_name != 'pull_request'")
     );
-    assert_eq!(
-        upload.as_mapping_get("uses").and_then(Yaml::as_str),
-        Some("actions/upload-artifact@v7.0.2")
-    );
+    assert!(upload
+        .as_mapping_get("uses")
+        .and_then(Yaml::as_str)
+        .is_some_and(|uses| is_versioned_action(uses, "actions/upload-artifact")));
     let upload_with = upload.as_mapping_get("with").expect("H14 upload settings");
     assert_eq!(
         upload_with.as_mapping_get("name").and_then(Yaml::as_str),
@@ -3530,10 +3536,10 @@ fn test_verification_nightly_retains_multiprocess_pause_resume_evidence() {
         upload.as_mapping_get("if").and_then(Yaml::as_str),
         Some("always()")
     );
-    assert_eq!(
-        upload.as_mapping_get("uses").and_then(Yaml::as_str),
-        Some("actions/upload-artifact@v7.0.2")
-    );
+    assert!(upload
+        .as_mapping_get("uses")
+        .and_then(Yaml::as_str)
+        .is_some_and(|uses| is_versioned_action(uses, "actions/upload-artifact")));
     let with = upload.as_mapping_get("with").expect("upload settings");
     assert_eq!(
         with.as_mapping_get("name").and_then(Yaml::as_str),
@@ -7214,7 +7220,6 @@ fn test_prepare_release_workflow_creates_a_ci_triggering_semver_release_pr() {
     assert_eq!(permissions.trim(), "contents: read");
     for required in [
         "Require default branch dispatch",
-        "actions/create-github-app-token@v3.4.0",
         "permission-contents: write",
         "permission-pull-requests: write",
         "ref: ${{ github.sha }}",
@@ -7237,13 +7242,17 @@ fn test_prepare_release_workflow_creates_a_ci_triggering_semver_release_pr() {
         "bash scripts/ensure-release-pr.sh",
         "\"$body_file\" \"$expected_head_sha\"",
         "Release - Publish Crate",
-        "actions/upload-artifact@v7.0.2",
     ] {
         assert!(
             prepare.contains(required),
             "prepare-release.yml prepare job must contain `{required}`.\nJob block:\n{prepare}"
         );
     }
+    assert_ne!(
+        count_versioned_action_uses(&prepare, "actions/upload-artifact"),
+        0,
+        "prepare-release.yml prepare job must upload its artifact.\nJob block:\n{prepare}"
+    );
 
     let selected_app_token =
         "${{ steps.app-token-client.outputs.token || steps.app-token-id.outputs.token }}";
@@ -7304,7 +7313,6 @@ fn test_prepare_release_workflow_creates_a_ci_triggering_semver_release_pr() {
             [
                 "id: app-token-client",
                 "if: steps.app-credentials.outputs.mode == 'client-id'",
-                "uses: actions/create-github-app-token@v3.4.0",
                 "client-id: ${{ vars.AUTO_COMMIT_APP_CLIENT_ID }}",
                 "private-key: ${{ secrets.AUTO_COMMIT_APP_PRIVATE_KEY }}",
                 "permission-contents: write",
@@ -7317,7 +7325,6 @@ fn test_prepare_release_workflow_creates_a_ci_triggering_semver_release_pr() {
             [
                 "id: app-token-id",
                 "if: steps.app-credentials.outputs.mode == 'app-id'",
-                "uses: actions/create-github-app-token@v3.4.0",
                 "app-id: ${{ secrets.AUTO_COMMIT_APP_ID }}",
                 "private-key: ${{ secrets.AUTO_COMMIT_APP_PRIVATE_KEY }}",
                 "permission-contents: write",
@@ -7328,6 +7335,11 @@ fn test_prepare_release_workflow_creates_a_ci_triggering_semver_release_pr() {
     ] {
         let step = extract_named_workflow_step(&prepare, name)
             .unwrap_or_else(|| panic!("prepare job must define `{name}`"));
+        assert_eq!(
+            count_versioned_action_uses(&step, "actions/create-github-app-token"),
+            1,
+            "`{name}` must run actions/create-github-app-token.\nStep:\n{step}"
+        );
         for field in required {
             assert!(
                 step.contains(field),
@@ -7340,9 +7352,7 @@ fn test_prepare_release_workflow_creates_a_ci_triggering_semver_release_pr() {
         );
     }
     assert_eq!(
-        prepare
-            .matches("uses: actions/create-github-app-token@v3.4.0")
-            .count(),
+        count_versioned_action_uses(&prepare, "actions/create-github-app-token"),
         2,
         "prepare-release.yml must have exactly one mutually exclusive token action per \
          supported identifier.\nJob block:\n{prepare}"
@@ -10486,14 +10496,7 @@ fn test_cargo_deny_audits_use_pinned_native_binary() {
                 .position(|step| {
                     step.as_mapping_get("uses")
                         .and_then(Yaml::as_str)
-                        .is_some_and(|uses| {
-                            parse_remote_action_reference(uses).is_some_and(
-                                |(action, reference)| {
-                                    action == "taiki-e/install-action"
-                                        && is_action_version_ref(reference)
-                                },
-                            )
-                        })
+                        .is_some_and(|uses| is_versioned_action(uses, "taiki-e/install-action"))
                         && step
                             .as_mapping_get("with")
                             .and_then(|with| with.as_mapping_get("tool"))
@@ -10551,6 +10554,32 @@ fn test_cargo_deny_audits_use_pinned_native_binary() {
             "{workflow}: audit coverage"
         );
     }
+}
+
+#[test]
+fn test_versioned_action_uses_ignore_the_exact_version() {
+    let action = "actions/upload-artifact";
+    for (line, expected) in [
+        ("uses: actions/upload-artifact@v7.0.2", 1),
+        ("- uses: actions/upload-artifact@v7.1.0", 1),
+        ("        uses: \"actions/upload-artifact@v8\"  # pinned", 1),
+        ("uses: actions/upload-artifact@main", 0),
+        ("uses: actions/upload-artifact", 0),
+        (
+            "uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567",
+            0,
+        ),
+        ("uses: actions/upload-artifact/merge@v7.0.2", 0),
+        ("uses: actions/upload-artifact-fork@v7.0.2", 0),
+        ("uses: other/upload-artifact@v7.0.2", 0),
+        ("# uses: actions/upload-artifact@v7.0.2", 0),
+        ("run: echo actions/upload-artifact@v7.0.2", 0),
+        ("", 0),
+    ] {
+        assert_eq!(count_versioned_action_uses(line, action), expected, "{line:?}");
+    }
+    let two = "- uses: actions/upload-artifact@v7.0.2\n  uses: actions/upload-artifact@v7.1.0\n";
+    assert_eq!(count_versioned_action_uses(two, action), 2);
 }
 
 #[test]
@@ -12037,6 +12066,23 @@ fn is_action_version_ref(reference: &str) -> bool {
     version
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+/// Return `true` if a `uses` value runs `action` at any approved version.
+///
+/// Workflow tests use this instead of an exact version, so that an action
+/// update changes only the workflow files.
+fn is_versioned_action(uses_value: &str, action: &str) -> bool {
+    parse_remote_action_reference(uses_value)
+        .is_some_and(|(name, reference)| name == action && is_action_version_ref(reference))
+}
+
+/// Count the `uses:` lines of a YAML fragment that run `action` at any approved version.
+fn count_versioned_action_uses(yaml: &str, action: &str) -> usize {
+    yaml.lines()
+        .filter_map(|line| extract_uses_value(line.trim()))
+        .filter(|uses| is_versioned_action(uses, action))
+        .count()
 }
 
 /// Truncate a semver string to `major.minor` format.
@@ -33984,7 +34030,6 @@ fn test_turn_interop_gate_is_local_pinned_and_fail_closed() {
         "timeout-minutes: 4",
         "timeout --signal=TERM --kill-after=30s 15m bash scripts/run-turn-interop.sh",
         "if: ${{ always() && !success() }}",
-        "actions/upload-artifact@v7.0.2",
         "retention-days: 14",
         "if-no-files-found: error",
     ] {
@@ -33993,6 +34038,11 @@ fn test_turn_interop_gate_is_local_pinned_and_fail_closed() {
             "TURN workflow is missing required bounded diagnostic contract `{required}`"
         );
     }
+    assert_ne!(
+        count_versioned_action_uses(&workflow, "actions/upload-artifact"),
+        0,
+        "TURN workflow must upload its diagnostics"
+    );
 
     for required in [
         "ghcr.io/coturn/coturn:4.12.0-alpine@sha256:faca4aa57efc436916c31546f3867bd1a3fb1077723291bcfba0bf814bcaf48a",
@@ -35855,7 +35905,6 @@ fn test_fortress_wasm_interop_gate_is_exact_single_threaded_and_fail_closed() {
         "download-verified.sh",
         "DOWNLOAD_VERIFIED_MAX_TIME",
         "cargo +\"$RUST_NIGHTLY\" clippy",
-        "actions/upload-artifact@v7.0.2",
         "if: failure()",
         "RUSTUP_TOOLCHAIN: 1.94.0",
         "schedule:",
@@ -35867,6 +35916,11 @@ fn test_fortress_wasm_interop_gate_is_exact_single_threaded_and_fail_closed() {
             "P13 workflow is missing `{required}`"
         );
     }
+    assert_ne!(
+        count_versioned_action_uses(&workflow, "actions/upload-artifact"),
+        0,
+        "P13 workflow must upload its failure diagnostics"
+    );
     assert!(
         !workflow.contains("node_modules\n") && !workflow.contains("playwright-browsers"),
         "P13 must not cache mutable/unverified browser installations"
@@ -36882,10 +36936,12 @@ fn test_post_create_uses_opt_in_cargo_check_warmup() {
     With 66 shards, ceil(659/66) * 29s remains 290s.
     661 (was 659): game-data codecs add `DeliverySender::set_game_data_codecs`
     and `DeliverySender::record_member_index`, one mutant each (#2057).
-    With 67 shards, ceil(661/67) * 29s remains 290s (66 shards would give
-    ceil(661/66) = 11 mutants, 319s).
+    662 (was 661): #2152 moves `RoomEventLane::drain` into `RoomEventDrain::run`
+    and adds its `Drop`.
+    With 67 shards, ceil(662/67) * 29s remains 290s (66 shards would give
+    ceil(662/66) = 11 mutants, 319s).
 */
-const MUTATION_TOTAL_MUTANTS: u32 = 661;
+const MUTATION_TOTAL_MUTANTS: u32 = 662;
 // CI-measured per-mutant budget: shard 22, the worst 12-mutant shard, took
 // 310.12s (25.843s/mutant). Adding ~10% headroom and rounding up gives 29s for
 // the in-place + slice + lib-only oracle. Update ONLY after re-measuring.
@@ -38254,8 +38310,8 @@ fn test_mutation_total_mutants_constant_matches_list() {
     // test_mutation_shard_budget_is_feasible_vs_timeout honest — if the scope
     // changes (a mutated module added/removed, exclude_re edited, or the scoped
     // source materially changed), the count drifts and the budget must be
-    // re-evaluated. Skips on lanes without cargo-mutants; the per-PR ubuntu
-    // `nextest` lane (ci.yml) and the scheduled mutation baseline (mutation.yml)
+    // re-evaluated. Skips on lanes without cargo-mutants; the per-PR
+    // `Repository Checks` job (ci.yml) and the scheduled mutation baseline (mutation.yml)
     // both install it, so a count drift fails the change that caused it instead
     // of waiting up to a week for the scheduled run (see
     // test_ci_nextest_lane_installs_cargo_mutants_for_inventory_guard).
