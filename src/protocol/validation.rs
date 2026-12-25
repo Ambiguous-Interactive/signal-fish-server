@@ -77,20 +77,15 @@ fn is_unusable_ipv4_address(address: std::net::Ipv4Addr) -> bool {
     address.is_unspecified() || address.is_multicast() || address.is_broadcast()
 }
 
+/// Whether a decimal, octal or hexadecimal IPv4 spelling names an unusable
+/// address. The URL parser decides what is a number. Each component of such a
+/// spelling starts with a digit, so most DNS names skip the parser. The parser
+/// reads a bare `0x` label as zero, but the server keeps it as a DNS name.
 fn is_unusable_ipv4_alias(hostname: &str) -> bool {
-    let numeric = hostname.split('.').enumerate().all(|(index, component)| {
-        index < 4
-            && if let Some(digits) = component
-                .strip_prefix("0x")
-                .or_else(|| component.strip_prefix("0X"))
-            {
-                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-            } else {
-                !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
-            }
-    });
-    numeric
-        && matches!(url::Host::parse(hostname), Ok(url::Host::Ipv4(address))
+    hostname.split('.').all(|component| {
+        component.starts_with(|first: char| first.is_ascii_digit())
+            && !component.eq_ignore_ascii_case("0x")
+    }) && matches!(url::Host::parse(hostname), Ok(url::Host::Ipv4(address))
         if is_unusable_ipv4_address(address))
 }
 
@@ -307,6 +302,9 @@ mod tests {
             ("::ffff:224.0.0.1", false),
             ("0x0", false),
             ("0XFFFFFFFF", false),
+            ("0", false),
+            ("00.0", false),
+            ("0xe0.1", false),
             ("223.255.255.255", true),
             ("240.0.0.1", true),
             ("192.0.2.255", true),
@@ -314,6 +312,9 @@ mod tests {
             ("0x", true),
             ("0X", true),
             ("0x.0", true),
+            ("0.0x", true),
+            ("0x0.example", true),
+            ("08", true),
             ("0XHost", true),
             ("host.example.", true),
             ("0.0.0.0.0", true),

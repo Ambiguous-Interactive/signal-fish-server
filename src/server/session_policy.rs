@@ -696,17 +696,12 @@ impl EnhancedGameServer {
                 })
                 .collect();
             let desired = desired_topology_for(&finalized.game_name, &session_config);
-            if session_config.enable_direct
-                && desired != Topology::Relay
-                && crate::session_member::all_support(&members, Topology::Host, Transport::Direct)
-                && crate::session_member::select_session_pair(
-                    &members,
-                    desired,
-                    false,
-                    session_config.enable_webrtc,
-                )
-                .1 == Transport::Relay
-            {
+            if crate::session_member::direct_endpoint_decides(
+                &members,
+                desired,
+                session_config.enable_direct,
+                session_config.enable_webrtc,
+            ) {
                 let host = crate::session_member::elect_host(
                     finalized.authority_player,
                     members

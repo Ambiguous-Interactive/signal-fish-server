@@ -12,7 +12,7 @@
 # so the survivors are triaged deliberately.
 #
 # Exception: the measured mutant INVENTORY is enforced per-PR. ci.yml's
-# `nextest` job installs this workflow's pinned cargo-mutants so
+# `repository-checks` job installs this workflow's pinned cargo-mutants so
 # test_mutation_total_mutants_constant_matches_list cannot silently skip there
 # and a count drift fails the change that caused it instead of surfacing here up
 # to a week later (three consecutive red Mondays, runs #218/#219/#220,
@@ -148,13 +148,13 @@ jobs:
     if: ${{ !cancelled() && needs.baseline.result == 'success' }}
     runs-on: ubuntu-latest
     # Per-shard timeout. With the warm shared cache + --in-place there is no cold
-    # dependency build, so a shard is well under 5 min; 10 min is generous
-    # headroom for a loaded runner / occasional cache miss. (Was 20 min, when
-    # every shard rebuilt all deps from scratch and was cancelled.) The
+    # dependency build. The median shard takes 5-6 min, but in each run from
+    # 2026-11-30 to 2026-12-25 the slowest took 8-10 min, and a slow package
+    # install added 3 min more (#2146). A 10-min limit cancelled that shard. The
     # feasibility of {mutant-count, shard-count, this timeout, per-mutant budget}
     # is locked by
     # tests/ci_config_tests.rs::test_mutation_shard_budget_is_feasible_vs_timeout.
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       # Run every shard even if one finds a survivor (or fails), so a single
       # surviving mutant never masks survivors in other shards and all gaps
@@ -168,8 +168,8 @@ jobs:
         # N=67: --in-place runs each shard's mutants SERIALLY. Measured shard 22
         # at N=42, the worst 12-mutant shard, took 310.12s (25.843s/mutant).
         # Adding ~10% headroom and rounding up gives a 29s/mutant budget.
-        # With 662 mutants (including the game-data codec handles),
-        # ceil(662/67) = 10 mutants/shard and the modeled worst shard is
+        # With 657 mutants (including the game-data codec handles),
+        # ceil(657/67) = 10 mutants/shard and the modeled worst shard is
         # 10 * 29s = 290s, under the 5-minute target. The feasibility of
         # {mutant-count, N, per-mutant budget, timeout} is asserted by
         # test_mutation_shard_budget_is_feasible_vs_timeout.

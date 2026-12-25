@@ -1,26 +1,26 @@
 {
-  "base": "7ad6401beba306bf8f52d868d7a4f170291b0be3",
-  "reason": "Add the parts that move a live connection between per-core runtimes, behind the core-runtimes Cargo feature (#2126). The feature is off by default and nothing uses the parts yet. Without the feature, the release binary has the same machine code and constants.",
+  "base": "083c81c2ee68882c665f0544f1a63dd21cc87dee",
+  "reason": "Remove redundant conditions from the IPv4 alias, Direct endpoint and stale signal checks, so that a unit test can catch each mutant (#2146). The old and new alias checks agree on 13,119,119 host names. The endpoint check moves to a function with the same conditions. The removed close check repeats the check in while_open.",
   "files": [
     {
-      "path": "Cargo.toml",
-      "before": "b878ebd949fddd5ce5d8fe9ac549f18d8fff1b61",
-      "after": "f1637955211601135fecbfc02257981452bd7429"
+      "path": "src/protocol/validation.rs",
+      "before": "db59129134e191b27562cf384c9f227ca24e9dab",
+      "after": "9c53243f692e25b9bf442bb2f0bda166cef8a083"
     },
     {
-      "path": "src/websocket/core_home.rs",
-      "before": null,
-      "after": "ad2441254280ec96c6ac7ca52a04ae4173da96a0"
+      "path": "src/server/session_policy.rs",
+      "before": "05a5feee88ef943a655f2bc0ded0882992ca83a0",
+      "after": "4daf923c86a274654e9d4911e7c139e8bb5a3cc0"
     },
     {
-      "path": "src/websocket/mod.rs",
-      "before": "80cc72e70f3b49a55927125a737762d901d53239",
-      "after": "545f820caec0a87f19af310dd31c2a749aab2306"
+      "path": "src/server/signaling.rs",
+      "before": "972fab3c4881869e2fcbbd79aa020be3d7975570",
+      "after": "58cd55b8ab4d60f6b65f31f029a9408697adf56e"
     },
     {
-      "path": "src/websocket/socket_io.rs",
-      "before": "25952af55579a1e4aec4441cd495d99f2f1ef1a3",
-      "after": "341eca4720d6ed9b3634e901e10660f2be048470"
+      "path": "src/session_member.rs",
+      "before": "009f3ba50d048260166f0aa8216e99c286570a00",
+      "after": "4dede9b42581990ec41fba276e14657ebb973d51"
     }
   ]
 }
