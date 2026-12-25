@@ -299,8 +299,11 @@ impl RoomEventLane {
         };
 
         if should_start {
-            let lane = Arc::clone(self);
-            runtime.spawn(async move { lane.drain().await });
+            let drain = RoomEventDrain {
+                lane: Arc::clone(self),
+                finished: false,
+            };
+            runtime.spawn(drain.run());
         }
 
         Box::pin(async move {
@@ -309,15 +312,51 @@ impl RoomEventLane {
                 .map_err(|_| anyhow::anyhow!("room event lane stopped before completion"))?
         })
     }
+}
 
-    async fn drain(self: Arc<Self>) {
+/// The task that runs the queued events of a lane.
+///
+/// A queued event holds its lane through the mutation guard, and the lane
+/// holds the queue. If the runtime ends before the task does, also before its
+/// first poll, the drop empties the queue. The events then do not keep the
+/// server alive, and their callers get an error (#2149).
+struct RoomEventDrain {
+    lane: Arc<RoomEventLane>,
+    finished: bool,
+}
+
+impl Drop for RoomEventDrain {
+    fn drop(&mut self) {
+        // After a normal end, another task can already own the queue.
+        if self.finished {
+            return;
+        }
+        let queue = std::mem::take(
+            &mut *self
+                .lane
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        // Drop the events without the lock: a job can own anything.
+        drop(queue);
+    }
+}
+
+impl RoomEventDrain {
+    async fn run(mut self) {
         loop {
             let next = {
-                let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+                let mut queue = self
+                    .lane
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 match queue.pop_front() {
                     Some(next) => next,
                     None => {
                         queue.running = false;
+                        self.finished = true;
                         return;
                     }
                 }
@@ -338,6 +377,7 @@ impl RoomEventLane {
             .and_then(std::convert::identity);
             #[cfg(test)]
             let post_job_pause = self
+                .lane
                 .post_job_pause
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -2935,6 +2975,85 @@ mod tests {
     /// never elapse while a test is actively draining.
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
     const ROOM_EVENT_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// A queued event holds its lane, and the lane holds the queue. A runtime
+    /// that ends must break this cycle, or the event keeps the server alive
+    /// (#2149). The runtime can end before the first poll of the drain task,
+    /// or while a job runs and another event waits.
+    #[test]
+    fn a_runtime_that_ends_frees_the_queued_room_events() {
+        for started in [false, true] {
+            let sequencer = Arc::new(RoomEventSequencer::default());
+            let room_id = RoomId::new_v4();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime");
+            let (lane, completions) = runtime.block_on(async {
+                let guard = sequencer.lock(room_id).await;
+                let lane = Arc::downgrade(&guard.lease._lane);
+                let completions = [guard.clone(), guard].map(|guard| {
+                    sequencer.enqueue(guard, Box::new(|| Box::pin(std::future::pending())))
+                });
+                if started {
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                (lane, completions)
+            });
+            assert!(lane.upgrade().is_some(), "the events wait: {started}");
+            drop(runtime);
+            assert!(lane.upgrade().is_none(), "the lane leaks: {started}");
+            for completion in completions {
+                let error = futures_util::FutureExt::now_or_never(completion)
+                    .expect("the caller must not wait")
+                    .expect_err("the event did not run");
+                assert!(!error.to_string().is_empty());
+            }
+
+            // The room works again on another runtime.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime");
+            let delivered = runtime.block_on(async {
+                let guard = sequencer.lock(room_id).await;
+                let job: RoomEventJob = Box::new(|| Box::pin(async { Ok(true) }));
+                sequencer.enqueue(guard, job).await
+            });
+            assert!(delivered.expect("the event runs"));
+        }
+    }
+
+    /// A guard can hold the lane after the runtime ends. The lane must then
+    /// start a new drain task for the next event, or its caller waits for ever.
+    #[test]
+    fn a_lane_that_outlives_its_runtime_runs_later_events() {
+        let sequencer = Arc::new(RoomEventSequencer::default());
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime")
+        };
+        let ended = runtime();
+        let (guard, stopped) = ended.block_on(async {
+            let guard = sequencer.lock(RoomId::new_v4()).await;
+            let job: RoomEventJob = Box::new(|| Box::pin(std::future::pending()));
+            let stopped = sequencer.enqueue(guard.clone(), job);
+            (guard, stopped)
+        });
+        drop(ended);
+
+        let (stopped, delivered) = runtime().block_on(async {
+            let job: RoomEventJob = Box::new(|| Box::pin(async { Ok(true) }));
+            let next = sequencer.enqueue(guard, job);
+            tokio::time::timeout(TEST_TIMEOUT, async { (stopped.await, next.await) })
+                .await
+                .expect("the lane runs the next event")
+        });
+        assert!(stopped.is_err(), "the first event did not run");
+        assert!(delivered.expect("the next event runs"));
+    }
 
     fn assert_future_pending_once<F: Future>(future: Pin<&mut F>, label: &str) {
         let mut context = Context::from_waker(futures_util::task::noop_waker_ref());

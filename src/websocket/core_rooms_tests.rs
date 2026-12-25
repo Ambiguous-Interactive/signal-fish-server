@@ -157,6 +157,18 @@ impl CoreServer {
         let served = served.expect("the listener ends").expect("no panic");
         served.expect("a clean end");
         self.cores.stop().await;
+
+        // The runtimes can end while the server still removes players. That
+        // must not keep the server alive (#2149).
+        let server = Arc::downgrade(&self.server);
+        drop((self.server, self.shared));
+        let freed = async {
+            while server.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let freed = tokio::time::timeout(PATIENCE, freed).await;
+        freed.unwrap_or_else(|_| panic!("the server leaks: {}", server.strong_count()));
     }
 }
 
