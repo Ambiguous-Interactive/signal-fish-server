@@ -6853,6 +6853,15 @@ mod session_poll_tests {
                         ice_servers: Vec::new(),
                         reconnection_token: None,
                     }));
+                    // Reply late from an OS thread. The paused clock does not
+                    // see this wait, so a clock that is free to advance jumps
+                    // to the step timeout (#2143: macOS loopback did this).
+                    let (send_reply, reply) = tokio::sync::oneshot::channel();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        let _ = send_reply.send(());
+                    });
+                    let _ = reply.await;
                     let _ = socket
                         .send(Message::Text(
                             serde_json::to_string(&joined).unwrap().into(),
@@ -6887,7 +6896,7 @@ mod session_poll_tests {
                 .is_none(),
             "the stalled upgrade must not complete"
         );
-        accepted.notified().await;
+        poll_without_clock_advance(accepted.notified()).await;
         tokio::time::advance(HARD_DEADLINE_MARGIN).await;
         let failure = reconnect.await.unwrap_err();
         assert!(failure.contains("websocket_upgrade"), "{failure}");
@@ -6911,21 +6920,14 @@ mod session_poll_tests {
                 .is_none(),
             "the delayed upgrade must still be pending"
         );
-        accepted.notified().await;
-        tokio::time::advance(Duration::from_secs(6)).await;
-        let (_sink, _rx, _player, _tails, _senders) = reconnect
+        poll_without_clock_advance(accepted.notified()).await;
+        let slow_upgrade = Duration::from_secs(6);
+        assert!(slow_upgrade > HARD_DEADLINE_MARGIN);
+        tokio::time::advance(slow_upgrade).await;
+        let (_sink, _rx, _player, _tails, _senders) = poll_without_clock_advance(reconnect)
             .await
             .expect("the hard deadline admits the full reconnect sequence");
-        // The paused clock can auto-advance through unrelated timers while the
-        // real socket work runs, so the exact 6 s advance is not portable. The
-        // contract is the lower boundary: the rejoin must outlive the old
-        // five-second drain margin. A successful reconnect already proves the
-        // hard-deadline upper bound.
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed > HARD_DEADLINE_MARGIN,
-            "the rejoin must outlive the old drain margin: {elapsed:?}"
-        );
+        assert_eq!(started.elapsed(), slow_upgrade);
         abort_and_join(vec![server]).await.unwrap();
     }
 
