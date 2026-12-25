@@ -20702,3 +20702,159 @@ async fn missing_room_batch_default_preserves_order_duplicates_and_errors() {
         .unwrap();
     assert_eq!(inner.get_room_by_id_calls_for_test(), 0);
 }
+
+/// A dead recipient loses its delivery route before its own teardown sends
+/// `PlayerLeft`. Until then it holds its seat, so each new baseline must list
+/// it: a client cannot apply a `PlayerLeft` for a player it never saw.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
+    #[derive(Clone, Copy, Debug)]
+    enum Arrival {
+        Join,
+        Spectate,
+        Reconnect,
+    }
+
+    async fn connect(
+        server: &EnhancedGameServer,
+        version: u16,
+    ) -> (PlayerId, mpsc::Receiver<Arc<ServerMessage>>) {
+        let client = register_client(server, "127.0.0.1:48190".parse().unwrap()).await;
+        let protocol = NegotiatedProtocol {
+            version,
+            ..NegotiatedProtocol::default()
+        };
+        server.set_client_protocol(&client.0, protocol);
+        client
+    }
+
+    async fn join(server: &Arc<EnhancedGameServer>, player: &PlayerId, name: &str) {
+        server
+            .handle_join_room(
+                player,
+                "pruned-baseline".into(),
+                Some("PRUNE1".into()),
+                name.into(),
+                Some(8),
+                Some(false),
+                None,
+                None,
+                None,
+            )
+            .await;
+    }
+
+    // A v2 client gets no reconnection token.
+    for (version, arrival) in [
+        (2, Arrival::Join),
+        (2, Arrival::Spectate),
+        (3, Arrival::Join),
+        (3, Arrival::Spectate),
+        (3, Arrival::Reconnect),
+    ] {
+        let case = format!("v{version} {arrival:?}");
+        let server = create_test_server().await;
+        let (host, mut host_rx) = connect(&server, 3).await;
+        join(&server, &host, "Host").await;
+        let (closing, closing_rx) = connect(&server, 3).await;
+        join(&server, &closing, "Closing").await;
+        let (returning, mut returning_rx) = connect(&server, 3).await;
+        join(&server, &returning, "Returning").await;
+        let joined = returning_rx.recv().await.unwrap();
+        let ServerMessage::RoomJoined(joined) = joined.as_ref() else {
+            panic!("{case}: expected RoomJoined, got {joined:?}");
+        };
+        let room_id = joined.room_id;
+        server.unregister_client(&returning).await;
+
+        // One member's socket dies. The room transaction of a peer's reconnect
+        // prunes its route before its own teardown starts.
+        drop(closing_rx);
+        let (socket, mut socket_rx) = connect(&server, 3).await;
+        let token = joined.reconnection_token.as_deref().unwrap();
+        assert!(
+            server
+                .handle_reconnect(&socket, &returning, &room_id, token)
+                .await
+        );
+        let restored = socket_rx.recv().await.unwrap();
+        let ServerMessage::Reconnected(restored) = restored.as_ref() else {
+            panic!("{case}: expected Reconnected, got {restored:?}");
+        };
+        server.unregister_client(&returning).await;
+        let routed = server
+            .message_coordinator
+            .routed_player_ids(&room_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routed, [host], "{case}: the dead route must be pruned");
+        drain_queued_messages(&mut host_rx);
+
+        let (arriving, mut arriving_rx) = connect(&server, version).await;
+        match arrival {
+            Arrival::Join => join(&server, &arriving, "Arriving").await,
+            Arrival::Spectate => {
+                server
+                    .handle_join_as_spectator(
+                        &arriving,
+                        "pruned-baseline".into(),
+                        "PRUNE1".into(),
+                        "Arriving".into(),
+                        None,
+                    )
+                    .await;
+            }
+            Arrival::Reconnect => {
+                let token = restored.reconnection_token.as_deref().unwrap();
+                assert!(
+                    server
+                        .handle_reconnect(&arriving, &returning, &room_id, token)
+                        .await
+                );
+            }
+        }
+        let baseline = arriving_rx.recv().await.unwrap();
+        let players = match baseline.as_ref() {
+            ServerMessage::RoomJoined(payload) => &payload.current_players,
+            ServerMessage::SpectatorJoined(payload) => &payload.current_players,
+            ServerMessage::Reconnected(payload) => &payload.current_players,
+            other => panic!("{case}: expected a baseline, got {other:?}"),
+        };
+        let listed = players
+            .iter()
+            .find(|player| player.id == closing)
+            .unwrap_or_else(|| panic!("{case}: the baseline omits a seated player: {players:?}"));
+        assert_eq!(listed.epoch.is_some(), version == 3, "{case}");
+        assert!(
+            drain_queued_messages(&mut host_rx).iter().any(|message| {
+                matches!(
+                    (arrival, message.as_ref()),
+                    (Arrival::Join, ServerMessage::PlayerJoined { .. })
+                        | (Arrival::Spectate, ServerMessage::NewSpectatorJoined { .. })
+                        | (Arrival::Reconnect, ServerMessage::PlayerReconnected { .. })
+                )
+            }),
+            "{case}: the live member must see the arrival"
+        );
+
+        server.unregister_client(&closing).await;
+        let departures: Vec<_> = drain_queued_messages(&mut arriving_rx)
+            .iter()
+            .filter_map(|message| match message.as_ref() {
+                ServerMessage::PlayerLeft {
+                    player_id, epoch, ..
+                } => Some((*player_id, *epoch)),
+                _ => None,
+            })
+            .collect();
+        let [(departed, epoch)] = departures.as_slice() else {
+            panic!("{case}: expected one PlayerLeft, got {departures:?}");
+        };
+        assert_eq!(*departed, closing, "{case}");
+        if version == 3 {
+            assert_eq!(*epoch, listed.epoch, "{case}: the baseline names the epoch");
+        }
+    }
+}

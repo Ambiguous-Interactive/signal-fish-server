@@ -971,6 +971,9 @@ impl ConnectionCloseListener {
 }
 
 /// Build a room snapshot under the routing fence from the seated member ids.
+///
+/// The ids include a member whose connection already failed: its `PlayerLeft`
+/// comes later, and the snapshot must name each player that can still leave.
 pub type RoomSnapshotBuilder<'a> = Box<
     dyn FnOnce(
             Vec<PlayerId>,

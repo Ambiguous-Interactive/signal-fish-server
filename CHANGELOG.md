@@ -29,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   could keep the whole server in memory until the process ended (#2149).
 - The built-in TLS listener now offers only X25519 and P-256 key exchange. With rustls 0.23.49 and later, a server that also offers P-384 makes each browser or OpenSSL client
   use one more round trip and about 10 times the CPU to connect. A client that supports only P-384 needs a reverse proxy (#2155).
+- A client that joins, spectates, or reconnects while another player's connection is failing now sees that player in its room snapshot. Before, it could get a `PlayerLeft` for
+  a player that it never saw (#2163).
 
 ## [0.17.0] - 2026-12-20
 

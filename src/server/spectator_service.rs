@@ -794,9 +794,9 @@ impl SpectatorService {
                         &should_deliver,
                         None,
                         Some(drain),
-                        Box::new(move |routed_player_ids| {
+                        Box::new(move |seated_player_ids| {
                             Box::pin(async move {
-                                let routed_player_ids = sorted_routed_player_ids(routed_player_ids);
+                                let seated_player_ids = sorted_routed_player_ids(seated_player_ids);
                                 let mut current_players: Vec<PlayerInfo> = current_room
                                     .players
                                     .into_values()
@@ -804,7 +804,7 @@ impl SpectatorService {
                                         let relay_stamp = connection_manager
                                             .current_relay_stamp_in_room(&player.id, &room.id);
                                         let is_published =
-                                            routed_player_ids.binary_search(&player.id).is_ok();
+                                            seated_player_ids.binary_search(&player.id).is_ok();
                                         if !is_published {
                                             return None;
                                         }
