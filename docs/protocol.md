@@ -165,8 +165,8 @@ non-integer key, or explicit `null` -- fails message decoding with `INVALID_INPU
 WebSocket binary frames have no class/key envelope and are always reliable. Only a [compact frame](#compact-game-data) adds a class to a binary payload.
 
 Like every other command surface, game data sent from a connection that is not currently seated in any room is rejected with `NOT_IN_ROOM` (both the JSON and raw-binary lanes) and
-never relayed. Other per-frame validation runs first: delivery-metadata violations answer `INVALID_DELIVERY_CLASS`, and oversized binary payloads answer `MESSAGE_TOO_LARGE`,
-regardless of seat state. This includes spectators, whose connections are never seated in the player roster.
+never relayed. Other per-frame validation runs first: delivery-metadata violations answer `INVALID_DELIVERY_CLASS`, and oversized binary or JSON game-data payloads answer
+`MESSAGE_TOO_LARGE`, regardless of seat state. This includes spectators, whose connections are never seated in the player roster.
 
 Every relayed frame also consumes the sender's per-window relay byte budget (`rate_limit.max_relay_bytes`, default 256 MiB per `rate_limit.time_window`), measured on the
 sender-controlled payload (binary payload length; for the text lane, the length of the JSON payload that the server relays, as the `GameData` section describes). An

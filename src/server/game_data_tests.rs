@@ -2071,6 +2071,16 @@ mod admission_and_budget {
         }
     }
 
+    fn assert_silent(receiver: &mut mpsc::Receiver<Arc<ServerMessage>>, context: &str) {
+        match receiver.try_recv() {
+            Ok(message) => panic!("{context}: unexpected message {message:?}"),
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("{context}: channel closed")
+            }
+        }
+    }
+
     /// Like [`recv`], with a generous ceiling for tests whose real-time
     /// behavior must stay deterministic under Miri's 10-50x interpretation
     /// slowdown (the shared 1 s ceiling is tuned for native latency).
@@ -2998,16 +3008,8 @@ mod admission_and_budget {
                     case.name
                 ),
             }
-            assert!(
-                matches!(peer_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-                "{}: one compact frame must relay once",
-                case.name
-            );
-            assert!(
-                matches!(sender_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-                "{}: accepted compact JSON must send no error",
-                case.name
-            );
+            assert_silent(&mut peer_rx, "one compact frame must relay once");
+            assert_silent(&mut sender_rx, "accepted compact JSON must send no error");
             let snapshot = server.metrics().snapshot().await;
             assert_eq!(
                 snapshot.players.relay_bytes_total, case.cap as u64,
@@ -3017,12 +3019,7 @@ mod admission_and_budget {
 
             let oversized = json_payload_of_len(case.cap + 1);
             relay_compact_json(&server, &sender, &oversized).await;
-            if let Ok(message) = peer_rx.try_recv() {
-                panic!(
-                    "{}: oversized compact JSON must not relay, got {message:?}",
-                    case.name
-                );
-            }
+            assert_silent(&mut peer_rx, "oversized compact JSON must not relay");
             expect_error(recv(&mut sender_rx).await, ErrorCode::MessageTooLarge);
             let snapshot = server.metrics().snapshot().await;
             assert_eq!(

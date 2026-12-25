@@ -86,7 +86,7 @@ Errors caused by invalid input, malformed messages, or constraint violations.
 | `INVALID_ROOM_CODE` | The room code is invalid or malformed. |
 | `INVALID_PLAYER_NAME` | The player name is invalid. Must be non-empty and meet length requirements. |
 | `INVALID_MAX_PLAYERS` | The maximum player count is invalid. Must be a positive number within limits. |
-| `MESSAGE_TOO_LARGE` | The message size exceeds the maximum allowed limit. Producers: an inbound frame over `security.max_message_size`, an oversized binary game-data payload, or a `ProvideConnectionInfo` entry whose canonical JSON exceeds `security.max_connection_info_bytes` (rejected and not stored; the connection stays open). |
+| `MESSAGE_TOO_LARGE` | The message size exceeds the maximum allowed limit. Producers: an inbound frame over `security.max_message_size`, an oversized JSON or binary game-data payload over its effective cap (`security.max_game_data_bytes.<encoding>`, else `security.max_message_size`), or a `ProvideConnectionInfo` entry whose canonical JSON exceeds `security.max_connection_info_bytes` (rejected and not stored; the connection stays open). |
 | `INVALID_DELIVERY_CLASS` | A well-typed delivery class/key pairing is illegal: `latest` requires a `u32` key; reliable/default and volatile forbid a key; connections below v3 must omit both fields. Malformed metadata is `INVALID_INPUT` instead. |
 
 ### Room Errors (3xxx)

@@ -589,8 +589,9 @@ impl EnhancedGameServer {
     /// payload takes the text lane as raw JSON, after the relay payload
     /// check (no repeated object key). Every other payload takes the binary
     /// lane with its class. An addressed frame names its target by sender
-    /// index. Each refusal is an `INVALID_INPUT` error; the socket stays
-    /// open.
+    /// index. A malformed or invalid frame is refused with `INVALID_INPUT`;
+    /// an oversized payload is refused with `MESSAGE_TOO_LARGE`. The socket
+    /// stays open.
     ///
     /// A frame with a codec section (#2057) takes the binary lane with its
     /// section, also for `enc=json`: the body is not JSON. The server reads
