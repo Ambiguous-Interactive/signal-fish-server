@@ -199,7 +199,7 @@ Function names are the stable anchors; line numbers are as of the commit that in
 | `PlanFor`                                | `SessionPlanDecision::plan_for` + `host_peers_for` — `src/server/session_policy.rs:409,450`    |
 | `V3Members` delivery gate                | v3 gate in `send_session_plan_to` — `src/server/session_policy.rs:899`                         |
 | `PlansForAll`                            | `send_session_plans_to_members` — `src/server/session_policy.rs:860`                           |
-| `PlanPublication`                        | per-recipient plan batches in `start_game_publication_builder` / `publish_finalized_join_membership` |
+| `PlanPublication`                        | per-recipient plan batches in `StartGamePublisher::builder` / `publish_finalized_join_membership` |
 | `ReplanResult`                           | `replan_host_session` — `src/server/session_policy.rs:793`                                     |
 | `LateJoinResult` (inside `Join`)         | `membership_session_decision` + `publish_finalized_join_membership`                            |
 | `DepartureResult` (inside `Depart`)      | `handle_session_member_departure` — `src/server/session_policy.rs:692`                         |

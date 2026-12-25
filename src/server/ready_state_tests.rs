@@ -3077,6 +3077,179 @@ async fn concurrent_leave_and_start_publish_exact_membership_in_both_orders() {
     }
 }
 
+/// Join and ready three players, end the last one's connection without its
+/// teardown, and start the game up to the refused first attempt.
+async fn start_beside_a_dead_connection() -> (
+    Arc<EnhancedGameServer>,
+    [PlayerId; 3],
+    [mpsc::Receiver<Arc<ServerMessage>>; 2],
+    tokio::task::JoinHandle<()>,
+) {
+    let server = create_test_server().await;
+    let (starter, mut starter_messages) = register_client(&server).await;
+    let (member, mut member_messages) = register_client(&server).await;
+    let (dead, dead_messages) = register_client(&server).await;
+    for (id, name) in [(starter, "Starter"), (member, "Member"), (dead, "Dead")] {
+        server
+            .handle_join_room(
+                &id,
+                "dead-start".into(),
+                Some("DEAD08".into()),
+                name.into(),
+                Some(3),
+                Some(false),
+                None,
+                None,
+                None,
+            )
+            .await;
+    }
+    for id in [starter, member, dead] {
+        server.handle_player_ready(&id).await;
+    }
+    drain_pending(&mut starter_messages);
+    drain_pending(&mut member_messages);
+    drop(dead_messages);
+
+    let room = server.get_client_room(&starter).await.unwrap();
+    let start = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move { server.handle_start_game(&starter).await }
+    });
+    let mut attempted = false;
+    for _ in 0..10_000 {
+        let routed = server
+            .message_coordinator
+            .routed_player_ids(&room)
+            .await
+            .unwrap()
+            .unwrap();
+        if !routed.contains(&dead) {
+            attempted = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(attempted, "the first attempt must find the dead connection");
+    (
+        server,
+        [starter, member, dead],
+        [starter_messages, member_messages],
+        start,
+    )
+}
+
+/// #2165: a player whose connection ends during a start must not cancel the
+/// start for the players that stay.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn start_continues_without_a_member_whose_connection_ends() {
+    let (server, [starter, member, dead], receivers, start) =
+        start_beside_a_dead_connection().await;
+    server.unregister_client(&dead).await;
+    start.await.unwrap();
+
+    let expected = std::collections::BTreeSet::from([starter, member]);
+    for mut messages in receivers {
+        assert!(matches!(
+            recv(&mut messages).await.as_ref(),
+            ServerMessage::PlayerLeft { player_id, .. } if *player_id == dead
+        ));
+        match recv(&mut messages).await.as_ref() {
+            ServerMessage::GameStarting { peer_connections } => assert_eq!(
+                peer_connections
+                    .iter()
+                    .map(|peer| peer.player_id)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected
+            ),
+            other => panic!("expected GameStarting, got {other:?}"),
+        }
+        assert_silent(&mut messages).await;
+    }
+}
+
+/// #2165: each new attempt uses the readiness of that moment, and the room
+/// stays usable between two attempts.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn start_checks_readiness_again_after_a_roster_change() {
+    let (server, [_, member, dead], [mut starter_messages, _member_messages], start) =
+        start_beside_a_dead_connection().await;
+    server.handle_player_ready(&member).await;
+    server.unregister_client(&dead).await;
+    start.await.unwrap();
+
+    expect_lobby_state_changed(&mut starter_messages, false, "the starter").await;
+    assert!(matches!(
+        recv(&mut starter_messages).await.as_ref(),
+        ServerMessage::PlayerLeft { player_id, .. } if *player_id == dead
+    ));
+    assert!(matches!(
+        recv(&mut starter_messages).await.as_ref(),
+        ServerMessage::Error {
+            error_code: Some(ErrorCode::GameStartNotReady),
+            ..
+        }
+    ));
+    assert_silent(&mut starter_messages).await;
+}
+
+/// #2165: a seat that no teardown removes ends the start after a limited time.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn start_gives_up_when_a_dead_member_keeps_its_seat() {
+    let begin = tokio::time::Instant::now();
+    let (_server, _, [mut starter_messages, mut member_messages], start) =
+        start_beside_a_dead_connection().await;
+    start.await.unwrap();
+
+    let limit = crate::websocket::registered_connection_shutdown_settle_timeout();
+    let waited = begin.elapsed();
+    assert!(
+        waited >= limit && waited < limit + Duration::from_secs(1),
+        "the start waited {waited:?}"
+    );
+    assert!(matches!(
+        recv(&mut starter_messages).await.as_ref(),
+        ServerMessage::Error {
+            error_code: Some(ErrorCode::InternalError),
+            ..
+        }
+    ));
+    assert_silent(&mut starter_messages).await;
+    assert_silent(&mut member_messages).await;
+}
+
+/// #2165: a start that waits for the next attempt must not hold up the
+/// teardown of its own socket.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_cancels_a_start_between_two_attempts() {
+    let begin = tokio::time::Instant::now();
+    let (server, [starter, _, _], [mut starter_messages, mut member_messages], start) =
+        start_beside_a_dead_connection().await;
+    server
+        .connection_manager
+        .close_signal_for(&starter)
+        .unwrap()
+        .request_close(crate::coordination::CloseReason::Unregistered);
+    start.await.unwrap();
+
+    assert!(begin.elapsed() < Duration::from_secs(1));
+    let lifecycle = server
+        .connection_manager
+        .client_lifecycle(&starter)
+        .unwrap();
+    drop(
+        timeout(Duration::from_secs(1), lifecycle.lock())
+            .await
+            .expect("the canceled start releases its connection"),
+    );
+    assert_silent(&mut starter_messages).await;
+    assert_silent(&mut member_messages).await;
+}
+
 // The successor may start only after the transfer commits under the room gate.
 #[tokio::test(start_paused = true)]
 async fn concurrent_transfer_and_start_use_committed_authority_in_both_orders() {

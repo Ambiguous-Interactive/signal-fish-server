@@ -52,6 +52,13 @@ pub type StartGamePublicationBuilder = Box<
         + 'static,
 >;
 
+/// The roster changed between the check and the commit of a publication.
+///
+/// Nothing was stored or sent. A new attempt can use the current roster.
+#[derive(Debug, thiserror::Error)]
+#[error("room membership changed before the publication")]
+pub(crate) struct RosterChanged;
+
 impl StartGamePublication {
     fn game_starting_only(
         finalized: &FinalizedRoom,
@@ -1082,9 +1089,7 @@ impl InMemoryRoomOperationCoordinator {
                                                 Ok(false)
                                             }
                                             crate::database::FinalizeRoomGameOutcome::SnapshotChanged => {
-                                                anyhow::bail!(
-                                                    "room state changed while starting the game"
-                                                )
+                                                Err(RosterChanged.into())
                                             }
                                         }
                                     })
@@ -1124,7 +1129,7 @@ impl InMemoryRoomOperationCoordinator {
                                 Ok(false)
                             }
                             RoomMessageTransactionOutcome::RoutingChanged => {
-                                anyhow::bail!("room membership changed while starting the game")
+                                Err(RosterChanged.into())
                             }
                         }
                     })

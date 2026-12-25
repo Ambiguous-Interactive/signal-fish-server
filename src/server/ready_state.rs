@@ -1,13 +1,16 @@
 use crate::coordination::{
     ConnectionCloseSignal, MessageCoordinator, PlayerReadyError, RoomEventMutationGuard,
-    RoomOperationCoordinatorTrait, StartGameOutcome,
+    RoomOperationCoordinatorTrait, RosterChanged, StartGameOutcome,
 };
 use crate::protocol::{ErrorCode, LobbyState, PlayerId, PlayerInfo, Room, RoomId, ServerMessage};
 use std::sync::Arc;
 use tokio::sync::OwnedMutexGuard;
 use tokio::task::{JoinError, JoinHandle};
 
-use super::{connection_manager::ConnectionManager, ClientLifecycle, EnhancedGameServer};
+use super::{
+    connection_manager::ConnectionManager, roster_retry::RosterRetry, ClientLifecycle,
+    EnhancedGameServer,
+};
 
 /// The readiness a room snapshot (`RoomJoined`, `Reconnected`, `SpectatorJoined`)
 /// must report for `room`.
@@ -250,7 +253,8 @@ impl EnhancedGameServer {
     /// room may start. Authorization: a designated authority may start;
     /// otherwise any member may. The coordinator commits `GameStarting`, the
     /// sticky v3 session decision, and all tailored `SessionPlan`s as one
-    /// cancellation-independent exact-membership transaction.
+    /// cancellation-independent exact-membership transaction. If the membership
+    /// changes first, the start is decided again from the current members.
     pub async fn handle_start_game(&self, player_id: &PlayerId) {
         self.handle_start_game_from_lifecycle(player_id, None).await;
     }
@@ -265,7 +269,7 @@ impl EnhancedGameServer {
             return;
         };
         let room_id = self.connection_manager.get_client_room(player_id);
-        let publication = room_id.map(|id| (id, self.start_game_publication_builder(id)));
+        let publisher = room_id.map(|id| self.start_game_publisher(id));
         let room_coordinator = Arc::clone(&self.room_coordinator);
         let connection_manager = Arc::clone(&self.connection_manager);
         let message_coordinator = Arc::clone(&self.message_coordinator);
@@ -277,7 +281,7 @@ impl EnhancedGameServer {
                 return;
             }
             let player_id = &player_id;
-            let Some((room_id, publication)) = publication else {
+            let (Some(room_id), Some(publisher)) = (room_id, publisher) else {
                 source
                     .send_refusal(
                         &connection_manager,
@@ -289,16 +293,30 @@ impl EnhancedGameServer {
                     .await;
                 return;
             };
-            let Some(room_guard) = source
-                .admit_room(message_coordinator.as_ref(), &room_id)
-                .await
-            else {
-                return;
+            let mut retry = RosterRetry::new();
+            let result = loop {
+                let Some(room_guard) = source
+                    .admit_room(message_coordinator.as_ref(), &room_id)
+                    .await
+                else {
+                    return;
+                };
+                let result = room_coordinator
+                    .start_game_under_room_gate(
+                        &room_id,
+                        player_id,
+                        publisher.builder(),
+                        room_guard,
+                    )
+                    .await;
+                let roster_changed = result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<RosterChanged>());
+                if !roster_changed || !retry.wait(&source.close).await {
+                    break result;
+                }
             };
-            let (message, error_code) = match room_coordinator
-                .start_game_under_room_gate(&room_id, player_id, publication, room_guard)
-                .await
-            {
+            let (message, error_code) = match result {
                 Ok(StartGameOutcome::Started(_)) => return,
                 Ok(StartGameOutcome::NotReady) => (
                     "Cannot start the game: every player must be ready first.",
@@ -313,14 +331,8 @@ impl EnhancedGameServer {
                     ErrorCode::InvalidRoomState,
                 ),
                 Err(e) => {
-                    // The only shipped path into this arm is the StartGame CAS
-                    // seeing a membership snapshot change (`SnapshotChanged`) —
-                    // i.e. a `pending_durable_player_detaches` ghost row, which
-                    // requires a storage-backend removal error and is therefore
-                    // structurally unreachable with the shipped in-memory
-                    // storage (the detach backlog repairs it for embedders). A
-                    // coded typed rejection is deferred until an embedder can
-                    // actually reach it (#396 session-193 sweep).
+                    // Storage failed, or a player without a connection kept its
+                    // seat longer than a socket teardown can take.
                     tracing::debug!("Player {:?} attempted to start the game: {}", player_id, e);
                     ("Failed to start the game", ErrorCode::InternalError)
                 }
