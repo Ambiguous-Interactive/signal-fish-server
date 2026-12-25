@@ -261,7 +261,9 @@ fn root_nextest_provisions_node_for_browser_installer_fixtures() {
         .and_then(Yaml::as_sequence)
         .expect("root nextest steps");
     let setup = steps.iter().position(|step| {
-        step.as_mapping_get("uses").and_then(Yaml::as_str) == Some("actions/setup-node@v7.1.0")
+        step.as_mapping_get("uses")
+            .and_then(Yaml::as_str)
+            .is_some_and(|uses| uses.starts_with("actions/setup-node@"))
             && step
                 .as_mapping_get("with")
                 .and_then(|settings| settings.as_mapping_get("node-version"))

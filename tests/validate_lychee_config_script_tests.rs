@@ -77,6 +77,10 @@ fn install_fake_lychee(temp_root: &Path) -> std::path::PathBuf {
 }
 
 fn run_validator_with_config(config: &str) -> (i32, String) {
+    run_validator_with_config_and_env(config, &[])
+}
+
+fn run_validator_with_config_and_env(config: &str, envs: &[(&str, &str)]) -> (i32, String) {
     let temp_root = unique_temp_dir("validate-lychee-config");
     copy_validator_script(temp_root.path());
     write_file(&temp_root.path().join(".lychee.toml"), config);
@@ -91,6 +95,7 @@ fn run_validator_with_config(config: &str) -> (i32, String) {
     let output = bash_command()
         .arg("scripts/validate-lychee-config.sh")
         .env("PATH", path)
+        .envs(envs.iter().copied())
         .current_dir(temp_root.path())
         .output()
         .unwrap_or_else(|e| {
@@ -190,6 +195,29 @@ fn test_validate_lychee_config_accepts_toml_assignment_whitespace_variants() {
             output.contains("max_concurrency is reasonable (16)"),
             "case {name} should parse max_concurrency despite TOML whitespace variants.\nOutput:\n{output}"
         );
+    }
+}
+
+/// #2143: a Windows console uses cp1252, which cannot encode the summary marks.
+#[test]
+fn test_validate_lychee_config_emits_utf8_under_a_narrow_stdout_encoding() {
+    let valid = lychee_config_with_assignments("timeout = 20", "max_concurrency = 10");
+    let long_timeout = lychee_config_with_assignments("timeout = 90", "max_concurrency = 10");
+    let bad_timeout = lychee_config_with_assignments("timeout = \"20\"", "max_concurrency = 10");
+    for (config, expected_code, summary) in [
+        (&valid, 0, "✓ All validations passed"),
+        (&long_timeout, 0, "⚠ Validation passed with 2 warning(s)"),
+        (
+            &bad_timeout,
+            1,
+            "✗ Validation failed with 1 error(s) and 0 warning(s)",
+        ),
+    ] {
+        let (exit_code, output) =
+            run_validator_with_config_and_env(config, &[("PYTHONIOENCODING", "cp1252")]);
+        assert_eq!(exit_code, expected_code, "Output:\n{output}");
+        assert!(output.contains(summary), "Output:\n{output}");
+        assert!(!output.contains("Traceback"), "Output:\n{output}");
     }
 }
 

@@ -21,6 +21,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from types import FrameType
@@ -405,7 +406,20 @@ def _check_exclude_paths(checker: Checker, config: dict[str, Any]) -> None:
             checker.warn(f"Consider excluding: {path}")
 
 
+def configure_stdio() -> None:
+    """Keep UTF-8 diagnostics writable under a narrow console encoding."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (LookupError, ValueError):
+            pass
+
+
 def main() -> int:
+    configure_stdio()
     checker = Checker()
     print("=========================================")
     print("Lychee Configuration Validation")
