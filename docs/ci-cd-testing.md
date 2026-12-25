@@ -770,16 +770,18 @@ red. Both upload actionable diagnostic artifacts.
 
 ### AddressSanitizer Budget
 
-The ASan job runs the root suite and the native library suite under AddressSanitizer. It needs more than 30 minutes on a cold cache.
+The `server` and `native-client` suites run in separate AddressSanitizer jobs, so a failure in one suite does not hide the other. The server suite needs more than 30 minutes on a
+cold cache.
 
-The 2026-11-27 scheduled [run 45926929392](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45926929392) completed in 32m01s:
+The 2026-12-24 [run 51684700939](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/51684700939) still had both suites in one job, with a cold cache. It
+completed in 39.1 minutes:
 
-- Root compile: 6m08s.
-- Root suite: 22m40s.
-- Native suite: 2m15s, 368 passed.
+- Server compile: 6m37s.
+- Server suite: about 28 minutes.
+- Native compile and suite: about 4 minutes, 378 passed.
 
 The old 30-minute limit cancelled the 2026-11-02 [run 41376479803](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/41376479803) at 30m16s. The log shows no
-failed test or sanitizer finding. The native suite had started but did not finish. The 45-minute budget leaves about 13 minutes for runner variance.
+failed test or sanitizer finding. The 45-minute budget leaves about 10 minutes for runner variance in the server suite.
 `test_ci_safety_asan_timeout_covers_measured_job_budget` fails if the budget drops below 40 minutes.
 
 ### Triggers
@@ -806,40 +808,32 @@ covers only its selected tests and interpreted schedules.
 
 ### Miri Lane Budget
 
-The first scheduled cohort with per-test timing was [run 45926929392](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45926929392) on head
-`5b05750ab15cfead8a2f8b4266e173d2b23561b5` (2026-11-27). All twelve lanes passed. This cohort replaces the unrecoverable per-test split from the canceled historical runs; those
-logs predate `--report-time`.
+The 2026-12-24 [run 51684700939](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/51684700939) passed all thirteen lanes. They ran each of the 2,164
+compiled library tests once: 1,527 passed and 637 are ignored under Miri.
 
 | Lane | Test step | Longest test |
 | --- | ---: | ---: |
-| `websocket` | 5m31s | 109.3s |
-| `core` | 10m03s | 284.4s |
-| `ready-state` | 12m00s | 642.1s |
-| `room-service` | 15m07s | 107.3s |
-| `session-policy` | 15m12s | 395.5s |
-| `server` | 15m54s | 105.3s |
-| `server-maintenance` | 16m19s | 201.1s |
-| `server-delivery` | 16m35s | 124.3s |
-| `deadline-scan` | 17m27s | 1,046.9s |
-| `protocol` | 22m26s | 1,303.3s |
-| `coordination` | 28m38s | 736.2s |
-| `remaining` | 37m33s | 330.4s |
+| `coordination` | 7m46s | 209.7s |
+| `protocol` | 8m25s | 266.3s |
+| `ready-state` | 9m38s | 518.3s |
+| `core` | 10m24s | 305.3s |
+| `server-maintenance` | 11m22s | 146.5s |
+| `server` | 11m23s | 81.9s |
+| `websocket` | 13m53s | 219.0s |
+| `server-delivery` | 15m19s | 98.6s |
+| `metrics-security` | 15m28s | 250.2s |
+| `room-service` | 15m35s | 110.0s |
+| `remaining` | 17m29s | 213.8s |
+| `session-policy` | 19m01s | 482.5s |
+| `deadline-scan` | 19m08s | 1,148.4s |
 
-The `remaining` lane was the longest: 37m33s of tests in a 41m50s job, leaving 3m10s under the 45-minute limit. The prior cohort ([run
-45740799990](https://github.com/Ambiguous-Interactive/signal-fish-server/actions/runs/45740799990), head `df203a1e6544f3529289f3a2c6cc6107bfd78d81`) used 39m16s for the same lane.
-Its five slowest tests were:
-
-| Test | Elapsed |
-| --- | ---: |
-| `metrics::tests::test_average_matches_full_metrics_for_all_histogram_states` | 330.4s |
-| `config::security::tests::every_security_config_struct_denies_unknown_fields` | 197.6s |
-| `metrics::tests::operation_latency_range_grows_without_changing_metrics_or_limits` | 190.9s |
-| `config::validation::tests::token_binding_subprotocol_admission_covers_every_byte_class` | 144.5s |
-| `security::connect_token::tests::token_at_the_size_cap_boundary_verifies` | 122.6s |
-
-The 14 `metrics` tests used 10.1 minutes of that lane. They now own a separate `metrics` lane. With the same measurements, `remaining` should use about 27.5 minutes of test step
-and 31.8 minutes of job wall, leaving about 13 minutes. Split a lane before its measured test step exceeds 35 minutes; setup and runner variance use the rest of the 45-minute job
+The same test can take twice as long on a slower runner. Split a lane before its measured test step exceeds 35 minutes; setup and runner variance use the rest of the 45-minute job
 limit.
+
+A test that is slow only because of its data size needs a smaller size under Miri: `if cfg!(miri) { .. } else { .. }`. Keep the full size in native runs, and keep each code path
+in the Miri size. Before issue #2142, two such tests used 2,242s and 1,318s, and the `protocol` lane was cancelled on 16 nights.
+
+Do not put a wall-clock limit around interpreted work. A 5s limit in a relay test failed on most nights, because the interpreter needs 26s to 103s for that test.
 
 ### Miri Provenance Limit
 
@@ -885,7 +879,7 @@ external host starvation can still invalidate a run.
 Output artifacts are uploaded even when either gating analyzer reports a finding:
 
 - `miri-output-<lane>` — Miri analysis output, per-test elapsed time, and the selected-test manifest for each workflow lane
-- `asan-output` — AddressSanitizer analysis output
+- `asan-output-<suite>` — AddressSanitizer analysis output for each suite
 
 Download these from the workflow run's Artifacts section in GitHub Actions.
 

@@ -31,8 +31,9 @@
 #     Exact test paths prevent nested modules from duplicating expensive
 #     work in other lanes. Coordination, session policy, server, WebSocket,
 #     and the remaining modules have separate budgets.
-#   - asan: Runs the full test suite under AddressSanitizer to detect memory
-#     errors such as use-after-free, buffer overflows, and memory leaks
+#   - asan: Runs the full server suite and the native client library suite under
+#     AddressSanitizer, in one job each, to detect memory errors such as
+#     use-after-free, buffer overflows, and memory leaks
 #
 # Nightly Toolchain Strategy:
 #   Miri and AddressSanitizer require nightly Rust because they depend on
@@ -122,10 +123,11 @@ jobs:
     # The scheduled run at bff212da exhausted both 45-minute interpreter lanes.
     # Keep every test, remove substring overlap, and split heavy owners.
     # Run 45926929392 (2026-11-27) passed all twelve lanes. The remaining lane
-    # ran 37m33s of tests in a 41m50s job. Its metrics tests used 10.1 minutes,
-    # so metrics owns its own lane. Split a lane before its measured test step
-    # exceeds 35 minutes; setup and runner variance use the rest of the
-    # 45-minute job limit.
+    # ran 37m33s of tests in a 41m50s job. Its metrics and security tests now
+    # own a separate lane. Split a lane before its measured test step exceeds
+    # 35 minutes; setup and runner variance use the rest of the 45-minute job
+    # limit. A test that uses minutes for its data size alone needs a smaller
+    # size under Miri instead (issue #2142).
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -161,13 +163,14 @@ jobs:
             modules: "server::ready_state_tests"
           - name: websocket
             modules: "websocket"
-          # The two heaviest remaining tests used 330.4s and 190.9s here.
-          - name: metrics
-            modules: "metrics"
+          # Security used 10.4 of the 32.0 minutes of tests in the remaining lane
+          # of run 51489035105.
+          - name: metrics-security
+            modules: "metrics security"
           - name: remaining
             modules:
               "auth config database deadline distributed logging reconnection
-              rate_limit retry security session_records trace_validation wall_time"
+              rate_limit retry session_records trace_validation wall_time"
     env:
       CARGO_TARGET_DIR: target/miri
     steps:
@@ -267,12 +270,21 @@ jobs:
           retention-days: 14
 
   asan:
-    name: AddressSanitizer
+    name: AddressSanitizer (${{ matrix.suite.name }})
     runs-on: ubuntu-latest
     needs: [verified-head-guard]
     if: ${{ !cancelled() && needs.verified-head-guard.outputs.duplicate != 'true' }}
-    # The measured cold server suite used 27 minutes before the native suite.
+    # One job for both suites used 39.1 minutes in run 51684700939.
     timeout-minutes: 45
+    # Separate jobs: a failure in one suite must not hide the other (issue #2142).
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - name: server
+            args: "--all-features"
+          - name: native-client
+            args: "--manifest-path clients/native/Cargo.toml --lib --all-features"
     # Gating: sanitizer/test failures must fail this job and workflow.
     env:
       ASAN_OPTIONS: "detect_odr_violation=0"
@@ -292,6 +304,8 @@ jobs:
           # stable CI caches; the "-v2" epoch busted older caches that predate this split.
           # (trybuild/rust-cache ENOENT noise is handled by dropping `<target>/tests`, not here.)
           prefix-key: "ci-safety-nightly-v2"
+          # The suites build different graphs, so they must not share one entry.
+          key: ${{ matrix.suite.name }}
           workspaces: ". -> target/asan"
           save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
@@ -333,18 +347,13 @@ jobs:
       - name: Run tests with AddressSanitizer
         run: |
           set -euo pipefail
-          echo "Running tests with AddressSanitizer enabled..."
+          echo "Running tests with AddressSanitizer enabled, suite: ${{ matrix.suite.name }}"
           echo "AddressSanitizer detects memory errors: use-after-free, buffer overflow,"
           echo "stack buffer overflow, and memory leaks."
           echo "CARGO_TARGET_DIR: ${CARGO_TARGET_DIR:-<default>}"
           RUSTFLAGS="-Z sanitizer=address" \
             cargo +nightly-2026-08-01 test --locked --target x86_64-unknown-linux-gnu \
-            --all-features --no-fail-fast 2>&1 | tee asan-output.txt
-          RUSTFLAGS="-Z sanitizer=address" \
-            cargo +nightly-2026-08-01 test --locked \
-            --manifest-path clients/native/Cargo.toml \
-            --target x86_64-unknown-linux-gnu --lib --all-features --no-fail-fast \
-            2>&1 | tee -a asan-output.txt
+            ${{ matrix.suite.args }} --no-fail-fast 2>&1 | tee asan-output.txt
           echo "AddressSanitizer analysis complete."
 
       - name: Diagnose AddressSanitizer failures
@@ -353,7 +362,7 @@ jobs:
           set -euo pipefail
           echo "=== ASan diagnostic context ==="
           echo "workflow: ${{ github.workflow }}"
-          echo "job: AddressSanitizer"
+          echo "job: AddressSanitizer (${{ matrix.suite.name }})"
           echo "ref: ${{ github.ref }}"
           echo "sha: ${{ github.sha }}"
           echo "runner: ${RUNNER_OS:-unknown}/${RUNNER_ARCH:-unknown}"
@@ -373,7 +382,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: asan-output
+          name: asan-output-${{ matrix.suite.name }}
           path: asan-output.txt
           retention-days: 14
 

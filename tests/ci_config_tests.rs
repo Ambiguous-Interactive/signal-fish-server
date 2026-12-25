@@ -24312,7 +24312,7 @@ const SAFETY_JOBS: &[(&str, &str, &str)] = &[
     ),
     (
         "asan",
-        "AddressSanitizer",
+        "AddressSanitizer (${{ matrix.suite.name }})",
         "Memory error detection via AddressSanitizer",
     ),
 ];
@@ -24341,11 +24341,10 @@ fn test_ci_safety_workflow_has_required_jobs() {
 
 #[test]
 fn test_ci_safety_asan_timeout_covers_measured_job_budget() {
-    // The 2026-11-27 scheduled job took 32m01s: root compile 6m08s, root suite
-    // 22m40s, and native suite 2m15s (368 passed). The historical 30-minute
-    // budget cancelled run 41376479803 at 30m16s before its native suite
-    // completed (issue #1363). Keep enough headroom for runner variance.
-    const MEASURED_JOB_MINUTES: i64 = 32;
+    // The server suite used about 35 minutes of the 2026-12-24 run 51684700939,
+    // with a cold cache. The historical 30-minute budget cancelled run
+    // 41376479803 at 30m16s (issue #1363). Keep headroom for runner variance.
+    const MEASURED_JOB_MINUTES: i64 = 35;
     const MINIMUM_BUDGET_MINUTES: i64 = 40;
 
     let root = repo_root();
@@ -24365,9 +24364,9 @@ fn test_ci_safety_asan_timeout_covers_measured_job_budget() {
     assert!(
         timeout >= MINIMUM_BUDGET_MINUTES,
         "asan timeout-minutes must stay at or above {MINIMUM_BUDGET_MINUTES} \
-         minutes: the measured job used {MEASURED_JOB_MINUTES} minutes, and the \
-         historical 30-minute budget cancelled run 41376479803 at 30m16s before \
-         the native suite completed. See issue #1363."
+         minutes: the measured server suite used {MEASURED_JOB_MINUTES} minutes, \
+         and the historical 30-minute budget cancelled run 41376479803 at \
+         30m16s. See issue #1363."
     );
 }
 
@@ -24579,7 +24578,7 @@ fn test_ci_safety_miri_lane_filters_cover_every_library_module() {
                 "server::message_coordinator_tests",
             ],
         ),
-        ("metrics", vec!["metrics"]),
+        ("metrics-security", vec!["metrics", "security"]),
     ] {
         let matching: Vec<_> = lanes
             .iter()
@@ -25181,9 +25180,10 @@ fn test_ci_safety_keeps_full_miri_and_asan_coverage() {
         "python3 scripts/run-miri-lane.py --toolchain nightly-2026-08-01",
         "Run tests with AddressSanitizer",
         "cargo +nightly-2026-08-01 test --locked --target x86_64-unknown-linux-gnu",
-        "--all-features --no-fail-fast 2>&1 | tee asan-output.txt",
-        "--manifest-path clients/native/Cargo.toml",
-        "--target x86_64-unknown-linux-gnu --lib --all-features --no-fail-fast",
+        "${{ matrix.suite.args }} --no-fail-fast 2>&1 | tee asan-output.txt",
+        "args: \"--all-features\"",
+        "args: \"--manifest-path clients/native/Cargo.toml --lib --all-features\"",
+        "key: ${{ matrix.suite.name }}",
     ] {
         assert!(
             content_live.contains(required),
@@ -25236,7 +25236,10 @@ fn test_ci_safety_workflow_uploads_artifacts() {
             "name: miri-output-${{ matrix.lane.name }}",
             "per-lane Miri analysis output",
         ),
-        ("name: asan-output", "AddressSanitizer analysis output"),
+        (
+            "name: asan-output-${{ matrix.suite.name }}",
+            "per-suite AddressSanitizer analysis output",
+        ),
     ];
 
     let mut missing = Vec::new();
@@ -25317,7 +25320,7 @@ fn test_ci_safety_workflow_artifact_uploads_always_run() {
     assert!(
         upload_count >= 2,
         "Expected at least 2 upload-artifact steps in ci-safety.yml \
-         (per-lane miri-output-* and asan-output), found {upload_count}."
+         (per-lane miri-output-* and per-suite asan-output-*), found {upload_count}."
     );
 
     if !missing_always.is_empty() {

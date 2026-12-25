@@ -338,7 +338,10 @@ mod tests {
     /// Compare room admission against canonical caseless matching across both paths.
     #[test]
     fn name_comparison_matches_canonical_keys_for_ascii_and_unicode_rooms() {
+        // Miri took 22 minutes for every pair with all of ASCII. It checks the
+        // edges of each ASCII letter and digit range.
         let mut names: Vec<String> = (0_u8..=127)
+            .filter(|byte| !cfg!(miri) || b"\0/09:@AZ[`az{\x7f".contains(byte))
             .map(|byte| char::from(byte).to_string())
             .collect();
         names.extend(
@@ -375,7 +378,11 @@ mod tests {
             ]
             .map(str::to_owned),
         );
-        for member in &names {
+        let keys: Vec<_> = names
+            .iter()
+            .map(|name| canonical_player_name_key(name))
+            .collect();
+        for (member, member_key) in names.iter().zip(&keys) {
             let id = PlayerId::from_u128(1);
             let mut players = HashMap::from([(
                 id,
@@ -394,12 +401,10 @@ mod tests {
                     game_data_format: None,
                 },
             )]);
-            for candidate in &names {
-                let collision =
-                    canonical_player_name_key(member) == canonical_player_name_key(candidate);
+            for (candidate, candidate_key) in names.iter().zip(&keys) {
                 assert_eq!(
                     validate_player_name_uniqueness(candidate, &players).is_err(),
-                    collision,
+                    member_key == candidate_key,
                     "member={member:?} candidate={candidate:?}"
                 );
             }
