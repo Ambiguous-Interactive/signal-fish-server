@@ -19,7 +19,7 @@ description: >-
   `.github/workflows/mutation.yml`
 - **A PR adds or changes mutation-scoped production code** — the mutant count
   drifts and `test_mutation_total_mutants_constant_matches_list` fails the
-  ubuntu nextest lane (see [Count Drift on a PR](#6-count-drift-on-a-pr))
+  `Repository Checks` job (see [Count Drift on a PR](#6-count-drift-on-a-pr))
 
 ---
 
@@ -119,8 +119,8 @@ All levers are centralised in `scripts/run-mutants.sh` so CI and local runs matc
 7. **Shard count sized for serial execution.** `--in-place` runs each shard's
    mutants SERIALLY (one source tree, no `-j`). Measured CI shard 22, the worst
    12-mutant shard, took 310.12s (25.843s/mutant). Adding ~10% headroom and
-   rounding up gives a 29s/mutant budget. The current **67** shards cover 661
-   mutants at ceil(661/67) = 10/shard × 29s = 290s/shard; `timeout-minutes:
+   rounding up gives a 29s/mutant budget. The current **67** shards cover 662
+   mutants at ceil(662/67) = 10/shard × 29s = 290s/shard; `timeout-minutes:
    10`. **Rule:**
    when the mutant count or per-mutant cost changes, re-size N so each serial
    shard still finishes under the 5-minute target with measured headroom.
@@ -195,7 +195,7 @@ change them once in the script (or the toml) so every runner stays in lockstep.
 
 ## 6. Count Drift on a PR
 
-The measured inventory is enforced on every ubuntu PR nextest lane (CI
+The `Repository Checks` job enforces the measured inventory on every PR (CI
 preinstalls `cargo-mutants` there), so a production-code change that adds,
 removes, or reshapes scoped function bodies fails fast — in the PR that caused
 it, not in the scheduled mutation run.
