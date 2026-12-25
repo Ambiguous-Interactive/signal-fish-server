@@ -10576,7 +10576,11 @@ fn test_versioned_action_uses_ignore_the_exact_version() {
         ("run: echo actions/upload-artifact@v7.0.2", 0),
         ("", 0),
     ] {
-        assert_eq!(count_versioned_action_uses(line, action), expected, "{line:?}");
+        assert_eq!(
+            count_versioned_action_uses(line, action),
+            expected,
+            "{line:?}"
+        );
     }
     let two = "- uses: actions/upload-artifact@v7.0.2\n  uses: actions/upload-artifact@v7.1.0\n";
     assert_eq!(count_versioned_action_uses(two, action), 2);
