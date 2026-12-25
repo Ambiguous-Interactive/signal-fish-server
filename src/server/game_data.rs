@@ -411,41 +411,48 @@ impl EnhancedGameServer {
             return;
         }
 
-        // Optional text-lane ceiling (issue #634): a configured
-        // `security.max_game_data_bytes.json` bounds the sender-controlled
-        // payload bytes (the same `charged_len` measure the relay budgets
-        // charge: the length as sent on the fast path, the canonical JSON
-        // length on the typed path) before anything is charged or fanned out. Absent knob keeps
-        // the frame cap as the only limit, byte-identical to the pre-#634
-        // behavior. Rejected frames charge no budget and relay nothing; like
-        // delivery-class rejections, the router has already recorded client
-        // liveness before dispatch (a pre-existing lane shape).
-        // The measure is memoized: computed only when a
-        // consumer needs it (the cap or the relay-byte charge), at most once
+        // Text-lane ceiling (#634, #2170): the configured
+        // `security.max_game_data_bytes.json` cap, else `security.max_message_size`,
+        // bounds the sender-controlled payload bytes (the same `charged_len`
+        // measure the relay budgets charge: the length as sent on the fast path,
+        // the canonical JSON length on the typed path) before anything is charged
+        // or fanned out. Ordinary text WebSocket frames already pass the
+        // receive-loop `max_message_size` check; compact `enc=json` frames and
+        // internal text relays meet this effective cap here. Rejected frames
+        // charge no budget and relay nothing; like delivery-class rejections,
+        // the router has already recorded client liveness before dispatch (a
+        // pre-existing lane shape). The measure is memoized: computed only when
+        // a consumer needs it (the cap or the relay-byte charge), at most once
         // per frame.
         let mut payload_bytes_cache: Option<usize> = None;
         let mut payload_bytes = || *payload_bytes_cache.get_or_insert_with(|| data.charged_len());
-        if let Some(cap) = self
+        let configured_cap = self
             .config
             .max_game_data_bytes
             .as_ref()
-            .and_then(|limits| limits.cap_for(GameDataEncoding::Json))
-        {
-            if payload_bytes() > cap {
-                let _ = self
-                    .send_error_to_player_for_source(
-                        player_id,
-                        format!(
-                            "JSON game data is {} bytes; the maximum allowed for \
-                             the json encoding is {cap} bytes",
-                            payload_bytes()
-                        ),
-                        Some(ErrorCode::MessageTooLarge),
-                        source_lifecycle.as_ref(),
-                    )
-                    .await;
-                return;
-            }
+            .and_then(|limits| limits.cap_for(GameDataEncoding::Json));
+        let cap = configured_cap.unwrap_or(self.config.max_message_size);
+        if payload_bytes() > cap {
+            let message = match configured_cap {
+                Some(_) => format!(
+                    "JSON game data is {} bytes; the maximum allowed for \
+                     the json encoding is {cap} bytes",
+                    payload_bytes()
+                ),
+                None => format!(
+                    "JSON game data is {} bytes; the maximum allowed is {cap} bytes",
+                    payload_bytes()
+                ),
+            };
+            let _ = self
+                .send_error_to_player_for_source(
+                    player_id,
+                    message,
+                    Some(ErrorCode::MessageTooLarge),
+                    source_lifecycle.as_ref(),
+                )
+                .await;
+            return;
         }
 
         // Hold the source gate from room lookup through stamp/enqueue:

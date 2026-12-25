@@ -133,7 +133,7 @@ On a connection without token binding, the server relays the inner `data` byte f
 needs `type` before `data` in the message, and no object in the payload can repeat a key. In every other case the server relays the value in serde_json's form: sorted keys, no
 whitespace, and numbers as serde_json writes them (for example, `1E+2` becomes `100.0`). On a connection without token binding, a payload object that repeats a key keeps each key
 once, with its last value. A token-bound connection refuses a message that repeats a key anywhere (`INVALID_INPUT`). The JSON payload cap (`security.max_game_data_bytes.json`) and
-the relay byte budgets charge the length of the payload that the server relays.
+the relay byte budgets charge the length of the payload that the server relays. Without that configured cap, `security.max_message_size` bounds the payload.
 
 An object key that starts with `$serde_json::private::` is reserved. The server refuses a message that has such a key at any depth in a `GameData` payload, a `Signal` payload,
 or the `data` of a `custom` `connection_info`, with an `INVALID_INPUT` error. The connection stays open. A Rust client that uses serde_json's `raw_value` feature reads the
@@ -785,7 +785,8 @@ class = 00 reliable | 01 latest (a key follows) | 10 volatile | 11 refused
 repeated object key is refused. The server relays it as text game data, so other recipients get it as a text `GameData` with its class. Other payloads take the binary lane with
 their class. An addressed frame needs `addressed_binary_game_data`. A compact connection can address in every format, JSON too, and an addressed `enc=json` payload passes the same
 JSON check. The target eligibility rules of addressed binary data apply. The server refuses a malformed frame, an `enc` mismatch, a refused JSON payload, and a retired or unknown
-`target_index` with an `INVALID_INPUT` error. The connection stays open.
+`target_index` with an `INVALID_INPUT` error. A payload over the effective JSON cap (`security.max_game_data_bytes.json`, else `security.max_message_size`) is refused with
+`MESSAGE_TOO_LARGE`. The connection stays open.
 
 **Binary classes.** A compact binary payload keeps its class and key on every route. A v3 JSON fallback echoes `class` and `key`, as a text relay does. A v3 binary-map recipient
 in the payload's own format gets the payload as `reliable`, because its frame has no class field. Classified binary data counts in `DeliveryReport` like classified text data.

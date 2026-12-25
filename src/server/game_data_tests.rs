@@ -2881,6 +2881,176 @@ mod admission_and_budget {
             Ok(None) => panic!("peer channel closed while checking for silence"),
         }
     }
+
+    fn json_payload_of_len(len: usize) -> String {
+        const PREFIX: &str = "{\"d\":\"";
+        const SUFFIX: &str = "\"}";
+        let fill = len - PREFIX.len() - SUFFIX.len();
+        format!("{PREFIX}{}{SUFFIX}", "x".repeat(fill))
+    }
+
+    async fn relay_compact_json(
+        server: &Arc<EnhancedGameServer>,
+        sender: &PlayerId,
+        payload: &str,
+    ) {
+        use crate::protocol::compact::{encode_compact_client_frame, CompactClientFrame};
+        let mut wire = Vec::new();
+        encode_compact_client_frame(
+            &CompactClientFrame::Broadcast {
+                encoding: GameDataEncoding::Json,
+                delivery: crate::protocol::compact::CompactDelivery::Reliable,
+                codec: None,
+                payload: payload.as_bytes(),
+            },
+            &mut wire,
+        )
+        .expect("compact frame encodes");
+        let lifecycle = server
+            .connection_manager
+            .client_lifecycle(sender)
+            .expect("sender lifecycle");
+        server
+            .handle_compact_game_data_frame_from_lifecycle(sender, Bytes::from(wire), lifecycle)
+            .await;
+    }
+
+    /// #2170: a compact JSON frame over the effective JSON cap is refused
+    /// with `MESSAGE_TOO_LARGE`, charges no relay budget, and relays nothing.
+    /// The effective cap is `security.max_game_data_bytes.json` when set,
+    /// otherwise `security.max_message_size`. A payload exactly at the cap
+    /// still relays byte for byte.
+    #[tokio::test(start_paused = true)]
+    async fn compact_json_size_ceiling_bounds_the_text_lane() {
+        struct Case {
+            name: &'static str,
+            max_message_size: usize,
+            limits: Option<crate::config::GameDataBytesLimits>,
+            cap: usize,
+        }
+
+        let cases = [
+            Case {
+                name: "absent max_game_data_bytes falls back to max_message_size",
+                max_message_size: 512,
+                limits: None,
+                cap: 512,
+            },
+            Case {
+                name: "configured json cap wins",
+                max_message_size: 512,
+                limits: Some(crate::config::GameDataBytesLimits {
+                    json: Some(64),
+                    ..Default::default()
+                }),
+                cap: 64,
+            },
+            Case {
+                name: "missing json key falls back to max_message_size",
+                max_message_size: 512,
+                limits: Some(crate::config::GameDataBytesLimits {
+                    message_pack: Some(32),
+                    ..Default::default()
+                }),
+                cap: 512,
+            },
+        ];
+
+        for case in cases {
+            let server = server_with_config(|config| {
+                config.max_message_size = case.max_message_size;
+                config.max_signal_bytes = case.max_message_size;
+                config.max_connection_info_bytes = case.max_message_size;
+                config.max_game_data_bytes = case.limits;
+            })
+            .await;
+            let (sender, mut sender_rx) = register_client(&server).await;
+            let (peer, mut peer_rx) = register_client(&server).await;
+            let room_id = join_shared_room(
+                &server,
+                vec![(&sender, &mut sender_rx), (&peer, &mut peer_rx)],
+            )
+            .await;
+            for player in [&sender, &peer] {
+                server.set_client_protocol(
+                    player,
+                    crate::server::NegotiatedProtocol {
+                        version: 3,
+                        ..crate::server::NegotiatedProtocol::default()
+                    },
+                );
+            }
+            server.set_client_compact_game_data(&sender, true);
+
+            let at_cap = json_payload_of_len(case.cap);
+            relay_compact_json(&server, &sender, &at_cap).await;
+            match recv(&mut peer_rx).await.as_ref() {
+                ServerMessage::GameDataRaw { data, .. } => {
+                    assert_eq!(
+                        data.get(),
+                        at_cap.as_str(),
+                        "{}: a payload at the cap must relay byte for byte",
+                        case.name
+                    );
+                }
+                other => panic!(
+                    "{}: expected relayed JSON game data, got {other:?}",
+                    case.name
+                ),
+            }
+            assert!(
+                matches!(peer_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "{}: one compact frame must relay once",
+                case.name
+            );
+            assert!(
+                matches!(sender_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "{}: accepted compact JSON must send no error",
+                case.name
+            );
+            let snapshot = server.metrics().snapshot().await;
+            assert_eq!(
+                snapshot.players.relay_bytes_total, case.cap as u64,
+                "{}: accepted compact JSON charges its relayed payload bytes",
+                case.name
+            );
+
+            let oversized = json_payload_of_len(case.cap + 1);
+            relay_compact_json(&server, &sender, &oversized).await;
+            if let Ok(message) = peer_rx.try_recv() {
+                panic!(
+                    "{}: oversized compact JSON must not relay, got {message:?}",
+                    case.name
+                );
+            }
+            expect_error(recv(&mut sender_rx).await, ErrorCode::MessageTooLarge);
+            let snapshot = server.metrics().snapshot().await;
+            assert_eq!(
+                snapshot.players.relay_bytes_total, case.cap as u64,
+                "{}: refused compact JSON must charge no relay budget",
+                case.name
+            );
+            // Charge the rest of each window budget: any charge from the
+            // refused frame would overflow these windows.
+            server
+                .rate_limiter
+                .check_relay_bytes(
+                    &sender,
+                    server.config.rate_limit_config.max_relay_bytes - case.cap as u64,
+                    None,
+                )
+                .await
+                .expect("refused compact JSON leaves the sender budget intact");
+            server
+                .rate_limiter
+                .check_room_relay_bytes(
+                    &room_id,
+                    server.config.rate_limit_config.max_room_relay_bytes - case.cap as u64,
+                )
+                .await
+                .expect("refused compact JSON leaves the room budget intact");
+        }
+    }
 }
 
 mod json_size_tests {
