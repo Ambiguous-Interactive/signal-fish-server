@@ -2505,7 +2505,15 @@ fn tls_client_config(path: &std::path::Path) -> Result<rustls::ClientConfig, Str
             path.display()
         ));
     }
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    // Offer the groups and the key share (the first group) of browsers and
+    // OpenSSL. The rustls default is a P-384 share.
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    #[allow(deprecated)] // ring is the provider that the server uses.
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: vec![X25519, SECP256R1, SECP384R1],
+        ..rustls::crypto::ring::default_provider()
+    };
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("TLS client protocol versions: {error}"))
         .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())

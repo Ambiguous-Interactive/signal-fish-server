@@ -344,17 +344,39 @@ fn build_server_config(tls: &TlsServerConfig) -> Result<RustlsServerConfig> {
 #[cfg(feature = "tls")]
 fn crypto_provider(choice: TlsCryptoProvider) -> Result<CryptoProvider> {
     match choice {
-        TlsCryptoProvider::Ring => Ok(rustls::crypto::ring::default_provider()),
+        TlsCryptoProvider::Ring => Ok(ring_provider()),
         TlsCryptoProvider::AwsLcRs => aws_lc_rs_provider(),
     }
 }
 
-/// aws-lc-rs with ring's cipher suites and key exchange groups, in ring's
-/// order. #2041 compares the providers' code, not the negotiated parameters:
-/// the aws-lc-rs defaults would also offer X25519MLKEM768 key exchange.
+/// ring with X25519 and P-256 key exchange.
+///
+/// P-384 is left out on purpose. From 0.23.49, a rustls server that offers
+/// P-384 chooses it for each client that lists it. Browsers and OpenSSL list
+/// it, but send an X25519 key share, so each connection would take one more
+/// round trip and a slower key exchange. TLS 1.3 clients must support P-256.
+///
+/// rustls deprecates ring because it has no post-quantum key exchange.
+/// aws-lc-rs does not build for each published target, and #2041 measured
+/// fewer games per server with it.
+#[cfg(feature = "tls")]
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> CryptoProvider {
+    use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+
+    CryptoProvider {
+        kx_groups: vec![X25519, SECP256R1],
+        ..rustls::crypto::ring::default_provider()
+    }
+}
+
+/// aws-lc-rs with [`ring_provider`]'s cipher suites and key exchange groups,
+/// in the same order. #2041 compares the providers' code, not the negotiated
+/// parameters: the aws-lc-rs defaults would also offer X25519MLKEM768 key
+/// exchange.
 #[cfg(feature = "tls-aws-lc-rs")]
 fn aws_lc_rs_provider() -> Result<CryptoProvider> {
-    let ring = rustls::crypto::ring::default_provider();
+    let ring = ring_provider();
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     let cipher_suites = ring
         .cipher_suites
@@ -488,7 +510,7 @@ mod tests {
     #[cfg(feature = "tls-aws-lc-rs")]
     #[test]
     fn aws_lc_rs_offers_ring_suites_and_groups_in_ring_order() {
-        let ring = rustls::crypto::ring::default_provider();
+        let ring = super::ring_provider();
         let aws = super::aws_lc_rs_provider().expect("aws-lc-rs has every ring parameter");
         let suites = |provider: &rustls::crypto::CryptoProvider| {
             provider

@@ -16,7 +16,7 @@ fn fixture(name: &str) -> String {
 fn server_config() -> Arc<ServerConfig> {
     let chain = vec![CertificateDer::from_pem_file(fixture("server-cert.pem")).unwrap()];
     let key = PrivateKeyDer::from_pem_file(fixture("server-key.pem")).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::security::tls::ring_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -34,7 +34,7 @@ fn client_config(trusted: bool) -> Arc<ClientConfig> {
             .add(CertificateDer::from_pem_file(fixture("cert.pem")).unwrap())
             .unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::security::tls::ring_provider());
     Arc::new(
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -377,7 +377,7 @@ async fn mixed_record_sizes_in_one_flight_arrive_whole() {
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn the_client_certificate_reaches_the_stream() {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::security::tls::ring_provider());
     let mut client_roots = RootCertStore::empty();
     client_roots
         .add(CertificateDer::from_pem_file(fixture("cert.pem")).unwrap())
@@ -592,7 +592,7 @@ async fn a_certificate_chain_larger_than_one_read_reaches_the_client() {
     let root = CertificateDer::from_pem_file(fixture("cert.pem")).unwrap();
     let mut chain = vec![CertificateDer::from_pem_file(fixture("server-cert.pem")).unwrap()];
     chain.extend(std::iter::repeat_n(root, 6));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::security::tls::ring_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

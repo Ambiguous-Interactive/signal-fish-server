@@ -97,16 +97,22 @@ fn server_tls(provider: TlsCryptoProvider) -> (tempfile::TempDir, TlsServerConfi
     (workdir, tls)
 }
 
+/// What a finished handshake negotiated.
+#[derive(Debug, PartialEq)]
+struct Negotiated {
+    protocol: Option<rustls::ProtocolVersion>,
+    suite: Option<rustls::CipherSuite>,
+    group: Option<rustls::NamedGroup>,
+    kind: Option<rustls::HandshakeKind>,
+}
+
 /// Runs a full in-memory handshake against the server configuration with a
-/// ring client that trusts the fixture CA, and returns the negotiated
-/// protocol, cipher suite and key exchange group.
+/// ring client that trusts the fixture CA and offers `groups` in this order.
+/// The client sends a key share for the first group.
 fn handshake(
     server: std::sync::Arc<rustls::ServerConfig>,
-) -> (
-    Option<rustls::ProtocolVersion>,
-    Option<rustls::CipherSuite>,
-    Option<rustls::NamedGroup>,
-) {
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> Result<Negotiated, rustls::Error> {
     use rustls_pki_types::{pem::PemObject, CertificateDer, ServerName};
     use std::sync::Arc;
 
@@ -114,13 +120,16 @@ fn handshake(
     roots
         .add(CertificateDer::from_pem_slice(include_bytes!("fixtures/tls/cert.pem")).unwrap())
         .unwrap();
-    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    #[allow(deprecated)] // ring is the provider that the server uses.
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..rustls::crypto::ring::default_provider()
+    };
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let mut client = rustls::ClientConnection::new(
         Arc::new(client_config),
         ServerName::try_from("localhost").unwrap(),
@@ -140,7 +149,7 @@ fn handshake(
         while !reader.is_empty() {
             server.read_tls(&mut reader).unwrap();
         }
-        server.process_new_packets().unwrap();
+        server.process_new_packets()?;
         let mut wire = Vec::new();
         while server.wants_write() {
             server.write_tls(&mut wire).unwrap();
@@ -149,15 +158,63 @@ fn handshake(
         while !reader.is_empty() {
             client.read_tls(&mut reader).unwrap();
         }
-        client.process_new_packets().unwrap();
+        client.process_new_packets()?;
     }
-    (
-        server.protocol_version(),
-        server.negotiated_cipher_suite().map(|suite| suite.suite()),
-        server
+    Ok(Negotiated {
+        protocol: server.protocol_version(),
+        suite: server.negotiated_cipher_suite().map(|suite| suite.suite()),
+        group: server
             .negotiated_key_exchange_group()
             .map(|group| group.name()),
-    )
+        kind: server.handshake_kind(),
+    })
+}
+
+/// A client that sends an X25519 or P-256 key share connects in one round
+/// trip, also when it lists P-384. rustls 0.23.49 servers prefer P-384 to the
+/// share that the client sent, which costs one more round trip and a slower
+/// key exchange for each connection.
+#[test]
+fn a_client_with_an_x25519_or_p256_share_needs_no_second_round_trip() {
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    use rustls::{HandshakeKind, NamedGroup};
+
+    let (_workdir, tls) = server_tls(TlsCryptoProvider::Ring);
+    let server = build_rustls_config(&tls).expect("ring builds").get_inner();
+    for (client, groups, group, kind) in [
+        (
+            "browsers and OpenSSL",
+            &[X25519, SECP256R1, SECP384R1][..],
+            NamedGroup::X25519,
+            HandshakeKind::Full,
+        ),
+        (
+            "P-256 first",
+            &[SECP256R1, X25519, SECP384R1],
+            NamedGroup::secp256r1,
+            HandshakeKind::Full,
+        ),
+        (
+            "NIST curves only",
+            &[SECP256R1, SECP384R1],
+            NamedGroup::secp256r1,
+            HandshakeKind::Full,
+        ),
+        (
+            "rustls 0.23.49 defaults",
+            &[SECP384R1, X25519, SECP256R1],
+            NamedGroup::X25519,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+    ] {
+        let negotiated = handshake(server.clone(), groups).expect(client);
+        assert_eq!(
+            (negotiated.group, negotiated.kind),
+            (Some(group), Some(kind)),
+            "{client}"
+        );
+    }
+    handshake(server, &[SECP384R1]).expect_err("the server does not offer P-384");
 }
 
 /// #2041: an aws-lc-rs server negotiates exactly what a ring server does.
@@ -178,8 +235,9 @@ fn aws_lc_rs_server_negotiates_the_same_parameters_as_ring() {
             used.contains(key_provider),
             "{provider}: key provider {used}"
         );
-        let result = handshake(server);
-        assert!(result.0.is_some() && result.1.is_some() && result.2.is_some());
+        let groups = rustls::crypto::ring::ALL_KX_GROUPS;
+        let result = handshake(server, groups).expect("the handshake finishes");
+        assert!(result.protocol.is_some() && result.suite.is_some() && result.group.is_some());
         negotiated.push(result);
     }
     assert_eq!(negotiated[0], negotiated[1]);
@@ -199,6 +257,9 @@ fn aws_lc_rs_is_refused_without_its_cargo_feature() {
 
     let (_workdir, tls) = server_tls(TlsCryptoProvider::Ring);
     let server = build_rustls_config(&tls).expect("ring builds").get_inner();
-    let (protocol, suite, group) = handshake(server);
-    assert!(protocol.is_some() && suite.is_some() && group.is_some());
+    let groups = rustls::crypto::ring::ALL_KX_GROUPS;
+    let negotiated = handshake(server, groups).expect("the handshake finishes");
+    assert!(
+        negotiated.protocol.is_some() && negotiated.suite.is_some() && negotiated.group.is_some()
+    );
 }
