@@ -952,10 +952,10 @@ impl EnhancedGameServer {
                         &should_commit,
                         created_room.then_some(&self.shutdown_drain_commit_gate),
                         created_room.then(|| self.shutdown_drain_receiver()),
-                        Box::new(move |routed_player_ids| {
+                        Box::new(move |seated_player_ids| {
                             Box::pin(async move {
-                                let routed_player_ids =
-                                    super::signaling::sorted_routed_player_ids(routed_player_ids);
+                                let seated_player_ids =
+                                    super::signaling::sorted_routed_player_ids(seated_player_ids);
                                 let current_room = Arc::new(
                                     server
                                         .database
@@ -980,7 +980,7 @@ impl EnhancedGameServer {
                                         )
                                     })?;
                                 current_players.retain(|player| {
-                                    routed_player_ids.binary_search(&player.id).is_ok()
+                                    seated_player_ids.binary_search(&player.id).is_ok()
                                 });
                                 if !current_players
                                     .iter()

@@ -5096,23 +5096,23 @@ impl InMemoryMessageCoordinator {
         // Reconnect uses this to fetch replay after every older same-room
         // broadcast has either recorded or skipped its event, and before any
         // newer same-room broadcast can snapshot this restored socket as live.
-        let mut routed_players: Vec<PlayerId> = {
+        // A failed delivery can remove only the `local_clients` handle. That
+        // player keeps its seat until its departure sends `PlayerLeft`, so the
+        // baseline must list it, or that `PlayerLeft` names an unknown player.
+        let mut seated_players: Vec<PlayerId> = {
             let room_players = self.room_players.read().await;
-            let clients = self.local_clients.read().await;
             room_players
                 .get(&room_id)
                 .into_iter()
                 .flat_map(|players| players.iter().copied())
-                .filter(|routed_player| {
-                    clients.contains_key(routed_player) && !self.is_spectator_route(routed_player)
-                })
+                .filter(|seated_player| !self.is_spectator_route(seated_player))
                 .collect()
         };
-        if !spectator && !routed_players.contains(&player_id) {
-            routed_players.push(player_id);
+        if !spectator && !seated_players.contains(&player_id) {
+            seated_players.push(player_id);
         }
-        routed_players.sort_unstable();
-        let message = match build_message(routed_players).await {
+        seated_players.sort_unstable();
+        let message = match build_message(seated_players).await {
             Ok(message) => message,
             // Dropping the guard here accounts the reserved attempt: the
             // baseline build failed after the capacity was reserved.

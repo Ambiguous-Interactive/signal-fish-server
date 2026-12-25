@@ -9261,6 +9261,79 @@ async fn reconnect_routing_retry_applies_changed_survivor_capabilities() {
     }
 }
 
+/// A reconnect baseline lists a seated player whose route was pruned (#2163).
+/// That player gets no plan, so it must not count as a mixed-path member.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn reconnect_plan_ignores_a_seated_player_whose_route_was_pruned() {
+    let coordinator = Arc::new(InMemoryMessageCoordinator::new());
+    let server = super::room_service_tests::create_test_server_with_message_coordinator_and_lock(
+        ServerConfig::default(),
+        coordinator.clone(),
+        Arc::new(InMemoryDistributedLock::new()),
+        Arc::new(InMemoryDatabase::new()),
+    )
+    .await;
+    let mut fixture = setup_mesh_reconnect_with_ready(&server, 16, 16, true, false, 3).await;
+    let (pruned, _pruned_rx) = register_client(&server).await;
+    server.set_client_protocol(&pruned, v3_relay_only());
+    assert!(server
+        .database
+        .add_player_to_room(&fixture.room_id, player_info(pruned, "pruned"))
+        .await
+        .unwrap());
+    server
+        .connection_manager
+        .assign_client_to_room(&pruned, fixture.room_id)
+        .await;
+    assert!(coordinator
+        .local_clients
+        .write()
+        .await
+        .remove(&pruned)
+        .is_some());
+
+    assert!(
+        server
+            .handle_reconnect(
+                &fixture.current,
+                &fixture.reconnecting,
+                &fixture.room_id,
+                &fixture.token,
+            )
+            .await
+    );
+    let baseline = recv(&mut fixture.current_rx).await;
+    let ServerMessage::Reconnected(baseline) = baseline.as_ref() else {
+        panic!("expected Reconnected, got {baseline:?}");
+    };
+    assert!(baseline
+        .current_players
+        .iter()
+        .any(|player| player.id == pruned));
+    let plan = recv(&mut fixture.current_rx).await;
+    let ServerMessage::SessionPlan(plan) = plan.as_ref() else {
+        panic!("expected SessionPlan, got {plan:?}");
+    };
+    assert_eq!(
+        plan.peers
+            .iter()
+            .map(|peer| peer.player_id)
+            .collect::<Vec<_>>(),
+        [fixture.existing]
+    );
+    assert_eq!(
+        server
+            .metrics
+            .snapshot()
+            .await
+            .transport
+            .mixed_path_members_observed,
+        0,
+        "no live member lacks the plan's transport"
+    );
+}
+
 /// Preserve complete opaque signals and generations at the canonical byte boundary.
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]

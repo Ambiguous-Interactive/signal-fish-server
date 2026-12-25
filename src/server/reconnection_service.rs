@@ -1879,9 +1879,9 @@ impl EnhancedGameServer {
                 &should_commit,
                 Some(&self.shutdown_drain_commit_gate),
                 Some(self.shutdown_drain_receiver()),
-                Box::new(move |routed_player_ids| {
+                Box::new(move |seated_player_ids| {
                     Box::pin(async move {
-                        let routed_player_ids = sorted_routed_player_ids(routed_player_ids);
+                        let seated_player_ids = sorted_routed_player_ids(seated_player_ids);
                         let current_room = Arc::new(
                             server
                                 .database
@@ -1904,7 +1904,7 @@ impl EnhancedGameServer {
                                 )
                             })?;
                         response_players
-                            .retain(|player| routed_player_ids.binary_search(&player.id).is_ok());
+                            .retain(|player| seated_player_ids.binary_search(&player.id).is_ok());
                         if !response_players
                             .iter()
                             .any(|player| player.id == response_player_id)
@@ -2423,6 +2423,20 @@ impl EnhancedGameServer {
                     };
                     let reconnect_player_snapshot = player.as_deref();
                     let mut live_members = server_for_publication.session_members_from_selection(publication_players);
+                    // The baseline also lists a seated player whose route was
+                    // pruned. That player gets no plan, so leave it out of the
+                    // first decision. The retry below handles a pruned actor.
+                    if let Ok(Some(routed)) = server_for_publication
+                        .message_coordinator
+                        .routed_player_ids(&room_id_for_publication)
+                        .await
+                    {
+                        let routed = sorted_routed_player_ids(routed);
+                        live_members.retain(|player| {
+                            player.player_id == reconnect_player_for_publication
+                                || routed.binary_search(&player.player_id).is_ok()
+                        });
+                    }
                     let mut attempts_remaining = live_members.len().saturating_add(1);
                     // Mixed-path membership is a fact about the room snapshot
                     // this publication resolved, not about its delivery
