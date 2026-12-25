@@ -228,6 +228,9 @@ context in a job-level `if:` — a per-leg guard there is a workflow startup fai
 and `CI / Nextest (macos-latest)` check names keep existing (produced by the cron) and stay in the repository-owned stable naming contract. The `quick-check` fail-fast gate runs on
 every event — including the schedule — because the cross-OS cron legs depend on its fail-closed result.
 
+`Scheduled Run Report` runs each day. It keeps one open issue for each scheduled workflow that fails on `main`, and closes the issue when a scheduled run passes. It finds the
+workflows by their `cron:` line.
+
 **Tests that enforce this:** `test_ci_windows_and_macos_lanes_run_only_on_the_daily_cron`, `test_ci_schedule_only_runs_security_jobs`,
 `test_ci_workflow_matrix_os_values_match_constant`, and `test_ci_quick_check_gate_guards_expensive_jobs`.
 

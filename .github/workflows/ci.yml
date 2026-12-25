@@ -152,6 +152,8 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_ci_cohort.py
       - name: Check weekly release controls
         run: python3 -m unittest discover -s scripts -p test_weekly_release.py
+      - name: Check scheduled run report controls
+        run: python3 -m unittest discover -s scripts -p test_report_scheduled_runs.py
       - name: Check bounded command supervision controls
         run: python3 -m unittest discover -s scripts -p test_run_bounded_command.py
       - name: Check Dockerfile portability controls
