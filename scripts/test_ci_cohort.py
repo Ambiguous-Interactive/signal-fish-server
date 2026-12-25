@@ -80,6 +80,7 @@ class SelectionTests(unittest.TestCase):
                 command = json.loads(output.call_args.args[0])
                 self.assertNotIn("--lib", command)
                 self.assertNotIn("--test", command)
+                self.assertIn("--no-fail-fast", command)
         manifest = cohort.tomllib.loads((cohort.ROOT / "Cargo.toml").read_text())
         self.assertIn("capacity_runner", {target["name"] for target in manifest["test"]})
 

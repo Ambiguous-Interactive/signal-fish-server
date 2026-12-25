@@ -6492,16 +6492,14 @@ mod session_poll_tests {
         }
     }
 
-    /// #2015: peers bind their round-robin source address before they
-    /// connect, so several addresses multiply the ephemeral-port range.
-    #[tokio::test]
-    async fn dialer_binds_each_peer_to_its_round_robin_source_address() {
+    /// #2015: peers take their source addresses in round-robin order (no dial).
+    #[test]
+    fn dialer_assigns_source_addresses_in_round_robin_order() {
         let sources: Vec<std::net::IpAddr> =
             vec!["127.0.0.2".parse().unwrap(), "127.0.0.3".parse().unwrap()];
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dialer = Dialer {
             sources: Arc::from(sources.clone()),
-            ..Dialer::plain(format!("ws://{}/", listener.local_addr().unwrap()))
+            ..Dialer::plain("")
         };
         // Peer index = room * players_per_room + player.
         assert_eq!(dialer.source_for(0, 0, 4), sources.first().copied());
@@ -6513,17 +6511,47 @@ mod session_poll_tests {
             ..dialer.clone()
         };
         assert_eq!(unbound.source_for(5, 1, 4), None);
-        for source in &sources {
+    }
+
+    /// #2015: a peer binds its source address before it connects, so several
+    /// addresses multiply the ephemeral-port range. macOS gives the loopback
+    /// interface only `127.0.0.1` (#2143), so it has no second address to bind.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn dial_binds_the_requested_source_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dialer = Dialer::plain(format!("ws://{}/", listener.local_addr().unwrap()));
+        for source in ["127.0.0.2", "127.0.0.3"] {
+            let source: std::net::IpAddr = source.parse().unwrap();
             let accepting = async {
-                let (stream, peer) = listener.accept().await.unwrap();
-                let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                (socket, peer)
+                let (stream, peer) = listener.accept().await.map_err(|error| error.to_string())?;
+                let socket = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok((socket, peer))
             };
-            let (dialed, (_socket, peer)) =
-                tokio::join!(dial(&dialer, Some(*source), None, None), accepting);
-            dialed.unwrap();
-            assert_eq!(peer.ip(), *source);
+            // A failed dial must end the test: no connection arrives to accept.
+            let (_dialed, (_socket, peer)) =
+                tokio::try_join!(dial(&dialer, Some(source), None, None), accepting).unwrap();
+            assert_eq!(peer.ip(), source);
         }
+    }
+
+    /// #2143: a source address that the host does not have fails the dial at
+    /// once, on every host.
+    #[tokio::test]
+    async fn dial_reports_an_unavailable_source_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dialer = Dialer::plain(format!("ws://{}/", listener.local_addr().unwrap()));
+        // TEST-NET-1 (RFC 5737) is never a host address.
+        let source: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let bind_error = std::net::TcpListener::bind((source, 0)).unwrap_err();
+        let failure = dial(&dialer, Some(source), None, None).await.unwrap_err();
+        // A dial that did not bind would time out in the upgrade instead.
+        assert!(
+            failure.ends_with(&format!("IO error: {bind_error}")),
+            "{failure}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -6825,6 +6853,15 @@ mod session_poll_tests {
                         ice_servers: Vec::new(),
                         reconnection_token: None,
                     }));
+                    // Reply late from an OS thread. The paused clock does not
+                    // see this wait, so a clock that is free to advance jumps
+                    // to the step timeout (#2143: macOS loopback did this).
+                    let (send_reply, reply) = tokio::sync::oneshot::channel();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        let _ = send_reply.send(());
+                    });
+                    let _ = reply.await;
                     let _ = socket
                         .send(Message::Text(
                             serde_json::to_string(&joined).unwrap().into(),
@@ -6859,7 +6896,7 @@ mod session_poll_tests {
                 .is_none(),
             "the stalled upgrade must not complete"
         );
-        accepted.notified().await;
+        poll_without_clock_advance(accepted.notified()).await;
         tokio::time::advance(HARD_DEADLINE_MARGIN).await;
         let failure = reconnect.await.unwrap_err();
         assert!(failure.contains("websocket_upgrade"), "{failure}");
@@ -6883,21 +6920,14 @@ mod session_poll_tests {
                 .is_none(),
             "the delayed upgrade must still be pending"
         );
-        accepted.notified().await;
-        tokio::time::advance(Duration::from_secs(6)).await;
-        let (_sink, _rx, _player, _tails, _senders) = reconnect
+        poll_without_clock_advance(accepted.notified()).await;
+        let slow_upgrade = Duration::from_secs(6);
+        assert!(slow_upgrade > HARD_DEADLINE_MARGIN);
+        tokio::time::advance(slow_upgrade).await;
+        let (_sink, _rx, _player, _tails, _senders) = poll_without_clock_advance(reconnect)
             .await
             .expect("the hard deadline admits the full reconnect sequence");
-        // The paused clock can auto-advance through unrelated timers while the
-        // real socket work runs, so the exact 6 s advance is not portable. The
-        // contract is the lower boundary: the rejoin must outlive the old
-        // five-second drain margin. A successful reconnect already proves the
-        // hard-deadline upper bound.
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed > HARD_DEADLINE_MARGIN,
-            "the rejoin must outlive the old drain margin: {elapsed:?}"
-        );
+        assert_eq!(started.elapsed(), slow_upgrade);
         abort_and_join(vec![server]).await.unwrap();
     }
 

@@ -385,9 +385,10 @@ pub(crate) fn same_room_registration_keeps_membership_storage() {
     use signal_fish_server::coordination::{ClientDeliveryHandle, ConnectionCloseSignal};
     allocation_harness::block_on(async {
         allocation_harness::warm_current_thread_runtime().await;
-        // Each transient player gate initializes a native semaphore mutex.
-        // macOS allocates its backing storage on first use; measure that cost
-        // separately, as room_event_admission_cost does for its fresh lane.
+        // Each transient player gate initializes two native mutexes: one in its
+        // semaphore and one for its route snapshot (#2017). macOS allocates
+        // their backing storage on first use; measure that cost separately, as
+        // room_event_admission_cost does for its fresh lane.
         let native_lock = std::sync::Mutex::new(());
         let lock_region = stats_alloc::Region::new(ALLOCATOR);
         drop(native_lock.lock().unwrap());
@@ -438,7 +439,7 @@ pub(crate) fn same_room_registration_keeps_membership_storage() {
                 Some(vec![player])
             );
             assert!(
-                stats.allocations <= 3 + native_lock_initialization.allocations,
+                stats.allocations <= 3 + 2 * native_lock_initialization.allocations,
                 "same-room replacement rebuilt membership storage: {stats:?}"
             );
         }

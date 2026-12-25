@@ -125,6 +125,10 @@ def main():
             command += ["--lib", "--bin", "signal-fish-server"]
             for target in runtime_targets():
                 command += ["--test", target]
+        else:
+            # A deep run is the only macOS and Windows test run of the day, so
+            # one failure must not hide the others (#2143).
+            command.append("--no-fail-fast")
         if args.dry_run:
             print(json.dumps(command))
         else:
