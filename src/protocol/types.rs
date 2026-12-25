@@ -362,6 +362,19 @@ pub struct PlayerInfo {
     pub region_id: String,
 }
 
+impl PlayerInfo {
+    /// Clear the fields that describe one connection of this player. The
+    /// server fills them from the live connection for each recipient that
+    /// reads them, so stored state must never supply them (#2167).
+    pub(crate) fn clear_connection_fields(&mut self) {
+        self.epoch = None;
+        self.seq = None;
+        self.sender_index = None;
+        self.game_data_codecs = None;
+        self.game_data_format = None;
+    }
+}
+
 /// Information about a spectator watching a room
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpectatorInfo {

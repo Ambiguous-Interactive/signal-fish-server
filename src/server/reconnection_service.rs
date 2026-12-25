@@ -1923,9 +1923,7 @@ impl EnhancedGameServer {
                             &ready_players,
                         );
                         for player in &mut response_players {
-                            player.epoch = None;
-                            player.seq = None;
-                            player.sender_index = None;
+                            player.clear_connection_fields();
                         }
 
                         recovery_for_baseline

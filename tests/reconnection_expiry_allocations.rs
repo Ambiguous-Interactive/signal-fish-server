@@ -176,9 +176,16 @@ async fn claimed_disconnect_skips_retained_metadata_copies() {
             .unwrap();
         assert_eq!(retry.disconnected.last_epoch, 7);
         assert!(retry.disconnected.was_authority);
+        // `last_epoch` keeps the epoch. The record holds no other field of the
+        // old connection (#2167).
+        let retained = PlayerInfo {
+            epoch: None,
+            seq: None,
+            ..info
+        };
         assert_eq!(
             serde_json::to_value(retry.disconnected.player_info.as_ref().unwrap()).unwrap(),
-            serde_json::to_value(&info).unwrap()
+            serde_json::to_value(&retained).unwrap()
         );
         assert!(manager.complete_claimed_reconnection(&retry).await);
         assert_eq!(
