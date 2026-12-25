@@ -35,6 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fail with an error, although all players that stayed in the room were ready (#2165).
 - A room snapshot no longer has `game_data_codecs` and `game_data_format` for a client that did not negotiate codecs. Before, protocol v2 and v3 clients could get these
   fields for a player that reconnected after its connection failed during a join (#2167).
+- Token-bound JSON and binary frames now verify their signature over the exact payload bytes. Before, a proof fingerprint could absorb a suffix of the payload in
+  non-fingerprint mode, so the server accepted a modified payload (#2169).
 
 ## [0.17.0] - 2026-12-20
 

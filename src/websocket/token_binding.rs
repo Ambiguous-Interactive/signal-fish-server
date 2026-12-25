@@ -1048,6 +1048,42 @@ mod tests {
         );
     }
 
+    /// In non-fingerprint mode, the signed payload must be exactly the
+    /// payload bytes. Moving a suffix of the payload into the proof's
+    /// optional fingerprint must not keep the same HMAC valid.
+    #[test]
+    fn token_binding_does_not_accept_a_payload_suffix_moved_into_the_fingerprint() {
+        let secret: Arc<[u8]> = Arc::from([9_u8; 32]);
+        let handshake = handshake_with_secret(Arc::clone(&secret), false, None);
+        let payload = b"AAAA".to_vec();
+        let original = TokenBoundBinaryFrame {
+            token_binding: proof(
+                secret.as_ref(),
+                TOKEN_BINDING_BINARY_DOMAIN,
+                &payload,
+                1,
+                None,
+            ),
+            payload,
+        };
+        let mut tampered = original.clone();
+        tampered.token_binding.fingerprint = Some("A".to_string());
+        tampered.payload.truncate(3);
+        let encoded = rmp_serde::to_vec_named(&tampered).expect("encode tampered envelope");
+        assert!(matches!(
+            parse_binary_message(&encoded, &handshake),
+            Err(TokenBindingViolation::Verification(
+                TokenBindingError::InvalidSignature
+            ))
+        ));
+        let original_encoded =
+            rmp_serde::to_vec_named(&original).expect("encode original envelope");
+        assert_eq!(
+            parse_binary_message(&original_encoded, &handshake).expect("original still verifies"),
+            b"AAAA"
+        );
+    }
+
     #[test]
     fn token_binding_binary_cross_language_golden_is_stable() {
         fn decode_hex(raw: &str) -> Vec<u8> {

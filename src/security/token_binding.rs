@@ -230,7 +230,7 @@ impl ActiveTokenBinding {
         if proof.scheme != self.scheme {
             return Err(TokenBindingError::UnsupportedScheme(proof.scheme));
         }
-        if self.require_fingerprint {
+        let fingerprint = if self.require_fingerprint {
             let expected = fingerprint.ok_or(TokenBindingError::MissingServerFingerprint)?;
             let provided = proof
                 .fingerprint
@@ -239,7 +239,11 @@ impl ActiveTokenBinding {
             if !super::constant_time_eq(expected, provided) {
                 return Err(TokenBindingError::FingerprintMismatch);
             }
-        }
+            // Only the server-verified certificate identity may extend the MAC.
+            Some(expected)
+        } else {
+            None
+        };
 
         let mut expected_sequence = self
             .expected_sequence
@@ -256,7 +260,7 @@ impl ActiveTokenBinding {
             });
         }
 
-        verify_hmac(self.secret(), domain, payload, proof)?;
+        verify_hmac(self.secret(), domain, payload, proof, fingerprint)?;
         *expected_sequence = expected_sequence
             .checked_add(1)
             .ok_or(TokenBindingError::SequenceExhausted)?;
@@ -302,6 +306,7 @@ fn verify_hmac(
     domain: &[u8],
     payload: &[u8],
     proof: &TokenBindingProof,
+    fingerprint: Option<&str>,
 ) -> Result<(), TokenBindingError> {
     type HmacSha256 = Hmac<Sha256>;
     let mut mac =
@@ -309,7 +314,7 @@ fn verify_hmac(
     mac.update(domain);
     mac.update(&proof.sequence.to_be_bytes());
     mac.update(payload);
-    if let Some(fingerprint) = proof.fingerprint.as_deref() {
+    if let Some(fingerprint) = fingerprint {
         mac.update(fingerprint.as_bytes());
     }
     let signature = BASE64_STANDARD
