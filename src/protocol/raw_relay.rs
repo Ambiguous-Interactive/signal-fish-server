@@ -31,7 +31,7 @@
 //! - An array envelope, and a tag that is not a JSON string.
 //! - Any other message type.
 //! - A payload object key that starts with `$serde_json::private::`, such as
-//!   the raw-value token (#1960).
+//!   the raw-value token. The typed parse refuses it (#1960).
 //! - A payload object that repeats a key, also when the two spellings differ
 //!   only in escapes. The typed `Value` decode keeps the last value, so the
 //!   relay sends the key once. Sent as received, the repeated key would make
@@ -48,6 +48,7 @@ use serde_json::value::RawValue;
 
 use super::delivery::DeliveryClass;
 use super::messages::deserialize_present_optional;
+use super::relay_value::refuse_private_key;
 use super::types::{PlayerId, SessionGeneration};
 
 /// Container levels that a relayed payload can nest.
@@ -55,12 +56,6 @@ use super::types::{PlayerId, SessionGeneration};
 /// serde_json refuses the 128th open container, so a document holds at most
 /// 127. The envelope object and the content object use two of them.
 const PAYLOAD_MAX_DEPTH: u8 = 125;
-
-/// The prefix of every serde_json private key. With the `raw_value` feature,
-/// the `Value` decode reads `$serde_json::private::RawValue` as embedded
-/// JSON. Other features (`arbitrary_precision`) read more of these keys
-/// specially, so the fast path refuses all of them.
-const SERDE_JSON_PRIVATE_KEY_PREFIX: &str = "$serde_json::private::";
 
 /// The number of keys that the payload check compares on the stack for each
 /// object, before it moves the object's keys to a heap stack (#1929).
@@ -546,10 +541,8 @@ where
     E::custom("the payload repeats an object key")
 }
 
-/// Check one payload object key and return it decoded. The typed `Value`
-/// decode reads the raw-value token key as embedded JSON with its own rules,
-/// so the fast path refuses that key, and every other serde_json private key,
-/// anywhere.
+/// Check one payload object key and return it decoded. The typed parse
+/// refuses every serde_json private key (#1960), so the fast path does too.
 struct PayloadKey;
 
 impl<'de> DeserializeSeed<'de> for PayloadKey {
@@ -560,18 +553,6 @@ impl<'de> DeserializeSeed<'de> for PayloadKey {
         D: Deserializer<'de>,
     {
         deserializer.deserialize_str(self)
-    }
-}
-
-impl PayloadKey {
-    fn check<E>(key: &str) -> Result<(), E>
-    where
-        E: de::Error,
-    {
-        if key.starts_with(SERDE_JSON_PRIVATE_KEY_PREFIX) {
-            return Err(E::custom("the payload uses a serde_json private key"));
-        }
-        Ok(())
     }
 }
 
@@ -587,7 +568,7 @@ impl<'de> Visitor<'de> for PayloadKey {
     where
         E: de::Error,
     {
-        Self::check(key)?;
+        refuse_private_key(key)?;
         Ok(Cow::Borrowed(key))
     }
 
@@ -596,7 +577,7 @@ impl<'de> Visitor<'de> for PayloadKey {
     where
         E: de::Error,
     {
-        Self::check(key)?;
+        refuse_private_key(key)?;
         Ok(Cow::Owned(key.to_owned()))
     }
 }
@@ -987,11 +968,12 @@ mod tests {
                 r#"{"type":"AuthorityRequest","data":{"become_authority":true}}"#.to_owned(),
                 true,
             ),
-            // The typed parse reads the token's string as embedded JSON.
-            (game_data(&token_payload), true),
-            (game_data(&late_token_payload), true),
-            (game_data(r#"{"$serde_json::private::Number":"1"}"#), true),
             // Rejected by the typed parse too.
+            (game_data(&token_payload), false),
+            (game_data(&late_token_payload), false),
+            (signal(&token_payload), false),
+            (signal(&late_token_payload), false),
+            (game_data(r#"{"$serde_json::private::Number":"1"}"#), false),
             (
                 game_data(&format!(
                     r#"{{"x":{{"{SERDE_JSON_RAW_VALUE_TOKEN}":"1e400"}}}}"#
@@ -1060,16 +1042,6 @@ mod tests {
                 "typed parse result for {frame}"
             );
         }
-    }
-
-    /// The typed `Value` decode reads the raw-value token key as embedded
-    /// JSON. This pins that behavior and the token text, which the fast path
-    /// refuses.
-    #[test]
-    fn serde_json_value_decode_reads_the_raw_value_token() {
-        let embedded = format!(r#"{{"{SERDE_JSON_RAW_VALUE_TOKEN}":"[1]"}}"#);
-        let value: Value = serde_json::from_str(&embedded).expect("token object decodes");
-        assert_eq!(value, serde_json::json!([1]));
     }
 
     fn nested(kind: char, depth: usize) -> String {
@@ -1365,9 +1337,7 @@ mod tests {
         )
             .prop_flat_map(
                 |(payload, class, key, to, generation, unknown, duplicate)| {
-                    let payload_private = payload.iter().any(|text| {
-                        text.contains(SERDE_JSON_PRIVATE_KEY_PREFIX) || repeats_a_key(text)
-                    });
+                    let payload_repeats_a_key = payload.iter().any(|text| repeats_a_key(text));
                     let mut members: Vec<(String, String)> = Vec::new();
                     for text in payload {
                         members.push(("data".to_owned(), text.clone()));
@@ -1385,7 +1355,7 @@ mod tests {
                             members.push(first);
                         }
                     }
-                    (Just(members).prop_shuffle(), Just(payload_private))
+                    (Just(members).prop_shuffle(), Just(payload_repeats_a_key))
                 },
             )
     }
@@ -1422,7 +1392,7 @@ mod tests {
             .prop_map(
                 |(
                     tag,
-                    (members, payload_private),
+                    (members, payload_repeats_a_key),
                     type_first,
                     content_array,
                     duplicate,
@@ -1455,7 +1425,7 @@ mod tests {
                         keys.extend(first);
                     }
                     let text = format!("{space}{}{space}", object(keys, space));
-                    let complete = type_first && tag.is_relay_string() && !payload_private;
+                    let complete = type_first && tag.is_relay_string() && !payload_repeats_a_key;
                     Frame { text, complete }
                 },
             )
@@ -1466,7 +1436,7 @@ mod tests {
 
         /// Each fast-path result has the typed parse's meaning. For a frame
         /// with `type` first, a string relay tag, object content, and no
-        /// raw-value token, the fast path accepts exactly what the typed
+        /// repeated payload key, the fast path accepts exactly what the typed
         /// parse accepts.
         #[test]
         #[cfg_attr(miri, ignore)]

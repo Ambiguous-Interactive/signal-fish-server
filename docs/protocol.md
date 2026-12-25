@@ -129,11 +129,15 @@ Send arbitrary game data to other players in the room.
 
 The outer `data` is the serde content tag. The inner `data` is the variant field and can be any JSON value (object, array, scalar, or null).
 
-On a connection without token binding, the server relays the inner `data` byte for byte as the client sent it: key order, whitespace, and number spelling do not change. This
-path needs `type` before `data` in the message, no object in the payload can repeat a key, and no payload key can start with `$serde_json::private::`. In every other case
-the server relays the value in serde_json's form: sorted keys, no whitespace, and numbers as serde_json writes them (for example, `1E+2` becomes `100.0`). On a connection
-without token binding, a payload object that repeats a key keeps each key once, with its last value. A token-bound connection refuses a message that repeats a key anywhere
-(`INVALID_INPUT`). The JSON payload cap (`security.max_game_data_bytes.json`) and the relay byte budgets charge the length of the payload that the server relays.
+On a connection without token binding, the server relays the inner `data` byte for byte as the client sent it: key order, whitespace, and number spelling do not change. This path
+needs `type` before `data` in the message, and no object in the payload can repeat a key. In every other case the server relays the value in serde_json's form: sorted keys, no
+whitespace, and numbers as serde_json writes them (for example, `1E+2` becomes `100.0`). On a connection without token binding, a payload object that repeats a key keeps each key
+once, with its last value. A token-bound connection refuses a message that repeats a key anywhere (`INVALID_INPUT`). The JSON payload cap (`security.max_game_data_bytes.json`) and
+the relay byte budgets charge the length of the payload that the server relays.
+
+An object key that starts with `$serde_json::private::` is reserved. The server refuses a message that has such a key at any depth in a `GameData` payload, a `Signal` payload,
+or the `data` of a `custom` `connection_info`, with an `INVALID_INPUT` error. The connection stays open. A Rust client that uses serde_json's `raw_value` feature reads the
+text of such a key as embedded JSON, so it could decode a value that the sender did not send.
 
 Omitting delivery metadata selects the reliable relay-floor behavior used by protocol v2. A negotiated-v3 client may instead classify JSON `GameData`:
 
@@ -683,7 +687,8 @@ MessagePack map:
 For a recipient whose negotiated format differs, the server attempts a JSON `GameData` fallback by decoding JSON or MessagePack payload bytes. The opaque `rkyv` and `protobuf`
 encodings cannot be converted without their application schema: the recipient instead gets an `unsupported_format` DeliveryReport followed by `UNSUPPORTED_GAME_DATA_FORMAT` (or
 just the legacy error on v2). Deployments advertise `message_pack` by default and `rkyv`/`protobuf` only behind their opt-in knobs (issue #627). The uniform v3 envelope still
-covers every internal binary encoding so no v3 binary delivery can lose its sender identity or accountability stamp.
+covers every internal binary encoding so no v3 binary delivery can lose its sender identity or accountability stamp. A JSON or MessagePack payload that has a reserved
+`$serde_json::private::` object key, or that does not decode, also gets no JSON fallback and is reported in the same way.
 
 `from_player` is the UUID's canonical 16-octet sequence, in network byte order; it is not the UTF-8 bytes of the hyphenated UUID string. Decoders must require a MessagePack binary
 value of exactly 16 bytes and render those bytes as the usual lowercase hyphenated UUID for application-facing identifiers.

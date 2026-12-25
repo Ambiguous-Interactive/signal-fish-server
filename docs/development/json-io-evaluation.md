@@ -881,8 +881,8 @@ part has no CPU measurement.
     embedded JSON. 1.0.157 refuses a second embedded layer (#1958). The
     fast path refuses every `$serde_json::private::` key at any position
     inside the relay payload. Like the typed parse, it skips unknown
-    envelope and content fields without that check. #1960 tracks refusing
-    the raw-value key on the typed path too.
+    envelope and content fields without that check. Since #1960, the typed
+    parse refuses these keys too.
   - 1.0.157 also scans each borrowed `RawValue` once more when it creates
     it. So the fast path scans the payload three times: the skip, that
     check, and the payload check. Part 2 measures the cost per size.

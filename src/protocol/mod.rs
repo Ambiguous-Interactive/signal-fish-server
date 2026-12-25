@@ -10,6 +10,7 @@ pub mod messages;
 /// production caller.
 #[doc(hidden)]
 pub mod raw_relay;
+pub(crate) mod relay_value;
 pub mod room_codes;
 pub mod room_state;
 pub mod types;

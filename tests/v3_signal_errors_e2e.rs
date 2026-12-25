@@ -36,6 +36,7 @@ mod websocket_test_helpers;
 
 use std::sync::Arc;
 
+use futures_util::SinkExt;
 use serde_json::json;
 use signal_fish_server::config::AppRegistrationEntry;
 use signal_fish_server::protocol::{
@@ -45,6 +46,7 @@ use signal_fish_server::server::{EnhancedGameServer, ServerConfig};
 use signal_fish_server::websocket::{create_router, websocket_route_v3};
 use test_helpers::{test_protocol_config, test_server_config, RunningTestServer};
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use v3_conformance_helpers::{send, SERVER_MESSAGE_TIMEOUT};
 use websocket_test_helpers::{
     expect_no_server_message_within, next_matching_server_message_within, WsStream,
@@ -438,6 +440,57 @@ async fn signal_size_boundary_at_cap_relays_just_over_rejects() {
         expect_no_relayed_signal(&mut peer2, "over-cap target").await;
         running_server.shutdown().await;
     }
+}
+
+/// A relayed payload with a serde_json private key is refused as an invalid
+/// message, with the key first or later in its object (#1960). The recipient
+/// gets nothing, and the sender's connection stays usable.
+#[tokio::test]
+async fn text_payloads_with_a_serde_json_private_key_are_refused_and_not_relayed() {
+    let running_server = start_server().await;
+    let (mut peer1, peer1_id, mut peer2, peer2_id) = webrtc_pair(running_server.addr()).await;
+
+    for payload in [
+        r#"{"$serde_json::private::RawValue":"[1]"}"#,
+        r#"{"a":1,"$serde_json::private::RawValue":"[1]"}"#,
+        r#"{"a":1,"$serde_json::private::RawValue":"not json"}"#,
+    ] {
+        let generation = uuid::Uuid::nil();
+        for frame in [
+            format!(r#"{{"type":"GameData","data":{{"data":{payload}}}}}"#),
+            format!(
+                r#"{{"type":"Signal","data":{{"to":"{peer2_id}","generation":"{generation}","signal":{payload}}}}}"#
+            ),
+        ] {
+            peer1
+                .send(Message::Text(frame.clone().into()))
+                .await
+                .expect("send the frame");
+            expect_signal_error(&mut peer1, &frame, ErrorCode::InvalidInput).await;
+        }
+    }
+
+    // The next relayed message is the valid signal, so no refused payload was
+    // relayed before it.
+    let valid = json!({ "Offer": "after-the-refusals" });
+    send_signal(&mut peer1, peer2_id, valid.clone()).await;
+    next_matching_server_message_within(
+        &mut peer2,
+        SERVER_MESSAGE_TIMEOUT,
+        "the valid signal",
+        |message| match message {
+            ServerMessage::Signal { from, signal, .. } => {
+                assert_eq!((from, &signal), (peer1_id, &valid));
+                Some(())
+            }
+            ServerMessage::GameData { .. } | ServerMessage::Error { .. } => {
+                panic!("a refused payload must not reach the recipient: {message:?}")
+            }
+            _ => None,
+        },
+    )
+    .await;
+    running_server.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
