@@ -1735,7 +1735,8 @@ The session-transition operation is available to any routed seated member (v3 on
   unchanged. The server publishes one fresh per-recipient `SessionPlan` generation with reciprocal offerers, stores the mesh plan as the sticky decision, and keeps relay delivery
   available during negotiation. The requester receives `SessionPromoted { generation }`. A refusal leaves the relay session unchanged and uses `ROOM_SESSION_INCOMPATIBLE` for an
   incapable seat, `INVALID_ROOM_STATE` for a non-finalized, already-upgraded, or mesh-forbidden room, or `UNSUPPORTED_TRANSPORT` when WebRTC is disabled. Concurrent or duplicate
-  requests serialize on the room event gate; after one succeeds, the stored mesh plan makes every later request fail with `INVALID_ROOM_STATE`.
+  requests serialize on the room event gate; after one succeeds, the stored mesh plan makes every later request fail with `INVALID_ROOM_STATE`. If the roster changes during the
+  promotion, the server tries again with the current seats; `INVALID_ROOM_STATE` with a "retry" reason means that the roster did not settle in time.
 
 Join-password fields also exist outside the capability envelope: `JoinRoom.password` and `JoinAsSpectator.password` are optional on both the legacy top-level commands and their
 correlated forms, so a pre-capability client can still present the password of a room an authority sealed. A password presented to an open room is refused with `PASSWORD_REQUIRED`

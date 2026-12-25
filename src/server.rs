@@ -439,6 +439,7 @@ mod room_service;
 #[cfg(test)]
 #[cfg(signal_fish_repository_tests)]
 mod room_service_tests;
+mod roster_retry;
 mod session_policy;
 #[cfg(test)]
 #[cfg(signal_fish_repository_tests)]
@@ -889,7 +890,7 @@ pub mod allocation_benchmark {
         server: &super::EnhancedGameServer,
         room: crate::protocol::RoomId,
     ) -> crate::coordination::StartGamePublicationBuilder {
-        server.start_game_publication_builder(room)
+        server.start_game_publisher(room).builder()
     }
 
     /// Publish a captured finalized baseline through the production refresh and fallback path.

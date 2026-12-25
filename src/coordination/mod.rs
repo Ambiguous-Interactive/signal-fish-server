@@ -25,6 +25,7 @@ pub mod allocation_benchmark {
 }
 
 // Re-export public types
+pub(crate) use room_coordinator::RosterChanged;
 pub use room_coordinator::{
     FinalizedRoom, InMemoryRoomOperationCoordinator, PlayerReadyError,
     RoomOperationCoordinatorTrait, StartGameOutcome, StartGamePublication,

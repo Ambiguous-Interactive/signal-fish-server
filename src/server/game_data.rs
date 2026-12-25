@@ -13,6 +13,7 @@ use std::sync::Arc;
 #[cfg(all(test, signal_fish_repository_tests))]
 use std::sync::LazyLock;
 
+use super::roster_retry::RosterRetry;
 use super::signaling::canonical_json_len;
 use super::{ClientLifecycle, EnhancedGameServer};
 /// Pause a relay at a budget wait (#686), before the close/stamp fence (#826),
@@ -114,7 +115,7 @@ impl EnhancedGameServer {
     async fn provide_connection_info_owned(
         &self,
         player_id: &PlayerId,
-        connection_info: crate::protocol::ConnectionInfo,
+        mut connection_info: crate::protocol::ConnectionInfo,
         lifecycle: Arc<ClientLifecycle>,
         source_close: ConnectionCloseSignal,
     ) {
@@ -164,82 +165,96 @@ impl EnhancedGameServer {
             return;
         };
 
-        // Admission only reads state. A closing source can release its
-        // lifecycle here, before a write or Direct plan publication starts.
-        let Some((room_event_guard, route)) = source_close
-            .while_open(async {
-                let guard = self
-                    .message_coordinator
-                    .lock_room_event_mutation(&room_id)
+        let mut retry = RosterRetry::new();
+        let (room_event_guard, route) = loop {
+            // Admission only reads state. A closing source can release its
+            // lifecycle here, before a write or Direct plan publication starts.
+            let Some((room_event_guard, route)) = source_close
+                .while_open(async {
+                    let guard = self
+                        .message_coordinator
+                        .lock_room_event_mutation(&room_id)
+                        .await;
+                    let route = self
+                        .message_coordinator
+                        .lease_room_member_route(&room_id, player_id)
+                        .await;
+                    (guard, route)
+                })
+                .await
+            else {
+                return;
+            };
+            if source_close.requested_reason().is_some() {
+                return;
+            }
+            let route = match route {
+                Ok(route) => route,
+                Err(error) => {
+                    drop(room_event_guard);
+                    tracing::warn!(%player_id, %room_id, %error, "Failed to check peer metadata route");
+                    self.send_error_to_player_on_socket(
+                        player_id,
+                        &source_close,
+                        "Failed to check room membership".into(),
+                        ErrorCode::InternalError,
+                    )
                     .await;
-                let route = self
-                    .message_coordinator
-                    .lease_room_member_route(&room_id, player_id)
-                    .await;
-                (guard, route)
-            })
-            .await
-        else {
-            return;
-        };
-        if source_close.requested_reason().is_some() {
-            return;
-        }
-        let route = match route {
-            Ok(route) => route,
-            Err(error) => {
+                    return;
+                }
+            };
+            if route.is_routed == Some(false) {
+                drop(route);
                 drop(room_event_guard);
-                tracing::warn!(%player_id, %room_id, %error, "Failed to check peer metadata route");
                 self.send_error_to_player_on_socket(
                     player_id,
                     &source_close,
-                    "Failed to check room membership".into(),
-                    ErrorCode::InternalError,
+                    "Not currently routed in the room".into(),
+                    ErrorCode::NotInRoom,
                 )
                 .await;
                 return;
             }
-        };
-        if route.is_routed == Some(false) {
-            drop(route);
-            drop(room_event_guard);
-            self.send_error_to_player_on_socket(
-                player_id,
-                &source_close,
-                "Not currently routed in the room".into(),
-                ErrorCode::NotInRoom,
-            )
-            .await;
-            return;
-        }
-        let stored = self.active_session_plan(&room_id).filter(|plan| {
-            plan.topology == crate::protocol::Topology::Host
-                && plan.transport == crate::protocol::Transport::Direct
-                && plan.host == Some(*player_id)
-        });
-        if let Some(stored) = stored {
-            drop(route);
-            let result = self
-                .prepare_direct_endpoint_refresh(
-                    &room_id,
-                    player_id,
-                    connection_info,
-                    stored,
-                    room_event_guard,
-                    &source_close,
-                )
-                .await;
-            if !result {
-                self.send_error_to_player_on_socket(
-                    player_id,
-                    &source_close,
-                    "Failed to update Direct host endpoint; retry the connection info".to_string(),
-                    ErrorCode::InternalError,
-                )
-                .await;
+            let stored = self.active_session_plan(&room_id).filter(|plan| {
+                plan.topology == crate::protocol::Topology::Host
+                    && plan.transport == crate::protocol::Transport::Direct
+                    && plan.host == Some(*player_id)
+            });
+            if let Some(stored) = stored {
+                drop(route);
+                let result = self
+                    .prepare_direct_endpoint_refresh(
+                        &room_id,
+                        player_id,
+                        connection_info,
+                        stored,
+                        room_event_guard,
+                        &source_close,
+                    )
+                    .await;
+                let updated = match result {
+                    Ok(updated) => updated,
+                    // Read the plan and the roster again.
+                    Err(unsent) if retry.wait(&source_close).await => {
+                        connection_info = unsent;
+                        continue;
+                    }
+                    Err(_) => false,
+                };
+                if !updated {
+                    self.send_error_to_player_on_socket(
+                        player_id,
+                        &source_close,
+                        "Failed to update Direct host endpoint; retry the connection info"
+                            .to_string(),
+                        ErrorCode::InternalError,
+                    )
+                    .await;
+                }
+                return;
             }
-            return;
-        }
+            break (room_event_guard, route);
+        };
 
         tracing::info!(%player_id, %room_id, "Player provided legacy peer connection metadata");
 

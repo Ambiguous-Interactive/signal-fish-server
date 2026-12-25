@@ -847,7 +847,7 @@ Cannot Do" now lists `StartGame` explicitly.
   (`non_host_departure_heals_present_but_unpairable_host`), and an aborted
   re-plan retains the entry for the next event
   (`aborted_replan_transaction_retains_the_wedged_entry_for_the_next_event`).
-- **Publication order.** The `start_game_publication_builder` mechanism
+- **Publication order.** The `StartGamePublisher::builder` mechanism
   queues `GameStarting` as phase zero and each per-recipient `SessionPlan`
   as phase one in one exact-membership transaction; finalized joins and
   reconnects queue the actor's plan ahead of incumbents' in two ordered

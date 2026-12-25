@@ -31,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   use one more round trip and about 10 times the CPU to connect. A client that supports only P-384 needs a reverse proxy (#2155).
 - A client that joins, spectates, or reconnects while another player's connection is failing now sees that player in its room snapshot. Before, it could get a `PlayerLeft` for
   a player that it never saw (#2163).
+- `StartGame`, `PromoteToMesh`, and the endpoint update of a running Direct host now also succeed when another player's connection ends at the same moment. Before, they could
+  fail with an error, although all players that stayed in the room were ready (#2165).
 
 ## [0.17.0] - 2026-12-20
 

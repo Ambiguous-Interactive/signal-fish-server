@@ -36947,8 +36947,11 @@ fn test_post_create_uses_opt_in_cargo_check_warmup() {
     657 (was 662): the IPv4 alias, Direct endpoint and stale signal checks have
     fewer conditions (#2146).
     With 67 shards, ceil(657/67) * 29s remains 290s.
+    665 (was 657): a start, a promotion, and an endpoint update tell a roster
+    change from other failures and try again (#2165).
+    With 67 shards, ceil(665/67) * 29s remains 290s.
 */
-const MUTATION_TOTAL_MUTANTS: u32 = 657;
+const MUTATION_TOTAL_MUTANTS: u32 = 665;
 // CI-measured per-mutant budget: shard 22, the worst 12-mutant shard, took
 // 310.12s (25.843s/mutant). Adding ~10% headroom and rounding up gives 29s for
 // the in-place + slice + lib-only oracle. Update ONLY after re-measuring.

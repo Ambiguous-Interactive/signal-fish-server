@@ -1740,7 +1740,7 @@ async fn start_game_builder_gates_each_plan_by_that_exact_members_version() {
         ],
         None,
     );
-    let publication = (server.start_game_publication_builder(room_id))(
+    let publication = (server.start_game_publisher(room_id).builder())(
         &finalized,
         Arc::new(ServerMessage::GameStarting {
             peer_connections: Vec::new(),
@@ -1774,7 +1774,7 @@ async fn start_game_builder_accumulates_turn_credentials_for_every_recipient() {
     let room_id = RoomId::new_v4();
     let finalized = finalized("mesh-game", members, None);
     let before = selection_counters(&server);
-    let publication = (server.start_game_publication_builder(room_id))(
+    let publication = (server.start_game_publisher(room_id).builder())(
         &finalized,
         Arc::new(ServerMessage::GameStarting {
             peer_connections: Vec::new(),
@@ -3690,9 +3690,29 @@ async fn running_direct_host_endpoint_refresh_is_atomic_serialized_and_cancellat
         host: "192.0.2.30".into(),
         port: 9999,
     };
+    // A failure without a roster change ends the update at once.
+    let begin = tokio::time::Instant::now();
     server
         .message_coordinator
-        .fail_room_transactions_with_routing_changed_for_test(1);
+        .fail_room_transactions_for_test(true);
+    server
+        .handle_provide_connection_info(&host, next.clone())
+        .await;
+    server
+        .message_coordinator
+        .fail_room_transactions_for_test(false);
+    assert!(begin.elapsed().is_zero());
+    assert!(matches!(
+        recv(&mut host_rx).await.as_ref(),
+        ServerMessage::Error {
+            error_code: Some(crate::protocol::ErrorCode::InternalError),
+            ..
+        }
+    ));
+    // The update ends with an error if the roster never settles.
+    server
+        .message_coordinator
+        .fail_room_transactions_with_routing_changed_for_test(u32::MAX);
     server
         .handle_provide_connection_info(&host, next.clone())
         .await;
@@ -3718,11 +3738,19 @@ async fn running_direct_host_endpoint_refresh_is_atomic_serialized_and_cancellat
     );
     assert_eq!(server.active_session_plan(&room_id), stored_plan);
     assert_silent(&mut peer_rx).await;
+    // One roster change during the update must not lose the endpoint (#2165).
+    server
+        .message_coordinator
+        .fail_room_transactions_with_routing_changed_for_test(1);
     server
         .handle_provide_connection_info(&host, next.clone())
         .await;
-    let _ = expect_plan(&mut host_rx, "retry host").await;
-    let _ = expect_plan(&mut peer_rx, "retry peer").await;
+    for (rx, who) in [(&mut host_rx, "retry host"), (&mut peer_rx, "retry peer")] {
+        assert_eq!(
+            expect_plan(rx, who).await.direct_endpoint,
+            crate::protocol::DirectEndpoint::from_connection_info(&next)
+        );
+    }
 
     for _ in 0..16 {
         server
@@ -3731,42 +3759,17 @@ async fn running_direct_host_endpoint_refresh_is_atomic_serialized_and_cancellat
             .await
             .unwrap();
     }
+    // The full queue removes the peer's route, and the host gets the new plan.
     server
         .handle_provide_connection_info(&host, replacement.clone())
         .await;
-    assert!(matches!(
-        recv(&mut host_rx).await.as_ref(),
-        ServerMessage::Error {
-            error_code: Some(crate::protocol::ErrorCode::InternalError),
-            ..
-        }
-    ));
-    let room = server
-        .database
-        .get_room_by_id(&room_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        room.players[&host]
-            .connection_info
-            .as_deref()
-            .and_then(crate::protocol::DirectEndpoint::from_connection_info),
-        crate::protocol::DirectEndpoint::from_connection_info(&next)
-    );
-    assert_eq!(server.active_session_plan(&room_id), stored_plan);
     for _ in 0..16 {
         assert!(matches!(
             recv(&mut peer_rx).await.as_ref(),
             ServerMessage::Pong
         ));
     }
-    assert_silent(&mut host_rx).await;
-    assert_silent(&mut peer_rx).await;
-    server
-        .handle_provide_connection_info(&host, replacement.clone())
-        .await;
-    let plan = expect_plan(&mut host_rx, "healthy survivor retry").await;
+    let plan = expect_plan(&mut host_rx, "healthy survivor").await;
     assert_eq!(
         plan.direct_endpoint,
         crate::protocol::DirectEndpoint::from_connection_info(&replacement)
@@ -7591,6 +7594,81 @@ async fn an_accepted_mesh_promotion_publishes_one_generation_and_answers() {
     );
 }
 
+/// #2165: a roster change during a promotion gets a new attempt. If the roster
+/// never settles, or the publication fails for a different reason, the
+/// requester gets a refusal and the session stays unchanged.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn a_mesh_promotion_tries_again_after_a_roster_change() {
+    use crate::protocol::ErrorCode;
+
+    for (changes, refusal) in [
+        (1, None),
+        (
+            u32::MAX,
+            Some((
+                "The room roster changed before the mesh plan published; retry",
+                ErrorCode::InvalidRoomState,
+            )),
+        ),
+        (
+            0,
+            Some(("Failed to publish the mesh plan", ErrorCode::InternalError)),
+        ),
+    ] {
+        let server = create_server_with_session(mesh_config()).await;
+        let (a, mut a_rx) = register_client(&server).await;
+        let (b, mut b_rx) = register_client(&server).await;
+        for player in [a, b] {
+            server.set_client_protocol(&player, v3_webrtc());
+        }
+        let room = finalized_db_room_with(&server, a, &[(b, "B")]).await;
+        publish_room_members(&server, &room, &[a, b]).await;
+        server
+            .message_coordinator
+            .fail_room_transactions_with_routing_changed_for_test(changes);
+        server
+            .message_coordinator
+            .fail_room_transactions_for_test(changes == 0);
+
+        let begin = tokio::time::Instant::now();
+        let operation_id = uuid::Uuid::new_v4();
+        server
+            .handle_promote_to_mesh_from_lifecycle(&a, operation_id, None)
+            .await;
+        if changes == 0 {
+            assert!(begin.elapsed().is_zero(), "only a roster change may wait");
+        }
+
+        let promoted = refusal.is_none();
+        if let Some((reason, code)) = refusal {
+            let expected = ServerMessage::room_operation_failed(operation_id, reason, Some(code));
+            assert_eq!(
+                serde_json::to_value(recv(&mut a_rx).await.as_ref()).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+        } else {
+            let plan = expect_plan(&mut a_rx, "requester").await;
+            let peer_plan = expect_plan(&mut b_rx, "peer").await;
+            assert_eq!(plan.generation, peer_plan.generation);
+            assert!(matches!(
+                recv(&mut a_rx).await.as_ref(),
+                ServerMessage::RoomOperationResult { result, .. } if matches!(
+                    result.as_ref(),
+                    crate::protocol::RoomOperationResult::SessionPromoted { generation }
+                        if *generation == plan.generation
+                )
+            ));
+        }
+        assert_plan_queue_empty(&mut a_rx);
+        assert_plan_queue_empty(&mut b_rx);
+        assert_eq!(
+            server.active_session_plan(&room),
+            promoted.then_some(active_plan(Topology::Mesh, None))
+        );
+    }
+}
+
 /// A promotion that waited behind a connection replacement must not act for
 /// the replacement.
 #[tokio::test(start_paused = true)]
@@ -8050,8 +8128,8 @@ async fn endpoint_lookup_failure_stops_refresh_preparation() {
         .await;
     database.fail_get_room_by_id_for_test(true);
     database.reset_get_room_by_id_calls_for_test();
-    assert!(
-        !server
+    assert_eq!(
+        server
             .prepare_direct_endpoint_refresh(
                 &room,
                 &player,
@@ -8067,7 +8145,8 @@ async fn endpoint_lookup_failure_stops_refresh_preparation() {
                 guard,
                 &crate::coordination::ConnectionCloseSignal::detached(),
             )
-            .await
+            .await,
+        Ok(false)
     );
     assert_eq!(database.get_room_by_id_calls_for_test(), 1);
 }
@@ -8875,7 +8954,7 @@ async fn start_publication_preserves_named_peers_and_endpoint_selection() {
                         let starting = Arc::new(ServerMessage::GameStarting {
                             peer_connections: Vec::new(),
                         });
-                        let publication = (server.start_game_publication_builder(room_id))(
+                        let publication = (server.start_game_publisher(room_id).builder())(
                             &finalized("boundary-game", players, Some(ids[0])),
                             Arc::clone(&starting),
                         );
