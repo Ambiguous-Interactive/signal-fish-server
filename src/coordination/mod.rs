@@ -3024,6 +3024,37 @@ mod tests {
         }
     }
 
+    /// A guard can hold the lane after the runtime ends. The lane must then
+    /// start a new drain task for the next event, or its caller waits for ever.
+    #[test]
+    fn a_lane_that_outlives_its_runtime_runs_later_events() {
+        let sequencer = Arc::new(RoomEventSequencer::default());
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime")
+        };
+        let ended = runtime();
+        let (guard, stopped) = ended.block_on(async {
+            let guard = sequencer.lock(RoomId::new_v4()).await;
+            let job: RoomEventJob = Box::new(|| Box::pin(std::future::pending()));
+            let stopped = sequencer.enqueue(guard.clone(), job);
+            (guard, stopped)
+        });
+        drop(ended);
+
+        let (stopped, delivered) = runtime().block_on(async {
+            let job: RoomEventJob = Box::new(|| Box::pin(async { Ok(true) }));
+            let next = sequencer.enqueue(guard, job);
+            tokio::time::timeout(TEST_TIMEOUT, async { (stopped.await, next.await) })
+                .await
+                .expect("the lane runs the next event")
+        });
+        assert!(stopped.is_err(), "the first event did not run");
+        assert!(delivered.expect("the next event runs"));
+    }
+
     fn assert_future_pending_once<F: Future>(future: Pin<&mut F>, label: &str) {
         let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
         assert!(
