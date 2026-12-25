@@ -74,7 +74,7 @@ mod tls_write_history {
                 .add(CertificateDer::from_pem_file(fixture("cert.pem")).unwrap())
                 .unwrap();
             let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::security::tls::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

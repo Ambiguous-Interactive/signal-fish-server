@@ -223,6 +223,7 @@ fn client_config() -> Arc<ClientConfig> {
     roots
         .add(server_certificate)
         .expect("trust test server certificate");
+    #[allow(deprecated)] // ring is the provider that the server uses.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
