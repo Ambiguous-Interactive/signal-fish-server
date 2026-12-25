@@ -13,6 +13,7 @@
 
 use std::fmt;
 
+use serde::de::value::MapDeserializer;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -23,6 +24,9 @@ use serde_json::{Map, Value};
 /// specially, so the server refuses all of them.
 const SERDE_JSON_PRIVATE_KEY_PREFIX: &str = "$serde_json::private::";
 
+/// The key of a number when serde_json's `arbitrary_precision` feature is on.
+const SERDE_JSON_NUMBER_KEY: &str = "$serde_json::private::Number";
+
 /// Refuse a payload object key that serde_json reads specially.
 pub(super) fn refuse_private_key<E>(key: &str) -> Result<(), E>
 where
@@ -32,6 +36,23 @@ where
         return Err(E::custom("the payload uses a serde_json private key"));
     }
     Ok(())
+}
+
+/// Read the map that a decoder makes of each number when `arbitrary_precision`
+/// is on. The server does not use this feature, but an application that embeds
+/// the server can turn it on. Only serde_json knows, so its own decode decides:
+/// it makes a number of this map only when the feature is on. If it does not,
+/// the map comes from a client.
+fn arbitrary_precision_number<E>(text: String) -> Result<Value, E>
+where
+    E: de::Error,
+{
+    let number = std::iter::once((SERDE_JSON_NUMBER_KEY, text));
+    let value = Value::deserialize(MapDeserializer::new(number))?;
+    if !value.is_number() {
+        refuse_private_key(SERDE_JSON_NUMBER_KEY)?;
+    }
+    Ok(value)
 }
 
 /// Decode a relayed payload field. Use it with `#[serde(deserialize_with)]`.
@@ -113,6 +134,9 @@ impl<'de> Visitor<'de> for RelayValueVisitor {
     {
         let mut values = Map::new();
         while let Some(key) = members.next_key::<String>()? {
+            if values.is_empty() && key == SERDE_JSON_NUMBER_KEY {
+                return arbitrary_precision_number(members.next_value()?);
+            }
             refuse_private_key(&key)?;
             let RelayValue(value) = members.next_value()?;
             values.insert(key, value);
@@ -236,7 +260,8 @@ mod tests {
             serde_json::json!([1]),
             "the key is still special in serde_json; if not, reopen #1960"
         );
-        for text in [first, later] {
+        let number = r#"{"$serde_json::private::Number":"1"}"#.to_owned();
+        for text in [first, later, number] {
             let error = serde_json::from_str::<RelayValue>(&text).expect_err("refused");
             assert!(
                 error.to_string().contains("serde_json private key"),

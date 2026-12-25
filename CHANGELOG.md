@@ -23,8 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - The server now refuses a `GameData`, `Signal`, or custom `connection_info` payload that has an object key starting with `$serde_json::private::`, with an `INVALID_INPUT`
-  error. Before, serde_json could read the text of such a key as embedded JSON, so a recipient could get a value that the sender did not send. A MessagePack payload with such
-  a key still reaches MessagePack recipients unchanged, and a JSON recipient gets an `unsupported_format` gap (#1960).
+  error. Before, a Rust client that turns on serde_json's `raw_value` feature could read the text of such a key as embedded JSON, and get a value that the sender did not send.
+  A MessagePack payload with such a key still reaches MessagePack recipients unchanged, and a JSON recipient gets an `unsupported_format` gap (#1960).
 
 ## [0.17.0] - 2026-12-20
 
