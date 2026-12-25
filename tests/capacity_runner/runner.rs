@@ -6544,9 +6544,14 @@ mod session_poll_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dialer = Dialer::plain(format!("ws://{}/", listener.local_addr().unwrap()));
         // TEST-NET-1 (RFC 5737) is never a host address.
-        let source = "192.0.2.1".parse().unwrap();
+        let source: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let bind_error = std::net::TcpListener::bind((source, 0)).unwrap_err();
         let failure = dial(&dialer, Some(source), None, None).await.unwrap_err();
-        assert!(failure.starts_with("connect ws://"), "{failure}");
+        // A dial that did not bind would time out in the upgrade instead.
+        assert!(
+            failure.ends_with(&format!("IO error: {bind_error}")),
+            "{failure}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
