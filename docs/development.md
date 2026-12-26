@@ -507,8 +507,10 @@ python3 scripts/check-callgrind-ceilings.py --refresh
 
 ```
 
-Review the JSON diff and commit the new baseline with the source change that moved it. `--refresh` updates only the current architecture. Do not raise a ceiling to hide an
-unrelated regression. These instruction gates are separate from, and do not replace or weaken, the required allocation ceilings above.
+Review the JSON diff and commit the new baseline with the source change that moved it. `--refresh` updates only the current architecture. If a fixture marker changes, it clears
+that workload's baselines for other architectures so they cannot keep stale ceilings; refresh each architecture before merging. After a Rust toolchain upgrade, update the
+`toolchain` field in `benches/fixtures/callgrind_ceilings.json` and the toolchain pin in `scripts/test_check_callgrind_ceilings.py` before running `--refresh` on each architecture.
+Do not raise a ceiling to hide an unrelated regression. These instruction gates are separate from, and do not replace or weaken, the required allocation ceilings above.
 
 The ignored real-WebSocket saturation diagnostic retains the exact 16-player rates used for release-profile comparisons without adding them to default CI:
 

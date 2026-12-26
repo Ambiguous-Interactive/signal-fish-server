@@ -15,7 +15,7 @@
     {
       "path": "benches/relay_instruction_counts.rs",
       "before": null,
-      "after": "39d51c1713e2d28b4e19530fcdffbccee29fb557"
+      "after": "4cd900b5087d42d4122c90b131fadea90429bcf0"
     },
     {
       "path": "benches/support/relay_serialization.rs",

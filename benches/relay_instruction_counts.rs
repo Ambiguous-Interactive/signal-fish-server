@@ -64,6 +64,7 @@ fn main() {
         .filter(|argument| argument != "--bench")
         .collect();
     match arguments.as_slice() {
+        [] => run_all(),
         [workload] if workload == "parse_typed" => run_parse_typed(),
         [workload] if workload == "parse_raw" => run_parse_raw(),
         [workload] if workload == "relay_v2_json_binary" => {
@@ -77,12 +78,23 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: relay_instruction_counts <parse_typed|parse_raw|relay_v2_json_binary|\
-                 relay_v3_json_text|relay_mixed_message_pack_source>"
+                "usage: relay_instruction_counts [parse_typed|parse_raw|relay_v2_json_binary|\
+                 relay_v3_json_text|relay_mixed_message_pack_source]"
             );
             std::process::exit(2);
         }
     }
+}
+
+fn run_all() {
+    run_parse_typed();
+    run_parse_raw();
+    run_relay(Scenario::V2JsonBinary, "relay_v2_json_binary");
+    run_relay(Scenario::V3JsonText, "relay_v3_json_text");
+    run_relay(
+        Scenario::MixedMessagePackSource,
+        "relay_mixed_message_pack_source",
+    );
 }
 
 fn run_parse_typed() {

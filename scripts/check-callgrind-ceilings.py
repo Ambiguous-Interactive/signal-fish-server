@@ -228,8 +228,8 @@ def check_toolchain(expected: str) -> None:
     actual = parts[1] if len(parts) >= 2 else result.stdout.strip()
     if actual != expected:
         raise CeilingError(
-            f"rustc {actual} does not match ceiling toolchain {expected}. "
-            f"Use the pinned toolchain, or refresh baselines deliberately with `{REFRESH_COMMAND}`."
+            f"rustc {actual} does not match ceiling toolchain {expected}. Use the pinned "
+            "toolchain, or update the ceiling toolchain field and test pin before refreshing."
         )
 
 
@@ -522,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
                 if entry["marker"] != marker:
                     if arguments.refresh:
                         entry["marker"] = marker
+                        entry["baselines"] = {}
                     else:
                         raise CeilingError(
                             f"{name}: workload ledger changed:\n"

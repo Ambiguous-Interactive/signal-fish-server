@@ -256,6 +256,31 @@ class MainTests(unittest.TestCase):
             self.assertEqual(baselines["aarch64"], {"baseline_ir": 2000, "ceiling_ir": 2400})
             self.assertEqual(baselines["x86_64"], {"baseline_ir": 1000, "ceiling_ir": 1200})
 
+    def test_refresh_clears_stale_other_architecture_when_marker_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_ceilings(directory, minimal_ceilings())
+            binary = Path(directory) / "bench"
+            binary.write_text("", encoding="utf-8")
+            shim = Path(directory) / "shim.so"
+            shim.write_text("", encoding="utf-8")
+            with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
+                ceilings, "normalize_architecture", return_value="aarch64"
+            ), mock.patch.object(ceilings, "build_random_shim", return_value=shim), mock.patch.object(
+                ceilings,
+                "measure_workload",
+                return_value=(2000, "CALLGRIND_WORKLOAD name=parse_typed parses=224"),
+            ), contextlib.redirect_stdout(io.StringIO()):
+                status = ceilings.main(
+                    ["--binary", str(binary), "--ceilings", str(path), "--refresh"]
+                )
+            self.assertEqual(status, 0)
+            refreshed = json.loads(path.read_text(encoding="utf-8"))
+            workload = refreshed["workloads"]["parse_typed"]
+            self.assertEqual(workload["marker"], "CALLGRIND_WORKLOAD name=parse_typed parses=224")
+            self.assertEqual(
+                workload["baselines"], {"aarch64": {"baseline_ir": 2000, "ceiling_ir": 2400}}
+            )
+
     def test_check_fails_when_measured_count_exceeds_ceiling(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             data = minimal_ceilings()
