@@ -479,18 +479,20 @@ python3 scripts/check-callgrind-ceilings.py
 
 ```
 
-The required `Callgrind Instruction Ceilings` CI job runs this command. It builds `benches/relay_instruction_counts.rs` with `[profile.callgrind]` (release codegen, symbols,
+The required `Callgrind Instruction Ceilings (x86_64)` and `Callgrind Instruction Ceilings (aarch64)` CI jobs run this command on pinned Ubuntu 24.04 runners. It builds
+`benches/relay_instruction_counts.rs` with `[profile.callgrind]` (release codegen, symbols,
 `debug = 0`), compiles a small `getrandom` shim into a temporary directory so randomized hash seeds cannot change map probe paths, and runs Valgrind Callgrind with
 `--toggle-collect` around the measurement function. The parse workloads use the frozen `client_message_parse_corpus.tsv` through the typed and raw production
 parsers. The relay workloads run the production fan-out, projection, and serialization fixture over 16 relays in an 8-player room for frozen v2 JSON binary, v3 JSON text, and
 mixed MessagePack source cohorts. Each workload runs twice; the two instruction counts must match exactly, and the workload ledger must match its checked-in marker. Boundary
 marker functions at the start and end of each measured region must both have collected instructions, so a partial Callgrind toggle fails the gate. The script compares the count
-with `benches/fixtures/callgrind_ceilings.json`, which stores the exact baseline and a 20 percent ceiling per architecture and toolchain.
+with `benches/fixtures/callgrind_ceilings.json`, which stores the exact baseline and a 20 percent ceiling per architecture, libc and Valgrind environment, and toolchain.
 
-The gate pins Rust 1.94.0, the `[profile.callgrind]` settings, Valgrind 3.19 or later, and Linux `aarch64` or `x86_64`. The checked-in `aarch64` counts were measured on
-Debian 12 (glibc 2.36, Valgrind 3.19) and the `x86_64` counts on Ubuntu 24.04 (glibc 2.39, Valgrind 3.22). The devcontainer installs Valgrind; on Debian or Ubuntu
-hosts run `sudo apt-get install valgrind` if it is missing. Counts move with toolchain, profile, architecture, libc, fixture input, or production codegen, so the ceilings are not
-portable to another host setup. To inspect a failure, keep the raw profiles with:
+The gate pins Rust 1.94.0, the `[profile.callgrind]` settings, Valgrind 3.19 or later, and Linux `aarch64` or `x86_64`. Baselines record Ubuntu 24.04 (glibc 2.39,
+Valgrind 3.22) on both architectures for CI and Debian 12 (glibc 2.36, Valgrind 3.19) on both architectures for the devcontainer. Checks and refreshes select only the baseline
+for the current libc and Valgrind version. The devcontainer installs Valgrind; on Debian or Ubuntu hosts run `sudo apt-get install valgrind` if it is missing. Counts move with
+toolchain, profile, architecture, libc, Valgrind version, fixture input, or production codegen, so ceilings are not portable to another host setup. To inspect a failure, keep the
+raw profiles with:
 
 ```bash
 
@@ -499,7 +501,7 @@ python3 scripts/check-callgrind-ceilings.py --only relay_v3_json_text --keep-cal
 ```
 
 An over-ceiling result means a measured production path added material instruction work. Confirm the source change before updating the baseline. After an intended codegen or
-fixture change, and on each supported architecture/toolchain pair, refresh the checked-in baseline with:
+fixture change, and on each supported architecture, environment, and toolchain, refresh the checked-in baseline with:
 
 ```bash
 
@@ -507,9 +509,10 @@ python3 scripts/check-callgrind-ceilings.py --refresh
 
 ```
 
-Review the JSON diff and commit the new baseline with the source change that moved it. `--refresh` updates only the current architecture. If a fixture marker changes, it clears
-that workload's baselines for other architectures so they cannot keep stale ceilings; refresh each architecture before merging. After a Rust toolchain upgrade, update the
-`toolchain` field in `benches/fixtures/callgrind_ceilings.json` and the toolchain pin in `scripts/test_check_callgrind_ceilings.py` before running `--refresh` on each architecture.
+Review the JSON diff and commit the new baseline with the source change that moved it. `--refresh` updates only the current architecture and matching libc/Valgrind environment;
+a new environment needs a checked-in baseline entry before it can be refreshed. If a fixture marker changes, it clears that workload's baselines for other architectures so they
+cannot keep stale ceilings; refresh each architecture and environment before merging. After a Rust toolchain upgrade, update the `toolchain` field in
+`benches/fixtures/callgrind_ceilings.json` and the toolchain pin in `scripts/test_check_callgrind_ceilings.py` before running `--refresh` on each architecture and environment.
 `--refresh` builds the current checkout with the pinned toolchain and cannot be combined with `--binary`. For an intended relay fixture change that changes wire bytes, review the
 new frames, update `expected_wire_digest` in `benches/relay_instruction_counts.rs`, then run `--refresh`. Do not raise a ceiling to hide an unrelated regression. These instruction
 gates are separate from, and do not replace or weaken, the required allocation ceilings above.

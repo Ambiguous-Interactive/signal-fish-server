@@ -20,6 +20,23 @@ ceilings = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = ceilings
 spec.loader.exec_module(ceilings)
 
+ENVIRONMENT = {"libc": "glibc 2.39", "valgrind": "3.22.0"}
+OTHER_ENVIRONMENT = {"libc": "glibc 2.36", "valgrind": "3.19.0"}
+
+
+def baseline_entry(
+    toolchain: str = "1.94.0",
+    baseline_ir: int = 1000,
+    ceiling_ir: int = 1200,
+    environment: dict[str, str] | None = None,
+) -> dict:
+    return {
+        "environment": environment or dict(ENVIRONMENT),
+        "toolchain": toolchain,
+        "baseline_ir": baseline_ir,
+        "ceiling_ir": ceiling_ir,
+    }
+
 
 def minimal_ceilings() -> dict:
     return {
@@ -32,11 +49,7 @@ def minimal_ceilings() -> dict:
                 "toggle": "relay_instruction_counts::measure_parse_typed",
                 "marker": "CALLGRIND_WORKLOAD name=parse_typed parses=224 payload_bytes=200944 tag_checksum=1",
                 "baselines": {
-                    "x86_64": {
-                        "toolchain": "1.94.0",
-                        "baseline_ir": 1000,
-                        "ceiling_ir": 1200,
-                    },
+                    "x86_64": [baseline_entry()],
                 },
             }
         },
@@ -60,14 +73,22 @@ class RepositoryCeilingTests(unittest.TestCase):
         for name, entry in data["workloads"].items():
             with self.subTest(workload=name):
                 self.assertEqual(set(entry["baselines"]), {"aarch64", "x86_64"})
-                for arch, values in entry["baselines"].items():
-                    self.assertEqual(values["toolchain"], data["toolchain"], arch)
+                for arch, entries in entry["baselines"].items():
+                    self.assertTrue(entries)
+                    self.assertTrue(
+                        any(values["environment"] == ENVIRONMENT for values in entries),
+                        f"{name}.{arch} needs the Ubuntu 24.04 CI environment",
+                    )
+                    for values in entries:
+                        self.assertEqual(values["toolchain"], data["toolchain"], arch)
                 self.assertIn(f"name={name}", entry["marker"].split())
 
     def test_loader_rejects_ceiling_above_declared_margin(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             data = minimal_ceilings()
-            data["workloads"]["parse_typed"]["baselines"]["x86_64"]["ceiling_ir"] = 1201
+            data["workloads"]["parse_typed"]["baselines"]["x86_64"][0][
+                "ceiling_ir"
+            ] = 1201
             path = Path(directory) / "ceilings.json"
             path.write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaises(ceilings.CeilingError) as raised:
@@ -128,7 +149,9 @@ class FunctionCostTests(unittest.TestCase):
 class SummaryTests(unittest.TestCase):
     def test_parses_exact_summary(self) -> None:
         self.assertEqual(
-            ceilings.parse_callgrind_summary("# callgrind\nsummary: 12345\n", "parse_typed"),
+            ceilings.parse_callgrind_summary(
+                "# callgrind\nsummary: 12345\n", "parse_typed"
+            ),
             12345,
         )
 
@@ -205,40 +228,84 @@ class CeilingTests(unittest.TestCase):
         self.assertIn("refresh", message.lower())
 
 
+class DiagnosticsTests(unittest.TestCase):
+    def test_renders_cargo_compiler_messages_from_json_stdout(self) -> None:
+        stdout = "\n".join(
+            [
+                json.dumps({"reason": "compiler-artifact", "target": {}}),
+                json.dumps(
+                    {
+                        "reason": "compiler-message",
+                        "message": {
+                            "level": "error",
+                            "message": "mismatched types",
+                            "rendered": "error[E0308]: mismatched types\n --> src/lib.rs:1:1\n",
+                        },
+                    }
+                ),
+            ]
+        )
+        rendered = ceilings.render_cargo_diagnostics(stdout)
+        self.assertIn("error[E0308]: mismatched types", rendered)
+        self.assertIn("src/lib.rs:1:1", rendered)
+
+
 class MeasureTests(unittest.TestCase):
     def test_repeated_counts_must_match_exactly(self) -> None:
+        marker = "CALLGRIND_WORKLOAD name=parse_typed parses=1"
         with mock.patch.object(
             ceilings,
             "run_valgrind_once",
-            side_effect=[(100, "CALLGRIND_WORKLOAD name=parse_typed parses=1"), (100, "CALLGRIND_WORKLOAD name=parse_typed parses=1")],
+            side_effect=[(100, marker), (100, marker)],
         ):
-            count, marker = ceilings.measure_workload(
-                Path("/bin/true"), Path("/tmp/shim.so"), "parse_typed", "toggle", 2, None
+            count, observed = ceilings.measure_workload(
+                Path("/bin/true"),
+                Path("/tmp/shim.so"),
+                "parse_typed",
+                "toggle",
+                2,
+                None,
             )
         self.assertEqual(count, 100)
-        self.assertIn("name=parse_typed", marker)
+        self.assertEqual(observed, marker)
 
     def test_drifting_counts_fail(self) -> None:
+        marker = "CALLGRIND_WORKLOAD name=parse_typed parses=1"
         with mock.patch.object(
             ceilings,
             "run_valgrind_once",
-            side_effect=[(100, "CALLGRIND_WORKLOAD name=parse_typed parses=1"), (101, "CALLGRIND_WORKLOAD name=parse_typed parses=1")],
+            side_effect=[(100, marker), (101, marker)],
         ):
             with self.assertRaises(ceilings.CeilingError) as raised:
                 ceilings.measure_workload(
-                    Path("/bin/true"), Path("/tmp/shim.so"), "parse_typed", "toggle", 2, None
+                    Path("/bin/true"),
+                    Path("/tmp/shim.so"),
+                    "parse_typed",
+                    "toggle",
+                    2,
+                    None,
                 )
-        self.assertIn("repeated Callgrind instruction counts differ", str(raised.exception))
+        self.assertIn(
+            "repeated Callgrind instruction counts differ", str(raised.exception)
+        )
 
     def test_drifting_markers_fail(self) -> None:
         with mock.patch.object(
             ceilings,
             "run_valgrind_once",
-            side_effect=[(100, "CALLGRIND_WORKLOAD name=parse_typed parses=1"), (100, "CALLGRIND_WORKLOAD name=parse_typed parses=2")],
+            side_effect=[
+                (100, "CALLGRIND_WORKLOAD name=parse_typed parses=1"),
+                (100, "CALLGRIND_WORKLOAD name=parse_typed parses=2"),
+            ],
         ):
             with self.assertRaises(ceilings.CeilingError):
                 ceilings.measure_workload(
-                    Path("/bin/true"), Path("/tmp/shim.so"), "parse_typed", "toggle", 2, None
+                    Path("/bin/true"),
+                    Path("/tmp/shim.so"),
+                    "parse_typed",
+                    "toggle",
+                    2,
+                    None,
                 )
 
 
@@ -248,34 +315,59 @@ class MainTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         return path
 
-    def test_refresh_updates_only_the_current_architecture(self) -> None:
+    def test_refresh_updates_only_the_current_environment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            path = self.write_ceilings(directory, minimal_ceilings())
+            data = minimal_ceilings()
+            data["workloads"]["parse_typed"]["baselines"]["x86_64"].append(
+                baseline_entry(
+                    baseline_ir=500,
+                    ceiling_ir=600,
+                    environment=OTHER_ENVIRONMENT,
+                )
+            )
+            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = [
+                baseline_entry(baseline_ir=700, ceiling_ir=840)
+            ]
+            path = self.write_ceilings(directory, data)
             binary = Path(directory) / "bench"
             binary.write_text("", encoding="utf-8")
             shim = Path(directory) / "shim.so"
             shim.write_text("", encoding="utf-8")
             output = io.StringIO()
             with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
-                ceilings, "normalize_architecture", return_value="aarch64"
-            ), mock.patch.object(ceilings, "build_bench", return_value=binary), mock.patch.object(
+                ceilings, "normalize_architecture", return_value="x86_64"
+            ), mock.patch.object(
+                ceilings, "current_environment", return_value=ENVIRONMENT
+            ), mock.patch.object(
+                ceilings, "build_bench", return_value=binary
+            ), mock.patch.object(
                 ceilings, "build_random_shim", return_value=shim
             ), mock.patch.object(
                 ceilings,
                 "measure_workload",
-                return_value=(2000, minimal_ceilings()["workloads"]["parse_typed"]["marker"]),
+                return_value=(
+                    2000,
+                    data["workloads"]["parse_typed"]["marker"],
+                ),
             ), contextlib.redirect_stdout(output):
                 status = ceilings.main(["--ceilings", str(path), "--refresh"])
             self.assertEqual(status, 0)
             refreshed = json.loads(path.read_text(encoding="utf-8"))
             baselines = refreshed["workloads"]["parse_typed"]["baselines"]
             self.assertEqual(
-                baselines["aarch64"],
-                {"toolchain": "1.94.0", "baseline_ir": 2000, "ceiling_ir": 2400},
+                baselines["x86_64"],
+                [
+                    baseline_entry(
+                        baseline_ir=500,
+                        ceiling_ir=600,
+                        environment=OTHER_ENVIRONMENT,
+                    ),
+                    baseline_entry(baseline_ir=2000, ceiling_ir=2400),
+                ],
             )
             self.assertEqual(
-                baselines["x86_64"],
-                {"toolchain": "1.94.0", "baseline_ir": 1000, "ceiling_ir": 1200},
+                baselines["aarch64"],
+                [baseline_entry(baseline_ir=700, ceiling_ir=840)],
             )
 
     def test_refresh_clears_stale_other_architecture_when_marker_changes(self) -> None:
@@ -286,8 +378,12 @@ class MainTests(unittest.TestCase):
             shim = Path(directory) / "shim.so"
             shim.write_text("", encoding="utf-8")
             with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
-                ceilings, "normalize_architecture", return_value="aarch64"
-            ), mock.patch.object(ceilings, "build_bench", return_value=binary), mock.patch.object(
+                ceilings, "normalize_architecture", return_value="x86_64"
+            ), mock.patch.object(
+                ceilings, "current_environment", return_value=ENVIRONMENT
+            ), mock.patch.object(
+                ceilings, "build_bench", return_value=binary
+            ), mock.patch.object(
                 ceilings, "build_random_shim", return_value=shim
             ), mock.patch.object(
                 ceilings,
@@ -298,16 +394,12 @@ class MainTests(unittest.TestCase):
             self.assertEqual(status, 0)
             refreshed = json.loads(path.read_text(encoding="utf-8"))
             workload = refreshed["workloads"]["parse_typed"]
-            self.assertEqual(workload["marker"], "CALLGRIND_WORKLOAD name=parse_typed parses=224")
+            self.assertEqual(
+                workload["marker"], "CALLGRIND_WORKLOAD name=parse_typed parses=224"
+            )
             self.assertEqual(
                 workload["baselines"],
-                {
-                    "aarch64": {
-                        "toolchain": "1.94.0",
-                        "baseline_ir": 2000,
-                        "ceiling_ir": 2400,
-                    }
-                },
+                {"x86_64": [baseline_entry(baseline_ir=2000, ceiling_ir=2400)]},
             )
 
     def test_refresh_rejects_prebuilt_binary(self) -> None:
@@ -318,11 +410,9 @@ class MainTests(unittest.TestCase):
     def test_check_fails_when_measured_count_exceeds_ceiling(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             data = minimal_ceilings()
-            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = {
-                "toolchain": "1.94.0",
-                "baseline_ir": 1000,
-                "ceiling_ir": 1200,
-            }
+            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = [
+                baseline_entry()
+            ]
             path = self.write_ceilings(directory, data)
             binary = Path(directory) / "bench"
             binary.write_text("", encoding="utf-8")
@@ -331,7 +421,11 @@ class MainTests(unittest.TestCase):
             errors = io.StringIO()
             with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
                 ceilings, "normalize_architecture", return_value="aarch64"
-            ), mock.patch.object(ceilings, "build_random_shim", return_value=shim), mock.patch.object(
+            ), mock.patch.object(
+                ceilings, "current_environment", return_value=ENVIRONMENT
+            ), mock.patch.object(
+                ceilings, "build_random_shim", return_value=shim
+            ), mock.patch.object(
                 ceilings,
                 "measure_workload",
                 return_value=(1300, data["workloads"]["parse_typed"]["marker"]),
@@ -343,11 +437,9 @@ class MainTests(unittest.TestCase):
     def test_check_fails_when_baseline_toolchain_is_stale(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             data = minimal_ceilings()
-            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = {
-                "toolchain": "1.93.0",
-                "baseline_ir": 1000,
-                "ceiling_ir": 1200,
-            }
+            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = [
+                baseline_entry(toolchain="1.93.0")
+            ]
             path = self.write_ceilings(directory, data)
             binary = Path(directory) / "bench"
             binary.write_text("", encoding="utf-8")
@@ -356,7 +448,11 @@ class MainTests(unittest.TestCase):
             errors = io.StringIO()
             with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
                 ceilings, "normalize_architecture", return_value="aarch64"
-            ), mock.patch.object(ceilings, "build_random_shim", return_value=shim), mock.patch.object(
+            ), mock.patch.object(
+                ceilings, "current_environment", return_value=ENVIRONMENT
+            ), mock.patch.object(
+                ceilings, "build_random_shim", return_value=shim
+            ), mock.patch.object(
                 ceilings,
                 "measure_workload",
                 return_value=(1000, data["workloads"]["parse_typed"]["marker"]),
@@ -365,14 +461,31 @@ class MainTests(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertIn("baseline toolchain", errors.getvalue())
 
+    def test_check_fails_when_environment_has_no_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data = minimal_ceilings()
+            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = [
+                baseline_entry(environment=OTHER_ENVIRONMENT)
+            ]
+            path = self.write_ceilings(directory, data)
+            binary = Path(directory) / "bench"
+            binary.write_text("", encoding="utf-8")
+            errors = io.StringIO()
+            with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
+                ceilings, "normalize_architecture", return_value="aarch64"
+            ), mock.patch.object(
+                ceilings, "current_environment", return_value=ENVIRONMENT
+            ), contextlib.redirect_stderr(errors):
+                status = ceilings.main(["--binary", str(binary), "--ceilings", str(path)])
+            self.assertEqual(status, 1)
+            self.assertIn("no aarch64 baseline for current environment", errors.getvalue())
+
     def test_check_fails_when_ledger_marker_changes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             data = minimal_ceilings()
-            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = {
-                "toolchain": "1.94.0",
-                "baseline_ir": 1000,
-                "ceiling_ir": 1200,
-            }
+            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = [
+                baseline_entry()
+            ]
             path = self.write_ceilings(directory, data)
             binary = Path(directory) / "bench"
             binary.write_text("", encoding="utf-8")
@@ -381,7 +494,11 @@ class MainTests(unittest.TestCase):
             errors = io.StringIO()
             with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
                 ceilings, "normalize_architecture", return_value="aarch64"
-            ), mock.patch.object(ceilings, "build_random_shim", return_value=shim), mock.patch.object(
+            ), mock.patch.object(
+                ceilings, "current_environment", return_value=ENVIRONMENT
+            ), mock.patch.object(
+                ceilings, "build_random_shim", return_value=shim
+            ), mock.patch.object(
                 ceilings,
                 "measure_workload",
                 return_value=(1000, "CALLGRIND_WORKLOAD name=parse_typed parses=1"),

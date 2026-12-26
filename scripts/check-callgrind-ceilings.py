@@ -79,6 +79,45 @@ def normalize_architecture(machine: str) -> str:
     )
 
 
+def current_libc() -> str:
+    libc, version = platform.libc_ver()
+    if not libc or not version:
+        raise CeilingError(
+            "could not determine the current libc name and version for Callgrind ceilings"
+        )
+    return f"{libc} {version}"
+
+
+def current_valgrind_version() -> str:
+    valgrind = shutil.which("valgrind")
+    if valgrind is None:
+        raise CeilingError(
+            "valgrind is not on PATH. Install it (Debian/Ubuntu: `sudo apt-get install valgrind`)."
+        )
+    result = subprocess.run(
+        [valgrind, "--command-line-only=yes", "--version"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise CeilingError(f"valgrind --version failed: {result.stderr.strip()}")
+    version = result.stdout.strip()
+    if version.startswith("valgrind-"):
+        version = version.removeprefix("valgrind-")
+    if not version:
+        raise CeilingError("valgrind --version returned no version")
+    return version
+
+
+def current_environment() -> dict[str, str]:
+    return {
+        "libc": current_libc(),
+        "valgrind": current_valgrind_version(),
+    }
+
+
 def parse_callgrind_summary(text: str, workload: str) -> int:
     matches = SUMMARY_PATTERN.findall(text)
     if len(matches) != 1:
@@ -189,34 +228,83 @@ def load_ceilings(path: Path) -> dict[str, Any]:
         baselines = entry.get("baselines")
         if not isinstance(baselines, dict):
             raise CeilingError(f"{path}: workload {name} needs a baselines object")
-        for arch, values in baselines.items():
+        for arch, entries in baselines.items():
             if arch not in {"aarch64", "x86_64"}:
                 raise CeilingError(f"{path}: unknown baseline architecture {arch!r}")
-            if not isinstance(values, dict):
-                raise CeilingError(f"{path}: {name}.{arch} must be an object")
-            baseline = values.get("baseline_ir")
-            ceiling = values.get("ceiling_ir")
-            baseline_toolchain = values.get("toolchain")
-            if (
-                not isinstance(baseline, int)
-                or isinstance(baseline, bool)
-                or baseline <= 0
-                or not isinstance(ceiling, int)
-                or isinstance(ceiling, bool)
-                or not isinstance(baseline_toolchain, str)
-                or not baseline_toolchain
-            ):
+            if not isinstance(entries, list) or not entries:
                 raise CeilingError(
-                    f"{path}: {name}.{arch} needs positive integer baseline_ir, integer "
-                    "ceiling_ir, and a non-empty toolchain"
+                    f"{path}: {name}.{arch} must be a non-empty baseline list"
                 )
-            expected_ceiling = ceiling_for(baseline, margin)
-            if ceiling != expected_ceiling:
-                raise CeilingError(
-                    f"{path}: {name}.{arch} ceiling_ir must be {expected_ceiling} "
-                    f"(baseline_ir {baseline} with margin_percent {margin}), found {ceiling}"
-                )
+            environments: set[tuple[str, str]] = set()
+            for values in entries:
+                if not isinstance(values, dict):
+                    raise CeilingError(f"{path}: {name}.{arch} entries must be objects")
+                environment = values.get("environment")
+                if (
+                    not isinstance(environment, dict)
+                    or set(environment) != {"libc", "valgrind"}
+                    or not all(
+                        isinstance(value, str) and value
+                        for value in environment.values()
+                    )
+                ):
+                    raise CeilingError(
+                        f"{path}: {name}.{arch} needs an environment with libc and valgrind"
+                    )
+                environment_key = (environment["libc"], environment["valgrind"])
+                if environment_key in environments:
+                    raise CeilingError(
+                        f"{path}: {name}.{arch} has duplicate environment {environment_key}"
+                    )
+                environments.add(environment_key)
+                baseline = values.get("baseline_ir")
+                ceiling = values.get("ceiling_ir")
+                baseline_toolchain = values.get("toolchain")
+                if (
+                    not isinstance(baseline, int)
+                    or isinstance(baseline, bool)
+                    or baseline <= 0
+                    or not isinstance(ceiling, int)
+                    or isinstance(ceiling, bool)
+                    or not isinstance(baseline_toolchain, str)
+                    or not baseline_toolchain
+                ):
+                    raise CeilingError(
+                        f"{path}: {name}.{arch} needs positive integer baseline_ir, integer "
+                        "ceiling_ir, and a non-empty toolchain"
+                    )
+                expected_ceiling = ceiling_for(baseline, margin)
+                if ceiling != expected_ceiling:
+                    raise CeilingError(
+                        f"{path}: {name}.{arch} ceiling_ir must be {expected_ceiling} "
+                        f"(baseline_ir {baseline} with margin_percent {margin}), found {ceiling}"
+                    )
     return data
+
+
+def select_baseline(
+    name: str,
+    entry: dict[str, Any],
+    architecture: str,
+    environment: dict[str, str],
+    ceilings_path: Path,
+) -> dict[str, Any]:
+    entries = entry["baselines"].get(architecture, [])
+    matches = [
+        values for values in entries if values["environment"] == environment
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    available = ", ".join(
+        f"{values['environment']['libc']} / valgrind {values['environment']['valgrind']}"
+        for values in entries
+    )
+    raise CeilingError(
+        f"{name}: no {architecture} baseline for current environment "
+        f"{environment['libc']} / valgrind {environment['valgrind']}. "
+        f"Available: {available or 'none'}. Add or refresh a matching entry in "
+        f"{ceilings_path} on this environment."
+    )
 
 
 def check_toolchain(expected: str) -> None:
@@ -239,6 +327,24 @@ def check_toolchain(expected: str) -> None:
             f"rustc {actual} does not match ceiling toolchain {expected}. Use the pinned "
             "toolchain, or update the ceiling toolchain field and test pin before refreshing."
         )
+
+
+def render_cargo_diagnostics(stdout: str) -> str:
+    rendered: list[str] = []
+    for line in stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") != "compiler-message":
+            continue
+        diagnostic = message.get("message", {})
+        if diagnostic.get("level") not in {"error", "warning"}:
+            continue
+        text = diagnostic.get("rendered") or diagnostic.get("message")
+        if isinstance(text, str) and text:
+            rendered.append(text)
+    return "".join(rendered)
 
 
 def build_bench() -> Path:
@@ -266,8 +372,12 @@ def build_bench() -> Path:
         check=False,
     )
     if result.returncode != 0:
+        diagnostics = render_cargo_diagnostics(result.stdout)
+        detail = "\n".join(
+            part for part in (diagnostics.strip(), result.stderr.strip()) if part
+        )
         raise CeilingError(
-            f"failed to build the Callgrind benchmark:\n{result.stderr.strip()[-4000:]}"
+            f"failed to build the Callgrind benchmark:\n{detail[-8000:]}"
         )
     for line in result.stdout.splitlines():
         try:
@@ -498,6 +608,7 @@ def main(argv: list[str] | None = None) -> int:
         ceilings = load_ceilings(arguments.ceilings)
         check_toolchain(ceilings["toolchain"])
         architecture = normalize_architecture(platform.machine())
+        environment = current_environment()
         workloads: dict[str, Any] = ceilings["workloads"]
         if arguments.only:
             unknown = [name for name in arguments.only if name not in workloads]
@@ -523,6 +634,9 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="callgrind-shim-") as shim_directory:
             shim = build_random_shim(Path(shim_directory))
             for name, entry in selected:
+                selected_baseline = select_baseline(
+                    name, entry, architecture, environment, arguments.ceilings
+                )
                 instructions, marker = measure_workload(
                     binary,
                     shim,
@@ -531,10 +645,10 @@ def main(argv: list[str] | None = None) -> int:
                     arguments.runs,
                     keep_directory,
                 )
-                if entry["marker"] != marker:
+                marker_changed = entry["marker"] != marker
+                if marker_changed:
                     if arguments.refresh:
                         entry["marker"] = marker
-                        entry["baselines"] = {}
                     else:
                         raise CeilingError(
                             f"{name}: workload ledger changed:\n"
@@ -543,29 +657,38 @@ def main(argv: list[str] | None = None) -> int:
                         )
                 if arguments.refresh:
                     ceiling = ceiling_for(instructions, ceilings["margin_percent"])
-                    retained = {
-                        arch: values
-                        for arch, values in entry["baselines"].items()
-                        if arch == architecture
-                        or values.get("toolchain") == ceilings["toolchain"]
-                    }
-                    retained[architecture] = {
+                    refreshed_entry = {
+                        "environment": environment,
                         "toolchain": ceilings["toolchain"],
                         "baseline_ir": instructions,
                         "ceiling_ir": ceiling,
                     }
-                    entry["baselines"] = retained
+                    if marker_changed:
+                        entry["baselines"] = {architecture: [refreshed_entry]}
+                    else:
+                        updated_baselines: dict[str, Any] = {}
+                        for arch, entries in entry["baselines"].items():
+                            kept = [
+                                values
+                                for values in entries
+                                if values["toolchain"] == ceilings["toolchain"]
+                            ]
+                            if arch == architecture:
+                                kept = [
+                                    values
+                                    for values in kept
+                                    if values["environment"] != environment
+                                ]
+                                kept.append(refreshed_entry)
+                            if kept:
+                                updated_baselines[arch] = kept
+                        entry["baselines"] = updated_baselines
                     print(
                         f"{name} ({architecture}): baseline {instructions:,} Ir, "
                         f"ceiling {ceiling:,} Ir"
                     )
                     continue
-                values = entry["baselines"].get(architecture)
-                if values is None:
-                    raise CeilingError(
-                        f"{name}: no {architecture} baseline in {arguments.ceilings}; "
-                        f"measure it on this host with `{REFRESH_COMMAND}` and commit the result"
-                    )
+                values = selected_baseline
                 if values["toolchain"] != ceilings["toolchain"]:
                     raise CeilingError(
                         f"{name}: {architecture} baseline toolchain {values['toolchain']!r} "

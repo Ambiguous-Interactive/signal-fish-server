@@ -8,80 +8,230 @@
       "toggle": "relay_instruction_counts::measure_parse_typed",
       "marker": "CALLGRIND_WORKLOAD name=parse_typed parses=224 payload_bytes=200944 tag_checksum=5480406893206467382",
       "baselines": {
-        "aarch64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 10896988,
-          "ceiling_ir": 13076386
-        },
-        "x86_64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 11983185,
-          "ceiling_ir": 14379822
-        }
+        "aarch64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 10896710,
+            "ceiling_ir": 13076052
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 10944689,
+            "ceiling_ir": 13133627
+          }
+        ],
+        "x86_64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 11795117,
+            "ceiling_ir": 14154141
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 11983369,
+            "ceiling_ir": 14380043
+          }
+        ]
       }
     },
     "parse_raw": {
       "toggle": "relay_instruction_counts::measure_parse_raw",
       "marker": "CALLGRIND_WORKLOAD name=parse_raw parses=224 payload_bytes=200984 tag_checksum=5480406893206467382",
       "baselines": {
-        "aarch64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 9952211,
-          "ceiling_ir": 11942654
-        },
-        "x86_64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 10798270,
-          "ceiling_ir": 12957924
-        }
+        "aarch64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 9951962,
+            "ceiling_ir": 11942355
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 9980538,
+            "ceiling_ir": 11976646
+          }
+        ],
+        "x86_64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 10674281,
+            "ceiling_ir": 12809138
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 10798454,
+            "ceiling_ir": 12958145
+          }
+        ]
       }
     },
     "relay_v2_json_binary": {
       "toggle": "relay_instruction_counts::measure_relay_serialization",
       "marker": "CALLGRIND_WORKLOAD name=relay_v2_json_binary room_size=8 relays=16 materialized=112 text_frames=0 binary_frames=112 wire_bytes=111265 json_encodes=0 message_pack_encodes=0 message_pack_decodes=0 unsupported_format=0 output_sha256=f6e7550d6bfabf94854e85e0af17fe4fef9442ad87b5c7dae8f828ebad51a2fc",
       "baselines": {
-        "aarch64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 501108,
-          "ceiling_ir": 601330
-        },
-        "x86_64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 205901,
-          "ceiling_ir": 247082
-        }
+        "aarch64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 500815,
+            "ceiling_ir": 600978
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 501020,
+            "ceiling_ir": 601224
+          }
+        ],
+        "x86_64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 205736,
+            "ceiling_ir": 246884
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 205901,
+            "ceiling_ir": 247082
+          }
+        ]
       }
     },
     "relay_v3_json_text": {
       "toggle": "relay_instruction_counts::measure_relay_serialization",
       "marker": "CALLGRIND_WORKLOAD name=relay_v3_json_text room_size=8 relays=16 materialized=112 text_frames=112 binary_frames=0 wire_bytes=125426 json_encodes=16 message_pack_encodes=0 message_pack_decodes=0 unsupported_format=0 output_sha256=6df7968184506c610fad591b78f3dcb3d322c304c84a0340b46b3f72a11e1fc7",
       "baselines": {
-        "aarch64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 847493,
-          "ceiling_ir": 1016992
-        },
-        "x86_64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 504738,
-          "ceiling_ir": 605686
-        }
+        "aarch64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 847200,
+            "ceiling_ir": 1016640
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 846034,
+            "ceiling_ir": 1015241
+          }
+        ],
+        "x86_64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 502475,
+            "ceiling_ir": 602970
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 504738,
+            "ceiling_ir": 605686
+          }
+        ]
       }
     },
     "relay_mixed_message_pack_source": {
       "toggle": "relay_instruction_counts::measure_relay_serialization",
       "marker": "CALLGRIND_WORKLOAD name=relay_mixed_message_pack_source room_size=8 relays=16 materialized=112 text_frames=64 binary_frames=48 wire_bytes=121274 json_encodes=16 message_pack_encodes=32 message_pack_decodes=16 unsupported_format=0 output_sha256=4e86b395579c5869a7242ca2497dc4d6fe4026909d141bf9518b6592c3aa8e68",
       "baselines": {
-        "aarch64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 1029013,
-          "ceiling_ir": 1234816
-        },
-        "x86_64": {
-          "toolchain": "1.94.0",
-          "baseline_ir": 707021,
-          "ceiling_ir": 848426
-        }
+        "aarch64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 1028746,
+            "ceiling_ir": 1234496
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 1026514,
+            "ceiling_ir": 1231817
+          }
+        ],
+        "x86_64": [
+          {
+            "environment": {
+              "libc": "glibc 2.36",
+              "valgrind": "3.19.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 701671,
+            "ceiling_ir": 842006
+          },
+          {
+            "environment": {
+              "libc": "glibc 2.39",
+              "valgrind": "3.22.0"
+            },
+            "toolchain": "1.94.0",
+            "baseline_ir": 707021,
+            "ceiling_ir": 848426
+          }
+        ]
       }
     }
   }

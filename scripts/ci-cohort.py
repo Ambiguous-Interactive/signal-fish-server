@@ -74,7 +74,7 @@ def runtime_targets():
     return sorted({t["name"] for t in manifest.get("test", [])} - PR_DEEP)
 
 
-REQUIRED = {"quick-check", "ci-matrix", "lint", "nextest", "relay-allocations", "callgrind-ceilings", "deny", "msrv", "docker", "repository-checks", "fuzz-check", "package-validation", "capacity-qualification"}
+REQUIRED = {"quick-check", "ci-matrix", "lint", "nextest", "relay-allocations", "callgrind-ceilings", "callgrind-ceilings-arm", "deny", "msrv", "docker", "repository-checks", "fuzz-check", "package-validation", "capacity-qualification"}
 
 
 def failed_results(results, fuzz, packaging, capacity="true"):
