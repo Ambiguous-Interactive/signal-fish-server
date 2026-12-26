@@ -6646,6 +6646,113 @@ async fn reconnect_baseline_delivery_failure_rolls_back_and_releases_claim_for_r
     );
 }
 
+/// A failed reconnect after identity reassignment restores the temporary
+/// socket's prior epoch, so its next join cannot reuse an earlier epoch (#2172).
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn reconnect_baseline_delivery_failure_restores_the_transient_epoch() {
+    let server = create_test_server_with_config(ServerConfig {
+        websocket_config: WebSocketConfig {
+            slow_consumer_timeout_ms: 1,
+            ..WebSocketConfig::default()
+        },
+        ..ServerConfig::default()
+    })
+    .await;
+    let (existing, _existing_rx) = register_client(&server).await;
+    let (reconnecting, _old_rx) = register_client(&server).await;
+    let (current, _current_rx) = register_client_with_queue_capacity(&server, 1).await;
+    server.set_client_protocol(&current, v3_webrtc());
+
+    let prior_room = crate::protocol::RoomId::new_v4();
+    server
+        .connection_manager
+        .assign_client_to_room(&current, prior_room)
+        .await;
+    let prior_epoch = server
+        .connection_manager
+        .game_data_epoch(&current)
+        .expect("connected transient");
+    assert_eq!(prior_epoch, 1);
+    assert!(server
+        .connection_manager
+        .clear_room_assignment(&current)
+        .is_some());
+    assert_eq!(
+        server.connection_manager.game_data_epoch(&current),
+        Some(prior_epoch)
+    );
+
+    let room_id = create_db_room(&server, existing).await;
+    let reconnecting_info = player_info(reconnecting, "reconnecting");
+    server
+        .database
+        .add_player_to_room(&room_id, reconnecting_info.clone())
+        .await
+        .expect("add reconnecting player");
+    server
+        .connection_manager
+        .assign_client_to_room(&existing, room_id)
+        .await;
+    server
+        .connection_manager
+        .assign_client_to_room(&reconnecting, room_id)
+        .await;
+
+    let token = server
+        .reconnection_manager()
+        .expect("reconnection enabled")
+        .register_disconnection(
+            reconnecting,
+            room_id,
+            false,
+            Some(reconnecting_info),
+            server
+                .connection_manager
+                .game_data_epoch(&reconnecting)
+                .unwrap_or(0),
+        )
+        .await;
+    server
+        .database
+        .remove_player_from_room(&room_id, &reconnecting)
+        .await
+        .expect("remove reconnecting player");
+    server.connection_manager.remove_client(&reconnecting);
+    let _ = server
+        .message_coordinator
+        .unregister_local_client(&reconnecting)
+        .await;
+
+    assert!(server
+        .message_coordinator
+        .try_send_to_player(&current, Arc::new(ServerMessage::Pong))
+        .await
+        .expect("prefill current queue"));
+
+    assert!(
+        !server
+            .handle_reconnect(&current, &reconnecting, &room_id, &token)
+            .await,
+        "reconnect must fail when the baseline is not queued"
+    );
+    assert_eq!(
+        server.connection_manager.game_data_epoch(&current),
+        Some(prior_epoch),
+        "the failed reconnect rollback must restore the transient epoch"
+    );
+
+    server
+        .connection_manager
+        .assign_client_to_room(&current, prior_room)
+        .await;
+    assert_eq!(
+        server.connection_manager.game_data_epoch(&current),
+        Some(prior_epoch + 1),
+        "a later join must not reuse the prior epoch"
+    );
+}
+
 // Issue #864: snapshot refusal runs inside the baseline builder, after token
 // rotation. It must unwind identity, membership, routing, and that fresh token.
 #[tokio::test]

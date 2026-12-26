@@ -2163,6 +2163,57 @@ async fn reassign_connection_applies_the_resumed_epoch_immediately() {
     );
 }
 
+/// A failed reconnect rollback restores the transient socket's prior epoch,
+/// so its next join advances instead of reusing an earlier incarnation (#2172).
+#[tokio::test]
+async fn restore_reassigned_connection_restores_the_transient_epoch() {
+    let manager = make_manager(4);
+    let transient_id = PlayerId::from_u128(1);
+    let restored_id = PlayerId::from_u128(2);
+    let room_id = RoomId::from_u128(21);
+    let (tx, _rx) = channel();
+    manager
+        .connect_test_client(transient_id, tx, "127.0.0.1:5005".parse().unwrap())
+        .await;
+
+    manager.assign_client_to_room(&transient_id, room_id).await;
+    let prior_epoch = manager
+        .game_data_epoch(&transient_id)
+        .expect("connected transient");
+    assert_eq!(prior_epoch, 1);
+    assert!(manager.clear_room_assignment(&transient_id).is_some());
+    assert_eq!(
+        manager.game_data_epoch(&transient_id),
+        Some(prior_epoch),
+        "leaving keeps the epoch"
+    );
+
+    assert!(matches!(
+        manager.reassign_connection(
+            &transient_id,
+            &restored_id,
+            room_id,
+            prior_epoch.saturating_add(1),
+        ),
+        ReassignmentOutcome::Reassigned(_)
+    ));
+    assert!(manager
+        .restore_reassigned_connection(&transient_id, &restored_id)
+        .is_some());
+
+    assert_eq!(
+        manager.game_data_epoch(&transient_id),
+        Some(prior_epoch),
+        "the rollback must restore the transient socket's prior epoch"
+    );
+    manager.assign_client_to_room(&transient_id, room_id).await;
+    assert_eq!(
+        manager.game_data_epoch(&transient_id),
+        Some(prior_epoch + 1),
+        "the next join must not reuse the prior epoch"
+    );
+}
+
 /// The scrape walks live connections only: a legacy sender contributes
 /// nothing, an empty classified queue reads as depth zero with no age,
 /// and a resident item shows both its depth and an age measured against
