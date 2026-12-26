@@ -157,6 +157,23 @@ class MarkerTests(unittest.TestCase):
                 ceilings.validate_marker(stdout, "parse_typed")
 
 
+class ValgrindCommandTests(unittest.TestCase):
+    def test_valgrind_command_ignores_local_valgrind_options(self) -> None:
+        command = ceilings.valgrind_command(
+            "valgrind",
+            Path("/tmp/bench"),
+            "parse_typed",
+            "relay_instruction_counts::measure_parse_typed",
+            Path("/tmp/profile.callgrind"),
+        )
+        self.assertIn("--command-line-only=yes", command)
+        self.assertIn("--collect-atstart=no", command)
+        self.assertIn(
+            "--toggle-collect=relay_instruction_counts::measure_parse_typed", command
+        )
+        self.assertEqual(command[-2:], ["/tmp/bench", "parse_typed"])
+
+
 class CeilingTests(unittest.TestCase):
     def test_ceiling_is_rounded_up_from_margin(self) -> None:
         self.assertEqual(ceilings.ceiling_for(1000, 20), 1200)

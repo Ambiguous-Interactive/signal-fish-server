@@ -524,7 +524,8 @@ jobs:
     name: Callgrind Instruction Ceilings
     needs: quick-check
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
-    runs-on: ubuntu-latest
+    # Pin the runner image because instruction baselines depend on its libc.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Require fast-fail gate success

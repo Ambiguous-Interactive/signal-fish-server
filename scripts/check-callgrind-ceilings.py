@@ -315,6 +315,25 @@ def validate_marker(stdout: str, workload: str) -> str:
     return marker
 
 
+def valgrind_command(
+    valgrind: str,
+    binary: Path,
+    workload: str,
+    toggle: str,
+    output: Path,
+) -> list[str]:
+    return [
+        valgrind,
+        "--command-line-only=yes",
+        "--tool=callgrind",
+        "--collect-atstart=no",
+        f"--toggle-collect={toggle}",
+        f"--callgrind-out-file={output}",
+        str(binary),
+        workload,
+    ]
+
+
 def run_valgrind_once(
     binary: Path,
     workload: str,
@@ -339,15 +358,7 @@ def run_valgrind_once(
         env["LD_PRELOAD"] = (
             str(shim) if not existing_preload else f"{shim}:{existing_preload}"
         )
-        command = [
-            valgrind,
-            "--tool=callgrind",
-            "--collect-atstart=no",
-            f"--toggle-collect={toggle}",
-            f"--callgrind-out-file={output}",
-            str(binary),
-            workload,
-        ]
+        command = valgrind_command(valgrind, binary, workload, toggle, output)
         result = subprocess.run(
             command,
             cwd=ROOT,

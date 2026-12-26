@@ -59,7 +59,10 @@ fn callgrind_end_marker(value: u64) -> u64 {
 }
 
 fn main() {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|argument| argument != "--bench")
+        .collect();
     match arguments.as_slice() {
         [workload] if workload == "parse_typed" => run_parse_typed(),
         [workload] if workload == "parse_raw" => run_parse_raw(),

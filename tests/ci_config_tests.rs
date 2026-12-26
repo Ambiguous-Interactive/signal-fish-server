@@ -2548,7 +2548,8 @@ fn test_ci_callgrind_instruction_ceilings_job_is_required_and_bounded() {
     );
     assert_eq!(
         job.as_mapping_get("runs-on").and_then(Yaml::as_str),
-        Some("ubuntu-latest")
+        Some("ubuntu-24.04"),
+        "pin the runner image that the x86_64 Callgrind baselines target"
     );
     assert_eq!(
         job.as_mapping_get("timeout-minutes")
