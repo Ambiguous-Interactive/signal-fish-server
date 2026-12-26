@@ -121,6 +121,8 @@ impl EnhancedGameServer {
     }
 
     fn start_or_observe_shutdown_drain(&self) -> (ShutdownDrain, Instant) {
+        #[cfg(all(test, signal_fish_repository_tests))]
+        self.signal_shutdown_drain_attempt_for_test();
         let _commit_guard = self
             .shutdown_drain_commit_gate
             .lock()

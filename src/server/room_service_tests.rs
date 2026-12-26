@@ -186,6 +186,7 @@ pub(super) async fn create_test_server_with_message_coordinator_and_lock(
         missing_lifecycle_leave_test_gate: StdMutex::new(None),
         moderation_eviction_test_gate: StdMutex::new(None),
         moderation_lifecycle_test_gate: StdMutex::new(None),
+        shutdown_drain_attempt_tx: StdMutex::new(None),
         scripted_room_codes: StdMutex::new(std::collections::VecDeque::new()),
         owned_room_operation_panic: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         owned_room_supervisor_panic: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12060,11 +12061,31 @@ async fn spectator_join_commit_shares_gate_with_drain_between_check_and_commit()
         Err(std::sync::TryLockError::WouldBlock) => true,
         Err(std::sync::TryLockError::Poisoned(_)) => panic!("drain commit gate is poisoned"),
     };
-    let drain_task = if gate_held {
+    let drain_state = if gate_held {
+        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+        server.notify_next_shutdown_drain_attempt_for_test(attempt_tx);
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
         let drain_server = Arc::clone(&server);
-        Some(tokio::task::spawn_blocking(move || {
-            drain_server.begin_shutdown_drain()
-        }))
+        let drain_task = tokio::task::spawn_blocking(move || {
+            let drain = drain_server.begin_shutdown_drain();
+            let _ = completed_tx.send(());
+            drain
+        });
+        attempt_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drain reaches the commit gate while the join is paused");
+        assert!(
+            !server.is_draining(),
+            "drain must wait while the paused join holds the commit gate"
+        );
+        assert!(
+            matches!(
+                completed_rx.recv_timeout(Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "drain completed while the paused join held the commit gate"
+        );
+        Some((drain_task, completed_rx))
     } else {
         // Before the fix the gate is free. Flip drain inside the race window
         // and let the paused join continue to commit afterward.
@@ -12080,10 +12101,13 @@ async fn spectator_join_commit_shares_gate_with_drain_between_check_and_commit()
         .expect("spectator join completes")
         .expect("spectator join task succeeds");
 
-    if let Some(drain_task) = drain_task {
+    if let Some((drain_task, completed_rx)) = drain_state {
+        completed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drain flips after the join commits");
         let drain = timeout(Duration::from_secs(5), drain_task)
             .await
-            .expect("drain completes after the join commits")
+            .expect("drain task completes after the join commits")
             .expect("drain task succeeds");
         assert!(drain.started_by_this_call, "the gated drain owns the flip");
         assert!(
@@ -12099,9 +12123,12 @@ async fn spectator_join_commit_shares_gate_with_drain_between_check_and_commit()
                 .is_empty(),
             "the join commits its durable row before drain"
         );
+        let baseline = spectator_rx
+            .try_recv()
+            .expect("committed join baseline is queued");
         assert!(matches!(
-            spectator_rx.try_recv().as_deref(),
-            Ok(ServerMessage::SpectatorJoined(_))
+            baseline.as_ref(),
+            ServerMessage::SpectatorJoined(_)
         ));
     } else {
         assert!(
@@ -12117,13 +12144,16 @@ async fn spectator_join_commit_shares_gate_with_drain_between_check_and_commit()
                 .is_empty(),
             "drain after the pre-commit check must not leave a durable spectator row"
         );
+        let refusal = spectator_rx
+            .try_recv()
+            .expect("rejected join terminal response is queued");
         assert!(
             matches!(
-                spectator_rx.try_recv().as_deref(),
-                Ok(ServerMessage::SpectatorJoinFailed {
+                refusal.as_ref(),
+                ServerMessage::SpectatorJoinFailed {
                     error_code: Some(ErrorCode::ServerDraining),
                     ..
-                })
+                }
             ),
             "the rejected join returns SERVER_DRAINING"
         );

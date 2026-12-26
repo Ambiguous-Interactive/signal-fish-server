@@ -1047,6 +1047,8 @@ pub struct EnhancedGameServer {
     moderation_eviction_test_gate: StdMutex<Option<Arc<ModerationEvictionTestGate>>>,
     #[cfg(test)]
     moderation_lifecycle_test_gate: StdMutex<Option<Arc<ModerationLifecycleTestGate>>>,
+    #[cfg(all(test, signal_fish_repository_tests))]
+    shutdown_drain_attempt_tx: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
     scripted_room_codes: StdMutex<VecDeque<String>>,
     #[cfg(test)]
@@ -1584,6 +1586,8 @@ impl EnhancedGameServer {
             moderation_eviction_test_gate: StdMutex::new(None),
             #[cfg(test)]
             moderation_lifecycle_test_gate: StdMutex::new(None),
+            #[cfg(all(test, signal_fish_repository_tests))]
+            shutdown_drain_attempt_tx: StdMutex::new(None),
             #[cfg(test)]
             scripted_room_codes: StdMutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -2532,6 +2536,30 @@ impl EnhancedGameServer {
         gate
     }
 
+    /// Signal the next shutdown drain attempt, before it acquires the commit gate.
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn notify_next_shutdown_drain_attempt_for_test(
+        &self,
+        tx: std::sync::mpsc::Sender<()>,
+    ) {
+        *self
+            .shutdown_drain_attempt_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tx);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn signal_shutdown_drain_attempt_for_test(&self) {
+        let tx = self
+            .shutdown_drain_attempt_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
     #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn install_missing_lifecycle_leave_test_gate(
         &self,
@@ -2750,14 +2778,14 @@ pub struct InMemoryMessageCoordinator {
     fail_next_routed_player_pair: AtomicBool,
     #[cfg(test)]
     routing_changed_injections: AtomicU32,
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     initial_commit_pause: StdMutex<Option<InitialCommitPause>>,
     #[allow(dead_code)]
     instance_id: Uuid,
 }
 
 /// One-shot pause for the next initial transition's pre-commit check (`test`).
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 type InitialCommitPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 /// Stable keyed routing fence used to contain recipient-map exclusion to one
@@ -3447,7 +3475,7 @@ impl InMemoryMessageCoordinator {
             fail_next_routed_player_pair: AtomicBool::new(false),
             #[cfg(test)]
             routing_changed_injections: AtomicU32::new(0),
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             initial_commit_pause: StdMutex::new(None),
             instance_id: Uuid::new_v4(),
         }
@@ -3455,7 +3483,7 @@ impl InMemoryMessageCoordinator {
 
     /// Pause the next initial transition after its commit check and before
     /// its queue commit. The test receives `(reached, release)` channels.
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn pause_next_initial_commit_for_test(
         &self,
     ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
@@ -5154,7 +5182,7 @@ impl InMemoryMessageCoordinator {
                 // The armed guard accounts the released reservation.
                 return Ok(DeliveryOutcome::Canceled);
             }
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             {
                 let pause = self
                     .initial_commit_pause
