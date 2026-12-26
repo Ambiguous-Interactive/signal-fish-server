@@ -98,6 +98,10 @@ pub(crate) struct ClientConnection {
     /// A later transition supersedes it; replacements are collision-resistant
     /// UUIDs explicitly distinct from the current and retained-status tokens.
     pub prior_membership_generation: Option<Uuid>,
+    /// Transient-socket epoch kept only while this entry is a reconnect
+    /// reassignment. A failed reconnect rollback restores it so a later join
+    /// cannot reuse an epoch the socket already published (#2172).
+    prior_game_data_epoch: Option<u32>,
     /// Epoch of an `assign_client_to_room` transition that is prepared but not
     /// published. Relay stamp allocation refuses while set, so a failed
     /// publication cannot reuse a stamp that reached recipients.
@@ -1056,6 +1060,7 @@ impl ConnectionManager {
             transport_status: None,
             membership_generation: Uuid::nil(),
             prior_membership_generation: None,
+            prior_game_data_epoch: None,
             pending_room_assignment: None,
             game_data_seq: 0,
             game_data_epoch: 0,
@@ -1213,6 +1218,7 @@ impl ConnectionManager {
             transport_status: None,
             membership_generation: Uuid::nil(),
             prior_membership_generation: None,
+            prior_game_data_epoch: None,
             pending_room_assignment: None,
             game_data_seq: 0,
             game_data_epoch: 0,
@@ -2583,6 +2589,7 @@ impl ConnectionManager {
         // The codec stream barrier (#2057) reads this generation's index.
         delivery.sender.record_member_index(sender_index);
         let prior_membership_generation = old_connection.membership_generation;
+        let prior_game_data_epoch = old_connection.game_data_epoch;
         let membership_generation = Self::fresh_membership_generation(
             prior_membership_generation,
             old_connection.transport_status,
@@ -2614,6 +2621,7 @@ impl ConnectionManager {
             transport_status: old_connection.transport_status,
             membership_generation,
             prior_membership_generation: Some(prior_membership_generation),
+            prior_game_data_epoch: Some(prior_game_data_epoch),
             pending_room_assignment: None,
             // Restart-on-rejoin: a reconnecting sender's relay stamp
             // stream starts over at 1; recipients treat its
@@ -2624,8 +2632,7 @@ impl ConnectionManager {
             // sender's `(epoch, seq)` stream is strictly increasing for a
             // recipient that never left from the moment this entry becomes
             // visible — no provisional value is ever observable. The
-            // transient socket itself never joined a room (epoch 0); the
-            // reconnect path always dominates it.
+            // transient socket's own epoch is retained for rollback.
             game_data_epoch,
             // The budget belongs to the physical socket, which survives the
             // identity swap: carried charged state keeps per-connection
@@ -2696,9 +2703,10 @@ impl ConnectionManager {
             transport_status: reassigned_connection.transport_status,
             membership_generation,
             prior_membership_generation: None,
+            prior_game_data_epoch: None,
             pending_room_assignment: None,
             game_data_seq: 0,
-            game_data_epoch: 0,
+            game_data_epoch: reassigned_connection.prior_game_data_epoch.unwrap_or(0),
             error_reply_gate: reassigned_connection.error_reply_gate,
         };
         self.follow_room_core(&restored_client);
