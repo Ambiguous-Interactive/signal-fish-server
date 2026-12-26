@@ -24353,7 +24353,8 @@ fn test_documentation_validation_runs_for_every_release_introduction() {
         helper_path.display()
     );
     for required in [
-        "repos/{self.repo}/pulls?state=closed&base={self.default_branch}",
+        "repos/{self.repo}/pulls?state=closed",
+        "&base={self.default_branch}&per_page=100",
         "--paginate",
         "merge_commit_sha",
         // Content identity only holds for a squash merge: the pull-request
