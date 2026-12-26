@@ -252,7 +252,9 @@ impl EnhancedGameServer {
         let Some(mut player) = room.players.get(&player_id).cloned() else {
             return;
         };
+        // A v3 snapshot carries the epoch and relay tail together.
         player.epoch = Some(epoch);
+        player.seq = Some(stamp.seq);
         player.sender_index = Some(stamp.sender_index);
         if self.protocol_config().enable_game_data_codecs {
             self.connection_manager

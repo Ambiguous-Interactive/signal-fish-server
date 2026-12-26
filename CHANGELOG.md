@@ -41,6 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Refused oversized or invalid-class JSON game-data frames no longer refresh client or room activity, so a stream of refused frames cannot keep an idle connection or room alive (#2176).
 - Refused text client frames no longer refresh client or room activity, so invalid joins, signals, operations, or reconnects cannot keep an idle connection or room alive (#2177).
 - A failed reconnect now keeps the socket's earlier game-data epoch, so a later join cannot reuse an epoch and sequence number that peers already saw (#2172).
+- A repaired panicked join now includes both `epoch` and `seq` in the v3 `PlayerJoined` snapshot, so recipients can follow the joiner's relay tail (#2173).
 
 ## [0.17.0] - 2026-12-20
 
