@@ -1630,6 +1630,7 @@ impl EnhancedGameServer {
         operation_id: RoomOperationId,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id))
         else {
@@ -1646,7 +1647,7 @@ impl EnhancedGameServer {
         let task_close = close.clone();
         let task = tokio::spawn(async move {
             server
-                .promote_to_mesh_owned(player_id, operation_id, lifecycle, task_close)
+                .promote_to_mesh_owned(player_id, operation_id, lifecycle, task_close, routed)
                 .await;
         });
         if let Some(Err(error)) = close.while_open(task).await {
@@ -1661,6 +1662,7 @@ impl EnhancedGameServer {
         operation_id: RoomOperationId,
         lifecycle: Arc<ClientLifecycle>,
         close: ConnectionCloseSignal,
+        refresh_activity_on_accept: bool,
     ) {
         let Some(lifecycle_guard) = close.while_open(lifecycle.lock()).await else {
             return;
@@ -1684,6 +1686,10 @@ impl EnhancedGameServer {
         };
         let (reason, error_code) = match result {
             Ok(generation) => {
+                if refresh_activity_on_accept {
+                    self.refresh_client_activity_while_open(&player_id, Some(&close))
+                        .await;
+                }
                 let message = ServerMessage::RoomOperationResult {
                     operation_id,
                     result: Box::new(RoomOperationResult::SessionPromoted { generation }),

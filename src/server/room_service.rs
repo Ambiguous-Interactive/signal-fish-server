@@ -553,6 +553,7 @@ impl EnhancedGameServer {
                 terminal_response_committed_in_task,
                 lifecycle_finalized_in_task,
                 panic_recovery_in_task,
+                socket_dispatched,
             ))
             .catch_unwind()
             .await;
@@ -645,6 +646,7 @@ impl EnhancedGameServer {
         terminal_response_committed: Arc<AtomicBool>,
         lifecycle_finalized: Arc<AtomicBool>,
         panic_recovery: Arc<std::sync::Mutex<JoinPanicRecovery>>,
+        refresh_activity_on_accept: bool,
     ) {
         #[cfg(test)]
         self.trigger_owned_room_operation_panic_for_test(
@@ -1127,6 +1129,13 @@ impl EnhancedGameServer {
                 self.trigger_owned_room_operation_panic_for_test(
                     super::OwnedRoomOperationPanicPoint::JoinAfterTerminal,
                 );
+                // The baseline reached the joiner and membership is live.
+                // Refresh before peer publication can wait on full queues, so
+                // the accepted joiner cannot expire as inactive (#2177).
+                if refresh_activity_on_accept {
+                    self.refresh_client_activity_while_open(player_id, source_close)
+                        .await;
+                }
 
                 let Some(current_room) = baseline_room
                     .lock()
@@ -1624,6 +1633,7 @@ impl EnhancedGameServer {
             terminal_response_committed,
             None,
             LeaveRoomAdmission::Acquire(source_close.as_ref()),
+            socket_dispatched,
         )
         .await;
     }
@@ -1642,6 +1652,7 @@ impl EnhancedGameServer {
             Arc::new(AtomicBool::new(false)),
             None,
             LeaveRoomAdmission::Acquire(None),
+            false,
         )
         .await;
     }
@@ -1660,6 +1671,7 @@ impl EnhancedGameServer {
             Arc::new(AtomicBool::new(false)),
             None,
             LeaveRoomAdmission::Held(room_id, room_event_guard),
+            false,
         )
         .await;
     }
@@ -1677,6 +1689,7 @@ impl EnhancedGameServer {
             Arc::new(AtomicBool::new(false)),
             Some(departure),
             LeaveRoomAdmission::Acquire(None),
+            false,
         )
         .await;
     }
@@ -1699,7 +1712,12 @@ impl EnhancedGameServer {
         terminal_response_committed: Arc<AtomicBool>,
         departure: Option<Arc<UnregisterDeparture>>,
         admission: LeaveRoomAdmission<'_>,
+        refresh_activity_on_accept: bool,
     ) {
+        let refresh_source_close = match &admission {
+            LeaveRoomAdmission::Acquire(close) => *close,
+            LeaveRoomAdmission::Held(_, _) => None,
+        };
         let departure = departure.or_else(|| {
             self.connection_manager
                 .client_lifecycle(player_id)
@@ -2270,6 +2288,14 @@ impl EnhancedGameServer {
             self.queue_session_member_departure(&room_id, player_id);
         }
         drop(room_event_guard_for_recovery);
+        // A routed voluntary leave that reached its terminal unroute is an
+        // accepted frame. Refresh activity after releasing the room gate while
+        // the caller still holds the lifecycle gate; refused leaves returned
+        // earlier (#2177).
+        if refresh_activity_on_accept {
+            self.refresh_client_activity_while_open(player_id, refresh_source_close)
+                .await;
+        }
         #[cfg(test)]
         if terminal_response_committed.load(Ordering::Acquire) {
             self.trigger_owned_room_operation_panic_for_test(

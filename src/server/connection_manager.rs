@@ -1975,6 +1975,28 @@ impl ConnectionManager {
             .map(|connection| project(&connection.protocol))
     }
 
+    /// Validate a transport report without mutating the stored state. Lets the
+    /// message router refresh accepted activity before applying the report, so
+    /// a close-interrupted refresh leaves the status untouched.
+    pub(crate) fn preview_transport_status(
+        &self,
+        player_id: &PlayerId,
+        transport: Transport,
+        connected: bool,
+    ) -> TransportStatusUpdate {
+        let Some(connection) = self.clients.get(player_id) else {
+            return TransportStatusUpdate::MissingConnection;
+        };
+        let mut probe = connection.transport_status;
+        crate::session_capability::update_transport_status(
+            &connection.protocol,
+            connection.membership_generation,
+            &mut probe,
+            transport,
+            connected,
+        )
+    }
+
     /// Record the last-reported data-path transport state for a connection
     /// (mirrors [`Self::set_protocol`]). Driven by
     /// [`ClientMessage::TransportStatus`](crate::protocol::ClientMessage::TransportStatus).

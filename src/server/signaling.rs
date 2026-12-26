@@ -121,6 +121,7 @@ impl EnhancedGameServer {
         signal: serde_json::Value,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(from))
         else {
@@ -388,6 +389,16 @@ impl EnhancedGameServer {
         }
 
         if source_close.requested_reason().is_some() {
+            return;
+        }
+
+        // Only a validated routed Signal refreshes liveness. Every refusal
+        // above returns before this point (#2177).
+        if routed
+            && !self
+                .refresh_client_activity_while_open(from, Some(&source_close))
+                .await
+        {
             return;
         }
 

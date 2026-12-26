@@ -48,7 +48,7 @@ pub(crate) enum PendingSpectatorDetachRepair {
 
 #[derive(Clone)]
 pub(crate) struct SpectatorService {
-    spectator_rooms: Arc<DashMap<PlayerId, RoomId>>,
+    pub(super) spectator_rooms: Arc<DashMap<PlayerId, RoomId>>,
     /// Durable rows created by a spectator admission that never became
     /// externally visible, but whose compensating delete failed. These are
     /// deliberately separate from `spectator_rooms`: the client must not look
