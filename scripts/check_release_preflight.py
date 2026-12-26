@@ -131,11 +131,15 @@ class Preflight:
             f'.merge_commit_sha == "{self.commit_sha}")]'
             "[0:2] | .[] | [.number, .head.sha] | @tsv"
         )
+        pulls_endpoint = (
+            f"repos/{self.repo}/pulls?state=closed"
+            f"&base={self.default_branch}&per_page=100"
+        )
         ok, matches_output = self.gh_api(
             "--method",
             "GET",
             "--paginate",
-            f"repos/{self.repo}/pulls?state=closed&base={self.default_branch}&per_page=100",
+            pulls_endpoint,
             "--jq",
             jq_filter,
         )
@@ -153,7 +157,8 @@ class Preflight:
             )
             print(f"ERROR: {self.release_pr_resolution}", file=sys.stderr)
             print(
-                "  The release commit must be the squash merge of its release pull request.",
+                "  The release commit must be the squash merge of its release pull "
+                "request.",
                 file=sys.stderr,
             )
             return False
@@ -199,7 +204,8 @@ class Preflight:
                 or reviewed_tree != merged_tree
             ):
                 self.release_pr_resolution = (
-                    f"Automated publication requires the squash tree to match PR #{number}."
+                    "Automated publication requires the squash tree to match PR "
+                    f"#{number}."
                 )
                 print(f"ERROR: {self.release_pr_resolution}", file=sys.stderr)
                 return False
