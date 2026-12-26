@@ -343,6 +343,11 @@ name = "lobby_state_allocations"
 path = "tests/lobby_state_allocations.rs"
 harness = false
 
+[[test]]
+name = "game_data_router_allocations"
+path = "tests/game_data_router_allocations.rs"
+harness = false
+
 [[bench]]
 name = "response_time_tracker"
 harness = false

@@ -1768,9 +1768,10 @@ impl EnhancedGameServer {
     }
 
     /// Record inbound activity for a client so the activity reaper
-    /// (`server.ping_timeout`) treats it as alive. Called for every routed
-    /// client message — not just `Ping` — because a client streaming game
-    /// data at a high rate without heartbeats is emphatically alive.
+    /// (`server.ping_timeout`) treats it as alive. Called for accepted routed
+    /// client messages and valid roomless frames — not just `Ping` — because a
+    /// client streaming game data at a high rate without heartbeats is
+    /// emphatically alive.
     pub(crate) fn record_client_activity(&self, player_id: &PlayerId) {
         self.connection_manager.record_ping(player_id);
     }

@@ -166,12 +166,18 @@ impl EnhancedGameServer {
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        CoordinationConfig, MetricsConfig, ProtocolConfig, RelayTypeConfig, SessionConfig,
-        TransportSecurityConfig, TurnConfig,
+        CoordinationConfig, GameDataBytesLimits, MetricsConfig, ProtocolConfig, RelayTypeConfig,
+        SessionConfig, TransportSecurityConfig, TurnConfig,
     };
     use crate::database::{DatabaseConfig, InMemoryDatabase};
-    use crate::protocol::{ClientMessage, GameDataEncoding, ServerMessage};
-    use crate::server::{EnhancedGameServer, ServerConfig};
+    use crate::protocol::compact::{
+        encode_compact_client_frame, CompactClientFrame, CompactDelivery,
+    };
+    use crate::protocol::{
+        ClientMessage, DeliveryClass, ErrorCode, GameDataEncoding, PlayerId, ServerMessage,
+        Topology, Transport,
+    };
+    use crate::server::{EnhancedGameServer, NegotiatedProtocol, ServerConfig};
     use bytes::Bytes;
     use std::collections::HashSet;
     use std::net::SocketAddr;
@@ -594,6 +600,472 @@ mod tests {
         assert_eq!(
             room_activity_after, room_activity_before,
             "a rejected payload must not keep an inactive room alive"
+        );
+    }
+
+    fn compact_json_payload_of_len(len: usize) -> String {
+        const PREFIX: &str = "{\"d\":\"";
+        const SUFFIX: &str = "\"}";
+        let fill = len - PREFIX.len() - SUFFIX.len();
+        format!("{PREFIX}{}{SUFFIX}", "x".repeat(fill))
+    }
+
+    fn negotiate_v3_compact(server: &EnhancedGameServer, player_id: &PlayerId) {
+        server.set_client_protocol(
+            player_id,
+            NegotiatedProtocol {
+                version: 3,
+                transports: vec![Transport::Relay],
+                topologies: vec![Topology::Relay],
+            },
+        );
+        server.set_client_compact_game_data(player_id, true);
+    }
+
+    async fn send_compact_json_frame(
+        server: &Arc<EnhancedGameServer>,
+        player_id: &PlayerId,
+        payload: &str,
+    ) {
+        let mut wire = Vec::new();
+        encode_compact_client_frame(
+            &CompactClientFrame::Broadcast {
+                encoding: GameDataEncoding::Json,
+                delivery: CompactDelivery::Reliable,
+                codec: None,
+                payload: payload.as_bytes(),
+            },
+            &mut wire,
+        )
+        .expect("compact JSON frame encodes");
+        let lifecycle = server
+            .connection_manager
+            .client_lifecycle(player_id)
+            .expect("sender lifecycle");
+        server
+            .handle_compact_game_data_frame_from_lifecycle(player_id, Bytes::from(wire), lifecycle)
+            .await;
+    }
+
+    async fn register_room_liveness_client(
+        server: &Arc<EnhancedGameServer>,
+        port: u16,
+        game_name: &str,
+        room_code: &str,
+    ) -> (
+        PlayerId,
+        mpsc::Receiver<Arc<ServerMessage>>,
+        crate::protocol::RoomId,
+    ) {
+        let (sender, mut receiver) = mpsc::channel(16);
+        let player_id = server
+            .connection_manager
+            .register_client(
+                sender,
+                crate::coordination::ConnectionCloseSignal::detached(),
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                server.instance_id,
+            )
+            .await
+            .expect("client registration");
+        negotiate_v3_compact(server, &player_id);
+        let room = server
+            .database
+            .create_room(
+                game_name.to_string(),
+                Some(room_code.to_string()),
+                2,
+                true,
+                player_id,
+                "relay".to_string(),
+                "test".to_string(),
+                None,
+            )
+            .await
+            .expect("room creation");
+        server
+            .connection_manager
+            .assign_client_to_room(&player_id, room.id)
+            .await;
+        while receiver.try_recv().is_ok() {}
+        (player_id, receiver, room.id)
+    }
+
+    async fn assert_room_liveness_unchanged(
+        server: &Arc<EnhancedGameServer>,
+        player_id: &PlayerId,
+        room_id: &crate::protocol::RoomId,
+        room_activity_before: jiff::Timestamp,
+        updates_before: u64,
+        skipped_before: u64,
+        context: &str,
+    ) {
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before,
+            "{context}: refused frame must not attempt a last_seen update"
+        );
+        assert_eq!(
+            server.metrics.heartbeat_skipped.load(Ordering::Relaxed),
+            skipped_before,
+            "{context}: refused frame must not enter the heartbeat throttle path"
+        );
+        assert_eq!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5)),
+            vec![*player_id],
+            "{context}: refused frame must not refresh client activity"
+        );
+        let room_activity_after = server
+            .database
+            .get_room_by_id(room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        assert_eq!(
+            room_activity_after, room_activity_before,
+            "{context}: refused frame must not refresh room activity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn json_game_data_refusals_do_not_refresh_client_or_room_liveness() {
+        struct CapCase {
+            name: &'static str,
+            max_message_size: usize,
+            limits: Option<GameDataBytesLimits>,
+            cap: usize,
+        }
+
+        let cases = [
+            CapCase {
+                name: "absent max_game_data_bytes",
+                max_message_size: 128,
+                limits: None,
+                cap: 128,
+            },
+            CapCase {
+                name: "configured json cap",
+                max_message_size: 512,
+                limits: Some(GameDataBytesLimits {
+                    json: Some(64),
+                    ..Default::default()
+                }),
+                cap: 64,
+            },
+        ];
+
+        for (index, case) in cases.into_iter().enumerate() {
+            let server = create_test_server_with_config(ServerConfig {
+                heartbeat_throttle: StdDuration::ZERO,
+                max_connections_per_ip: 32,
+                max_message_size: case.max_message_size,
+                max_signal_bytes: 4,
+                max_connection_info_bytes: 4,
+                max_game_data_bytes: case.limits,
+                ..ServerConfig::default()
+            })
+            .await;
+            let (player_id, mut receiver, room_id) = register_room_liveness_client(
+                &server,
+                45_020 + u16::try_from(index).unwrap(),
+                &format!("json-refusal-{index}"),
+                &format!("JREF{index:02}"),
+            )
+            .await;
+            let database = server
+                .database
+                .as_any()
+                .downcast_ref::<InMemoryDatabase>()
+                .expect("test server uses in-memory storage");
+            database
+                .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+                .await;
+            let room_activity_before = server
+                .database
+                .get_room_by_id(&room_id)
+                .await
+                .expect("room lookup")
+                .expect("room exists")
+                .last_activity;
+
+            advance(Duration::from_millis(25)).await;
+            assert_eq!(
+                server
+                    .connection_manager
+                    .collect_expired_clients(StdDuration::from_millis(5)),
+                vec![player_id],
+                "{}: client should be stale before the refused frame",
+                case.name
+            );
+            let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+            let skipped_before = server.metrics.heartbeat_skipped.load(Ordering::Relaxed);
+
+            let payload = compact_json_payload_of_len(case.cap + 1);
+            send_compact_json_frame(&server, &player_id, &payload).await;
+            let response = timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .expect("refusal arrives before the deadline")
+                .expect("response channel remains open");
+            assert!(
+                matches!(
+                    response.as_ref(),
+                    ServerMessage::Error {
+                        error_code: Some(ErrorCode::MessageTooLarge),
+                        ..
+                    }
+                ),
+                "{}: expected MESSAGE_TOO_LARGE, got {response:?}",
+                case.name
+            );
+            assert_room_liveness_unchanged(
+                &server,
+                &player_id,
+                &room_id,
+                room_activity_before,
+                updates_before,
+                skipped_before,
+                case.name,
+            )
+            .await;
+        }
+
+        let server = create_test_server_with_config(ServerConfig {
+            heartbeat_throttle: StdDuration::ZERO,
+            max_connections_per_ip: 32,
+            max_message_size: 512,
+            max_signal_bytes: 4,
+            max_connection_info_bytes: 4,
+            ..ServerConfig::default()
+        })
+        .await;
+        let (player_id, mut receiver, room_id) =
+            register_room_liveness_client(&server, 45_030, "invalid-class-liveness", "ICLS01")
+                .await;
+        let database = server
+            .database
+            .as_any()
+            .downcast_ref::<InMemoryDatabase>()
+            .expect("test server uses in-memory storage");
+        database
+            .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+            .await;
+        let room_activity_before = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        advance(Duration::from_millis(25)).await;
+        assert_eq!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5)),
+            vec![player_id]
+        );
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+        let skipped_before = server.metrics.heartbeat_skipped.load(Ordering::Relaxed);
+        let lifecycle = server
+            .connection_manager
+            .client_lifecycle(&player_id)
+            .expect("sender lifecycle");
+
+        server
+            .handle_client_message_from_lifecycle(
+                &player_id,
+                ClientMessage::GameData {
+                    data: serde_json::json!({"d": 1}),
+                    class: Some(DeliveryClass::Latest),
+                    key: None,
+                },
+                lifecycle,
+            )
+            .await;
+
+        let response = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("refusal arrives before the deadline")
+            .expect("response channel remains open");
+        assert!(
+            matches!(
+                response.as_ref(),
+                ServerMessage::Error {
+                    error_code: Some(ErrorCode::InvalidDeliveryClass),
+                    ..
+                }
+            ),
+            "expected INVALID_DELIVERY_CLASS, got {response:?}"
+        );
+        assert_room_liveness_unchanged(
+            &server,
+            &player_id,
+            &room_id,
+            room_activity_before,
+            updates_before,
+            skipped_before,
+            "invalid delivery class",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn accepted_and_roomless_json_game_data_refresh_client_and_room_liveness() {
+        for (index, compact) in [false, true].into_iter().enumerate() {
+            let server = create_test_server_with_config(ServerConfig {
+                heartbeat_throttle: StdDuration::ZERO,
+                max_connections_per_ip: 32,
+                max_message_size: 512,
+                max_signal_bytes: 4,
+                max_connection_info_bytes: 4,
+                ..ServerConfig::default()
+            })
+            .await;
+            let (player_id, mut receiver, room_id) = register_room_liveness_client(
+                &server,
+                45_040 + u16::try_from(index).unwrap(),
+                &format!("accepted-liveness-{index}"),
+                &format!("ALIV{index:02}"),
+            )
+            .await;
+            let database = server
+                .database
+                .as_any()
+                .downcast_ref::<InMemoryDatabase>()
+                .expect("test server uses in-memory storage");
+            database
+                .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+                .await;
+            let room_activity_before = server
+                .database
+                .get_room_by_id(&room_id)
+                .await
+                .expect("room lookup")
+                .expect("room exists")
+                .last_activity;
+            advance(Duration::from_millis(25)).await;
+            assert_eq!(
+                server
+                    .connection_manager
+                    .collect_expired_clients(StdDuration::from_millis(5)),
+                vec![player_id]
+            );
+            let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+
+            if compact {
+                send_compact_json_frame(&server, &player_id, "{\"d\":1}").await;
+            } else {
+                server
+                    .handle_client_message(
+                        &player_id,
+                        ClientMessage::GameData {
+                            data: serde_json::json!({"d": 1}),
+                            class: None,
+                            key: None,
+                        },
+                    )
+                    .await;
+            }
+
+            assert_eq!(
+                server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+                updates_before + 1,
+                "compact={compact}: accepted frame refreshes last_seen"
+            );
+            assert!(
+                server
+                    .connection_manager
+                    .collect_expired_clients(StdDuration::from_millis(5))
+                    .is_empty(),
+                "compact={compact}: accepted frame refreshes client activity"
+            );
+            let room_activity_after = server
+                .database
+                .get_room_by_id(&room_id)
+                .await
+                .expect("room lookup")
+                .expect("room exists")
+                .last_activity;
+            assert!(
+                room_activity_after > room_activity_before,
+                "compact={compact}: accepted frame refreshes room activity"
+            );
+            assert!(
+                matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "compact={compact}: accepted frame sends no error"
+            );
+        }
+
+        let server = create_test_server_with_config(ServerConfig {
+            heartbeat_throttle: StdDuration::ZERO,
+            max_connections_per_ip: 32,
+            max_message_size: 512,
+            max_signal_bytes: 4,
+            max_connection_info_bytes: 4,
+            ..ServerConfig::default()
+        })
+        .await;
+        let (sender, mut receiver) = mpsc::channel(4);
+        let roomless = server
+            .connection_manager
+            .register_client(
+                sender,
+                crate::coordination::ConnectionCloseSignal::detached(),
+                "127.0.0.1:45050".parse().unwrap(),
+                server.instance_id,
+            )
+            .await
+            .expect("client registration");
+        negotiate_v3_compact(&server, &roomless);
+        advance(Duration::from_millis(25)).await;
+        assert_eq!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5)),
+            vec![roomless]
+        );
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+
+        server
+            .handle_client_message(
+                &roomless,
+                ClientMessage::GameData {
+                    data: serde_json::json!({"d": 1}),
+                    class: None,
+                    key: None,
+                },
+            )
+            .await;
+
+        let response = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("roomless refusal arrives before the deadline")
+            .expect("response channel remains open");
+        assert!(
+            matches!(
+                response.as_ref(),
+                ServerMessage::Error {
+                    error_code: Some(ErrorCode::NotInRoom),
+                    ..
+                }
+            ),
+            "expected NOT_IN_ROOM, got {response:?}"
+        );
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before + 1,
+            "valid roomless frame keeps its liveness refresh"
+        );
+        assert!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5))
+                .is_empty(),
+            "valid roomless frame refreshes client activity"
         );
     }
 
