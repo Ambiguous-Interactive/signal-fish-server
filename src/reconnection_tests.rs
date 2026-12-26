@@ -1772,6 +1772,61 @@ async fn same_room_reregistration_preserves_disconnect_snapshot() {
     );
 }
 
+/// #2179: when the first registration has no membership snapshot, a late
+/// same-room registration supplies one. The server clears fields that describe
+/// the old connection (#2167); the fuzz reference models the same behavior.
+#[tokio::test]
+async fn same_room_reregistration_clears_late_player_info_connection_fields() {
+    let manager = ReconnectionManager::new(300, 100, Arc::new(ServerMetrics::new()));
+    let player = Uuid::new_v4();
+    let room = Uuid::new_v4();
+    let token = manager
+        .register_disconnection(player, room, false, None, 0)
+        .await;
+    let info = PlayerInfo {
+        id: player,
+        name: "Late".to_string(),
+        is_authority: true,
+        is_ready: false,
+        connected_at: Some(Timestamp::now()),
+        connection_info: Some(Box::new(ConnectionInfo::Direct {
+            host: "old-network.example".to_string(),
+            port: 7777,
+        })),
+        epoch: Some(55_171),
+        seq: Some(55_171),
+        sender_index: Some(2),
+        region_id: "test".to_string(),
+        game_data_codecs: Some(crate::protocol::compact::GameDataCodecSet::default()),
+        game_data_format: Some(crate::protocol::GameDataEncoding::Json),
+    };
+    let returned_token = manager
+        .register_disconnection(player, room, true, Some(info), 55_171)
+        .await;
+    assert_eq!(returned_token, token, "same-room token stays fixed");
+
+    let claim = manager
+        .claim_reconnection(&Uuid::new_v4(), &player, &room, &token)
+        .await
+        .expect("claim succeeds");
+    let saved = claim
+        .disconnected
+        .player_info
+        .as_ref()
+        .expect("late player_info is captured");
+    assert_eq!(saved.name, "Late");
+    assert_eq!(claim.disconnected.last_epoch, 55_171);
+    assert!(saved.connection_info.is_none());
+    assert_eq!(
+        (saved.epoch, saved.seq, saved.sender_index),
+        (None, None, None)
+    );
+    assert_eq!(
+        (saved.game_data_codecs, saved.game_data_format),
+        (None, None)
+    );
+}
+
 /// Issue #525 sibling of the snapshot pin above: the authority-kick
 /// tombstone is one of the preserved fields of a same-room
 /// re-registration. A kick that landed on the pending record must keep
