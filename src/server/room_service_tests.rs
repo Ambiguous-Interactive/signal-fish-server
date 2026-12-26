@@ -8536,6 +8536,11 @@ async fn correlated_join_panic_after_terminal_does_not_send_a_second_result() {
                 .expect("creator channel remains open");
             match message.as_ref() {
                 ServerMessage::PlayerJoined { player } if player.id == player_id => {
+                    assert_eq!(
+                        (player.epoch, player.seq),
+                        (Some(1), Some(0)),
+                        "repaired v3 join must carry its epoch and relay tail"
+                    );
                     saw_joined = true;
                 }
                 ServerMessage::PlayerLeft {
