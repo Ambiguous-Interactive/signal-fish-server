@@ -99,7 +99,7 @@ def current_valgrind_version() -> str:
             "valgrind is not on PATH. Install it (Debian/Ubuntu: `sudo apt-get install valgrind`)."
         )
     result = subprocess.run(
-        [valgrind, "--command-line-only=yes", "--version"],
+        [valgrind, "--version"],
         cwd=ROOT,
         text=True,
         capture_output=True,

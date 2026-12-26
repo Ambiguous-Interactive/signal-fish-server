@@ -213,6 +213,22 @@ class ValgrindCommandTests(unittest.TestCase):
         self.assertEqual(command[-2:], ["/tmp/bench", "parse_typed"])
 
 
+class ValgrindVersionTests(unittest.TestCase):
+    def test_version_check_runs_plain_valgrind_version(self) -> None:
+        with mock.patch.object(
+            ceilings.shutil,
+            "which",
+            return_value="/usr/bin/valgrind",
+        ), mock.patch.object(
+            ceilings.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout="valgrind-3.22.0\n", stderr=""),
+        ) as run:
+            version = ceilings.current_valgrind_version()
+        self.assertEqual(version, "3.22.0")
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/valgrind", "--version"])
+
+
 class CargoEnvironmentTests(unittest.TestCase):
     def test_strips_profile_and_compiler_overrides(self) -> None:
         cleaned = ceilings.cargo_build_environment(
