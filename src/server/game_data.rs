@@ -419,11 +419,10 @@ impl EnhancedGameServer {
         // or fanned out. Ordinary text WebSocket frames already pass the
         // receive-loop `max_message_size` check; compact `enc=json` frames and
         // internal text relays meet this effective cap here. Rejected frames
-        // charge no budget and relay nothing; like delivery-class rejections,
-        // the router has already recorded client liveness before dispatch (a
-        // pre-existing lane shape). The measure is memoized: computed only when
-        // a consumer needs it (the cap or the relay-byte charge), at most once
-        // per frame.
+        // charge no budget and refresh no liveness (#2176); accepted and roomless
+        // frames refresh below under the source gate. The measure is memoized:
+        // computed only when a consumer needs it (the cap or the relay-byte
+        // charge), at most once per frame.
         let mut payload_bytes_cache: Option<usize> = None;
         let mut payload_bytes = || *payload_bytes_cache.get_or_insert_with(|| data.charged_len());
         let configured_cap = self
@@ -498,6 +497,17 @@ impl EnhancedGameServer {
                     .await;
                 return;
             }
+            // Only validated and budget-admitted text frames refresh liveness.
+            // Rejected frames must not keep an idle client or room alive (#2176).
+            if while_relay_open(
+                source_close.as_ref(),
+                self.refresh_client_activity(player_id),
+            )
+            .await
+            .is_none()
+            {
+                return;
+            }
             let connection_manager = &self.connection_manager;
             let expected_room = room_id;
             let expected_epoch = connection_manager
@@ -525,6 +535,17 @@ impl EnhancedGameServer {
             )
             .await;
         } else {
+            // Roomless frames keep their pre-existing liveness contract: the
+            // validated frame refreshes activity before the NOT_IN_ROOM reply.
+            if while_relay_open(
+                source_close.as_ref(),
+                self.refresh_client_activity(player_id),
+            )
+            .await
+            .is_none()
+            {
+                return;
+            }
             // Refusal delivery acquires the same source gate.
             drop(source_gate);
             // Every sibling surface (ProvideConnectionInfo, Signal,
@@ -863,7 +884,7 @@ impl EnhancedGameServer {
         }
 
         // Binary frames bypass the message router, so admitted frames record
-        // liveness here (mirrors `handle_client_message`). Validation comes
+        // liveness here (mirrors the text game-data lane). Validation comes
         // first, and rejected frames — oversized or over-budget — record no
         // liveness: a stream of rejected frames must not keep an otherwise
         // idle client or room alive indefinitely.

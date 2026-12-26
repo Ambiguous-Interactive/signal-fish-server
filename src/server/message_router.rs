@@ -216,6 +216,14 @@ impl EnhancedGameServer {
     ) {
         let source_lifecycle =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id));
+        // Text game data validates its delivery class, size, and budget before
+        // it refreshes liveness (#2176). Rejected frames must not keep an idle
+        // client or room alive. Accepted and roomless frames refresh inside
+        // `handle_game_data_from_lifecycle`, which also checks the source gate.
+        let defer_activity_refresh = matches!(
+            &message,
+            ClientMessage::GameData { .. } | ClientMessage::GameDataRaw { .. }
+        );
         let source_close = if let Some(lifecycle) = &source_lifecycle {
             let Some(close) = self
                 .connection_manager
@@ -223,9 +231,10 @@ impl EnhancedGameServer {
             else {
                 return;
             };
-            if !self
-                .refresh_socket_activity(player_id, lifecycle, &close)
-                .await
+            if !defer_activity_refresh
+                && !self
+                    .refresh_socket_activity(player_id, lifecycle, &close)
+                    .await
             {
                 return;
             }
@@ -234,7 +243,9 @@ impl EnhancedGameServer {
             if matches!(message, ClientMessage::TransportStatus { .. }) {
                 return;
             }
-            self.refresh_client_activity(player_id).await;
+            if !defer_activity_refresh {
+                self.refresh_client_activity(player_id).await;
+            }
             None
         };
         #[cfg(all(test, signal_fish_repository_tests))]

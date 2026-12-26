@@ -164,6 +164,17 @@ impl From<&PlayerInfo> for PlayerInfoSnapshot {
     }
 }
 
+impl PlayerInfoSnapshot {
+    /// Registrations clear fields that describe the old connection (#2167).
+    fn after_registration_clears_connection_fields(info: &PlayerInfo) -> Self {
+        let mut snapshot = Self::from(info);
+        snapshot.has_connection_info = false;
+        snapshot.epoch = None;
+        snapshot.seq = None;
+        snapshot
+    }
+}
+
 impl From<&DisconnectedPlayer> for PendingSnapshot {
     fn from(player: &DisconnectedPlayer) -> Self {
         Self {
@@ -339,11 +350,13 @@ async fn run(plan: Plan) {
                         }
                     } else {
                         let preserved_epoch = existing.last_epoch.max(last_epoch);
+                        let new_player_info_snapshot = new_player_info.as_ref().map(
+                            PlayerInfoSnapshot::after_registration_clears_connection_fields,
+                        );
                         let expected_snapshot = existing.snapshot.clone().map(|mut snapshot| {
                             snapshot.last_epoch = preserved_epoch;
                             if snapshot.player_info.is_none() {
-                                snapshot.player_info =
-                                    new_player_info.as_ref().map(PlayerInfoSnapshot::from);
+                                snapshot.player_info = new_player_info_snapshot.clone();
                             }
                             snapshot
                         });

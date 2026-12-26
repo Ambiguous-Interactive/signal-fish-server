@@ -1,26 +1,11 @@
 {
-  "base": "083c81c2ee68882c665f0544f1a63dd21cc87dee",
-  "reason": "Remove redundant conditions from the IPv4 alias, Direct endpoint and stale signal checks, so that a unit test can catch each mutant (#2146). The old and new alias checks agree on 13,119,119 host names. The endpoint check moves to a function with the same conditions. The removed close check repeats the check in while_open.",
+  "base": "927bd1b9978fdc5d3406a6f5773cae4bdd0aec47",
+  "reason": "Update the reconnect-token fuzz reference to model the connection-field clearing that registration already performs (#2179). The server behavior is unchanged; only the test oracle follows the existing reconnect contract.",
   "files": [
     {
-      "path": "src/protocol/validation.rs",
-      "before": "db59129134e191b27562cf384c9f227ca24e9dab",
-      "after": "9c53243f692e25b9bf442bb2f0bda166cef8a083"
-    },
-    {
-      "path": "src/server/session_policy.rs",
-      "before": "05a5feee88ef943a655f2bc0ded0882992ca83a0",
-      "after": "4daf923c86a274654e9d4911e7c139e8bb5a3cc0"
-    },
-    {
-      "path": "src/server/signaling.rs",
-      "before": "972fab3c4881869e2fcbbd79aa020be3d7975570",
-      "after": "58cd55b8ab4d60f6b65f31f029a9408697adf56e"
-    },
-    {
-      "path": "src/session_member.rs",
-      "before": "009f3ba50d048260166f0aa8216e99c286570a00",
-      "after": "4dede9b42581990ec41fba276e14657ebb973d51"
+      "path": "fuzz/fuzz_targets/fuzz_reconnect_tokens.rs",
+      "before": "9f5f00fdb66f2cad681dc1efc4e9d2cbf6e286ac",
+      "after": "d6cd47eb211d5ff07805265cd02e16a92ac72383"
     }
   ]
 }
