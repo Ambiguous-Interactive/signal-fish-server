@@ -38,8 +38,15 @@ BENCH_TARGET = "relay_instruction_counts"
 DEFAULT_RUNS = 2
 
 SUMMARY_PATTERN = re.compile(r"^summary:\s*(\d+)\s*$", re.MULTILINE)
+FUNCTION_PATTERN = re.compile(r"^fn=\((\d+)\)(?:\s+(.*))?$")
+CALLED_FUNCTION_PATTERN = re.compile(r"^cfn=\((\d+)\)(?:\s+(.*))?$")
+POSITION_OR_COST = re.compile(r"^(?:[+-]?\d+|\*)$")
 MARKER_PREFIX = "CALLGRIND_WORKLOAD "
 REFRESH_COMMAND = "python3 scripts/check-callgrind-ceilings.py --refresh"
+SENTINEL_SYMBOLS: tuple[str, ...] = (
+    "relay_instruction_counts::callgrind_start_marker",
+    "relay_instruction_counts::callgrind_end_marker",
+)
 
 RANDOM_SHIM_SOURCE = """\
 #include <stddef.h>
@@ -85,6 +92,59 @@ def parse_callgrind_summary(text: str, workload: str) -> int:
             "the production workload"
         )
     return instructions
+
+
+def _cost_value(line: str) -> int | None:
+    parts = line.split()
+    if (
+        len(parts) >= 2
+        and parts[-1].isdigit()
+        and all(POSITION_OR_COST.match(part) for part in parts[:-1])
+    ):
+        return int(parts[-1])
+    return None
+
+
+def function_self_cost(text: str, symbol: str) -> int:
+    """Return collected instructions attributed to a function symbol."""
+    names: dict[str, str] = {}
+    current = ""
+    called = ""
+    skip_call_cost = False
+    total = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        match = FUNCTION_PATTERN.match(line)
+        if match:
+            identifier, name = match.group(1), match.group(2)
+            if name:
+                names[identifier] = name
+            current = names.get(identifier, "")
+            called = ""
+            skip_call_cost = False
+            continue
+        call_match = CALLED_FUNCTION_PATTERN.match(line)
+        if call_match:
+            identifier, name = call_match.group(1), call_match.group(2)
+            if name:
+                names[identifier] = name
+            called = names.get(identifier, "")
+            skip_call_cost = False
+            continue
+        if line.startswith("calls="):
+            skip_call_cost = bool(called)
+            continue
+        if skip_call_cost:
+            skip_call_cost = False
+            value = _cost_value(line)
+            if value is not None and symbol in called:
+                total += value
+            called = ""
+            continue
+        value = _cost_value(line)
+        if value is not None and current and symbol in current:
+            total += value
+    return total
 
 
 def load_ceilings(path: Path) -> dict[str, Any]:
@@ -308,6 +368,12 @@ def run_valgrind_once(
                 f"{workload}: Callgrind did not write its output file; check the Valgrind command"
             ) from error
         instructions = parse_callgrind_summary(callgrind_output, workload)
+        for sentinel in SENTINEL_SYMBOLS:
+            if function_self_cost(callgrind_output, sentinel) <= 0:
+                raise CeilingError(
+                    f"{workload}: Callgrind did not collect {sentinel}; collection stopped "
+                    "before the measured region completed"
+                )
         return instructions, marker
 
 
@@ -424,8 +490,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not binary.is_file():
             raise CeilingError(f"benchmark binary does not exist: {binary}")
-        if arguments.keep_callgrind is not None:
-            arguments.keep_callgrind.mkdir(parents=True, exist_ok=True)
+        keep_directory = (
+            arguments.keep_callgrind.resolve()
+            if arguments.keep_callgrind is not None
+            else None
+        )
+        if keep_directory is not None:
+            keep_directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="callgrind-shim-") as shim_directory:
             shim = build_random_shim(Path(shim_directory))
             for name, entry in selected:
@@ -435,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
                     name,
                     entry["toggle"],
                     arguments.runs,
-                    arguments.keep_callgrind,
+                    keep_directory,
                 )
                 if entry["marker"] != marker:
                     if arguments.refresh:

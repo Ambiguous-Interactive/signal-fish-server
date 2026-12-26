@@ -20,8 +20,11 @@ mod client_message_corpus;
 #[allow(dead_code)]
 mod relay_serialization;
 
+use axum::extract::ws::Message;
 use client_message_corpus::{verified_cases, Case};
 use relay_serialization::{Fixture, Scenario};
+use sha2::{Digest, Sha256};
+use signal_fish_server::protocol::PlayerId;
 use signal_fish_server::websocket::allocation_benchmark::{
     parse_client_text, parse_client_text_raw,
 };
@@ -42,6 +45,17 @@ fn tag_checksum(type_name: &str) -> u64 {
     type_name.as_bytes().iter().fold(0_u64, |checksum, byte| {
         checksum.rotate_left(5) ^ u64::from(*byte)
     })
+}
+
+/// Boundary markers prove Callgrind collected the whole measured region.
+#[inline(never)]
+fn callgrind_start_marker(seed: u64) -> u64 {
+    black_box(seed)
+}
+
+#[inline(never)]
+fn callgrind_end_marker(value: u64) -> u64 {
+    black_box(value)
 }
 
 fn main() {
@@ -77,7 +91,7 @@ fn run_parse_typed() {
         .map(|case| case.payload_len as u64)
         .sum::<u64>()
         * PARSE_ITERATIONS as u64;
-    let mut expected_tag_checksum = 0_u64;
+    let mut expected_tag_checksum = cases.len() as u64;
     for _ in 0..PARSE_ITERATIONS {
         for case in &cases {
             expected_tag_checksum =
@@ -104,10 +118,11 @@ fn run_parse_typed() {
 
 #[inline(never)]
 fn measure_parse_typed(cases: &[Case]) -> ParseLedger {
+    let start_seed = callgrind_start_marker(cases.len() as u64);
     let mut ledger = ParseLedger {
         parses: 0,
         payload_bytes: 0,
-        tag_checksum: 0,
+        tag_checksum: start_seed,
     };
     for _ in 0..PARSE_ITERATIONS {
         for case in cases {
@@ -118,7 +133,9 @@ fn measure_parse_typed(cases: &[Case]) -> ParseLedger {
             ledger.tag_checksum = ledger.tag_checksum.rotate_left(5) ^ tag_checksum(type_name);
         }
     }
-    black_box(ledger)
+    let ledger = black_box(ledger);
+    black_box(callgrind_end_marker(ledger.parses));
+    ledger
 }
 
 fn run_parse_raw() {
@@ -139,7 +156,7 @@ fn run_parse_raw() {
     let mut expected = ParseLedger {
         parses: 0,
         payload_bytes: 0,
-        tag_checksum: 0,
+        tag_checksum: cases.len() as u64,
     };
     for _ in 0..PARSE_ITERATIONS {
         for &(type_name, payload_len) in &verified {
@@ -161,10 +178,11 @@ fn run_parse_raw() {
 
 #[inline(never)]
 fn measure_parse_raw(cases: &[Case]) -> ParseLedger {
+    let start_seed = callgrind_start_marker(cases.len() as u64);
     let mut ledger = ParseLedger {
         parses: 0,
         payload_bytes: 0,
-        tag_checksum: 0,
+        tag_checksum: start_seed,
     };
     for _ in 0..PARSE_ITERATIONS {
         for case in cases {
@@ -175,29 +193,24 @@ fn measure_parse_raw(cases: &[Case]) -> ParseLedger {
             ledger.tag_checksum = ledger.tag_checksum.rotate_left(5) ^ tag_checksum(type_name);
         }
     }
-    black_box(ledger)
+    let ledger = black_box(ledger);
+    black_box(callgrind_end_marker(ledger.parses));
+    ledger
 }
 
 fn run_relay(scenario: Scenario, workload: &str) {
     let mut fixture = Fixture::with_relay_count(RELAY_ROOM_SIZE, scenario, RELAY_COUNT);
-    let measured = measure_relay_serialization(&mut fixture);
-    let exact = fixture.run_sample();
-    let digest: String = exact
-        .output_sha256
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let (measured, frames) = measure_relay_serialization(&mut fixture);
+    let digest = wire_digest(&frames);
     assert_eq!(
         digest,
         expected_wire_digest(scenario),
-        "{} relay wire digest changed",
-        scenario.name()
+        "{workload} measured relay wire digest changed"
     );
-    let mut expected = exact.clone();
-    expected.output_sha256 = [0; 32];
     assert_eq!(
-        measured, expected,
-        "{workload} measured ledger disagrees with exact relay verification"
+        frames.len() as u64,
+        measured.materialized,
+        "{workload} captured frame count disagrees with the measured ledger"
     );
     println!(
         "CALLGRIND_WORKLOAD name={workload} room_size={} relays={} materialized={} \
@@ -206,20 +219,50 @@ fn run_relay(scenario: Scenario, workload: &str) {
          output_sha256={digest}",
         RELAY_ROOM_SIZE,
         RELAY_COUNT,
-        exact.materialized,
-        exact.text_frames,
-        exact.binary_frames,
-        exact.wire_bytes,
-        exact.json_encodes,
-        exact.message_pack_encodes,
-        exact.message_pack_decodes,
-        exact.unsupported_format,
+        measured.materialized,
+        measured.text_frames,
+        measured.binary_frames,
+        measured.wire_bytes,
+        measured.json_encodes,
+        measured.message_pack_encodes,
+        measured.message_pack_decodes,
+        measured.unsupported_format,
     );
 }
 
 #[inline(never)]
-fn measure_relay_serialization(fixture: &mut Fixture) -> relay_serialization::Ledger {
-    fixture.run_timed_sample()
+fn measure_relay_serialization(
+    fixture: &mut Fixture,
+) -> (relay_serialization::Ledger, Vec<(PlayerId, Message)>) {
+    let start = callgrind_start_marker(RELAY_COUNT as u64);
+    let result = fixture.run_timed_captured_sample();
+    let end = callgrind_end_marker(start ^ result.0.materialized);
+    black_box(end);
+    result
+}
+
+fn wire_digest(frames: &[(PlayerId, Message)]) -> String {
+    let mut digest = Sha256::new();
+    for (_, frame) in frames {
+        match frame {
+            Message::Text(text) => {
+                digest.update([0]);
+                digest.update((text.len() as u64).to_le_bytes());
+                digest.update(text.as_bytes());
+            }
+            Message::Binary(bytes) => {
+                digest.update([1]);
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(bytes);
+            }
+            other => panic!("game-data projector emitted non-data frame: {other:?}"),
+        }
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn expected_wire_digest(scenario: Scenario) -> &'static str {

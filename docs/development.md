@@ -483,8 +483,9 @@ The required `Callgrind Instruction Ceilings` CI job runs this command. It build
 `debug = 0`), compiles a small `getrandom` shim into a temporary directory so randomized hash seeds cannot change map probe paths, and runs Valgrind Callgrind with
 `--toggle-collect` around the measurement function. The parse workloads use the frozen `client_message_parse_corpus.tsv` through the typed and raw production
 parsers. The relay workloads run the production fan-out, projection, and serialization fixture over 16 relays in an 8-player room for frozen v2 JSON binary, v3 JSON text, and
-mixed MessagePack source cohorts. Each workload runs twice; the two instruction counts must match exactly, and the workload ledger must match its checked-in marker. The script
-compares the count with `benches/fixtures/callgrind_ceilings.json`, which stores the exact baseline and a 20 percent ceiling per architecture and toolchain.
+mixed MessagePack source cohorts. Each workload runs twice; the two instruction counts must match exactly, and the workload ledger must match its checked-in marker. Boundary
+marker functions at the start and end of each measured region must both have collected instructions, so a partial Callgrind toggle fails the gate. The script compares the count
+with `benches/fixtures/callgrind_ceilings.json`, which stores the exact baseline and a 20 percent ceiling per architecture and toolchain.
 
 The gate pins Rust 1.94.0, the `[profile.callgrind]` settings, Valgrind 3.19 or later, and Linux `aarch64` or `x86_64`. The checked-in `aarch64` counts were measured on
 Debian 12 (glibc 2.36, Valgrind 3.19) and the `x86_64` counts on Ubuntu 24.04 (glibc 2.39, Valgrind 3.22). The devcontainer installs Valgrind; on Debian or Ubuntu

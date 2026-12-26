@@ -233,7 +233,8 @@ impl Fixture {
         };
 
         let warm_message = relay_message(scenario, relays as u64 + 1);
-        let warmed = fixture.run_messages(std::slice::from_ref(&warm_message), true, |_, _| {});
+        let warmed =
+            fixture.run_messages(std::slice::from_ref(&warm_message), true, |_, _| {}, None);
         fixture.assert_non_vacuous(&warmed, 1);
         fixture
     }
@@ -242,7 +243,7 @@ impl Fixture {
     pub fn run_sample(&mut self) -> Ledger {
         let relays = self.messages.len();
         let messages = std::mem::take(&mut self.messages);
-        let ledger = self.run_messages(&messages, true, |_, _| {});
+        let ledger = self.run_messages(&messages, true, |_, _| {}, None);
         self.messages = messages;
         self.assert_non_vacuous(&ledger, relays);
         ledger
@@ -258,23 +259,38 @@ impl Fixture {
     pub fn run_timed_sample(&mut self) -> Ledger {
         let relays = self.messages.len();
         let messages = std::mem::take(&mut self.messages);
-        let ledger = self.run_messages(&messages, false, |_, _| {});
+        let ledger = self.run_messages(&messages, false, |_, _| {}, None);
         self.messages = messages;
         self.assert_non_vacuous(&ledger, relays);
         debug_assert_eq!(ledger.output_sha256, [0; 32]);
         ledger
     }
 
+    /// Run the production seam without hashing, retaining exact frames for
+    /// validation after the measured region (#2181).
+    #[allow(dead_code)]
+    pub fn run_timed_captured_sample(&mut self) -> (Ledger, Vec<(PlayerId, Message)>) {
+        let relays = self.messages.len();
+        let recipients = self.receivers.len() - 1;
+        let messages = std::mem::take(&mut self.messages);
+        let mut frames = Vec::with_capacity(relays * recipients);
+        let ledger = self.run_messages(&messages, false, |_, _| {}, Some(&mut frames));
+        self.messages = messages;
+        self.assert_non_vacuous(&ledger, relays);
+        debug_assert_eq!(ledger.output_sha256, [0; 32]);
+        assert_eq!(frames.len() as u64, ledger.materialized);
+        (ledger, frames)
+    }
+
     /// Capture exact production frames while retaining the normal relay ledger.
     #[allow(dead_code)]
     pub fn captured_sample(&mut self) -> (Ledger, Vec<(PlayerId, Message)>) {
+        let relays = self.messages.len();
         let messages = std::mem::take(&mut self.messages);
         let mut frames = Vec::new();
-        let ledger = self.run_messages(&messages, true, |recipient, frame| {
-            frames.push((recipient, frame.clone()));
-        });
+        let ledger = self.run_messages(&messages, true, |_, _| {}, Some(&mut frames));
         self.messages = messages;
-        self.assert_non_vacuous(&ledger, RELAYS_PER_SAMPLE);
+        self.assert_non_vacuous(&ledger, relays);
         assert_eq!(frames.len() as u64, ledger.materialized);
         (ledger, frames)
     }
@@ -284,6 +300,7 @@ impl Fixture {
         messages: &[Arc<ServerMessage>],
         hash_output: bool,
         mut observe: impl FnMut(PlayerId, &Message),
+        mut capture: Option<&mut Vec<(PlayerId, Message)>>,
     ) -> Ledger {
         let attempts_before = self
             .metrics
@@ -374,7 +391,7 @@ impl Fixture {
                     ledger.message_pack_encodes += projected.message_pack_encodes;
                     ledger.message_pack_decodes += projected.message_pack_decodes;
                     observe(*player_id, &projected.frame);
-                    match projected.frame {
+                    match &projected.frame {
                         Message::Text(text) => {
                             ledger.text_frames += 1;
                             ledger.wire_bytes += text.len() as u64;
@@ -383,7 +400,7 @@ impl Fixture {
                                 digest.update((text.len() as u64).to_le_bytes());
                                 digest.update(text.as_bytes());
                             } else {
-                                std::hint::black_box(&text);
+                                std::hint::black_box(text);
                             }
                         }
                         Message::Binary(bytes) => {
@@ -392,12 +409,15 @@ impl Fixture {
                             if hash_output {
                                 digest.update([1]);
                                 digest.update((bytes.len() as u64).to_le_bytes());
-                                digest.update(&bytes);
+                                digest.update(bytes);
                             } else {
-                                std::hint::black_box(&bytes);
+                                std::hint::black_box(bytes);
                             }
                         }
                         other => panic!("game-data projector emitted non-data frame: {other:?}"),
+                    }
+                    if let Some(frames) = capture.as_deref_mut() {
+                        frames.push((*player_id, projected.frame));
                     }
                     receiver.record_written(class);
                 }

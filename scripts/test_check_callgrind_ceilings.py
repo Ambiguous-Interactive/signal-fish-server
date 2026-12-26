@@ -43,10 +43,70 @@ class RepositoryCeilingTests(unittest.TestCase):
     def test_repository_ceilings_cover_both_supported_architectures(self) -> None:
         data = ceilings.load_ceilings(ceilings.DEFAULT_CEILINGS)
         self.assertEqual(data["toolchain"], "1.94.0")
+        self.assertEqual(
+            set(data["workloads"]),
+            {
+                "parse_typed",
+                "parse_raw",
+                "relay_v2_json_binary",
+                "relay_v3_json_text",
+                "relay_mixed_message_pack_source",
+            },
+        )
         for name, entry in data["workloads"].items():
             with self.subTest(workload=name):
                 self.assertEqual(set(entry["baselines"]), {"aarch64", "x86_64"})
                 self.assertIn(f"name={name}", entry["marker"].split())
+
+
+class FunctionCostTests(unittest.TestCase):
+    def test_sums_self_cost_and_skips_call_edges(self) -> None:
+        text = "\n".join(
+            [
+                "fn=(1) relay_instruction_counts::callgrind_start_marker",
+                "0 12",
+                "+4 8",
+                "cfn=(2) something_else",
+                "calls=1 0",
+                "* 999",
+                "fn=(2) something_else",
+                "0 500",
+                "fn=(1)",
+                "1 4",
+            ]
+        )
+        self.assertEqual(
+            ceilings.function_self_cost(
+                text, "relay_instruction_counts::callgrind_start_marker"
+            ),
+            24,
+        )
+
+    def test_counts_a_call_edge_when_callgrind_omits_the_self_section(self) -> None:
+        text = "\n".join(
+            [
+                "fn=(1) relay_instruction_counts::measure_parse_typed",
+                "0 4",
+                "cfn=(2) relay_instruction_counts::callgrind_start_marker",
+                "calls=1 0",
+                "0 6",
+            ]
+        )
+        self.assertEqual(
+            ceilings.function_self_cost(
+                text, "relay_instruction_counts::callgrind_start_marker"
+            ),
+            6,
+        )
+
+    def test_missing_or_uncollected_sentinel_reports_zero(self) -> None:
+        text = "fn=(1) other_function\n0 20\n"
+        self.assertEqual(
+            ceilings.function_self_cost(
+                text, "relay_instruction_counts::callgrind_end_marker"
+            ),
+            0,
+        )
 
 
 class SummaryTests(unittest.TestCase):
