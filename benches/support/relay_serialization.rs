@@ -266,6 +266,20 @@ impl Fixture {
         ledger
     }
 
+    /// Run the production seam without hashing into a caller-owned frame buffer.
+    #[allow(dead_code)]
+    pub fn run_timed_capture_into(&mut self, frames: &mut Vec<(PlayerId, Message)>) -> Ledger {
+        assert!(frames.is_empty(), "capture buffer must start empty");
+        let relays = self.messages.len();
+        let messages = std::mem::take(&mut self.messages);
+        let ledger = self.run_messages(&messages, false, |_, _| {}, Some(frames));
+        self.messages = messages;
+        self.assert_non_vacuous(&ledger, relays);
+        debug_assert_eq!(ledger.output_sha256, [0; 32]);
+        assert_eq!(frames.len() as u64, ledger.materialized);
+        ledger
+    }
+
     /// Capture exact production frames while retaining the normal relay ledger.
     #[allow(dead_code)]
     pub fn captured_sample(&mut self) -> (Ledger, Vec<(PlayerId, Message)>) {
