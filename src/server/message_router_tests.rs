@@ -900,6 +900,14 @@ async fn closing_transport_report_stops_waiting_to_refresh_activity() {
 async fn closing_transport_report_releases_lifecycle_during_activity_write() {
     let server = create_test_server().await;
     let (reporter, _receiver) = register_router_test_client(&server).await;
+    server.set_client_protocol(
+        &reporter,
+        NegotiatedProtocol {
+            version: 3,
+            transports: vec![Transport::Relay, Transport::WebRtc],
+            topologies: vec![Topology::Relay, Topology::Mesh],
+        },
+    );
     let room = server
         .database
         .create_room(
@@ -930,6 +938,10 @@ async fn closing_transport_report_releases_lifecycle_during_activity_write() {
         },
         Arc::clone(&lifecycle),
     ));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    // The report transaction is an owned task; let it reach the pending
+    // activity write and hold the source lifecycle gate.
+    tokio::task::yield_now().await;
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
     let mut teardown = Box::pin(lifecycle.lock());
     assert!(futures_util::poll!(teardown.as_mut()).is_pending());

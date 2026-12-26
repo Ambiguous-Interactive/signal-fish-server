@@ -36950,8 +36950,11 @@ fn test_post_create_uses_opt_in_cargo_check_warmup() {
     665 (was 657): a start, a promotion, and an endpoint update tell a roster
     change from other failures and try again (#2165).
     With 67 shards, ceil(665/67) * 29s remains 290s.
+    667 (was 665): refused text frames defer activity refresh to accepted
+    handler paths (#2177).
+    With 67 shards, ceil(667/67) * 29s remains 290s.
 */
-const MUTATION_TOTAL_MUTANTS: u32 = 665;
+const MUTATION_TOTAL_MUTANTS: u32 = 667;
 // CI-measured per-mutant budget: shard 22, the worst 12-mutant shard, took
 // 310.12s (25.843s/mutant). Adding ~10% headroom and rounding up gives 29s for
 // the in-place + slice + lib-only oracle. Update ONLY after re-measuring.

@@ -174,9 +174,11 @@ impl EnhancedGameServer {
         player_id: &PlayerId,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(source) = self.lock_lobby_source(player_id, source_lifecycle).await else {
             return;
         };
+        let activity = self.activity_refresh();
         let room_id = self.connection_manager.get_client_room(player_id);
         let room_coordinator = Arc::clone(&self.room_coordinator);
         let connection_manager = Arc::clone(&self.connection_manager);
@@ -239,6 +241,10 @@ impl EnhancedGameServer {
                         error_code,
                     )
                     .await;
+            } else if routed {
+                activity
+                    .refresh_while_open(player_id, Some(&source.close))
+                    .await;
             }
         });
         if let Err(error) = observe_lobby_command(close, completion).await {
@@ -265,9 +271,11 @@ impl EnhancedGameServer {
         player_id: &PlayerId,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(source) = self.lock_lobby_source(player_id, source_lifecycle).await else {
             return;
         };
+        let activity = self.activity_refresh();
         let room_id = self.connection_manager.get_client_room(player_id);
         let publisher = room_id.map(|id| self.start_game_publisher(id));
         let room_coordinator = Arc::clone(&self.room_coordinator);
@@ -317,7 +325,14 @@ impl EnhancedGameServer {
                 }
             };
             let (message, error_code) = match result {
-                Ok(StartGameOutcome::Started(_)) => return,
+                Ok(StartGameOutcome::Started(_)) => {
+                    if routed {
+                        activity
+                            .refresh_while_open(player_id, Some(&source.close))
+                            .await;
+                    }
+                    return;
+                }
                 Ok(StartGameOutcome::NotReady) => (
                     "Cannot start the game: every player must be ready first.",
                     ErrorCode::GameStartNotReady,

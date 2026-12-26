@@ -16,6 +16,7 @@ impl EnhancedGameServer {
         become_authority: bool,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id))
         else {
@@ -46,6 +47,7 @@ impl EnhancedGameServer {
         let room_coordinator = Arc::clone(&self.room_coordinator);
         let connection_manager = Arc::clone(&self.connection_manager);
         let message_coordinator = Arc::clone(&self.message_coordinator);
+        let activity = self.activity_refresh();
         let player_id = *player_id;
         let completion = tokio::spawn(async move {
             let _lifecycle_guard = lifecycle_guard;
@@ -97,6 +99,8 @@ impl EnhancedGameServer {
                     // further denials.
                     if outcome.denial().is_some() {
                         connection_manager.charge_error_reply(player_id).await;
+                    } else if routed {
+                        activity.refresh_while_open(player_id, Some(&close)).await;
                     }
                 }
                 Err(e) => {

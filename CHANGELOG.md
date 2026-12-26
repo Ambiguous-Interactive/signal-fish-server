@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   non-fingerprint mode, so the server accepted a modified payload (#2169).
 - Compact JSON frames over the effective JSON payload cap, configured or `security.max_message_size`, are refused with `MESSAGE_TOO_LARGE` without relay or budget charge (#2170).
 - Refused oversized or invalid-class JSON game-data frames no longer refresh client or room activity, so a stream of refused frames cannot keep an idle connection or room alive (#2176).
+- Refused text client frames no longer refresh client or room activity, so invalid joins, signals, operations, or reconnects cannot keep an idle connection or room alive (#2177).
 
 ## [0.17.0] - 2026-12-20
 

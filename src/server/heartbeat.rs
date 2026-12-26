@@ -1,8 +1,96 @@
 use crate::coordination::ConnectionCloseSignal;
-use crate::protocol::{PlayerId, ServerMessage};
+use crate::database::GameDatabase;
+use crate::metrics::ServerMetrics;
+use crate::protocol::{PlayerId, RoomId, ServerMessage};
+use dashmap::DashMap;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
+use super::connection_manager::ConnectionManager;
 use super::{ClientLifecycle, EnhancedGameServer};
+
+/// Captured activity-refresh dependencies for owned tasks that outlive the
+/// borrowed server handle. Building it is cheap and allocation-free.
+#[derive(Clone)]
+pub(super) struct ActivityRefresh {
+    connection_manager: Arc<ConnectionManager>,
+    database: Arc<dyn GameDatabase>,
+    metrics: Arc<ServerMetrics>,
+    spectator_rooms: Arc<DashMap<PlayerId, RoomId>>,
+    heartbeat_throttle: StdDuration,
+}
+
+impl ActivityRefresh {
+    /// Refresh liveness only while the source remains open. Callers hold the
+    /// source lifecycle gate so identity and close stay pinned.
+    pub(super) async fn refresh_while_open(
+        &self,
+        player_id: &PlayerId,
+        source_close: Option<&ConnectionCloseSignal>,
+    ) -> bool {
+        let refresh = async {
+            self.connection_manager.record_ping(player_id);
+            maybe_update_last_seen_with(
+                &self.connection_manager,
+                &*self.database,
+                &self.metrics,
+                &self.spectator_rooms,
+                self.heartbeat_throttle,
+                player_id,
+            )
+            .await;
+        };
+        match source_close {
+            Some(close) => close.while_open(refresh).await.is_some(),
+            None => {
+                refresh.await;
+                true
+            }
+        }
+    }
+}
+
+async fn maybe_update_last_seen_with(
+    connection_manager: &ConnectionManager,
+    database: &dyn GameDatabase,
+    metrics: &ServerMetrics,
+    spectator_rooms: &DashMap<PlayerId, RoomId>,
+    heartbeat_throttle: StdDuration,
+    player_id: &PlayerId,
+) {
+    let reservation = connection_manager.reserve_last_seen_update(player_id, heartbeat_throttle);
+
+    if let Some(reservation) = reservation {
+        metrics.increment_heartbeat_updates();
+        let player_updated = match database.update_player_last_seen(player_id).await {
+            Err(e) => {
+                tracing::warn!(%player_id, "Failed to update player last_seen: {}", e);
+                false
+            }
+            Ok(()) => true,
+        };
+        let occupied_room = connection_manager
+            .get_client_room(player_id)
+            .or_else(|| spectator_rooms.get(player_id).map(|entry| *entry.value()));
+        let room_updated = if let Some(room_id) = occupied_room {
+            match database.update_room_activity(&room_id).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(%player_id, %room_id, "Failed to update room activity: {}", e);
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if player_updated && room_updated {
+            reservation.complete();
+        }
+    } else {
+        metrics.increment_heartbeat_skipped();
+        tracing::trace!(%player_id, "Skipped last_seen update (throttled)");
+    }
+}
 
 impl EnhancedGameServer {
     pub(crate) async fn record_transport_activity_from_lifecycle(
@@ -51,21 +139,50 @@ impl EnhancedGameServer {
         self.maybe_update_last_seen(player_id).await;
     }
 
+    /// Refresh activity for an accepted frame whose source lifecycle gate is
+    /// already held. No second lock is taken. Close still aborts the refresh.
+    pub(super) async fn refresh_client_activity_while_open(
+        &self,
+        player_id: &PlayerId,
+        source_close: Option<&ConnectionCloseSignal>,
+    ) -> bool {
+        match source_close {
+            Some(close) => close
+                .while_open(self.refresh_client_activity(player_id))
+                .await
+                .is_some(),
+            None => {
+                self.refresh_client_activity(player_id).await;
+                true
+            }
+        }
+    }
+
+    /// Capture the activity-refresh dependencies for an owned task.
+    pub(super) fn activity_refresh(&self) -> ActivityRefresh {
+        ActivityRefresh {
+            connection_manager: Arc::clone(&self.connection_manager),
+            database: Arc::clone(&self.database),
+            metrics: Arc::clone(&self.metrics),
+            spectator_rooms: Arc::clone(&self.spectator_service.spectator_rooms),
+            heartbeat_throttle: self.config.heartbeat_throttle,
+        }
+    }
+
     /// Handle ping with coordination.
     ///
     /// Close can interrupt a pending source or reply route wait.
     /// An admitted reply retains source ordering if its caller is canceled.
     /// A live Ping records the in-memory timestamp for disconnect detection and
     /// replies `Pong`. The throttled `last_seen` + room-activity refresh is done
-    /// once per inbound message by the router (`handle_client_message` →
-    /// `maybe_update_last_seen`), so `Ping` needs no separate refresh here.
+    /// once per routed Ping frame under the source lifecycle gate (#2177).
     ///
     /// The `Pong` reply charges the per-connection error-reply budget
     /// (issue #518): a Ping flood is the same one-write-one-reply
     /// amplification channel as malformed-frame refusals. An exhausted budget
     /// closes the connection with `4006 inbound_rate_limited` instead of
-    /// answering again; liveness is still recorded for the frame that trips
-    /// it, and the close itself follows.
+    /// answering again; the valid frame still refreshes liveness before the
+    /// charge, and the close itself follows.
     pub async fn handle_ping(&self, player_id: &PlayerId) {
         self.handle_ping_from_lifecycle(player_id, None).await;
     }
@@ -75,6 +192,7 @@ impl EnhancedGameServer {
         player_id: &PlayerId,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id))
         else {
@@ -94,6 +212,15 @@ impl EnhancedGameServer {
             || !self
                 .connection_manager
                 .lifecycle_matches(player_id, &lifecycle)
+        {
+            return;
+        }
+        // A valid Ping is accepted activity even when its Pong reply budget is
+        // exhausted, so it refreshes liveness like every accepted text frame.
+        if routed
+            && !self
+                .refresh_client_activity_while_open(player_id, Some(&close))
+                .await
         {
             return;
         }
@@ -123,43 +250,15 @@ impl EnhancedGameServer {
     /// This reduces database writes while keeping local liveness timestamps current.
     /// A canceled or failed refresh permits the next message to retry.
     pub(super) async fn maybe_update_last_seen(&self, player_id: &PlayerId) {
-        let threshold = self.config.heartbeat_throttle;
-
-        let reservation = self
-            .connection_manager
-            .reserve_last_seen_update(player_id, threshold);
-
-        if let Some(reservation) = reservation {
-            self.metrics.increment_heartbeat_updates();
-            let player_updated = match self.database.update_player_last_seen(player_id).await {
-                Err(e) => {
-                    tracing::warn!(%player_id, "Failed to update player last_seen: {}", e);
-                    false
-                }
-                Ok(()) => true,
-            };
-            let occupied_room = self
-                .connection_manager
-                .get_client_room(player_id)
-                .or_else(|| self.spectator_service.spectator_room(player_id));
-            let room_updated = if let Some(room_id) = occupied_room {
-                match self.database.update_room_activity(&room_id).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!(%player_id, %room_id, "Failed to update room activity: {}", e);
-                        false
-                    }
-                }
-            } else {
-                true
-            };
-            if player_updated && room_updated {
-                reservation.complete();
-            }
-        } else {
-            self.metrics.increment_heartbeat_skipped();
-            tracing::trace!(%player_id, "Skipped last_seen update (throttled)");
-        }
+        maybe_update_last_seen_with(
+            &self.connection_manager,
+            &*self.database,
+            &self.metrics,
+            &self.spectator_service.spectator_rooms,
+            self.config.heartbeat_throttle,
+            player_id,
+        )
+        .await;
     }
 }
 
@@ -174,8 +273,8 @@ mod tests {
         encode_compact_client_frame, CompactClientFrame, CompactDelivery,
     };
     use crate::protocol::{
-        ClientMessage, DeliveryClass, ErrorCode, GameDataEncoding, PlayerId, ServerMessage,
-        Topology, Transport,
+        ClientMessage, ConnectionInfo, DeliveryClass, ErrorCode, GameDataEncoding, PlayerId,
+        RoomOperationRequest, ServerMessage, Topology, Transport,
     };
     use crate::server::{EnhancedGameServer, NegotiatedProtocol, ServerConfig};
     use bytes::Bytes;
@@ -918,6 +1017,240 @@ mod tests {
         .await;
     }
 
+    async fn register_and_join_liveness_client(
+        server: &Arc<EnhancedGameServer>,
+        port: u16,
+        game_name: &str,
+        room_code: &str,
+        player_name: &str,
+    ) -> (
+        PlayerId,
+        mpsc::Receiver<Arc<ServerMessage>>,
+        crate::protocol::RoomId,
+    ) {
+        let (sender, mut receiver) = mpsc::channel(32);
+        let player_id = server
+            .connection_manager
+            .register_client(
+                sender,
+                crate::coordination::ConnectionCloseSignal::detached(),
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                server.instance_id,
+            )
+            .await
+            .expect("client registration");
+        server
+            .handle_join_room(
+                &player_id,
+                game_name.to_string(),
+                Some(room_code.to_string()),
+                player_name.to_string(),
+                Some(2),
+                Some(false),
+                None,
+                None,
+                None,
+            )
+            .await;
+        loop {
+            match receiver.try_recv() {
+                Ok(message) if matches!(message.as_ref(), ServerMessage::RoomJoined(_)) => break,
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    panic!("join completed without a RoomJoined response")
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("join response channel closed unexpectedly")
+                }
+            }
+        }
+        drain_liveness_messages(&mut receiver);
+        let room_id = server
+            .get_client_room(&player_id)
+            .await
+            .expect("joined player has a room");
+        (player_id, receiver, room_id)
+    }
+
+    fn drain_liveness_messages(receiver: &mut mpsc::Receiver<Arc<ServerMessage>>) {
+        loop {
+            match receiver.try_recv() {
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("response channel closed while draining setup messages")
+                }
+            }
+        }
+    }
+
+    fn liveness_server_config() -> ServerConfig {
+        ServerConfig {
+            heartbeat_throttle: StdDuration::ZERO,
+            max_connections_per_ip: 32,
+            max_message_size: 4_096,
+            max_signal_bytes: 64,
+            max_connection_info_bytes: 256,
+            ..ServerConfig::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn refused_text_frames_do_not_refresh_client_or_room_liveness() {
+        let server = create_test_server_with_config(ServerConfig {
+            heartbeat_throttle: StdDuration::ZERO,
+            max_connections_per_ip: 32,
+            max_message_size: 4_096,
+            max_signal_bytes: 8,
+            max_connection_info_bytes: 8,
+            ..ServerConfig::default()
+        })
+        .await;
+        let (player_id, mut receiver, room_id) =
+            register_room_liveness_client(&server, 45_025, "text-refusal-liveness", "TREF01").await;
+        let database = server
+            .database
+            .as_any()
+            .downcast_ref::<InMemoryDatabase>()
+            .expect("test server uses in-memory storage");
+        database
+            .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+            .await;
+        let room_activity_before = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        advance(Duration::from_millis(25)).await;
+        assert_eq!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5)),
+            vec![player_id],
+            "client should be stale before any refused frame"
+        );
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+        let skipped_before = server.metrics.heartbeat_skipped.load(Ordering::Relaxed);
+
+        let cases = [
+            (
+                "invalid join",
+                ClientMessage::JoinRoom {
+                    game_name: "   ".to_string(),
+                    room_code: None,
+                    player_name: "Valid".to_string(),
+                    max_players: None,
+                    supports_authority: None,
+                    relay_transport: None,
+                    password: None,
+                    join_only: None,
+                },
+                ErrorCode::InvalidGameName,
+            ),
+            (
+                "oversized signal",
+                ClientMessage::Signal {
+                    to: player_id,
+                    generation: crate::protocol::SessionGeneration::nil(),
+                    signal: serde_json::json!({"data": "x".repeat(64)}),
+                },
+                ErrorCode::SignalTooLarge,
+            ),
+            (
+                "invalid signal target",
+                ClientMessage::Signal {
+                    to: PlayerId::new_v4(),
+                    generation: crate::protocol::SessionGeneration::nil(),
+                    signal: serde_json::json!(1),
+                },
+                ErrorCode::SignalTargetNotFound,
+            ),
+            (
+                "capability-refused room operation",
+                ClientMessage::RoomOperation {
+                    operation_id: uuid::Uuid::from_u128(1),
+                    operation: Box::new(RoomOperationRequest::LeaveRoom),
+                },
+                ErrorCode::InvalidInput,
+            ),
+            (
+                "router-refused reconnect",
+                ClientMessage::Reconnect {
+                    player_id,
+                    room_id,
+                    auth_token: "token".to_string(),
+                },
+                ErrorCode::ReconnectionFailed,
+            ),
+            (
+                "oversized connection info",
+                ClientMessage::ProvideConnectionInfo {
+                    connection_info: ConnectionInfo::WebRTC {
+                        sdp: Some("x".repeat(64)),
+                        ice_candidates: Vec::new(),
+                    },
+                },
+                ErrorCode::MessageTooLarge,
+            ),
+        ];
+
+        for (context, message, expected_code) in cases {
+            server.handle_client_message(&player_id, message).await;
+            let response = timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{context}: refusal arrives before the deadline"))
+                .unwrap_or_else(|| panic!("{context}: response channel remains open"));
+            match response.as_ref() {
+                ServerMessage::Error { error_code, .. }
+                | ServerMessage::RoomJoinFailed { error_code, .. } => {
+                    assert_eq!(
+                        *error_code,
+                        Some(expected_code),
+                        "{context}: unexpected refusal {response:?}"
+                    );
+                }
+                other => panic!("{context}: unexpected refusal {other:?}"),
+            }
+            assert_room_liveness_unchanged(
+                &server,
+                &player_id,
+                &room_id,
+                room_activity_before,
+                updates_before,
+                skipped_before,
+                context,
+            )
+            .await;
+        }
+
+        // A report for a transport this connection did not negotiate is
+        // refused and must not refresh liveness.
+        server
+            .handle_client_message(
+                &player_id,
+                ClientMessage::TransportStatus {
+                    transport: Transport::WebRtc,
+                    connected: true,
+                },
+            )
+            .await;
+        assert_room_liveness_unchanged(
+            &server,
+            &player_id,
+            &room_id,
+            room_activity_before,
+            updates_before,
+            skipped_before,
+            "unnegotiated transport status",
+        )
+        .await;
+        let unexpected = receiver.try_recv();
+        assert!(matches!(unexpected, Err(mpsc::error::TryRecvError::Empty)));
+    }
+
     #[tokio::test(start_paused = true)]
     #[cfg_attr(miri, ignore)]
     async fn accepted_and_roomless_json_game_data_refresh_client_and_room_liveness() {
@@ -1073,6 +1406,527 @@ mod tests {
                 .collect_expired_clients(StdDuration::from_millis(5))
                 .is_empty(),
             "valid roomless frame refreshes client activity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn accepted_text_frames_refresh_client_and_room_liveness() {
+        let server = create_test_server_with_config(liveness_server_config()).await;
+        let (sender, mut receiver) = mpsc::channel(16);
+        let join_player = server
+            .connection_manager
+            .register_client(
+                sender,
+                crate::coordination::ConnectionCloseSignal::detached(),
+                "127.0.0.1:45060".parse().unwrap(),
+                server.instance_id,
+            )
+            .await
+            .expect("client registration");
+        advance(Duration::from_millis(25)).await;
+        assert_eq!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5)),
+            vec![join_player]
+        );
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+        server
+            .handle_client_message(
+                &join_player,
+                ClientMessage::JoinRoom {
+                    game_name: "accepted-join-liveness".into(),
+                    room_code: None,
+                    player_name: "Host".into(),
+                    max_players: Some(2),
+                    supports_authority: Some(false),
+                    relay_transport: None,
+                    password: None,
+                    join_only: None,
+                },
+            )
+            .await;
+        let response = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("join response arrives")
+            .expect("join response channel open");
+        assert!(matches!(response.as_ref(), ServerMessage::RoomJoined(_)));
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before + 1,
+            "accepted JoinRoom refreshes last_seen"
+        );
+        assert!(server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5))
+            .is_empty());
+
+        // Seated accepted frames refresh client and room liveness.
+        for (index, case) in [
+            "player-ready",
+            "provide-info",
+            "room-operation-leave",
+            "transport-status",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let server = create_test_server_with_config(liveness_server_config()).await;
+            let (player, mut receiver, room_id) = register_and_join_liveness_client(
+                &server,
+                45_061 + u16::try_from(index).unwrap(),
+                case,
+                "ACPT01",
+                "Host",
+            )
+            .await;
+            if case == "room-operation-leave" {
+                negotiate_v3_compact(&server, &player);
+                server.set_client_room_operation_ids(&player, true);
+            } else if case == "transport-status" {
+                server.set_client_protocol(
+                    &player,
+                    NegotiatedProtocol {
+                        version: 3,
+                        transports: vec![Transport::Relay, Transport::WebRtc],
+                        topologies: vec![Topology::Relay, Topology::Mesh],
+                    },
+                );
+            }
+            let database = server
+                .database
+                .as_any()
+                .downcast_ref::<InMemoryDatabase>()
+                .expect("test server uses in-memory storage");
+            database
+                .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+                .await;
+            let room_activity_before = server
+                .database
+                .get_room_by_id(&room_id)
+                .await
+                .expect("room lookup")
+                .expect("room exists")
+                .last_activity;
+            advance(Duration::from_millis(25)).await;
+            assert_eq!(
+                server
+                    .connection_manager
+                    .collect_expired_clients(StdDuration::from_millis(5)),
+                vec![player],
+                "{case}: client should be stale before the accepted frame"
+            );
+            let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+            let response = match case {
+                "player-ready" => {
+                    server
+                        .handle_client_message(&player, ClientMessage::PlayerReady)
+                        .await;
+                    Some(
+                        timeout(Duration::from_secs(1), receiver.recv())
+                            .await
+                            .expect("ready reply arrives")
+                            .expect("ready reply channel open"),
+                    )
+                }
+                "provide-info" => {
+                    server
+                        .handle_client_message(
+                            &player,
+                            ClientMessage::ProvideConnectionInfo {
+                                connection_info: ConnectionInfo::Direct {
+                                    host: "127.0.0.1".to_string(),
+                                    port: 7_777,
+                                },
+                            },
+                        )
+                        .await;
+                    let unexpected = receiver.try_recv();
+                    assert!(matches!(unexpected, Err(mpsc::error::TryRecvError::Empty)));
+                    None
+                }
+                "room-operation-leave" => {
+                    server
+                        .handle_client_message(
+                            &player,
+                            ClientMessage::RoomOperation {
+                                operation_id: uuid::Uuid::from_u128(7),
+                                operation: Box::new(RoomOperationRequest::LeaveRoom),
+                            },
+                        )
+                        .await;
+                    Some(
+                        timeout(Duration::from_secs(1), receiver.recv())
+                            .await
+                            .expect("leave result arrives")
+                            .expect("leave result channel open"),
+                    )
+                }
+                "transport-status" => {
+                    server
+                        .handle_client_message(
+                            &player,
+                            ClientMessage::TransportStatus {
+                                transport: Transport::WebRtc,
+                                connected: true,
+                            },
+                        )
+                        .await;
+                    let unexpected = receiver.try_recv();
+                    assert!(matches!(unexpected, Err(mpsc::error::TryRecvError::Empty)));
+                    None
+                }
+                _ => unreachable!(),
+            };
+            if let Some(response) = response {
+                match case {
+                    "player-ready" => assert!(matches!(
+                        response.as_ref(),
+                        ServerMessage::LobbyStateChanged { .. }
+                    )),
+                    "room-operation-leave" => assert!(matches!(
+                        response.as_ref(),
+                        ServerMessage::RoomOperationResult { result, .. }
+                            if matches!(result.as_ref(), crate::protocol::RoomOperationResult::RoomLeft)
+                    )),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(
+                server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+                updates_before + 1,
+                "{case}: accepted frame refreshes last_seen"
+            );
+            assert!(
+                server
+                    .connection_manager
+                    .collect_expired_clients(StdDuration::from_millis(5))
+                    .is_empty(),
+                "{case}: accepted frame refreshes client activity"
+            );
+            let room_activity_after = server
+                .database
+                .get_room_by_id(&room_id)
+                .await
+                .expect("room lookup")
+                .expect("room exists")
+                .last_activity;
+            assert!(
+                room_activity_after > room_activity_before,
+                "{case}: accepted frame refreshes room activity"
+            );
+        }
+
+        // Accepted Signal refreshes the sender and leaves the recipient to
+        // refresh on its own next frame.
+        let server = create_test_server_with_config(liveness_server_config()).await;
+        let (sender, mut sender_receiver, room_id) = register_and_join_liveness_client(
+            &server,
+            45_070,
+            "accepted-signal-liveness",
+            "ACPT02",
+            "Host",
+        )
+        .await;
+        let (target, mut target_receiver, _) = register_and_join_liveness_client(
+            &server,
+            45_071,
+            "accepted-signal-liveness",
+            "ACPT02",
+            "Guest",
+        )
+        .await;
+        drain_liveness_messages(&mut sender_receiver);
+        drain_liveness_messages(&mut target_receiver);
+        let protocol = NegotiatedProtocol {
+            version: 3,
+            transports: vec![Transport::Relay, Transport::WebRtc],
+            topologies: vec![Topology::Relay, Topology::Mesh],
+        };
+        server.set_client_protocol(&sender, protocol.clone());
+        server.set_client_protocol(&target, protocol);
+        let database = server
+            .database
+            .as_any()
+            .downcast_ref::<InMemoryDatabase>()
+            .expect("test server uses in-memory storage");
+        database
+            .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+            .await;
+        let room_activity_before = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        advance(Duration::from_millis(25)).await;
+        assert_eq!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5))
+                .len(),
+            2
+        );
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+        server
+            .handle_client_message(
+                &sender,
+                ClientMessage::Signal {
+                    to: target,
+                    generation: crate::protocol::SessionGeneration::nil(),
+                    signal: serde_json::json!({"Offer": "v"}),
+                },
+            )
+            .await;
+        let delivered = timeout(Duration::from_secs(1), target_receiver.recv())
+            .await
+            .expect("signal arrives")
+            .expect("signal channel open");
+        assert!(matches!(delivered.as_ref(), ServerMessage::Signal { .. }));
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before + 1,
+            "accepted Signal refreshes last_seen"
+        );
+        let expired = server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5));
+        assert!(
+            !expired.contains(&sender),
+            "accepted Signal refreshes sender"
+        );
+        let room_activity_after = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        assert!(
+            room_activity_after > room_activity_before,
+            "accepted Signal refreshes room activity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn accepted_join_refreshes_before_peer_publication_waits() {
+        let server = create_test_server_with_config(liveness_server_config()).await;
+        let (peer_sender, mut peer_receiver) = mpsc::channel(4);
+        let peer = server
+            .connection_manager
+            .register_client(
+                peer_sender.clone(),
+                crate::coordination::ConnectionCloseSignal::detached(),
+                "127.0.0.1:45090".parse().unwrap(),
+                server.instance_id,
+            )
+            .await
+            .expect("peer registration");
+        server
+            .handle_join_room(
+                &peer,
+                "slow-publish-join".to_string(),
+                Some("SLOW01".to_string()),
+                "Peer".to_string(),
+                Some(4),
+                Some(false),
+                None,
+                None,
+                None,
+            )
+            .await;
+        drain_liveness_messages(&mut peer_receiver);
+        for _ in 0..4 {
+            peer_sender
+                .try_send(Arc::new(ServerMessage::Pong))
+                .expect("fill the peer queue");
+        }
+        let (joiner_sender, mut joiner_receiver) = mpsc::channel(16);
+        let joiner = server
+            .connection_manager
+            .register_client(
+                joiner_sender,
+                crate::coordination::ConnectionCloseSignal::detached(),
+                "127.0.0.1:45091".parse().unwrap(),
+                server.instance_id,
+            )
+            .await
+            .expect("joiner registration");
+        advance(Duration::from_millis(25)).await;
+        assert!(server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5))
+            .contains(&joiner));
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+        let join_server = Arc::clone(&server);
+        let mut join_task = tokio::spawn(async move {
+            join_server
+                .handle_client_message(
+                    &joiner,
+                    ClientMessage::JoinRoom {
+                        game_name: "slow-publish-join".to_string(),
+                        room_code: Some("SLOW01".to_string()),
+                        player_name: "Joiner".to_string(),
+                        max_players: Some(4),
+                        supports_authority: Some(false),
+                        relay_transport: None,
+                        password: None,
+                        join_only: None,
+                    },
+                )
+                .await;
+        });
+        timeout(Duration::from_secs(1), async {
+            while server
+                .metrics
+                .websocket_backpressure_events
+                .load(Ordering::Relaxed)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("join publication reaches the full peer queue");
+        assert!(
+            !join_task.is_finished(),
+            "join waits for the full peer queue before publication finishes"
+        );
+        let baseline = joiner_receiver
+            .try_recv()
+            .expect("RoomJoined baseline was delivered");
+        assert!(matches!(baseline.as_ref(), ServerMessage::RoomJoined(_)));
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before + 1,
+            "accepted join refreshes before peer publication waits"
+        );
+        assert!(
+            !server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5))
+                .contains(&joiner),
+            "accepted joiner must not look inactive while publication is blocked"
+        );
+        drain_liveness_messages(&mut peer_receiver);
+        timeout(Duration::from_secs(1), &mut join_task)
+            .await
+            .expect("join completes after the peer queue frees")
+            .expect("join task does not panic");
+        let published = timeout(Duration::from_secs(1), peer_receiver.recv())
+            .await
+            .expect("peer receives PlayerJoined")
+            .expect("peer channel remains open");
+        assert!(matches!(
+            published.as_ref(),
+            ServerMessage::PlayerJoined { player } if player.id == joiner
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn ping_with_exhausted_reply_budget_still_refreshes_liveness() {
+        let server = create_test_server_with_config(ServerConfig {
+            rate_limit_config: crate::rate_limit::RateLimitConfig {
+                max_inbound_error_replies: 1,
+                ..crate::rate_limit::RateLimitConfig::default()
+            },
+            ..liveness_server_config()
+        })
+        .await;
+        let (player, mut receiver, room_id) = register_and_join_liveness_client(
+            &server,
+            45_080,
+            "ping-budget-liveness",
+            "PING01",
+            "Host",
+        )
+        .await;
+        let database = server
+            .database
+            .as_any()
+            .downcast_ref::<InMemoryDatabase>()
+            .expect("test server uses in-memory storage");
+        database
+            .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+            .await;
+        advance(Duration::from_millis(25)).await;
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+        server
+            .handle_client_message(&player, ClientMessage::Ping)
+            .await;
+        let pong = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("first Pong arrives")
+            .expect("response channel open");
+        assert!(matches!(pong.as_ref(), ServerMessage::Pong));
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before + 1
+        );
+
+        database
+            .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+            .await;
+        let room_activity_before = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        advance(Duration::from_millis(25)).await;
+        assert_eq!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5)),
+            vec![player]
+        );
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+        server
+            .handle_client_message(&player, ClientMessage::Ping)
+            .await;
+        let close = server
+            .connection_manager
+            .close_signal_for(&player)
+            .expect("client close signal");
+        assert_eq!(
+            close.requested_reason(),
+            Some(crate::coordination::CloseReason::InboundRateLimited)
+        );
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before + 1,
+            "a valid Ping with an exhausted reply budget still refreshes last_seen"
+        );
+        assert!(server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5))
+            .is_empty());
+        let room_activity_after = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        assert!(room_activity_after > room_activity_before);
+        let farewell = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("budget-exhaustion farewell arrives")
+            .expect("response channel remains open");
+        assert!(
+            matches!(
+                farewell.as_ref(),
+                ServerMessage::Error {
+                    error_code: Some(ErrorCode::RateLimitExceeded),
+                    ..
+                }
+            ),
+            "expected RATE_LIMIT_EXCEEDED farewell, got {farewell:?}"
         );
     }
 
@@ -1355,8 +2209,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2)).await;
             match route {
                 ActivityRoute::Text => {
+                    // A valid roomless text frame keeps its pinned liveness
+                    // contract; refused PlayerReady no longer refreshes (#2177).
                     server
-                        .handle_client_message(&spectator_id, ClientMessage::PlayerReady)
+                        .handle_client_message(
+                            &spectator_id,
+                            ClientMessage::GameData {
+                                data: serde_json::json!({"d": 1}),
+                                class: None,
+                                key: None,
+                            },
+                        )
                         .await;
                 }
                 ActivityRoute::Binary => {

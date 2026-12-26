@@ -56,6 +56,7 @@ impl EnhancedGameServer {
         password: Option<String>,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let lifecycle =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id));
         let (source_close, initial_guard) = if let Some(lifecycle) = &lifecycle {
@@ -140,6 +141,11 @@ impl EnhancedGameServer {
                     source_close.as_ref(),
                 )
                 .await;
+        } else if routed {
+            if let (Some(lifecycle), Some(close)) = (&lifecycle, &source_close) {
+                self.refresh_socket_activity(player_id, lifecycle, close)
+                    .await;
+            }
         }
     }
 
@@ -163,6 +169,7 @@ impl EnhancedGameServer {
         operation_id: Option<crate::protocol::RoomOperationId>,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let lifecycle =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id));
         let source_close = if let Some(lifecycle) = &lifecycle {
@@ -191,6 +198,12 @@ impl EnhancedGameServer {
             .leave_operation_from_lifecycle(player_id, operation_id, lifecycle.clone())
             .await
         else {
+            if routed {
+                if let (Some(lifecycle), Some(close)) = (&lifecycle, &source_close) {
+                    self.refresh_socket_activity(player_id, lifecycle, close)
+                        .await;
+                }
+            }
             tracing::info!(%player_id, "Spectator left room");
             return;
         };

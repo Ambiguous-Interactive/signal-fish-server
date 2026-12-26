@@ -1,10 +1,11 @@
-//! Deterministic allocation contract for text game-data through the message router.
+//! Deterministic allocation contract for text routing through the message router.
 
 mod allocation_harness;
 mod test_helpers;
 
+use signal_fish_server::config::ProtocolConfig;
 use signal_fish_server::protocol::{ClientMessage, ServerMessage};
-use signal_fish_server::server::EnhancedGameServer;
+use signal_fish_server::server::{EnhancedGameServer, ServerConfig};
 use stats_alloc::{Region, Stats, StatsAlloc, INSTRUMENTED_SYSTEM};
 use std::alloc::System;
 use std::sync::Arc;
@@ -25,11 +26,20 @@ struct Fixture {
 }
 
 fn prepare_fixture() -> Fixture {
+    prepare_fixture_with_config(test_helpers::test_server_config())
+}
+
+fn prepare_fixture_with_config(config: ServerConfig) -> Fixture {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("current-thread allocation runtime");
-    let (server, receiver) = runtime.block_on(prepare_server());
+    let (server, receiver) = runtime.block_on(async {
+        allocation_harness::warm_current_thread_runtime().await;
+        let server =
+            test_helpers::create_test_server_with_config(config, ProtocolConfig::default()).await;
+        prepare_server_with(server).await
+    });
     Fixture {
         runtime,
         server,
@@ -38,9 +48,9 @@ fn prepare_fixture() -> Fixture {
     }
 }
 
-async fn prepare_server() -> (Arc<EnhancedGameServer>, mpsc::Receiver<Arc<ServerMessage>>) {
-    allocation_harness::warm_current_thread_runtime().await;
-    let server = test_helpers::create_test_server().await;
+async fn prepare_server_with(
+    server: Arc<EnhancedGameServer>,
+) -> (Arc<EnhancedGameServer>, mpsc::Receiver<Arc<ServerMessage>>) {
     let (sender, mut receiver) = mpsc::channel(16);
     server.connect_client(PLAYER, sender).await;
     server
@@ -206,6 +216,123 @@ fn refused_router_frame_parity() {
     }
 }
 
+fn prepare_liveness_fixture() -> Fixture {
+    prepare_fixture_with_config(ServerConfig {
+        heartbeat_throttle: std::time::Duration::ZERO,
+        ..test_helpers::test_server_config()
+    })
+}
+
+fn measure_accepted_ping(fixture: &mut Fixture) -> Stats {
+    let region = Region::new(ALLOCATOR);
+    fixture.runtime.block_on(async {
+        fixture
+            .server
+            .handle_client_message(&PLAYER, ClientMessage::Ping)
+            .await;
+    });
+    let stats = region.change();
+    let response = fixture
+        .runtime
+        .block_on(async {
+            timeout(std::time::Duration::from_secs(1), fixture.receiver.recv()).await
+        })
+        .expect("Pong arrives")
+        .expect("channel remains open");
+    assert!(matches!(response.as_ref(), ServerMessage::Pong));
+    stats
+}
+
+fn measure_refused_reconnect(fixture: &mut Fixture) -> Stats {
+    let region = Region::new(ALLOCATOR);
+    fixture.runtime.block_on(async {
+        fixture
+            .server
+            .handle_client_message(
+                &PLAYER,
+                ClientMessage::Reconnect {
+                    player_id: PLAYER,
+                    room_id: Uuid::from_u128(0xfeed),
+                    auth_token: "token".to_string(),
+                },
+            )
+            .await;
+    });
+    let stats = region.change();
+    let response = fixture
+        .runtime
+        .block_on(async {
+            timeout(std::time::Duration::from_secs(1), fixture.receiver.recv()).await
+        })
+        .expect("refusal arrives")
+        .expect("channel remains open");
+    assert!(matches!(
+        response.as_ref(),
+        ServerMessage::Error {
+            error_code: Some(signal_fish_server::protocol::ErrorCode::ReconnectionFailed),
+            ..
+        }
+    ));
+    stats
+}
+
+/// Baseline on bc02a859: 5 allocation operations and 1,088 bytes. The routed
+/// handler reuses its existing lifecycle gate, so the accepted hot path adds no
+/// allocation (#2177).
+const ACCEPTED_PING_ALLOCATION_OPERATIONS: usize = 5;
+const ACCEPTED_PING_ALLOCATED_BYTES: usize = 1_088;
+/// Baseline before #2177: 7 allocation operations and 1,557 bytes. Removing
+/// the router's pre-dispatch liveness refresh saves two operations and 168 bytes.
+const REFUSED_RECONNECT_ALLOCATION_OPERATIONS: usize = 5;
+const REFUSED_RECONNECT_ALLOCATED_BYTES: usize = 1_389;
+
+fn accepted_ping_parity() {
+    let mut fixture = prepare_liveness_fixture();
+    let first = measure_accepted_ping(&mut fixture);
+    println!("ACCEPTED_PING {first:?}");
+    assert_eq!(
+        first.reallocations, 0,
+        "accepted Ping reallocated: {first:?}"
+    );
+    assert!(
+        first.allocations <= ACCEPTED_PING_ALLOCATION_OPERATIONS,
+        "accepted Ping grew allocation operations: {first:?}"
+    );
+    assert!(
+        first.bytes_allocated <= ACCEPTED_PING_ALLOCATED_BYTES,
+        "accepted Ping grew allocated bytes: {first:?}"
+    );
+    for repeat in 1..5 {
+        let observed = measure_accepted_ping(&mut fixture);
+        assert_eq!(observed, first, "accepted Ping allocation drift {repeat}");
+    }
+}
+
+fn refused_reconnect_parity() {
+    let mut fixture = prepare_liveness_fixture();
+    let first = measure_refused_reconnect(&mut fixture);
+    println!("REFUSED_RECONNECT {first:?}");
+    assert_eq!(
+        first.reallocations, 0,
+        "refused Reconnect reallocated: {first:?}"
+    );
+    assert!(
+        first.allocations <= REFUSED_RECONNECT_ALLOCATION_OPERATIONS,
+        "refused Reconnect grew allocation operations: {first:?}"
+    );
+    assert!(
+        first.bytes_allocated <= REFUSED_RECONNECT_ALLOCATED_BYTES,
+        "refused Reconnect grew allocated bytes: {first:?}"
+    );
+    for repeat in 1..5 {
+        let observed = measure_refused_reconnect(&mut fixture);
+        assert_eq!(
+            observed, first,
+            "refused Reconnect allocation drift {repeat}"
+        );
+    }
+}
+
 fn main() {
     allocation_harness::run_trials(vec![
         allocation_harness::trial(
@@ -215,6 +342,11 @@ fn main() {
         allocation_harness::trial(
             "refused_router_frame_has_stable_allocations",
             refused_router_frame_parity,
+        ),
+        allocation_harness::trial("accepted_ping_has_stable_allocations", accepted_ping_parity),
+        allocation_harness::trial(
+            "refused_reconnect_has_stable_allocations",
+            refused_reconnect_parity,
         ),
     ]);
 }

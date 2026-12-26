@@ -88,6 +88,7 @@ impl EnhancedGameServer {
         connection_info: crate::protocol::ConnectionInfo,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id))
         else {
@@ -103,7 +104,13 @@ impl EnhancedGameServer {
         let player_id = *player_id;
         let task = tokio::spawn(async move {
             server
-                .provide_connection_info_owned(&player_id, connection_info, lifecycle, source_close)
+                .provide_connection_info_owned(
+                    &player_id,
+                    connection_info,
+                    lifecycle,
+                    source_close,
+                    routed,
+                )
                 .await;
         });
         if let Err(error) = task.await {
@@ -118,6 +125,7 @@ impl EnhancedGameServer {
         mut connection_info: crate::protocol::ConnectionInfo,
         lifecycle: Arc<ClientLifecycle>,
         source_close: ConnectionCloseSignal,
+        refresh_activity_on_accept: bool,
     ) {
         let Some(_lifecycle_guard) = source_close.while_open(lifecycle.lock()).await else {
             return;
@@ -241,7 +249,12 @@ impl EnhancedGameServer {
                     }
                     Err(_) => false,
                 };
-                if !updated {
+                if updated {
+                    if refresh_activity_on_accept {
+                        self.refresh_client_activity_while_open(player_id, Some(&source_close))
+                            .await;
+                    }
+                } else {
                     self.send_error_to_player_on_socket(
                         player_id,
                         &source_close,
@@ -267,7 +280,13 @@ impl EnhancedGameServer {
         match result {
             // Confirmed write: the caller asked for no receipt, so silence is
             // the success contract.
-            Ok(true) => return,
+            Ok(true) => {
+                if refresh_activity_on_accept {
+                    self.refresh_client_activity_while_open(player_id, Some(&source_close))
+                        .await;
+                }
+                return;
+            }
             // A vanished membership row (`Ok(false)`; teardown raced us) and
             // a storage failure both mean peers will never see this metadata
             // at `GameStarting`. Treating either as success used to make the

@@ -152,6 +152,7 @@ impl EnhancedGameServer {
         source_lifecycle: Option<Arc<ClientLifecycle>>,
         eviction: PlayerEviction,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(authority_id))
         else {
@@ -161,7 +162,14 @@ impl EnhancedGameServer {
         let authority_id = *authority_id;
         let task = tokio::spawn(async move {
             server
-                .evict_player_owned(&authority_id, operation_id, target_id, lifecycle, eviction)
+                .evict_player_owned(
+                    &authority_id,
+                    operation_id,
+                    target_id,
+                    lifecycle,
+                    eviction,
+                    routed,
+                )
                 .await;
         });
         if let Err(error) = task.await {
@@ -176,6 +184,7 @@ impl EnhancedGameServer {
         target_id: PlayerId,
         lifecycle: Arc<ClientLifecycle>,
         eviction: PlayerEviction,
+        refresh_activity_on_accept: bool,
     ) {
         let Some(close) = self
             .connection_manager
@@ -278,6 +287,12 @@ impl EnhancedGameServer {
         drop(target_lifecycle_guard);
         drop(moderation_lifecycle_guard);
 
+        // Accepted routed evictions refresh the authority's liveness while
+        // its lifecycle guard is still held (#2177).
+        if refresh_activity_on_accept {
+            self.refresh_client_activity_while_open(authority_id, Some(&close))
+                .await;
+        }
         let result = match eviction {
             PlayerEviction::Kick => {
                 self.metrics.increment_room_kicks();
@@ -402,6 +417,7 @@ impl EnhancedGameServer {
         target_id: PlayerId,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(authority_id))
         else {
@@ -424,6 +440,7 @@ impl EnhancedGameServer {
                     target_id,
                     lifecycle,
                     source_close,
+                    routed,
                 )
                 .await;
         });
@@ -440,6 +457,7 @@ impl EnhancedGameServer {
         target_id: PlayerId,
         lifecycle: Arc<ClientLifecycle>,
         close: ConnectionCloseSignal,
+        refresh_activity_on_accept: bool,
     ) {
         let Some(authority_lifecycle_guard) = close.while_open(lifecycle.lock()).await else {
             return;
@@ -459,12 +477,18 @@ impl EnhancedGameServer {
             return;
         };
         let message = match result {
-            Ok(()) => ServerMessage::RoomOperationResult {
-                operation_id,
-                result: Box::new(RoomOperationResult::PlayerUnbanned {
-                    player_id: target_id,
-                }),
-            },
+            Ok(()) => {
+                if refresh_activity_on_accept {
+                    self.refresh_client_activity_while_open(authority_id, Some(&close))
+                        .await;
+                }
+                ServerMessage::RoomOperationResult {
+                    operation_id,
+                    result: Box::new(RoomOperationResult::PlayerUnbanned {
+                        player_id: target_id,
+                    }),
+                }
+            }
             Err((message, code)) => {
                 if close
                     .while_open(self.connection_manager.charge_error_reply(authority_id))
@@ -553,6 +577,7 @@ impl EnhancedGameServer {
         password: Option<String>,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(authority_id))
         else {
@@ -575,6 +600,7 @@ impl EnhancedGameServer {
                     password,
                     lifecycle,
                     source_close,
+                    routed,
                 )
                 .await;
         });
@@ -591,6 +617,7 @@ impl EnhancedGameServer {
         password: Option<String>,
         lifecycle: Arc<ClientLifecycle>,
         close: ConnectionCloseSignal,
+        refresh_activity_on_accept: bool,
     ) {
         let Some(authority_lifecycle_guard) = close.while_open(lifecycle.lock()).await else {
             return;
@@ -610,10 +637,16 @@ impl EnhancedGameServer {
             return;
         };
         let message = match result {
-            Ok(requires_password) => ServerMessage::RoomOperationResult {
-                operation_id,
-                result: Box::new(RoomOperationResult::RoomAccessUpdated { requires_password }),
-            },
+            Ok(requires_password) => {
+                if refresh_activity_on_accept {
+                    self.refresh_client_activity_while_open(authority_id, Some(&close))
+                        .await;
+                }
+                ServerMessage::RoomOperationResult {
+                    operation_id,
+                    result: Box::new(RoomOperationResult::RoomAccessUpdated { requires_password }),
+                }
+            }
             Err((message, code)) => {
                 if close
                     .while_open(self.connection_manager.charge_error_reply(authority_id))
@@ -745,6 +778,7 @@ impl EnhancedGameServer {
         target_id: PlayerId,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(authority_id))
         else {
@@ -772,6 +806,7 @@ impl EnhancedGameServer {
                     lifecycle,
                     authority_lifecycle_guard,
                     close,
+                    routed,
                 )
                 .await;
         });
@@ -789,6 +824,7 @@ impl EnhancedGameServer {
         lifecycle: Arc<ClientLifecycle>,
         authority_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
         close: ConnectionCloseSignal,
+        refresh_activity_on_accept: bool,
     ) {
         if close.requested_reason().is_some()
             || lifecycle.player_id() != *authority_id
@@ -970,11 +1006,14 @@ impl EnhancedGameServer {
             authority_lifecycle_guard,
             transfer_event_guard,
             routes,
+            &close,
+            refresh_activity_on_accept,
         )
         .await;
     }
 
     /// Finish the role write and ordered announcement after caller cancellation.
+    #[allow(clippy::too_many_arguments)]
     async fn transfer_authority_owned(
         self: &Arc<Self>,
         authority_id: PlayerId,
@@ -984,6 +1023,8 @@ impl EnhancedGameServer {
         _authority_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
         transfer_event_guard: crate::coordination::RoomEventMutationGuard,
         routes: crate::coordination::RoomRoutesLease,
+        source_close: &ConnectionCloseSignal,
+        refresh_activity_on_accept: bool,
     ) {
         let authority_id = &authority_id;
         #[cfg(all(test, signal_fish_repository_tests))]
@@ -1030,6 +1071,13 @@ impl EnhancedGameServer {
             )
             .await;
             return;
+        }
+
+        // The authority role write committed, so the routed operation is
+        // accepted and refreshes liveness while the source gate is held (#2177).
+        if refresh_activity_on_accept {
+            self.refresh_client_activity_while_open(authority_id, Some(source_close))
+                .await;
         }
 
         // Sequenced, replay-recorded announcement (same shape as the claim
@@ -1159,6 +1207,7 @@ impl EnhancedGameServer {
         operation_id: RoomOperationId,
         source_lifecycle: Option<Arc<ClientLifecycle>>,
     ) {
+        let routed = source_lifecycle.is_some();
         let Some(lifecycle) =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(authority_id))
         else {
@@ -1168,7 +1217,7 @@ impl EnhancedGameServer {
         let authority_id = *authority_id;
         let task = tokio::spawn(async move {
             server
-                .regenerate_room_code_owned(&authority_id, operation_id, lifecycle)
+                .regenerate_room_code_owned(&authority_id, operation_id, lifecycle, routed)
                 .await;
         });
         if let Err(error) = task.await {
@@ -1181,6 +1230,7 @@ impl EnhancedGameServer {
         authority_id: &PlayerId,
         operation_id: RoomOperationId,
         lifecycle: Arc<ClientLifecycle>,
+        refresh_activity_on_accept: bool,
     ) {
         let Some(close) = self
             .connection_manager
@@ -1348,6 +1398,10 @@ impl EnhancedGameServer {
                 Ok(room) => {
                     self.release_renewed_lock(&mut lock_renewal).await;
                     self.release_renewed_lock(&mut old_lock_renewal).await;
+                    if refresh_activity_on_accept {
+                        self.refresh_client_activity_while_open(authority_id, Some(&close))
+                            .await;
+                    }
                     self.metrics.increment_room_code_regenerations();
                     tracing::info!(
                         authority = %authority_id,

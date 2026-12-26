@@ -216,14 +216,11 @@ impl EnhancedGameServer {
     ) {
         let source_lifecycle =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id));
-        // Text game data validates its delivery class, size, and budget before
-        // it refreshes liveness (#2176). Rejected frames must not keep an idle
-        // client or room alive. Accepted and roomless frames refresh inside
-        // `handle_game_data_from_lifecycle`, which also checks the source gate.
-        let defer_activity_refresh = matches!(
-            &message,
-            ClientMessage::GameData { .. } | ClientMessage::GameDataRaw { .. }
-        );
+        // Each handler refreshes client and room liveness only after its own
+        // validation admits the frame. Refused frames must not keep an idle
+        // client or room alive (#2176, #2177). Handlers refresh under the
+        // source lifecycle gate they already hold, so no extra lock is added
+        // to an accepted frame.
         let source_close = if let Some(lifecycle) = &source_lifecycle {
             let Some(close) = self
                 .connection_manager
@@ -231,20 +228,10 @@ impl EnhancedGameServer {
             else {
                 return;
             };
-            if !defer_activity_refresh
-                && !self
-                    .refresh_socket_activity(player_id, lifecycle, &close)
-                    .await
-            {
-                return;
-            }
             Some(close)
         } else {
             if matches!(message, ClientMessage::TransportStatus { .. }) {
                 return;
-            }
-            if !defer_activity_refresh {
-                self.refresh_client_activity(player_id).await;
             }
             None
         };
@@ -642,6 +629,32 @@ impl EnhancedGameServer {
     ) {
         use crate::metrics::CodecResyncOutcome;
         use crate::protocol::ErrorCode;
+        let routed = source_lifecycle.is_some();
+        let Some(lifecycle) = source_lifecycle
+            .clone()
+            .or_else(|| self.connection_manager.client_lifecycle(player_id))
+        else {
+            return;
+        };
+        let Some(source_close) = self
+            .connection_manager
+            .close_signal_for_lifecycle(player_id, &lifecycle)
+        else {
+            return;
+        };
+        let Some(lifecycle_guard) = source_close
+            .while_open(Arc::clone(&lifecycle).lock_owned())
+            .await
+        else {
+            return;
+        };
+        if lifecycle.player_id() != *player_id
+            || !self
+                .connection_manager
+                .lifecycle_matches(player_id, &lifecycle)
+        {
+            return;
+        }
         let refusal = |message: &str, code| ServerMessage::Error {
             message: message.to_string(),
             error_code: Some(code),
@@ -658,7 +671,7 @@ impl EnhancedGameServer {
                     ErrorCode::InvalidInput,
                 ),
                 source_lifecycle,
-                None,
+                Some(lifecycle_guard),
             )
             .await;
             return;
@@ -668,7 +681,7 @@ impl EnhancedGameServer {
                 player_id,
                 refusal("Not in a room", ErrorCode::NotInRoom),
                 source_lifecycle,
-                None,
+                Some(lifecycle_guard),
             )
             .await;
             return;
@@ -699,6 +712,14 @@ impl EnhancedGameServer {
         ) {
             self.metrics
                 .increment_codec_resync_requests(CodecResyncOutcome::RateLimited);
+            return;
+        }
+        // Only a relayed resync request is accepted activity (#2177).
+        if routed
+            && !self
+                .refresh_client_activity_while_open(player_id, Some(&source_close))
+                .await
+        {
             return;
         }
         self.metrics
@@ -867,6 +888,50 @@ impl EnhancedGameServer {
     ) -> Option<TransportStatusFanOut> {
         use crate::protocol::Transport;
 
+        match self
+            .connection_manager
+            .preview_transport_status(player_id, transport, connected)
+        {
+            TransportStatusUpdate::Changed | TransportStatusUpdate::Duplicate => {}
+            TransportStatusUpdate::MissingConnection => {
+                tracing::debug!(
+                    %player_id,
+                    ?transport,
+                    connected,
+                    "Ignoring TransportStatus for connection that no longer exists"
+                );
+                return None;
+            }
+            TransportStatusUpdate::UnsupportedProtocolVersion => {
+                tracing::debug!(
+                    %player_id,
+                    ?transport,
+                    connected,
+                    "Ignoring TransportStatus from a non-v3 connection (v3-only message)"
+                );
+                return None;
+            }
+            TransportStatusUpdate::UnsupportedTransport => {
+                let protocol = self.client_protocol(player_id);
+                tracing::debug!(
+                    %player_id,
+                    ?transport,
+                    connected,
+                    negotiated_transports = ?protocol.transports,
+                    "Ignoring TransportStatus for transport not negotiated by connection"
+                );
+                return None;
+            }
+        }
+        // A valid TransportStatus report refreshes liveness before its state
+        // applies. A close-interrupted refresh leaves the report unapplied and
+        // invalid reports return above without refreshing (#2177).
+        if !self
+            .refresh_client_activity_while_open(player_id, Some(&source_close))
+            .await
+        {
+            return None;
+        }
         match self.set_client_transport_status(player_id, transport, connected) {
             TransportStatusUpdate::Changed => {}
             TransportStatusUpdate::Duplicate => {
