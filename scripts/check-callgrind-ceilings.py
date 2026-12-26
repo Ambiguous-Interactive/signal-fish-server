@@ -196,17 +196,25 @@ def load_ceilings(path: Path) -> dict[str, Any]:
                 raise CeilingError(f"{path}: {name}.{arch} must be an object")
             baseline = values.get("baseline_ir")
             ceiling = values.get("ceiling_ir")
+            baseline_toolchain = values.get("toolchain")
             if (
                 not isinstance(baseline, int)
                 or isinstance(baseline, bool)
                 or baseline <= 0
                 or not isinstance(ceiling, int)
                 or isinstance(ceiling, bool)
-                or ceiling < baseline
+                or not isinstance(baseline_toolchain, str)
+                or not baseline_toolchain
             ):
                 raise CeilingError(
-                    f"{path}: {name}.{arch} needs positive integer baseline_ir and "
-                    "ceiling_ir >= baseline_ir"
+                    f"{path}: {name}.{arch} needs positive integer baseline_ir, integer "
+                    "ceiling_ir, and a non-empty toolchain"
+                )
+            expected_ceiling = ceiling_for(baseline, margin)
+            if ceiling != expected_ceiling:
+                raise CeilingError(
+                    f"{path}: {name}.{arch} ceiling_ir must be {expected_ceiling} "
+                    f"(baseline_ir {baseline} with margin_percent {margin}), found {ceiling}"
                 )
     return data
 
@@ -483,6 +491,10 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --runs must be at least 2 so determinism is checked", file=sys.stderr)
         return 2
     try:
+        if arguments.refresh and arguments.binary is not None:
+            raise CeilingError(
+                "--refresh builds from the current checkout and cannot be combined with --binary"
+            )
         ceilings = load_ceilings(arguments.ceilings)
         check_toolchain(ceilings["toolchain"])
         architecture = normalize_architecture(platform.machine())
@@ -531,10 +543,18 @@ def main(argv: list[str] | None = None) -> int:
                         )
                 if arguments.refresh:
                     ceiling = ceiling_for(instructions, ceilings["margin_percent"])
-                    entry["baselines"][architecture] = {
+                    retained = {
+                        arch: values
+                        for arch, values in entry["baselines"].items()
+                        if arch == architecture
+                        or values.get("toolchain") == ceilings["toolchain"]
+                    }
+                    retained[architecture] = {
+                        "toolchain": ceilings["toolchain"],
                         "baseline_ir": instructions,
                         "ceiling_ir": ceiling,
                     }
+                    entry["baselines"] = retained
                     print(
                         f"{name} ({architecture}): baseline {instructions:,} Ir, "
                         f"ceiling {ceiling:,} Ir"
@@ -545,6 +565,12 @@ def main(argv: list[str] | None = None) -> int:
                     raise CeilingError(
                         f"{name}: no {architecture} baseline in {arguments.ceilings}; "
                         f"measure it on this host with `{REFRESH_COMMAND}` and commit the result"
+                    )
+                if values["toolchain"] != ceilings["toolchain"]:
+                    raise CeilingError(
+                        f"{name}: {architecture} baseline toolchain {values['toolchain']!r} "
+                        f"does not match declared toolchain {ceilings['toolchain']!r}; refresh "
+                        "this architecture before checking"
                     )
                 assert_within_ceiling(
                     name,
