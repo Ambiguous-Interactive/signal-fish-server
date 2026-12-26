@@ -509,9 +509,9 @@ python3 scripts/check-callgrind-ceilings.py --refresh
 
 ```
 
-Review the JSON diff and commit the new baseline with the source change that moved it. `--refresh` updates only the current architecture and matching libc/Valgrind environment;
-a new environment needs a checked-in baseline entry before it can be refreshed. If a fixture marker changes, it clears that workload's baselines for other architectures so they
-cannot keep stale ceilings; refresh each architecture and environment before merging. After a Rust toolchain upgrade, update the `toolchain` field in
+Review the JSON diff and commit the new baseline with the source change that moved it. `--refresh` updates only the current architecture and matching libc/Valgrind environment; it
+adds a matching entry when none exists and preserves other environments. If a fixture marker changes, it clears that workload's baselines for other architectures so they cannot
+keep stale ceilings; refresh each architecture and environment before merging. After a Rust toolchain upgrade, update the `toolchain` field in
 `benches/fixtures/callgrind_ceilings.json` and the toolchain pin in `scripts/test_check_callgrind_ceilings.py` before running `--refresh` on each architecture and environment.
 `--refresh` builds the current checkout with the pinned toolchain and cannot be combined with `--binary`. For an intended relay fixture change that changes wire bytes, review the
 new frames, update `expected_wire_digest` in `benches/relay_instruction_counts.rs`, then run `--refresh`. Do not raise a ceiling to hide an unrelated regression. These instruction

@@ -634,8 +634,12 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="callgrind-shim-") as shim_directory:
             shim = build_random_shim(Path(shim_directory))
             for name, entry in selected:
-                selected_baseline = select_baseline(
-                    name, entry, architecture, environment, arguments.ceilings
+                selected_baseline = (
+                    None
+                    if arguments.refresh
+                    else select_baseline(
+                        name, entry, architecture, environment, arguments.ceilings
+                    )
                 )
                 instructions, marker = measure_workload(
                     binary,
@@ -682,6 +686,8 @@ def main(argv: list[str] | None = None) -> int:
                                 kept.append(refreshed_entry)
                             if kept:
                                 updated_baselines[arch] = kept
+                        if architecture not in updated_baselines:
+                            updated_baselines[architecture] = [refreshed_entry]
                         entry["baselines"] = updated_baselines
                     print(
                         f"{name} ({architecture}): baseline {instructions:,} Ir, "
@@ -689,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     continue
                 values = selected_baseline
+                assert values is not None
                 if values["toolchain"] != ceilings["toolchain"]:
                     raise CeilingError(
                         f"{name}: {architecture} baseline toolchain {values['toolchain']!r} "

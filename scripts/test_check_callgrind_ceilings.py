@@ -402,6 +402,45 @@ class MainTests(unittest.TestCase):
                 {"x86_64": [baseline_entry(baseline_ir=2000, ceiling_ir=2400)]},
             )
 
+    def test_refresh_restores_missing_architecture_after_marker_change(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data = minimal_ceilings()
+            data["workloads"]["parse_typed"]["marker"] = (
+                "CALLGRIND_WORKLOAD name=parse_typed parses=224"
+            )
+            path = self.write_ceilings(directory, data)
+            binary = Path(directory) / "bench"
+            binary.write_text("", encoding="utf-8")
+            shim = Path(directory) / "shim.so"
+            shim.write_text("", encoding="utf-8")
+            with mock.patch.object(ceilings, "check_toolchain"), mock.patch.object(
+                ceilings, "normalize_architecture", return_value="aarch64"
+            ), mock.patch.object(
+                ceilings, "current_environment", return_value=ENVIRONMENT
+            ), mock.patch.object(
+                ceilings, "build_bench", return_value=binary
+            ), mock.patch.object(
+                ceilings, "build_random_shim", return_value=shim
+            ), mock.patch.object(
+                ceilings,
+                "measure_workload",
+                return_value=(
+                    2000,
+                    "CALLGRIND_WORKLOAD name=parse_typed parses=224",
+                ),
+            ), contextlib.redirect_stdout(io.StringIO()):
+                status = ceilings.main(["--ceilings", str(path), "--refresh"])
+            self.assertEqual(status, 0)
+            refreshed = json.loads(path.read_text(encoding="utf-8"))
+            baselines = refreshed["workloads"]["parse_typed"]["baselines"]
+            self.assertEqual(
+                baselines["x86_64"], [baseline_entry()]
+            )
+            self.assertEqual(
+                baselines["aarch64"],
+                [baseline_entry(baseline_ir=2000, ceiling_ir=2400)],
+            )
+
     def test_refresh_rejects_prebuilt_binary(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()):
             status = ceilings.main(["--binary", "/tmp/bench", "--refresh"])
