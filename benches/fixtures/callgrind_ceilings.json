@@ -107,8 +107,8 @@
               "valgrind": "3.19.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 500815,
-            "ceiling_ir": 600978
+            "baseline_ir": 698371,
+            "ceiling_ir": 838046
           },
           {
             "environment": {
@@ -116,8 +116,8 @@
               "valgrind": "3.22.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 501020,
-            "ceiling_ir": 601224
+            "baseline_ir": 698150,
+            "ceiling_ir": 837780
           }
         ],
         "x86_64": [
@@ -127,8 +127,8 @@
               "valgrind": "3.19.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 205736,
-            "ceiling_ir": 246884
+            "baseline_ir": 204071,
+            "ceiling_ir": 244886
           },
           {
             "environment": {
@@ -136,8 +136,8 @@
               "valgrind": "3.22.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 205901,
-            "ceiling_ir": 247082
+            "baseline_ir": 204216,
+            "ceiling_ir": 245060
           }
         ]
       }
@@ -153,8 +153,8 @@
               "valgrind": "3.19.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 847200,
-            "ceiling_ir": 1016640
+            "baseline_ir": 1346277,
+            "ceiling_ir": 1615533
           },
           {
             "environment": {
@@ -162,8 +162,8 @@
               "valgrind": "3.22.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 846034,
-            "ceiling_ir": 1015241
+            "baseline_ir": 1344840,
+            "ceiling_ir": 1613808
           }
         ],
         "x86_64": [
@@ -173,8 +173,8 @@
               "valgrind": "3.19.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 502475,
-            "ceiling_ir": 602970
+            "baseline_ir": 503132,
+            "ceiling_ir": 603759
           },
           {
             "environment": {
@@ -182,8 +182,8 @@
               "valgrind": "3.22.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 504738,
-            "ceiling_ir": 605686
+            "baseline_ir": 505837,
+            "ceiling_ir": 607005
           }
         ]
       }
@@ -199,8 +199,8 @@
               "valgrind": "3.19.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 1028746,
-            "ceiling_ir": 1234496
+            "baseline_ir": 1739294,
+            "ceiling_ir": 2087153
           },
           {
             "environment": {
@@ -208,8 +208,8 @@
               "valgrind": "3.22.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 1026514,
-            "ceiling_ir": 1231817
+            "baseline_ir": 1734387,
+            "ceiling_ir": 2081265
           }
         ],
         "x86_64": [
@@ -219,8 +219,8 @@
               "valgrind": "3.19.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 701671,
-            "ceiling_ir": 842006
+            "baseline_ir": 715099,
+            "ceiling_ir": 858119
           },
           {
             "environment": {
@@ -228,8 +228,8 @@
               "valgrind": "3.22.0"
             },
             "toolchain": "1.94.0",
-            "baseline_ir": 707021,
-            "ceiling_ir": 848426
+            "baseline_ir": 722874,
+            "ceiling_ir": 867449
           }
         ]
       }

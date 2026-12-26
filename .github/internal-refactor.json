@@ -10,17 +10,17 @@
     {
       "path": "benches/fixtures/callgrind_ceilings.json",
       "before": null,
-      "after": "a5fb215698d3fe942a943c0b49dc2783fa5b0b5e"
+      "after": "bb95729da0d2c3d9de71f288878f8c80d13c8c3e"
     },
     {
       "path": "benches/relay_instruction_counts.rs",
       "before": null,
-      "after": "1b490a2940a476d34e5f0f6543d1104e43e83836"
+      "after": "9f788d2bed8ba98a283ed47dde932adfac4a41ae"
     },
     {
       "path": "benches/support/relay_serialization.rs",
       "before": "267ee59bf4f52fb4b4b9089cc45c0a89664e0a5e",
-      "after": "ec50580ad03c119015e6d81949d945273e4a37d1"
+      "after": "c5a4c0bf6115e9a570e4082731f2e5cc8a79ac8f"
     }
   ]
 }

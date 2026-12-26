@@ -266,22 +266,6 @@ impl Fixture {
         ledger
     }
 
-    /// Run the production seam without hashing, retaining exact frames for
-    /// validation after the measured region (#2181).
-    #[allow(dead_code)]
-    pub fn run_timed_captured_sample(&mut self) -> (Ledger, Vec<(PlayerId, Message)>) {
-        let relays = self.messages.len();
-        let recipients = self.receivers.len() - 1;
-        let messages = std::mem::take(&mut self.messages);
-        let mut frames = Vec::with_capacity(relays * recipients);
-        let ledger = self.run_messages(&messages, false, |_, _| {}, Some(&mut frames));
-        self.messages = messages;
-        self.assert_non_vacuous(&ledger, relays);
-        debug_assert_eq!(ledger.output_sha256, [0; 32]);
-        assert_eq!(frames.len() as u64, ledger.materialized);
-        (ledger, frames)
-    }
-
     /// Capture exact production frames while retaining the normal relay ledger.
     #[allow(dead_code)]
     pub fn captured_sample(&mut self) -> (Ledger, Vec<(PlayerId, Message)>) {

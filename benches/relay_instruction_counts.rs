@@ -20,11 +20,8 @@ mod client_message_corpus;
 #[allow(dead_code)]
 mod relay_serialization;
 
-use axum::extract::ws::Message;
 use client_message_corpus::{verified_cases, Case};
 use relay_serialization::{Fixture, Scenario};
-use sha2::{Digest, Sha256};
-use signal_fish_server::protocol::PlayerId;
 use signal_fish_server::websocket::allocation_benchmark::{
     parse_client_text, parse_client_text_raw,
 };
@@ -215,17 +212,28 @@ fn measure_parse_raw(cases: &[Case]) -> ParseLedger {
 
 fn run_relay(scenario: Scenario, workload: &str) {
     let mut fixture = Fixture::with_relay_count(RELAY_ROOM_SIZE, scenario, RELAY_COUNT);
-    let (measured, frames) = measure_relay_serialization(&mut fixture);
-    let digest = wire_digest(&frames);
+    let measured = measure_relay_serialization(&mut fixture);
+    let (exact, frames) = fixture.captured_sample();
+    assert_eq!(
+        frames.len() as u64,
+        exact.materialized,
+        "{workload} captured frame count disagrees with the exact ledger"
+    );
+    let digest: String = exact
+        .output_sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     assert_eq!(
         digest,
         expected_wire_digest(scenario),
         "{workload} measured relay wire digest changed"
     );
+    let mut expected = exact.clone();
+    expected.output_sha256 = [0; 32];
     assert_eq!(
-        frames.len() as u64,
-        measured.materialized,
-        "{workload} captured frame count disagrees with the measured ledger"
+        measured, expected,
+        "{workload} measured ledger disagrees with the exact captured sample"
     );
     println!(
         "CALLGRIND_WORKLOAD name={workload} room_size={} relays={} materialized={} \
@@ -246,38 +254,12 @@ fn run_relay(scenario: Scenario, workload: &str) {
 }
 
 #[inline(never)]
-fn measure_relay_serialization(
-    fixture: &mut Fixture,
-) -> (relay_serialization::Ledger, Vec<(PlayerId, Message)>) {
+fn measure_relay_serialization(fixture: &mut Fixture) -> relay_serialization::Ledger {
     let start = callgrind_start_marker(RELAY_COUNT as u64);
-    let result = fixture.run_timed_captured_sample();
-    let end = callgrind_end_marker(start ^ result.0.materialized);
+    let ledger = fixture.run_timed_sample();
+    let end = callgrind_end_marker(start ^ ledger.materialized);
     black_box(end);
-    result
-}
-
-fn wire_digest(frames: &[(PlayerId, Message)]) -> String {
-    let mut digest = Sha256::new();
-    for (_, frame) in frames {
-        match frame {
-            Message::Text(text) => {
-                digest.update([0]);
-                digest.update((text.len() as u64).to_le_bytes());
-                digest.update(text.as_bytes());
-            }
-            Message::Binary(bytes) => {
-                digest.update([1]);
-                digest.update((bytes.len() as u64).to_le_bytes());
-                digest.update(bytes);
-            }
-            other => panic!("game-data projector emitted non-data frame: {other:?}"),
-        }
-    }
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    ledger
 }
 
 fn expected_wire_digest(scenario: Scenario) -> &'static str {
