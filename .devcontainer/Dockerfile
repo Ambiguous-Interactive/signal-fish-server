@@ -52,6 +52,7 @@ RUN apt-get update -o Acquire::Retries=5 \
     fd-find \
     ripgrep \
     shellcheck \
+    valgrind \
     musl-tools \
     tzdata \
     yamllint \
@@ -134,6 +135,7 @@ RUN set -eux; \
     fd --version; \
     rg --version; \
     shellcheck --version; \
+    valgrind --version; \
     actionlint -version; \
     lychee --version; \
     github-mcp-server --version; \
