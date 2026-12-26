@@ -2605,7 +2605,9 @@ fn test_ci_callgrind_instruction_ceilings_job_is_required_and_bounded() {
         "Required PR Result must include the Callgrind ceiling gate"
     );
     assert!(root.join("scripts/check-callgrind-ceilings.py").is_file());
-    assert!(root.join("benches/fixtures/callgrind_ceilings.json").is_file());
+    assert!(root
+        .join("benches/fixtures/callgrind_ceilings.json")
+        .is_file());
 }
 
 #[test]
