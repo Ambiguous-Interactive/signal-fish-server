@@ -123,7 +123,7 @@ tree with no historical change set.
 The release workflow (`release.yml`) includes a `preflight` job that runs before `publish`. The preflight job uses the GitHub API (via the `gh` CLI) to verify that the required CI
 workflows ("CI" and "Documentation Validation") passed on the commit being released. Each required workflow passes one of two legs: an exact successful default-branch `push` run at
 that commit, or the merged release pull request's own `pull_request` run at the head that squash-produced the commit (identical content). If neither leg passes, the release is
-blocked with actionable error messages.
+blocked with actionable error messages. The preflight helper wrapper requires Python 3.10 or newer as `python3` or `python`.
 
 Key design decisions:
 

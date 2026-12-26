@@ -126,7 +126,9 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: preflight-tools
-          sparse-checkout: scripts/check-release-preflight.sh
+          sparse-checkout: |
+            scripts/check-release-preflight.sh
+            scripts/check_release_preflight.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
