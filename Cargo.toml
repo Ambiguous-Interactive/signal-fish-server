@@ -74,9 +74,9 @@ core-runtimes = []
 # only exposes inert trace hooks; a caller must explicitly attach a recorder to a
 # connection.
 trace-validation = []
-# Dev-only benchmark seam for measuring relay-path heap traffic. The
-# instrumented allocator is installed only by the dedicated benchmark binary;
-# production binaries never link or select it.
+# Dev-only benchmark seam for measuring relay-path heap traffic and production
+# instruction counts. The instrumented allocator is installed only by the
+# dedicated benchmark binaries; production binaries never link or select it.
 allocation-tracking = []
 # Dev-only seam for the #1930 SIMD JSON parser bake-off. It adds sonic-rs and
 # simd-json for the `json_parser_bakeoff` benchmark only; production code never
@@ -404,6 +404,11 @@ harness = false
 required-features = ["allocation-tracking"]
 
 [[bench]]
+name = "relay_instruction_counts"
+harness = false
+required-features = ["allocation-tracking"]
+
+[[bench]]
 name = "json_parser_bakeoff"
 harness = false
 required-features = ["json-bakeoff"]
@@ -467,6 +472,15 @@ codegen-units = 1
 inherits = "release"
 strip = false
 debug = "line-tables-only"
+
+# Deterministic Callgrind instruction-count build (#2181): release codegen plus
+# symbols and `debug = 0`. Callgrind function toggles follow debug line scopes;
+# crate line tables split a Rust function into same-named entries and stop
+# collection early. See the Callgrind section in docs/development.md.
+[profile.callgrind]
+inherits = "release"
+strip = false
+debug = 0
 
 [[test]]
 name = "allocation_harness_contracts"

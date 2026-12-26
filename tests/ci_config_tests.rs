@@ -1463,6 +1463,11 @@ const REQUIRED_CI_JOBS: &[(&str, &str, &str)] = &[
         "Optimized production relay and serialization allocation ceilings",
     ),
     (
+        "callgrind-ceilings",
+        "Callgrind Instruction Ceilings",
+        "Deterministic production parse and relay instruction-count ceilings",
+    ),
+    (
         "deny",
         "Dependency Audit",
         "Supply-chain job: cargo-deny policy, cargo-audit + npm scans, SBOM (#512)",
@@ -1599,6 +1604,7 @@ const REQUIRED_CHECK_NAMES: &[&str] = &[
     "CI / Nextest (windows-latest)",
     "CI / Nextest (macos-latest)",
     "CI / Relay Allocation Ceilings",
+    "CI / Callgrind Instruction Ceilings",
     "CI / Dependency Audit",
     "CI / MSRV Verification",
     "CI / Docker Build",
@@ -1622,7 +1628,7 @@ const REQUIRED_CHECK_NAMES: &[&str] = &[
 const REQUIRED_WORKFLOW_FILES: &[(&str, &str)] = &[
     (
         "ci.yml",
-        "Main CI pipeline (lint+panic-policy, nextest+H14, relay-allocations, deny/audit/SBOM, MSRV, Docker, coverage)",
+        "Main CI pipeline (lint+panic-policy, nextest+H14, relay-allocations, callgrind-ceilings, deny/audit/SBOM, MSRV, Docker, coverage)",
     ),
     (
         "doc-validation.yml",
@@ -2219,6 +2225,10 @@ fn test_ci_quick_check_gate_guards_expensive_jobs() {
             "${{ !cancelled() && github.event_name != 'schedule' }}",
         ),
         (
+            "callgrind-ceilings",
+            "${{ !cancelled() && github.event_name != 'schedule' }}",
+        ),
+        (
             "docker",
             "${{ !cancelled() && github.event_name != 'schedule' }}",
         ),
@@ -2521,6 +2531,81 @@ fn test_ci_enforces_relay_allocation_ceilings() {
         ],
         "keep every complete optimized allocation budget; do not add filters or change profiles"
     );
+}
+
+#[test]
+fn test_ci_callgrind_instruction_ceilings_job_is_required_and_bounded() {
+    let root = repo_root();
+    let workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
+    let documents = Yaml::load_from_str(&workflow).expect("valid CI workflow");
+    let jobs = documents[0].as_mapping_get("jobs").expect("CI jobs");
+    let job = jobs
+        .as_mapping_get("callgrind-ceilings")
+        .expect("Callgrind instruction ceilings need one bounded CI job");
+    assert_eq!(
+        job.as_mapping_get("needs").and_then(Yaml::as_str),
+        Some("quick-check")
+    );
+    assert_eq!(
+        job.as_mapping_get("runs-on").and_then(Yaml::as_str),
+        Some("ubuntu-latest")
+    );
+    assert_eq!(
+        job.as_mapping_get("timeout-minutes")
+            .and_then(Yaml::as_integer),
+        Some(15),
+        "keep the Callgrind job inside its measured cold-build budget"
+    );
+    assert_ne!(
+        job.as_mapping_get("continue-on-error")
+            .and_then(Yaml::as_bool),
+        Some(true)
+    );
+    let steps = job
+        .as_mapping_get("steps")
+        .and_then(Yaml::as_sequence)
+        .expect("Callgrind job steps");
+    let install = steps
+        .iter()
+        .find(|step| step.as_mapping_get("name").and_then(Yaml::as_str) == Some("Install Valgrind"))
+        .expect("Callgrind job must install Valgrind");
+    let install_commands = install
+        .as_mapping_get("run")
+        .and_then(Yaml::as_str)
+        .expect("Valgrind install command");
+    assert!(install_commands.contains("sudo apt-get install -y --no-install-recommends valgrind"));
+    let check = steps
+        .iter()
+        .find(|step| {
+            step.as_mapping_get("name").and_then(Yaml::as_str)
+                == Some("Enforce deterministic Callgrind instruction ceilings")
+        })
+        .expect("Callgrind ceiling step");
+    assert_eq!(
+        check.as_mapping_get("run").and_then(Yaml::as_str),
+        Some("python3 scripts/check-callgrind-ceilings.py")
+    );
+    assert!(check.as_mapping_get("if").is_none());
+    assert_ne!(
+        check
+            .as_mapping_get("continue-on-error")
+            .and_then(Yaml::as_bool),
+        Some(true)
+    );
+    let required_needs = jobs
+        .as_mapping_get("required-result")
+        .and_then(|job| job.as_mapping_get("needs"))
+        .and_then(Yaml::as_sequence)
+        .expect("required-result needs list");
+    assert!(
+        required_needs
+            .iter()
+            .filter_map(Yaml::as_str)
+            .any(|name| name == "callgrind-ceilings"),
+        "Required PR Result must include the Callgrind ceiling gate"
+    );
+    assert!(root.join("scripts/check-callgrind-ceilings.py").is_file());
+    assert!(root.join("benches/fixtures/callgrind_ceilings.json").is_file());
 }
 
 #[test]
@@ -31338,7 +31423,12 @@ const SCHEDULE_EXCLUSION_GUARD: &str = "github.event_name != 'schedule'";
 /// separately, and their ubuntu legs (with the #558 panic-policy and H14
 /// steps) never materialize on the cron cohort.
 /// `quick-check` is absent by design: it gates the cron legs.
-const SCHEDULE_EXCLUDED_CI_JOBS: &[&str] = &["doc-consistency", "docker", "relay-allocations"];
+const SCHEDULE_EXCLUDED_CI_JOBS: &[&str] = &[
+    "doc-consistency",
+    "docker",
+    "relay-allocations",
+    "callgrind-ceilings",
+];
 
 #[test]
 fn test_ci_schedule_only_runs_security_jobs() {
@@ -37513,6 +37603,40 @@ fn test_profiling_profile_is_release_codegen_with_symbols() {
          no other overrides.\n\
          Fix: keep exactly `inherits = \"release\"`, `strip = false`, and \
          `debug = \"line-tables-only\"`. Put codegen changes in [profile.release].\n\
+         File: Cargo.toml"
+    );
+}
+
+#[test]
+fn test_callgrind_profile_is_release_codegen_with_symbols_and_no_debug() {
+    // Issue #2181: Callgrind ceilings measure release codegen with symbols.
+    // DWARF line data makes Callgrind split a Rust function into same-named
+    // entries, so `--toggle-collect` stops collecting early. Keep exactly the
+    // release profile plus unstripped symbols and no debug info.
+    let manifest: toml::Table = toml::from_str(&read_file(&repo_root().join("Cargo.toml")))
+        .expect("Cargo.toml must parse as TOML");
+    let profile = manifest
+        .get("profile")
+        .and_then(|profiles| profiles.get("callgrind"))
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| {
+            panic!(
+                "Cargo.toml is missing the [profile.callgrind] section.\n\
+                 Fix: add it with `inherits = \"release\"`, `strip = false`, and \
+                 `debug = 0`. See the Callgrind section in docs/development.md."
+            )
+        });
+    let expected = toml::Table::from_iter([
+        ("inherits".to_owned(), toml::Value::from("release")),
+        ("strip".to_owned(), toml::Value::from(false)),
+        ("debug".to_owned(), toml::Value::from(0)),
+    ]);
+    assert_eq!(
+        profile, &expected,
+        "[profile.callgrind] must be the release build plus symbols and no debug info, \
+         with no other overrides.\n\
+         Fix: keep exactly `inherits = \"release\"`, `strip = false`, and `debug = 0`. \
+         Put codegen changes in [profile.release].\n\
          File: Cargo.toml"
     );
 }

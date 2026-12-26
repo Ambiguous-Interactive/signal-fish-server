@@ -173,9 +173,19 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(room_size: usize, scenario: Scenario) -> Self {
+        Self::with_relay_count(room_size, scenario, RELAYS_PER_SAMPLE)
+    }
+
+    /// Build the same fixture with a fixed relay count for bounded benchmarks.
+    #[allow(dead_code)] // The Callgrind fixture uses fewer relays than the allocation gates.
+    pub fn with_relay_count(room_size: usize, scenario: Scenario, relays: usize) -> Self {
         assert!(
             room_size >= 2,
             "serialization fixture needs a sender and recipient"
+        );
+        assert!(
+            relays >= 1,
+            "serialization fixture needs at least one relay"
         );
 
         let runtime = Builder::new_current_thread()
@@ -212,7 +222,7 @@ impl Fixture {
             }
         });
 
-        let messages = relay_messages(scenario, RELAYS_PER_SAMPLE);
+        let messages = relay_messages(scenario, relays);
         let mut fixture = Self {
             runtime,
             coordinator,
@@ -222,7 +232,7 @@ impl Fixture {
             messages,
         };
 
-        let warm_message = relay_message(scenario, RELAYS_PER_SAMPLE as u64 + 1);
+        let warm_message = relay_message(scenario, relays as u64 + 1);
         let warmed = fixture.run_messages(std::slice::from_ref(&warm_message), true, |_, _| {});
         fixture.assert_non_vacuous(&warmed, 1);
         fixture
@@ -230,10 +240,11 @@ impl Fixture {
 
     #[allow(dead_code)]
     pub fn run_sample(&mut self) -> Ledger {
+        let relays = self.messages.len();
         let messages = std::mem::take(&mut self.messages);
         let ledger = self.run_messages(&messages, true, |_, _| {});
         self.messages = messages;
-        self.assert_non_vacuous(&ledger, RELAYS_PER_SAMPLE);
+        self.assert_non_vacuous(&ledger, relays);
         ledger
     }
 
@@ -245,10 +256,11 @@ impl Fixture {
     /// measurement, especially in larger rooms.
     #[allow(dead_code)] // Shared support is compiled separately for the allocation benchmark.
     pub fn run_timed_sample(&mut self) -> Ledger {
+        let relays = self.messages.len();
         let messages = std::mem::take(&mut self.messages);
         let ledger = self.run_messages(&messages, false, |_, _| {});
         self.messages = messages;
-        self.assert_non_vacuous(&ledger, RELAYS_PER_SAMPLE);
+        self.assert_non_vacuous(&ledger, relays);
         debug_assert_eq!(ledger.output_sha256, [0; 32]);
         ledger
     }

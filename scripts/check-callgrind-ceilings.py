@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Enforce deterministic Callgrind instruction-count ceilings (#2181).
+
+Each workload runs the production parse or relay path over one frozen input in
+one thread. Valgrind Callgrind collects instructions only inside the named
+measurement function. The same binary and input must report the same count on
+repeated runs and stay below the checked-in ceiling for the current
+architecture.
+
+Callgrind counts depend on the pinned toolchain, optimization profile, and
+architecture. The `[profile.callgrind]` build keeps release codegen and symbols
+without DWARF line data. A deterministic `getrandom` shim pins randomized hash
+seeds so map probe order cannot move the instruction count. See the Callgrind
+section in docs/development.md for the refresh procedure and failure meaning.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CEILINGS = ROOT / "benches/fixtures/callgrind_ceilings.json"
+EXPECTED_SCHEMA = 1
+EXPECTED_PROFILE = "callgrind"
+BENCH_TARGET = "relay_instruction_counts"
+DEFAULT_RUNS = 2
+
+SUMMARY_PATTERN = re.compile(r"^summary:\s*(\d+)\s*$", re.MULTILINE)
+MARKER_PREFIX = "CALLGRIND_WORKLOAD "
+REFRESH_COMMAND = "python3 scripts/check-callgrind-ceilings.py --refresh"
+
+RANDOM_SHIM_SOURCE = """\
+#include <stddef.h>
+#include <string.h>
+#include <sys/types.h>
+
+ssize_t getrandom(void *buffer, size_t length, unsigned int flags) {
+    (void)flags;
+    if (length != 0) {
+        memset(buffer, 0x5a, length);
+    }
+    return (ssize_t)length;
+}
+"""
+
+
+class CeilingError(Exception):
+    """A gate failure with an operator-facing explanation."""
+
+
+def normalize_architecture(machine: str) -> str:
+    normalized = machine.strip().lower()
+    if normalized in {"aarch64", "arm64"}:
+        return "aarch64"
+    if normalized in {"x86_64", "amd64"}:
+        return "x86_64"
+    raise CeilingError(
+        f"unsupported architecture {machine!r}; ceilings exist for aarch64 and x86_64. "
+        f"Measure a new baseline on that host, then add it to {DEFAULT_CEILINGS.relative_to(ROOT)}."
+    )
+
+
+def parse_callgrind_summary(text: str, workload: str) -> int:
+    matches = SUMMARY_PATTERN.findall(text)
+    if len(matches) != 1:
+        raise CeilingError(
+            f"{workload}: Callgrind output must have exactly one summary line, found {len(matches)}"
+        )
+    instructions = int(matches[0])
+    if instructions <= 0:
+        raise CeilingError(
+            f"{workload}: Callgrind collected no instructions; the toggle function did not run "
+            "the production workload"
+        )
+    return instructions
+
+
+def load_ceilings(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise CeilingError(f"missing Callgrind ceiling file: {path}") from error
+    except json.JSONDecodeError as error:
+        raise CeilingError(f"invalid JSON in {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise CeilingError(f"{path}: top level must be an object")
+    if data.get("schema") != EXPECTED_SCHEMA:
+        raise CeilingError(
+            f"{path}: schema must be {EXPECTED_SCHEMA}, found {data.get('schema')!r}"
+        )
+    if data.get("profile") != EXPECTED_PROFILE:
+        raise CeilingError(
+            f"{path}: profile must be {EXPECTED_PROFILE!r}, found {data.get('profile')!r}"
+        )
+    toolchain = data.get("toolchain")
+    if not isinstance(toolchain, str) or not toolchain:
+        raise CeilingError(f"{path}: toolchain must be a non-empty string")
+    margin = data.get("margin_percent")
+    if not isinstance(margin, int) or isinstance(margin, bool) or margin < 0:
+        raise CeilingError(f"{path}: margin_percent must be a non-negative integer")
+    workloads = data.get("workloads")
+    if not isinstance(workloads, dict) or not workloads:
+        raise CeilingError(f"{path}: workloads must be a non-empty object")
+    for name, entry in workloads.items():
+        if not isinstance(name, str) or not name:
+            raise CeilingError(f"{path}: workload names must be non-empty strings")
+        if not isinstance(entry, dict):
+            raise CeilingError(f"{path}: workload {name} must be an object")
+        toggle = entry.get("toggle")
+        if not isinstance(toggle, str) or not toggle:
+            raise CeilingError(f"{path}: workload {name} needs a non-empty toggle string")
+        marker = entry.get("marker")
+        if not isinstance(marker, str) or not marker.startswith(MARKER_PREFIX):
+            raise CeilingError(
+                f"{path}: workload {name} needs a marker starting with {MARKER_PREFIX!r}"
+            )
+        baselines = entry.get("baselines")
+        if not isinstance(baselines, dict):
+            raise CeilingError(f"{path}: workload {name} needs a baselines object")
+        for arch, values in baselines.items():
+            if arch not in {"aarch64", "x86_64"}:
+                raise CeilingError(f"{path}: unknown baseline architecture {arch!r}")
+            if not isinstance(values, dict):
+                raise CeilingError(f"{path}: {name}.{arch} must be an object")
+            baseline = values.get("baseline_ir")
+            ceiling = values.get("ceiling_ir")
+            if (
+                not isinstance(baseline, int)
+                or isinstance(baseline, bool)
+                or baseline <= 0
+                or not isinstance(ceiling, int)
+                or isinstance(ceiling, bool)
+                or ceiling < baseline
+            ):
+                raise CeilingError(
+                    f"{path}: {name}.{arch} needs positive integer baseline_ir and "
+                    "ceiling_ir >= baseline_ir"
+                )
+    return data
+
+
+def check_toolchain(expected: str) -> None:
+    rustc = shutil.which("rustc")
+    if rustc is None:
+        raise CeilingError("rustc is not on PATH; install the pinned Rust toolchain")
+    result = subprocess.run(
+        [rustc, "--version"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise CeilingError(f"rustc --version failed: {result.stderr.strip()}")
+    parts = result.stdout.split()
+    actual = parts[1] if len(parts) >= 2 else result.stdout.strip()
+    if actual != expected:
+        raise CeilingError(
+            f"rustc {actual} does not match ceiling toolchain {expected}. "
+            f"Use the pinned toolchain, or refresh baselines deliberately with `{REFRESH_COMMAND}`."
+        )
+
+
+def build_bench() -> Path:
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise CeilingError("cargo is not on PATH; install the pinned Rust toolchain")
+    command = [
+        cargo,
+        "bench",
+        "--locked",
+        "--profile",
+        EXPECTED_PROFILE,
+        "--bench",
+        BENCH_TARGET,
+        "--features",
+        "allocation-tracking",
+        "--no-run",
+        "--message-format=json",
+    ]
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise CeilingError(
+            f"failed to build the Callgrind benchmark:\n{result.stderr.strip()[-4000:]}"
+        )
+    for line in result.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            message.get("reason") == "compiler-artifact"
+            and message.get("target", {}).get("name") == BENCH_TARGET
+            and message.get("executable")
+        ):
+            return Path(message["executable"])
+    raise CeilingError(f"cargo did not report an executable for bench target {BENCH_TARGET}")
+
+
+def build_random_shim(directory: Path) -> Path:
+    source = directory / "callgrind_deterministic_getrandom.c"
+    output = directory / "callgrind_deterministic_getrandom.so"
+    source.write_text(RANDOM_SHIM_SOURCE, encoding="utf-8")
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    if not compiler or shutil.which(compiler[0]) is None:
+        raise CeilingError(
+            f"C compiler {compiler[0] if compiler else 'cc'!r} is not on PATH; set CC to a C compiler"
+        )
+    result = subprocess.run(
+        [*compiler, "-shared", "-fPIC", "-O2", str(source), "-o", str(output)],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise CeilingError(f"failed to build the getrandom shim:\n{result.stderr.strip()}")
+    return output
+
+
+def validate_marker(stdout: str, workload: str) -> str:
+    markers = [
+        line.strip()
+        for line in stdout.splitlines()
+        if line.strip().startswith(MARKER_PREFIX)
+    ]
+    if len(markers) != 1:
+        raise CeilingError(
+            f"{workload}: expected exactly one {MARKER_PREFIX.strip()} line, found {len(markers)}"
+        )
+    marker = markers[0]
+    fields = marker[len(MARKER_PREFIX) :].split()
+    if f"name={workload}" not in fields:
+        raise CeilingError(f"{workload}: workload marker does not name this workload: {marker}")
+    if len(fields) < 2 or any("=" not in field for field in fields):
+        raise CeilingError(f"{workload}: workload marker has no ledger fields: {marker}")
+    return marker
+
+
+def run_valgrind_once(
+    binary: Path,
+    workload: str,
+    toggle: str,
+    shim: Path,
+    keep_directory: Path | None,
+    run_index: int,
+) -> tuple[int, str]:
+    valgrind = shutil.which("valgrind")
+    if valgrind is None:
+        raise CeilingError(
+            "valgrind is not on PATH. Install it (Debian/Ubuntu: `sudo apt-get install valgrind`)."
+        )
+    with tempfile.TemporaryDirectory(prefix="callgrind-") as temporary:
+        if keep_directory is not None:
+            keep_directory.mkdir(parents=True, exist_ok=True)
+            output = keep_directory / f"{workload}.run{run_index}.callgrind"
+        else:
+            output = Path(temporary) / "callgrind.out"
+        env = os.environ.copy()
+        existing_preload = env.get("LD_PRELOAD")
+        env["LD_PRELOAD"] = (
+            str(shim) if not existing_preload else f"{shim}:{existing_preload}"
+        )
+        command = [
+            valgrind,
+            "--tool=callgrind",
+            "--collect-atstart=no",
+            f"--toggle-collect={toggle}",
+            f"--callgrind-out-file={output}",
+            str(binary),
+            workload,
+        ]
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise CeilingError(
+                f"{workload}: Callgrind run exited {result.returncode}:\n{result.stderr.strip()[-4000:]}"
+            )
+        marker = validate_marker(result.stdout, workload)
+        try:
+            callgrind_output = output.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError as error:
+            raise CeilingError(
+                f"{workload}: Callgrind did not write its output file; check the Valgrind command"
+            ) from error
+        instructions = parse_callgrind_summary(callgrind_output, workload)
+        return instructions, marker
+
+
+def measure_workload(
+    binary: Path,
+    shim: Path,
+    workload: str,
+    toggle: str,
+    runs: int,
+    keep_directory: Path | None,
+) -> tuple[int, str]:
+    measurements: list[int] = []
+    markers: list[str] = []
+    for run_index in range(1, runs + 1):
+        instructions, marker = run_valgrind_once(
+            binary, workload, toggle, shim, keep_directory, run_index
+        )
+        measurements.append(instructions)
+        markers.append(marker)
+    if len(set(markers)) != 1:
+        raise CeilingError(
+            f"{workload}: workload ledger changed between repeated runs: {markers}"
+        )
+    if len(set(measurements)) != 1:
+        raise CeilingError(
+            f"{workload}: repeated Callgrind instruction counts differ: {measurements}; "
+            "the fixture is not deterministic on this binary and input"
+        )
+    return measurements[0], markers[0]
+
+
+def ceiling_for(baseline: int, margin_percent: int) -> int:
+    return math.ceil(baseline * (100 + margin_percent) / 100)
+
+
+def assert_within_ceiling(
+    workload: str,
+    arch: str,
+    instructions: int,
+    baseline: int,
+    ceiling: int,
+) -> None:
+    if instructions <= ceiling:
+        return
+    over_baseline = (instructions - baseline) * 100 / baseline
+    over_ceiling = (instructions - ceiling) * 100 / ceiling
+    raise CeilingError(
+        f"{workload} ({arch}) used {instructions:,} instructions; ceiling is {ceiling:,} "
+        f"({over_ceiling:.1f}% over ceiling, {over_baseline:.1f}% over baseline {baseline:,}). "
+        "A measured production path regressed. Confirm the source change, then refresh the "
+        f"baseline only for intended movement with `{REFRESH_COMMAND}`."
+    )
+
+
+def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        help="prebuilt relay_instruction_counts executable; skips the Cargo build",
+    )
+    parser.add_argument(
+        "--ceilings",
+        type=Path,
+        default=DEFAULT_CEILINGS,
+        help=f"ceiling JSON file (default: {DEFAULT_CEILINGS.relative_to(ROOT)})",
+    )
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=DEFAULT_RUNS,
+        help=f"repeated Callgrind runs per workload (default: {DEFAULT_RUNS}, minimum 2)",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="replace the current architecture baseline and ceiling with measured counts",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="measure only this workload (repeatable)",
+    )
+    parser.add_argument(
+        "--keep-callgrind",
+        type=Path,
+        help="directory for retained Callgrind output files",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = parse_arguments(argv)
+    if arguments.runs < 2:
+        print("error: --runs must be at least 2 so determinism is checked", file=sys.stderr)
+        return 2
+    try:
+        ceilings = load_ceilings(arguments.ceilings)
+        check_toolchain(ceilings["toolchain"])
+        architecture = normalize_architecture(platform.machine())
+        workloads: dict[str, Any] = ceilings["workloads"]
+        if arguments.only:
+            unknown = [name for name in arguments.only if name not in workloads]
+            if unknown:
+                raise CeilingError(f"unknown workload(s): {', '.join(unknown)}")
+            selected = [(name, workloads[name]) for name in arguments.only]
+        else:
+            selected = list(workloads.items())
+        binary = (
+            arguments.binary.resolve()
+            if arguments.binary is not None
+            else build_bench()
+        )
+        if not binary.is_file():
+            raise CeilingError(f"benchmark binary does not exist: {binary}")
+        if arguments.keep_callgrind is not None:
+            arguments.keep_callgrind.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="callgrind-shim-") as shim_directory:
+            shim = build_random_shim(Path(shim_directory))
+            for name, entry in selected:
+                instructions, marker = measure_workload(
+                    binary,
+                    shim,
+                    name,
+                    entry["toggle"],
+                    arguments.runs,
+                    arguments.keep_callgrind,
+                )
+                if entry["marker"] != marker:
+                    if arguments.refresh:
+                        entry["marker"] = marker
+                    else:
+                        raise CeilingError(
+                            f"{name}: workload ledger changed:\n"
+                            f"  expected: {entry['marker']}\n"
+                            f"  observed: {marker}"
+                        )
+                if arguments.refresh:
+                    ceiling = ceiling_for(instructions, ceilings["margin_percent"])
+                    entry["baselines"][architecture] = {
+                        "baseline_ir": instructions,
+                        "ceiling_ir": ceiling,
+                    }
+                    print(
+                        f"{name} ({architecture}): baseline {instructions:,} Ir, "
+                        f"ceiling {ceiling:,} Ir"
+                    )
+                    continue
+                values = entry["baselines"].get(architecture)
+                if values is None:
+                    raise CeilingError(
+                        f"{name}: no {architecture} baseline in {arguments.ceilings}; "
+                        f"measure it on this host with `{REFRESH_COMMAND}` and commit the result"
+                    )
+                assert_within_ceiling(
+                    name,
+                    architecture,
+                    instructions,
+                    values["baseline_ir"],
+                    values["ceiling_ir"],
+                )
+                print(
+                    f"{name} ({architecture}): {instructions:,} / {values['ceiling_ir']:,} Ir "
+                    f"(baseline {values['baseline_ir']:,})"
+                )
+        if arguments.refresh:
+            arguments.ceilings.write_text(
+                json.dumps(ceilings, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"Updated {arguments.ceilings}")
+        else:
+            print(
+                f"All {len(selected)} Callgrind instruction ceilings pass on {architecture} "
+                f"from {binary}."
+            )
+    except CeilingError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,11 +1,26 @@
 {
-  "base": "927bd1b9978fdc5d3406a6f5773cae4bdd0aec47",
-  "reason": "Update the reconnect-token fuzz reference to model the connection-field clearing that registration already performs (#2179). The server behavior is unchanged; only the test oracle follows the existing reconnect contract.",
+  "base": "60fca8e2d087fc6e06f36ffb1d9e082e8cf19c97",
+  "reason": "Add deterministic Callgrind instruction ceilings with a production benchmark fixture, a relay fixture count parameter, and the Callgrind Cargo profile (#2181). Server runtime behavior is unchanged.",
   "files": [
     {
-      "path": "fuzz/fuzz_targets/fuzz_reconnect_tokens.rs",
-      "before": "9f5f00fdb66f2cad681dc1efc4e9d2cbf6e286ac",
-      "after": "d6cd47eb211d5ff07805265cd02e16a92ac72383"
+      "path": "Cargo.toml",
+      "before": "faeb387598c9e51ed42f7fb7c64375181abb27d5",
+      "after": "037a3a2eb6b80b530d0ab278dad4236661c60ccc"
+    },
+    {
+      "path": "benches/fixtures/callgrind_ceilings.json",
+      "before": null,
+      "after": "14e33a5f0bce0a45dfda099a30c63da0c2fc1ac1"
+    },
+    {
+      "path": "benches/relay_instruction_counts.rs",
+      "before": null,
+      "after": "ef612af82958635025429c1a4d465c8d9b7c4cd2"
+    },
+    {
+      "path": "benches/support/relay_serialization.rs",
+      "before": "267ee59bf4f52fb4b4b9089cc45c0a89664e0a5e",
+      "after": "820e0635885b3f45e02014868cdea2e69a6d94ad"
     }
   ]
 }
