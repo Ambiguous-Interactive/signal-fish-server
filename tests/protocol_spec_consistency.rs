@@ -4345,18 +4345,39 @@ mod projection_runtime {
         let live = receive_exact(&mut host, "NewSpectatorJoined").await;
         assert_runtime_shape(root, &live, 2);
         assert_fanout_roster(&live, &[(watcher_id.clone(), "Missed-Ω")], 2);
-        let failed = operation_result(
-            root,
-            &mut retry,
-            102,
-            json!({
-                "type":"Reconnect", "data":{
-                    "player_id":player_id, "room_id":room_id, "auth_token":"wrong-token"
+        let mut wrong_token_operation_id = 102u128;
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let result = operation_result(
+                    root,
+                    &mut retry,
+                    wrong_token_operation_id,
+                    json!({
+                        "type":"Reconnect", "data":{
+                            "player_id":player_id, "room_id":room_id, "auth_token":"wrong-token"
+                        }
+                    }),
+                    "ReconnectionFailed",
+                )
+                .await;
+                wrong_token_operation_id += 1;
+                match result["data"]["error_code"].as_str() {
+                    Some("PLAYER_ALREADY_CONNECTED") => {
+                        assert!(
+                            manager.has_pending_reconnection(&identity).await,
+                            "a connect-teardown refusal must not consume pending recovery"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    Some("RECONNECTION_TOKEN_INVALID") => return result,
+                    other => {
+                        panic!("unexpected wrong-token reconnect error: {other:?}: {result}")
+                    }
                 }
-            }),
-            "ReconnectionFailed",
-        )
-        .await;
+            }
+        })
+        .await
+        .expect("wrong-token reconnect must reach the token verdict after teardown");
         assert_eq!(failed["data"]["error_code"], "RECONNECTION_TOKEN_INVALID");
         assert!(
             manager.has_pending_reconnection(&identity).await,
@@ -4365,7 +4386,7 @@ mod projection_runtime {
         let restored = operation_result(
             root,
             &mut retry,
-            103,
+            wrong_token_operation_id,
             json!({
                 "type":"Reconnect", "data":{
                     "player_id":player_id, "room_id":room_id, "auth_token":token
