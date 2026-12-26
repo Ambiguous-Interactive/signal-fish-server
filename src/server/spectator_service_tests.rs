@@ -535,6 +535,7 @@ async fn setup_service() -> (
             crate::rate_limit::RateLimitConfig::default(),
         )),
         Arc::new(OnceLock::new()),
+        Arc::new(StdMutex::new(())),
         drain_rx,
     );
 

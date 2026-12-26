@@ -42,6 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Refused text client frames no longer refresh client or room activity, so invalid joins, signals, operations, or reconnects cannot keep an idle connection or room alive (#2177).
 - A failed reconnect now keeps the socket's earlier game-data epoch, so a later join cannot reuse an epoch and sequence number that peers already saw (#2172).
 - A repaired panicked join now includes both `epoch` and `seq` in the v3 `PlayerJoined` snapshot, so recipients can follow the joiner's relay tail (#2173).
+- A spectator join that races the shutdown drain now either finishes before the drain starts or returns `SERVER_DRAINING` with no baseline, route, or spectator row (#2174).
 
 ## [0.17.0] - 2026-12-20
 

@@ -133,6 +133,7 @@ pub(super) async fn create_test_server_with_message_coordinator_and_lock(
     let room_applications = Arc::new(DashMap::new());
     let shutdown_drain_timing = Arc::new(OnceLock::new());
     let (shutdown_drain_tx, _) = watch::channel(false);
+    let shutdown_drain_commit_gate = Arc::new(StdMutex::new(()));
     let spectator_service = SpectatorService::new(
         Arc::clone(&database),
         room_coordinator.clone(),
@@ -145,6 +146,7 @@ pub(super) async fn create_test_server_with_message_coordinator_and_lock(
         Arc::clone(&connection_manager),
         Arc::clone(&rate_limiter),
         Arc::clone(&shutdown_drain_timing),
+        Arc::clone(&shutdown_drain_commit_gate),
         shutdown_drain_tx.subscribe(),
     );
     Arc::new(EnhancedGameServer {
@@ -194,7 +196,7 @@ pub(super) async fn create_test_server_with_message_coordinator_and_lock(
         shutdown_drain_timing,
         #[cfg(all(feature = "core-runtimes", unix))]
         core_runtimes: OnceLock::new(),
-        shutdown_drain_commit_gate: StdMutex::new(()),
+        shutdown_drain_commit_gate,
         shutdown_drain_tx,
         metrics_rejection_log: crate::websocket::RejectionLogThrottle::new(),
         metrics_truncation_log: crate::websocket::RejectionLogThrottle::new(),
@@ -11996,6 +11998,136 @@ async fn spectator_join_cancels_backpressured_baseline_on_drain() {
         matches!(peer_message, Err(mpsc::error::TryRecvError::Empty)),
         "no join event reaches peers"
     );
+}
+
+/// Issue #2174: a spectator join paused after its pre-commit check holds the
+/// shutdown drain gate, so drain cannot flip between that check and commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(miri, ignore)]
+async fn spectator_join_commit_shares_gate_with_drain_between_check_and_commit() {
+    let coordinator = Arc::new(InMemoryMessageCoordinator::new());
+    let server = create_test_server_with_message_coordinator(
+        ServerConfig::default(),
+        Arc::clone(&coordinator) as Arc<dyn MessageCoordinator>,
+    )
+    .await;
+    let (creator, mut creator_rx) =
+        register_client(&server, "127.0.0.1:48394".parse().unwrap()).await;
+    server
+        .handle_join_room(
+            &creator,
+            "drain-spectator-commit".to_string(),
+            Some("DRNCG1".to_string()),
+            "creator".to_string(),
+            Some(4),
+            Some(true),
+            None,
+            None,
+            None,
+        )
+        .await;
+    let room = server
+        .database
+        .get_room("drain-spectator-commit", "DRNCG1")
+        .await
+        .expect("room lookup succeeds")
+        .expect("creator joins the room");
+    drain_queued_messages(&mut creator_rx);
+    let (spectator, mut spectator_rx) =
+        register_client(&server, "127.0.0.1:48395".parse().unwrap()).await;
+
+    let (reached_rx, release_tx) = coordinator.pause_next_initial_commit_for_test();
+    let join_server = Arc::clone(&server);
+    let join_task = tokio::spawn(async move {
+        join_server
+            .handle_join_as_spectator(
+                &spectator,
+                "drain-spectator-commit".to_string(),
+                "DRNCG1".to_string(),
+                "watcher".to_string(),
+                None,
+            )
+            .await;
+    });
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("spectator join reaches the pre-commit pause");
+
+    // The join already passed `should_commit()`. Probe whether it holds the
+    // shared gate while paused before commit.
+    let gate_held = match server.shutdown_drain_commit_gate.try_lock() {
+        Ok(_) => false,
+        Err(std::sync::TryLockError::WouldBlock) => true,
+        Err(std::sync::TryLockError::Poisoned(_)) => panic!("drain commit gate is poisoned"),
+    };
+    let drain_task = if gate_held {
+        let drain_server = Arc::clone(&server);
+        Some(tokio::task::spawn_blocking(move || {
+            drain_server.begin_shutdown_drain()
+        }))
+    } else {
+        // Before the fix the gate is free. Flip drain inside the race window
+        // and let the paused join continue to commit afterward.
+        let drain = server.begin_shutdown_drain();
+        assert!(drain.started_by_this_call, "test owns the drain window");
+        None
+    };
+    release_tx
+        .send(())
+        .expect("join is waiting at the pre-commit pause");
+    timeout(Duration::from_secs(5), join_task)
+        .await
+        .expect("spectator join completes")
+        .expect("spectator join task succeeds");
+
+    if let Some(drain_task) = drain_task {
+        let drain = timeout(Duration::from_secs(5), drain_task)
+            .await
+            .expect("drain completes after the join commits")
+            .expect("drain task succeeds");
+        assert!(drain.started_by_this_call, "the gated drain owns the flip");
+        assert!(
+            server.spectator_service.is_spectating(&spectator),
+            "the join must finish before the gated drain flips"
+        );
+        assert!(
+            !server
+                .database
+                .get_room_spectators(&room.id)
+                .await
+                .expect("spectators are readable")
+                .is_empty(),
+            "the join commits its durable row before drain"
+        );
+        assert!(matches!(
+            spectator_rx.try_recv().as_deref(),
+            Ok(ServerMessage::SpectatorJoined(_))
+        ));
+    } else {
+        assert!(
+            !server.spectator_service.is_spectating(&spectator),
+            "a spectator join must not commit after drain flips between the pre-commit check and commit"
+        );
+        assert!(
+            server
+                .database
+                .get_room_spectators(&room.id)
+                .await
+                .expect("spectators are readable")
+                .is_empty(),
+            "drain after the pre-commit check must not leave a durable spectator row"
+        );
+        assert!(
+            matches!(
+                spectator_rx.try_recv().as_deref(),
+                Ok(ServerMessage::SpectatorJoinFailed {
+                    error_code: Some(ErrorCode::ServerDraining),
+                    ..
+                })
+            ),
+            "the rejected join returns SERVER_DRAINING"
+        );
+    }
 }
 
 /// #826: the room gate handoff decides which departure the room observes.
