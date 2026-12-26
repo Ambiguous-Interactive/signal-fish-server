@@ -392,7 +392,18 @@ class MainTests(unittest.TestCase):
 
     def test_refresh_clears_stale_other_architecture_when_marker_changes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            path = self.write_ceilings(directory, minimal_ceilings())
+            data = minimal_ceilings()
+            data["workloads"]["parse_typed"]["baselines"]["x86_64"].append(
+                baseline_entry(
+                    baseline_ir=500,
+                    ceiling_ir=600,
+                    environment=OTHER_ENVIRONMENT,
+                )
+            )
+            data["workloads"]["parse_typed"]["baselines"]["aarch64"] = [
+                baseline_entry(baseline_ir=700, ceiling_ir=840)
+            ]
+            path = self.write_ceilings(directory, data)
             binary = Path(directory) / "bench"
             binary.write_text("", encoding="utf-8")
             shim = Path(directory) / "shim.so"
