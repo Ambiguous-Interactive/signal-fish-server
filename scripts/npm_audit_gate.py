@@ -71,7 +71,7 @@ def repository_root() -> Path:
         return Path.cwd()
     if result.returncode != 0:
         return Path.cwd()
-    root = result.stdout.strip()
+    root = result.stdout.rstrip("\r\n")
     return Path(root) if root else Path.cwd()
 
 
@@ -89,12 +89,18 @@ def report_has_valid_shape(report: dict[str, object]) -> bool:
         if not isinstance(vulnerability, dict):
             return False
         via_entries = vulnerability.get("via")
-        if via_entries is None:
-            continue
-        if not isinstance(via_entries, list):
+        if not isinstance(via_entries, list) or not via_entries:
             return False
-        if any(not isinstance(entry, (str, dict)) for entry in via_entries):
-            return False
+        for entry in via_entries:
+            if isinstance(entry, str):
+                if not entry:
+                    return False
+                continue
+            if not isinstance(entry, dict):
+                return False
+            url = entry.get("url")
+            if not isinstance(url, str) or GHSA_PATTERN.search(url) is None:
+                return False
     return True
 
 
@@ -102,7 +108,7 @@ def parse_audit_report(raw: str) -> dict[str, object] | None:
     """Return a usable npm audit report, or None when the output is not one."""
     try:
         payload: object = json.loads(raw, parse_constant=reject_json_constant)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -111,13 +117,15 @@ def parse_audit_report(raw: str) -> dict[str, object] | None:
     return payload
 
 
-def run_npm_audit(graph_dir: Path) -> tuple[dict[str, object] | None, str]:
+def run_npm_audit(
+    npm_executable: str, graph_dir: Path
+) -> tuple[dict[str, object] | None, str]:
     """Run `npm audit --json` with bounded retries and return report and stderr."""
     last_stderr = ""
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             completed = subprocess.run(
-                ["npm", "audit", "--json"],
+                [npm_executable, "audit", "--json"],
                 cwd=graph_dir,
                 check=False,
                 capture_output=True,
@@ -207,11 +215,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not (graph_dir / "package.json").is_file():
         print(f"[FAIL] {graph}: no package.json at {graph_dir}", file=sys.stderr)
         return 2
-    if shutil.which("npm") is None:
+    npm_executable = shutil.which("npm")
+    if npm_executable is None:
         print("[FAIL] npm is not installed or not on PATH", file=sys.stderr)
         return 2
 
-    report, stderr = run_npm_audit(graph_dir)
+    report, stderr = run_npm_audit(npm_executable, graph_dir)
     if report is None:
         print(
             f"[FAIL] {graph}: npm audit failed after {MAX_ATTEMPTS} attempts "

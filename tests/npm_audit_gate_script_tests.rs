@@ -25,6 +25,16 @@ impl Fixture {
     fn new(responses: &[Response<'_>]) -> Self {
         let temp = unique_temp_dir("npm-audit-gate");
         let root = temp.path().to_path_buf();
+        Self::create(temp, root, responses)
+    }
+
+    fn new_in_directory(responses: &[Response<'_>], directory_name: &str) -> Self {
+        let temp = unique_temp_dir("npm-audit-gate");
+        let root = temp.path().join(directory_name);
+        Self::create(temp, root, responses)
+    }
+
+    fn create(temp: tempfile::TempDir, root: PathBuf, responses: &[Response<'_>]) -> Self {
         let scripts_src = repo_root().join("scripts");
         let scripts_dst = root.join("scripts");
         for name in ["npm-audit-gate.sh", "npm_audit_gate.py"] {
@@ -242,6 +252,26 @@ fn unusable_reports_retry_three_times_and_fail_closed() {
             "{\"vulnerabilities\":{\"left-pad\":{\"via\":[null]}}}\n",
         ),
         (
+            "missing-via-field",
+            "{\"vulnerabilities\":{\"left-pad\":{\"name\":\"left-pad\"}}}\n",
+        ),
+        (
+            "empty-via-list",
+            "{\"vulnerabilities\":{\"left-pad\":{\"via\":[]}}}\n",
+        ),
+        (
+            "empty-via-package-name",
+            "{\"vulnerabilities\":{\"left-pad\":{\"via\":[\"\"]}}}\n",
+        ),
+        (
+            "advisory-object-without-url",
+            "{\"vulnerabilities\":{\"left-pad\":{\"via\":[{\"name\":\"left-pad\",\"title\":\"No URL\"}]}}}\n",
+        ),
+        (
+            "advisory-object-without-ghsa-url",
+            "{\"vulnerabilities\":{\"left-pad\":{\"via\":[{\"name\":\"left-pad\",\"url\":\"https://example.test/advisory\"}]}}}\n",
+        ),
+        (
             "nan-json-constant",
             "{\"vulnerabilities\":{},\"metadata\":{\"total\":NaN}}\n",
         ),
@@ -320,6 +350,60 @@ fn clean_report_with_package_name_via_entries_succeeds() {
     assert_eq!(
         code, 0,
         "package-name via entries are valid npm report data:\n{output}"
+    );
+    assert!(output.contains("[OK] encoding: npm audit clean (unaccepted advisories: none)"));
+    assert_eq!(fixture.attempts(), 1);
+}
+
+#[test]
+fn deeply_nested_json_retries_and_fails_closed() {
+    let deep = format!("{}0{}", "[".repeat(5_000), "]".repeat(5_000));
+    let responses: Vec<Response<'_>> = (0..3)
+        .map(|_| Response {
+            status: 0,
+            stdout: &deep,
+            stderr: "deep report\n",
+        })
+        .collect();
+    let fixture = Fixture::new(&responses);
+
+    let (code, output) = fixture.run_module_without_sleep(&["encoding"], None);
+
+    assert_eq!(code, 1, "deeply nested JSON must fail closed:\n{output}");
+    assert!(
+        !output.contains("Traceback") && !output.contains("RecursionError"),
+        "deeply nested JSON must not crash the parser:\n{output}"
+    );
+    assert!(
+        output
+            .contains("[FAIL] encoding: npm audit failed after 3 attempts without a usable report"),
+        "deeply nested JSON must use the bounded failure diagnostic:\n{output}"
+    );
+    assert_eq!(fixture.attempts(), 3);
+}
+
+#[test]
+fn worktree_path_ending_in_space_is_preserved() {
+    let fixture = Fixture::new_in_directory(
+        &[Response {
+            status: 0,
+            stdout: "{\"vulnerabilities\":{}}\n",
+            stderr: "",
+        }],
+        "worktree trailing space ",
+    );
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fixture.root)
+        .status()
+        .expect("git init must run for the trailing-space worktree");
+    assert!(status.success(), "git init must succeed");
+
+    let (code, output) = fixture.run_shell(&["encoding"]);
+
+    assert_eq!(
+        code, 0,
+        "a Git worktree path ending in a space must resolve to its package directory:\n{output}"
     );
     assert!(output.contains("[OK] encoding: npm audit clean (unaccepted advisories: none)"));
     assert_eq!(fixture.attempts(), 1);
