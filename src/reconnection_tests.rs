@@ -1775,6 +1775,7 @@ async fn same_room_reregistration_preserves_disconnect_snapshot() {
 /// #2179: when the first registration has no membership snapshot, a late
 /// same-room registration supplies one. The server clears fields that describe
 /// the old connection (#2167); the fuzz reference models the same behavior.
+#[cfg(test)]
 #[tokio::test]
 async fn same_room_reregistration_clears_late_player_info_connection_fields() {
     let manager = ReconnectionManager::new(300, 100, Arc::new(ServerMetrics::new()));
