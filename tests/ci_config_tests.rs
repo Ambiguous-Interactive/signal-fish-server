@@ -2565,6 +2565,22 @@ fn test_ci_callgrind_instruction_ceilings_job_is_required_and_bounded() {
         .as_mapping_get("steps")
         .and_then(Yaml::as_sequence)
         .expect("Callgrind job steps");
+    let checkout = steps
+        .iter()
+        .find(|step| {
+            step.as_mapping_get("uses")
+                .and_then(Yaml::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+        })
+        .expect("Callgrind job must check out the repository");
+    assert_eq!(
+        checkout
+            .as_mapping_get("with")
+            .and_then(|with| with.as_mapping_get("persist-credentials"))
+            .and_then(Yaml::as_bool),
+        Some(false),
+        "the Callgrind checkout runs PR-controlled code and must not retain git credentials"
+    );
     let install = steps
         .iter()
         .find(|step| step.as_mapping_get("name").and_then(Yaml::as_str) == Some("Install Valgrind"))

@@ -533,6 +533,8 @@ jobs:
         run: test "$QUICK_CHECK_RESULT" = success
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Read Rust toolchain
         id: toolchain
         shell: bash
