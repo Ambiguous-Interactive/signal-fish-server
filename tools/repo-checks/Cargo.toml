@@ -96,6 +96,10 @@ name = "msrv_consistency_script_tests"
 path = "../../tests/msrv_consistency_script_tests.rs"
 
 [[test]]
+name = "npm_audit_gate_script_tests"
+path = "../../tests/npm_audit_gate_script_tests.rs"
+
+[[test]]
 name = "read_toml_string_script_tests"
 path = "../../tests/read_toml_string_script_tests.rs"
 

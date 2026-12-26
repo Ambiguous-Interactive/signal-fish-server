@@ -7061,6 +7061,7 @@ fn test_ci_deny_job_skips_dependency_irrelevant_pull_requests() {
         ".cargo/**",
         ".github/workflows/ci.yml",
         "scripts/npm-audit-gate.sh",
+        "scripts/npm_audit_gate.py",
     ] {
         assert!(
             filters.contains(&required.to_string()),
@@ -31269,11 +31270,13 @@ fn test_npm_audit_retry_steps_fail_closed() {
     // Issue #601: `status=$?` after a false `if` condition is always 0 (the
     // if-statement's own exit code), so `exit "$status"` passed the step even
     // when every `npm audit` attempt reported vulnerabilities. The retry
-    // contract now lives in scripts/npm-audit-gate.sh (per-graph advisory
-    // allowlist, #533 transient-503 retry/backoff, #601 no-swallow), so this
-    // test pins both halves of the seam: every Dependabot-managed graph keeps
-    // its `Run npm audit` step invoking the gate with its graph key, and the
-    // live gate script keeps the fail-closed contract the steps inherit.
+    // contract now lives in scripts/npm_audit_gate.py behind the unchanged
+    // scripts/npm-audit-gate.sh entrypoint (per-graph advisory allowlist, #533
+    // transient-503 retry/backoff, #601 no-swallow, #2192 exit-0 shape check),
+    // so this test pins both halves of the seam: every Dependabot-managed
+    // graph keeps its `Run npm audit` step invoking the gate with its graph
+    // key, and the live gate helper keeps the fail-closed contract the steps
+    // inherit.
     let root = repo_root();
     let content = read_live_file(&root.join(".github/workflows/ci.yml"));
     let documents = Yaml::load_from_str(&content).expect("ci.yml must parse as YAML");
@@ -31351,31 +31354,39 @@ fn test_npm_audit_retry_steps_fail_closed() {
         "the gate invocations must cover exactly the Dependabot-managed npm graphs"
     );
 
-    // The step delegates its contract to the gate script; pin that contract
-    // in the live script so step and script cannot drift apart silently.
-    let gate = std::fs::read_to_string(root.join("scripts/npm-audit-gate.sh"))
+    // The step delegates its contract to the gate entrypoint and its typed
+    // Python module; pin that contract in both live files so step and helpers
+    // cannot drift apart silently.
+    let gate_wrapper = std::fs::read_to_string(root.join("scripts/npm-audit-gate.sh"))
         .expect("scripts/npm-audit-gate.sh must be readable");
+    let gate_module = std::fs::read_to_string(root.join("scripts/npm_audit_gate.py"))
+        .expect("scripts/npm_audit_gate.py must be readable");
     assert!(
-        gate.contains("npm audit --json"),
+        gate_wrapper.contains("npm_audit_gate.py"),
+        "the unchanged shell entrypoint must delegate to scripts/npm_audit_gate.py"
+    );
+    assert!(
+        gate_module.contains("npm audit --json"),
         "the gate must run `npm audit --json`: a parseable report is authoritative \
          whether npm exits 0 (clean) or 1 (findings), so findings can never be \
          retried away (issue #601)"
     );
     assert!(
-        !gate.contains("status=$?"),
+        !gate_wrapper.contains("status=$?") && !gate_module.contains("status=$?"),
         "the gate must not capture `status=$?` after a conditional (issue #601)"
     );
     assert!(
-        gate.contains("for attempt in 1 2 3"),
+        gate_module.contains("MAX_ATTEMPTS = 3")
+            && gate_module.contains("for attempt in range(1, MAX_ATTEMPTS + 1)"),
         "the gate must keep the bounded #533 retry/backoff for transient registry \
          failures instead of failing the lane on endpoint flakiness"
     );
     assert!(
-        gate.contains("npm audit failed after 3 attempts without a usable report"),
+        gate_module.contains("without a usable report"),
         "exhausted transient retries must fail the step explicitly"
     );
     assert!(
-        gate.contains("exit \"$FAILED\""),
+        gate_module.contains("raise SystemExit(main())"),
         "the gate must terminate on the accumulated findings verdict so advisory \
          findings cannot be swallowed by the retry loop's exit status (issue #601)"
     );
