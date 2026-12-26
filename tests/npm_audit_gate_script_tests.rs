@@ -229,6 +229,30 @@ fn unusable_reports_retry_three_times_and_fail_closed() {
         ("missing-vulnerabilities", "{}\n"),
         ("null-vulnerabilities", "{\"vulnerabilities\":null}\n"),
         ("array-vulnerabilities", "{\"vulnerabilities\":[]}\n"),
+        (
+            "null-vulnerability-entry",
+            "{\"vulnerabilities\":{\"left-pad\":null}}\n",
+        ),
+        (
+            "object-via-container",
+            "{\"vulnerabilities\":{\"left-pad\":{\"via\":{}}}}\n",
+        ),
+        (
+            "null-via-entry",
+            "{\"vulnerabilities\":{\"left-pad\":{\"via\":[null]}}}\n",
+        ),
+        (
+            "nan-json-constant",
+            "{\"vulnerabilities\":{},\"metadata\":{\"total\":NaN}}\n",
+        ),
+        (
+            "infinity-json-constant",
+            "{\"vulnerabilities\":{},\"metadata\":{\"total\":Infinity}}\n",
+        ),
+        (
+            "negative-infinity-json-constant",
+            "{\"vulnerabilities\":{},\"metadata\":{\"total\":-Infinity}}\n",
+        ),
         ("top-level-array", "[]\n"),
         ("invalid-json", "not json\n"),
     ];
@@ -280,6 +304,25 @@ fn unusable_reports_retry_three_times_and_fail_closed() {
             "{name}: gate must stop after 3 attempts"
         );
     }
+}
+
+#[test]
+fn clean_report_with_package_name_via_entries_succeeds() {
+    let fixture = Fixture::new(&[Response {
+        status: 0,
+        stdout: "{\"vulnerabilities\":{\"left-pad\":{\"name\":\"left-pad\",\
+                 \"severity\":\"low\",\"via\":[\"some-package\",\"other-package\"]}}}\n",
+        stderr: "",
+    }]);
+
+    let (code, output) = fixture.run_shell(&["encoding"]);
+
+    assert_eq!(
+        code, 0,
+        "package-name via entries are valid npm report data:\n{output}"
+    );
+    assert!(output.contains("[OK] encoding: npm audit clean (unaccepted advisories: none)"));
+    assert_eq!(fixture.attempts(), 1);
 }
 
 #[test]

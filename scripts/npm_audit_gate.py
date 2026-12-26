@@ -75,15 +75,38 @@ def repository_root() -> Path:
     return Path(root) if root else Path.cwd()
 
 
+def reject_json_constant(value: str) -> None:
+    """Reject non-standard JSON constants such as NaN and Infinity."""
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def report_has_valid_shape(report: dict[str, object]) -> bool:
+    """Require every vulnerability entry and via container to match the audit schema."""
+    vulnerabilities = report.get("vulnerabilities")
+    if not isinstance(vulnerabilities, dict):
+        return False
+    for vulnerability in vulnerabilities.values():
+        if not isinstance(vulnerability, dict):
+            return False
+        via_entries = vulnerability.get("via")
+        if via_entries is None:
+            continue
+        if not isinstance(via_entries, list):
+            return False
+        if any(not isinstance(entry, (str, dict)) for entry in via_entries):
+            return False
+    return True
+
+
 def parse_audit_report(raw: str) -> dict[str, object] | None:
     """Return a usable npm audit report, or None when the output is not one."""
     try:
-        payload: object = json.loads(raw)
+        payload: object = json.loads(raw, parse_constant=reject_json_constant)
     except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
-    if not isinstance(payload.get("vulnerabilities"), dict):
+    if not report_has_valid_shape(payload):
         return None
     return payload
 
