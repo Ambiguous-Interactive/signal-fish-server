@@ -56,7 +56,23 @@ async fn prepare_server() -> (Arc<EnhancedGameServer>, mpsc::Receiver<Arc<Server
             None,
         )
         .await;
-    while receiver.try_recv().is_ok() {}
+    loop {
+        match receiver.try_recv() {
+            Ok(message) => assert!(
+                matches!(
+                    message.as_ref(),
+                    ServerMessage::RoomJoined(_)
+                        | ServerMessage::PlayerJoined { .. }
+                        | ServerMessage::LobbyStateChanged { .. }
+                ),
+                "unexpected join setup message: {message:?}"
+            ),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("join setup channel closed unexpectedly")
+            }
+        }
+    }
     // Warm the first accepted frame: lazy runtime, lifecycle, room, and
     // database locks initialize before the measured steady-state frame.
     server

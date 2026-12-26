@@ -687,7 +687,13 @@ mod tests {
             .connection_manager
             .assign_client_to_room(&player_id, room.id)
             .await;
-        while receiver.try_recv().is_ok() {}
+        match receiver.try_recv() {
+            Ok(message) => panic!("room setup must send no client response: {message:?}"),
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("room setup channel closed unexpectedly")
+            }
+        }
         (player_id, receiver, room.id)
     }
 
@@ -994,8 +1000,9 @@ mod tests {
                 room_activity_after > room_activity_before,
                 "compact={compact}: accepted frame refreshes room activity"
             );
+            let unexpected = receiver.try_recv();
             assert!(
-                matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                matches!(unexpected, Err(mpsc::error::TryRecvError::Empty)),
                 "compact={compact}: accepted frame sends no error"
             );
         }
