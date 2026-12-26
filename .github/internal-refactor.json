@@ -1,6 +1,6 @@
 {
   "base": "60fca8e2d087fc6e06f36ffb1d9e082e8cf19c97",
-  "reason": "Add deterministic Callgrind instruction ceilings with a production benchmark fixture, a relay fixture count parameter, and the Callgrind Cargo profile (#2181). Server runtime behavior is unchanged.",
+  "reason": "Add deterministic Callgrind instruction ceilings with the production fixture, relay fixture count parameter, and Callgrind profile, and make the test-only game_data_epoch helper available to packaged library tests (#2181, #2184). Server runtime behavior is unchanged.",
   "files": [
     {
       "path": "Cargo.toml",
@@ -21,6 +21,11 @@
       "path": "benches/support/relay_serialization.rs",
       "before": "267ee59bf4f52fb4b4b9089cc45c0a89664e0a5e",
       "after": "a17a6559bb14051c865f6d1ebcf81b17fa7a1fb1"
+    },
+    {
+      "path": "src/server/connection_manager.rs",
+      "before": "e9fd578b017b6d8ecd4d3d19c47f24b015e23a35",
+      "after": "62070ba4568e0971d34953234372c87a3fc2f86f"
     }
   ]
 }
