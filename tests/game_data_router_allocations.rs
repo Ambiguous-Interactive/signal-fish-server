@@ -95,6 +95,34 @@ async fn prepare_server_with(
             },
         )
         .await;
+    // Warm one refused frame too. On macOS, Rust 1.94 initializes a std mutex
+    // with a lazy 64-byte native allocation on first lock (#1350, #2185). The
+    // reply charge initializes the connection's reply gate, and the ordered
+    // refusal awaits the close waiter list. Both are per-connection first-use
+    // costs, not per-frame allocations, so initialize them before measuring.
+    server
+        .handle_client_message(
+            &PLAYER,
+            ClientMessage::Reconnect {
+                player_id: PLAYER,
+                room_id: Uuid::from_u128(0xfeed),
+                auth_token: "warm".to_string(),
+            },
+        )
+        .await;
+    match receiver.try_recv() {
+        Ok(message) => assert!(
+            matches!(
+                message.as_ref(),
+                ServerMessage::Error {
+                    error_code: Some(signal_fish_server::protocol::ErrorCode::ReconnectionFailed),
+                    ..
+                }
+            ),
+            "unexpected refusal warm-up message: {message:?}"
+        ),
+        other => panic!("refusal warm-up did not deliver an error: {other:?}"),
+    }
     (server, receiver)
 }
 
