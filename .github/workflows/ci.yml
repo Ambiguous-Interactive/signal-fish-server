@@ -760,7 +760,7 @@ jobs:
         # reprove an identical dependency graph. The path set covers the
         # server, native, fuzz, Fortress, and Fortress-WASM Cargo graphs plus
         # both npm graphs, and the gate surfaces themselves (this workflow
-        # file and the npm advisory gate script, so gate changes always
+        # file and both npm advisory gate files, so gate changes always
         # re-audit) and is pinned in lockstep by
         # test_ci_deny_job_skips_dependency_irrelevant_pull_requests.
         # Fail-open: any resolution problem runs the full audit.
@@ -798,7 +798,7 @@ jobs:
                 RELEVANT="true"
                 break
                 ;;
-              .github/workflows/ci.yml|scripts/npm-audit-gate.sh)
+              .github/workflows/ci.yml|scripts/npm-audit-gate.sh|scripts/npm_audit_gate.py)
                 RELEVANT="true"
                 break
                 ;;
@@ -908,7 +908,7 @@ jobs:
           node-version: "22"
       # `npm audit` cannot ignore advisories, so one unfixable advisory (no
       # patched release upstream) would leave this lane permanently red. The
-      # gate script carries a documented per-graph accepted-advisories list
+      # gate helper carries a documented per-graph accepted-advisories list
       # (mirroring deny.toml's advisory ignore), fails on anything unlisted or
       # stale, and keeps the #533 transient-503 retry with backoff. The #601
       # rule holds: a parseable report is authoritative and never retried, so
