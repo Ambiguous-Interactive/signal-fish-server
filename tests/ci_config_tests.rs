@@ -20116,6 +20116,8 @@ fn test_workflows_and_scripts_avoid_exact_space_config_parsers() {
         "scripts/check_workflow_hygiene.py",
         "scripts/check-ci-config.sh",
         "scripts/check_ci_config.py",
+        "scripts/check-release-preflight.sh",
+        "scripts/check_release_preflight.py",
         "scripts/read-toml-string.sh",
     ] {
         files.push(root.join(script));
@@ -21660,7 +21662,11 @@ fn test_release_workflow_requires_preflight() {
     }
 
     let content = read_live_file(&release_yml);
-    let preflight_helper = read_live_file(&root.join("scripts/check-release-preflight.sh"));
+    let preflight_helper = format!(
+        "{}\n{}",
+        read_live_file(&root.join("scripts/check-release-preflight.sh")),
+        read_live_file(&root.join("scripts/check_release_preflight.py")),
+    );
 
     // Must have a preflight job
     assert!(
@@ -21716,11 +21722,18 @@ fn test_release_workflow_requires_preflight() {
 fn test_release_preflight_executes_tested_workflow_revision_helper() {
     let root = repo_root();
     let helper = root.join("scripts/check-release-preflight.sh");
+    let helper_module = root.join("scripts/check_release_preflight.py");
     assert!(
         helper.exists(),
         "Release preflight policy must live in an executable production helper so tests exercise \
          the same control flow as GitHub Actions. Missing: {}",
         helper.display()
+    );
+    assert!(
+        helper_module.exists(),
+        "Release preflight policy must keep its typed Python module next to the shell entrypoint. \
+         Missing: {}",
+        helper_module.display()
     );
     let release = read_live_file(&root.join(".github/workflows/release.yml"));
     let preflight = extract_workflow_job_block(&release, "preflight")
@@ -21746,7 +21759,7 @@ fn test_release_preflight_executes_tested_workflow_revision_helper() {
         "repository: ${{ job.workflow_repository }}",
         "ref: ${{ job.workflow_sha }}",
         "path: preflight-tools",
-        "sparse-checkout: scripts/check-release-preflight.sh",
+        "sparse-checkout: |",
         "sparse-checkout-cone-mode: false",
         "persist-credentials: false",
     ] {
@@ -21754,6 +21767,16 @@ fn test_release_preflight_executes_tested_workflow_revision_helper() {
             checkout.contains(required),
             "Preflight tooling checkout must contain `{required}` so retries execute the helper \
              from the workflow revision rather than historical release source.\nStep:\n{checkout}"
+        );
+    }
+    for tool_file in [
+        "scripts/check-release-preflight.sh",
+        "scripts/check_release_preflight.py",
+    ] {
+        assert!(
+            checkout.contains(tool_file),
+            "Preflight tooling checkout must include `{tool_file}` so the wrapper can run its \
+             Python module from the workflow revision.\nStep:\n{checkout}"
         );
     }
 
@@ -21779,11 +21802,15 @@ fn test_release_preflight_executes_tested_workflow_revision_helper() {
 
 #[test]
 fn test_release_preflight_required_workflow_policy_is_unique() {
-    let gate = read_live_file(&repo_root().join("scripts/check-release-preflight.sh"));
-    let declaration = gate
-        .lines()
-        .find(|line| line.starts_with("REQUIRED_WORKFLOWS=("))
+    let gate = read_live_file(&repo_root().join("scripts/check_release_preflight.py"));
+    let declaration_start = gate
+        .find("REQUIRED_WORKFLOWS = (")
         .expect("preflight must declare required workflows");
+    let declaration_rest = &gate[declaration_start..];
+    let declaration_end = declaration_rest
+        .find(")\n")
+        .expect("required workflow tuple must close");
+    let declaration = &declaration_rest[..declaration_end];
     let quoted = Regex::new(r#"\"([^\"]+)\""#).expect("valid workflow-name regex");
     let configured: Vec<String> = quoted
         .captures_iter(declaration)
@@ -21805,10 +21832,10 @@ fn test_release_preflight_required_workflow_policy_is_unique() {
     );
 
     let duplicate_guard = gate
-        .find("UNIQUE_WORKFLOW_COUNT=")
+        .find("len(set(REQUIRED_WORKFLOWS))")
         .expect("preflight must enforce required-workflow uniqueness");
     let inventory = gate
-        .find("WORKFLOW_INVENTORY=$(gh api")
+        .find("repos/{self.repo}/actions/workflows\"")
         .expect("preflight must discover workflows");
     assert!(
         duplicate_guard < inventory,
@@ -21821,7 +21848,7 @@ fn test_release_preflight_required_workflow_policy_is_unique() {
 fn test_release_preflight_behavior_matrix() {
     use std::os::unix::fs::PermissionsExt;
 
-    const SHA: &str = "1111111111111111111111111111111111111111";
+    const SHA: &str = "11111111111111111111111111111111111111ab";
     const PR_HEAD_SHA: &str = "2222222222222222222222222222222222222222";
     // Case fields:
     // (name, workflow-discovery mode, CI push-run mode, docs push-run mode,
@@ -21839,6 +21866,30 @@ fn test_release_preflight_behavior_matrix() {
             "single_parent",
             true,
             "All required CI checks passed",
+        ),
+        (
+            "uppercase_commit_sha",
+            "normal",
+            "success",
+            "success",
+            "unused",
+            "unused",
+            "unused",
+            "single_parent",
+            true,
+            "All required CI checks passed",
+        ),
+        (
+            "malformed_parent_count",
+            "normal",
+            "success",
+            "success",
+            "unused",
+            "unused",
+            "unused",
+            "malformed_parents",
+            false,
+            "malformed parent count",
         ),
         (
             "weekly_push_matching_tree",
@@ -22282,6 +22333,7 @@ case "$endpoint" in
     case "$MOCK_COMMIT_MODE" in
       single_parent) printf '1\n' ;;
       two_parents) printf '2\n' ;;
+      malformed_parents) printf 'not-a-number\n' ;;
       api_failure) echo "simulated commit API failure" >&2; exit 71 ;;
       *) echo "fake gh: unexpected commit mode $MOCK_COMMIT_MODE" >&2; exit 90 ;;
     esac
@@ -22350,12 +22402,23 @@ esac
             .env("MOCK_WRONG_TREE", name.ends_with("wrong_tree").to_string())
             .env(
                 "RELEASE_EXPECTED_SOURCE",
-                if name.starts_with("weekly_") { SHA } else { "" },
+                if name.starts_with("weekly_") || name == "malformed_parent_count" {
+                    SHA
+                } else {
+                    ""
+                },
             )
             .env("MOCK_DEFAULT_BRANCH", "main")
             .env("MOCK_SHA", SHA)
             .env("RELEASE_REPOSITORY", "example/signal-fish-server")
-            .env("RELEASE_COMMIT_SHA", SHA)
+            .env(
+                "RELEASE_COMMIT_SHA",
+                if name.starts_with("uppercase_") {
+                    SHA.to_ascii_uppercase()
+                } else {
+                    SHA.to_owned()
+                },
+            )
             .env("RELEASE_DEFAULT_BRANCH", "main")
             .output()
             .unwrap_or_else(|error| panic!("{name}: execute release preflight: {error}"));
@@ -24281,7 +24344,7 @@ fn test_dependabot_auto_merge_retryable_merge_error_patterns_cover_observed_fail
 #[test]
 fn test_documentation_validation_runs_for_every_release_introduction() {
     let root = repo_root();
-    let helper_path = root.join("scripts/check-release-preflight.sh");
+    let helper_path = root.join("scripts/check_release_preflight.py");
     let helper = read_live_file(&helper_path);
     assert!(
         !helper.contains("commit did not touch relevant paths") && !helper.contains(".paths"),
@@ -24290,13 +24353,13 @@ fn test_documentation_validation_runs_for_every_release_introduction() {
         helper_path.display()
     );
     for required in [
-        "repos/${REPO}/pulls?state=closed&base=${DEFAULT_BRANCH}",
+        "repos/{self.repo}/pulls?state=closed&base={self.default_branch}",
         "--paginate",
         "merge_commit_sha",
         // Content identity only holds for a squash merge: the pull-request
         // leg must refuse a multi-parent commit whose tree can carry manual
         // conflict resolutions no pull_request run ever validated.
-        "'.parents | length'",
+        ".parents | length",
     ] {
         assert!(
             helper.contains(required),
