@@ -243,10 +243,11 @@ class CargoEnvironmentTests(unittest.TestCase):
                 "RUSTC_WRAPPER": "wrapper",
             }
         )
-        self.assertEqual(
-            cleaned,
-            {"PATH": "/bin", "CARGO_TARGET_DIR": "/tmp/target"},
-        )
+        self.assertEqual(cleaned["PATH"], "/bin")
+        self.assertEqual(cleaned["CARGO_TARGET_DIR"], "/tmp/target")
+        self.assertNotIn("RUSTC_WRAPPER", cleaned)
+        for key, value in ceilings.CARGO_ENV_PINS.items():
+            self.assertEqual(cleaned[key], value)
 
 
 class CeilingTests(unittest.TestCase):

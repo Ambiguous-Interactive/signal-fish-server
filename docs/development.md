@@ -486,7 +486,8 @@ process. It reads the inclusive instruction cost of the exactly one recorded cal
 The parse workloads use the frozen `client_message_parse_corpus.tsv` through the typed and raw production parsers. The relay workloads run the production fan-out, projection,
 and serialization fixture over 16 relays in an 8-player room for frozen v2 JSON binary, v3 JSON text, and mixed MessagePack source cohorts. Each workload runs twice; the two
 instruction counts must match exactly, the measurement function must have exactly one complete call, and the workload ledger must match its checked-in marker. The script also
-strips Cargo profile and compiler-flag override variables before building, so only the checked-in profile and flags apply. It compares the count with
+strips Cargo profile and compiler-flag override variables and pins the checked-in `[profile.callgrind]` values before building, so host Cargo config cannot change codegen.
+It compares the count with
 `benches/fixtures/callgrind_ceilings.json`, which stores the exact baseline and a 20 percent ceiling per architecture, libc and Valgrind environment, and toolchain.
 
 The gate pins Rust 1.94.0, the `[profile.callgrind]` settings, Valgrind 3.19 or later, and Linux `aarch64` or `x86_64`. Baselines record Ubuntu 24.04 (glibc 2.39,

@@ -51,6 +51,20 @@ CARGO_ENV_OVERRIDE_EXACT = {
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
 }
+CARGO_ENV_PINS = {
+    "CARGO_PROFILE_CALLGRIND_OPT_LEVEL": "3",
+    "CARGO_PROFILE_CALLGRIND_LTO": "thin",
+    "CARGO_PROFILE_CALLGRIND_CODEGEN_UNITS": "1",
+    "CARGO_PROFILE_CALLGRIND_STRIP": "false",
+    "CARGO_PROFILE_CALLGRIND_DEBUG": "0",
+    "CARGO_PROFILE_CALLGRIND_INCREMENTAL": "false",
+    "CARGO_PROFILE_CALLGRIND_OVERFLOW_CHECKS": "false",
+    "CARGO_PROFILE_CALLGRIND_DEBUG_ASSERTIONS": "false",
+    "RUSTFLAGS": "",
+    "CARGO_ENCODED_RUSTFLAGS": "",
+    "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "",
+}
 
 RANDOM_SHIM_SOURCE = """\
 #include <stddef.h>
@@ -375,6 +389,7 @@ def cargo_build_environment(base: Mapping[str, str]) -> dict[str, str]:
         ):
             continue
         cleaned[key] = value
+    cleaned.update(CARGO_ENV_PINS)
     return cleaned
 
 
