@@ -1877,7 +1877,7 @@ impl EnhancedGameServer {
                 *room_id,
                 reassigned_delivery,
                 &should_commit,
-                Some(&self.shutdown_drain_commit_gate),
+                Some(self.shutdown_drain_commit_gate.as_ref()),
                 Some(self.shutdown_drain_receiver()),
                 Box::new(move |seated_player_ids| {
                     Box::pin(async move {

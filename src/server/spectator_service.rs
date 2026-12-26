@@ -4,7 +4,7 @@ use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use dashmap::DashMap;
 use futures_util::FutureExt;
@@ -80,6 +80,8 @@ pub(crate) struct SpectatorService {
     connection_manager: Arc<ConnectionManager>,
     rate_limiter: Arc<RoomRateLimiter>,
     shutdown_drain_timing: Arc<OnceLock<ShutdownDrainTiming>>,
+    /// Serializes the spectator baseline commit with the drain transition.
+    shutdown_drain_commit_gate: Arc<StdMutex<()>>,
     shutdown_drain_rx: watch::Receiver<bool>,
     /// Dev-only panic-injection slot for the owned spectator join transaction
     /// (mirrors `EnhancedGameServer::owned_room_operation_panic`).
@@ -169,6 +171,7 @@ impl SpectatorService {
         connection_manager: Arc<ConnectionManager>,
         rate_limiter: Arc<RoomRateLimiter>,
         shutdown_drain_timing: Arc<OnceLock<ShutdownDrainTiming>>,
+        shutdown_drain_commit_gate: Arc<StdMutex<()>>,
         shutdown_drain_rx: watch::Receiver<bool>,
     ) -> Self {
         Self {
@@ -186,6 +189,7 @@ impl SpectatorService {
             connection_manager,
             rate_limiter,
             shutdown_drain_timing,
+            shutdown_drain_commit_gate,
             shutdown_drain_rx,
             #[cfg(test)]
             join_panic_point: Arc::new(AtomicU8::new(0)),
@@ -792,7 +796,7 @@ impl SpectatorService {
                         room.id,
                         delivery,
                         &should_deliver,
-                        None,
+                        Some(self.shutdown_drain_commit_gate.as_ref()),
                         Some(drain),
                         Box::new(move |seated_player_ids| {
                             Box::pin(async move {

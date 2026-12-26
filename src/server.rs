@@ -1047,6 +1047,8 @@ pub struct EnhancedGameServer {
     moderation_eviction_test_gate: StdMutex<Option<Arc<ModerationEvictionTestGate>>>,
     #[cfg(test)]
     moderation_lifecycle_test_gate: StdMutex<Option<Arc<ModerationLifecycleTestGate>>>,
+    #[cfg(all(test, signal_fish_repository_tests))]
+    shutdown_drain_attempt_tx: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
     scripted_room_codes: StdMutex<VecDeque<String>>,
     #[cfg(test)]
@@ -1076,8 +1078,8 @@ pub struct EnhancedGameServer {
     /// The runtimes for the larger rooms, if the server has them (#2021).
     #[cfg(all(feature = "core-runtimes", unix))]
     core_runtimes: OnceLock<Arc<crate::websocket::CoreRuntimes>>,
-    /// Serializes the reconnect baseline enqueue with the drain transition.
-    shutdown_drain_commit_gate: StdMutex<()>,
+    /// Serializes drain-gated initial baseline commits with the drain transition.
+    shutdown_drain_commit_gate: Arc<StdMutex<()>>,
     /// Wakes drain-sensitive delivery paths so they can cancel backpressured
     /// normal traffic before it is enqueued after drain begins.
     shutdown_drain_tx: watch::Sender<bool>,
@@ -1526,6 +1528,7 @@ impl EnhancedGameServer {
         let room_applications = Arc::new(DashMap::new());
         let shutdown_drain_timing = Arc::new(OnceLock::new());
         let (shutdown_drain_tx, _) = watch::channel(false);
+        let shutdown_drain_commit_gate = Arc::new(StdMutex::new(()));
         let spectator_service = SpectatorService::new(
             database.clone(),
             room_coordinator.clone(),
@@ -1538,6 +1541,7 @@ impl EnhancedGameServer {
             Arc::clone(&connection_manager),
             Arc::clone(&rate_limiter),
             Arc::clone(&shutdown_drain_timing),
+            Arc::clone(&shutdown_drain_commit_gate),
             shutdown_drain_tx.subscribe(),
         );
         let server = Arc::new(Self {
@@ -1582,6 +1586,8 @@ impl EnhancedGameServer {
             moderation_eviction_test_gate: StdMutex::new(None),
             #[cfg(test)]
             moderation_lifecycle_test_gate: StdMutex::new(None),
+            #[cfg(all(test, signal_fish_repository_tests))]
+            shutdown_drain_attempt_tx: StdMutex::new(None),
             #[cfg(test)]
             scripted_room_codes: StdMutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -1596,7 +1602,7 @@ impl EnhancedGameServer {
             shutdown_drain_timing,
             #[cfg(all(feature = "core-runtimes", unix))]
             core_runtimes: OnceLock::new(),
-            shutdown_drain_commit_gate: StdMutex::new(()),
+            shutdown_drain_commit_gate,
             shutdown_drain_tx,
             metrics_rejection_log: crate::websocket::RejectionLogThrottle::new(),
             metrics_truncation_log: crate::websocket::RejectionLogThrottle::new(),
@@ -2530,6 +2536,30 @@ impl EnhancedGameServer {
         gate
     }
 
+    /// Signal the next shutdown drain attempt, before it acquires the commit gate.
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn notify_next_shutdown_drain_attempt_for_test(
+        &self,
+        tx: std::sync::mpsc::Sender<()>,
+    ) {
+        *self
+            .shutdown_drain_attempt_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tx);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn signal_shutdown_drain_attempt_for_test(&self) {
+        let tx = self
+            .shutdown_drain_attempt_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
     #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn install_missing_lifecycle_leave_test_gate(
         &self,
@@ -2748,9 +2778,15 @@ pub struct InMemoryMessageCoordinator {
     fail_next_routed_player_pair: AtomicBool,
     #[cfg(test)]
     routing_changed_injections: AtomicU32,
+    #[cfg(all(test, signal_fish_repository_tests))]
+    initial_commit_pause: StdMutex<Option<InitialCommitPause>>,
     #[allow(dead_code)]
     instance_id: Uuid,
 }
+
+/// One-shot pause for the next initial transition's pre-commit check (`test`).
+#[cfg(all(test, signal_fish_repository_tests))]
+type InitialCommitPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 /// Stable keyed routing fence used to contain recipient-map exclusion to one
 /// room (or one player identity) while an exact publication awaits.
@@ -3439,8 +3475,25 @@ impl InMemoryMessageCoordinator {
             fail_next_routed_player_pair: AtomicBool::new(false),
             #[cfg(test)]
             routing_changed_injections: AtomicU32::new(0),
+            #[cfg(all(test, signal_fish_repository_tests))]
+            initial_commit_pause: StdMutex::new(None),
             instance_id: Uuid::new_v4(),
         }
+    }
+
+    /// Pause the next initial transition after its commit check and before
+    /// its queue commit. The test receives `(reached, release)` channels.
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_initial_commit_for_test(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self
+            .initial_commit_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((reached_tx, release_rx));
+        (reached_rx, release_tx)
     }
 
     /// Deliver a message to many recipients concurrently, then prune every
@@ -5128,6 +5181,18 @@ impl InMemoryMessageCoordinator {
             if !should_commit() {
                 // The armed guard accounts the released reservation.
                 return Ok(DeliveryOutcome::Canceled);
+            }
+            #[cfg(all(test, signal_fish_repository_tests))]
+            {
+                let pause = self
+                    .initial_commit_pause
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some((reached, release)) = pause {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
             }
             let outcome =
                 self.commit_initial_transition(player_id, permit, message, &delivery.close);
