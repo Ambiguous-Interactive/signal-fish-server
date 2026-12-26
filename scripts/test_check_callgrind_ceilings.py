@@ -46,7 +46,7 @@ def minimal_ceilings() -> dict:
         "margin_percent": 20,
         "workloads": {
             "parse_typed": {
-                "toggle": "relay_instruction_counts::measure_parse_typed",
+                "function": "relay_instruction_counts::measure_parse_typed",
                 "marker": "CALLGRIND_WORKLOAD name=parse_typed parses=224 payload_bytes=200944 tag_checksum=1",
                 "baselines": {
                     "x86_64": [baseline_entry()],
@@ -97,52 +97,55 @@ class RepositoryCeilingTests(unittest.TestCase):
 
 
 class FunctionCostTests(unittest.TestCase):
-    def test_sums_self_cost_and_skips_call_edges(self) -> None:
+    def test_sums_only_exact_named_call_edges(self) -> None:
         text = "\n".join(
             [
-                "fn=(1) relay_instruction_counts::callgrind_start_marker",
+                "fn=(1) relay_instruction_counts::main",
                 "0 12",
-                "+4 8",
-                "cfn=(2) something_else",
+                "cfn=(2) relay_instruction_counts::measure_parse_typed",
                 "calls=1 0",
-                "* 999",
-                "fn=(2) something_else",
-                "0 500",
-                "fn=(1)",
-                "1 4",
+                "0 100",
+                "cfn=(3) relay_instruction_counts::measure_parse_typed'2",
+                "calls=1 0",
+                "0 999",
+                "cfn=(4) other_function",
+                "calls=1 0",
+                "0 50",
             ]
         )
         self.assertEqual(
-            ceilings.function_self_cost(
-                text, "relay_instruction_counts::callgrind_start_marker"
+            ceilings.function_call_cost(
+                text, "relay_instruction_counts::measure_parse_typed"
             ),
-            24,
+            (1, 100),
         )
 
-    def test_counts_a_call_edge_when_callgrind_omits_the_self_section(self) -> None:
+    def test_called_function_id_reuses_previous_name(self) -> None:
         text = "\n".join(
             [
-                "fn=(1) relay_instruction_counts::measure_parse_typed",
+                "fn=(2) relay_instruction_counts::measure_parse_typed",
                 "0 4",
-                "cfn=(2) relay_instruction_counts::callgrind_start_marker",
+                "fn=(1) relay_instruction_counts::main",
+                "0 2",
+                "cfn=(2)",
                 "calls=1 0",
-                "0 6",
+                "0 100",
             ]
         )
         self.assertEqual(
-            ceilings.function_self_cost(
-                text, "relay_instruction_counts::callgrind_start_marker"
+            ceilings.function_call_cost(
+                text, "relay_instruction_counts::measure_parse_typed"
             ),
-            6,
+            (1, 100),
         )
 
-    def test_missing_or_uncollected_sentinel_reports_zero(self) -> None:
+    def test_missing_call_reports_zero(self) -> None:
         text = "fn=(1) other_function\n0 20\n"
         self.assertEqual(
-            ceilings.function_self_cost(
-                text, "relay_instruction_counts::callgrind_end_marker"
+            ceilings.function_call_cost(
+                text, "relay_instruction_counts::measure_parse_typed"
             ),
-            0,
+            (0, 0),
         )
 
 
@@ -197,20 +200,37 @@ class MarkerTests(unittest.TestCase):
 
 
 class ValgrindCommandTests(unittest.TestCase):
-    def test_valgrind_command_ignores_local_valgrind_options(self) -> None:
+    def test_valgrind_command_collects_full_process_without_toggles(self) -> None:
         command = ceilings.valgrind_command(
             "valgrind",
             Path("/tmp/bench"),
             "parse_typed",
-            "relay_instruction_counts::measure_parse_typed",
             Path("/tmp/profile.callgrind"),
         )
         self.assertIn("--command-line-only=yes", command)
-        self.assertIn("--collect-atstart=no", command)
-        self.assertIn(
-            "--toggle-collect=relay_instruction_counts::measure_parse_typed", command
-        )
+        self.assertFalse(any("toggle-collect" in part for part in command))
+        self.assertFalse(any("collect-atstart" in part for part in command))
         self.assertEqual(command[-2:], ["/tmp/bench", "parse_typed"])
+
+
+class CargoEnvironmentTests(unittest.TestCase):
+    def test_strips_profile_and_compiler_overrides(self) -> None:
+        cleaned = ceilings.cargo_build_environment(
+            {
+                "PATH": "/bin",
+                "CARGO_TARGET_DIR": "/tmp/target",
+                "CARGO_PROFILE_CALLGRIND_OPT_LEVEL": "0",
+                "RUSTFLAGS": "-C opt-level=0",
+                "CARGO_ENCODED_RUSTFLAGS": "-Copt-level=0",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C opt-level=0",
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "clang",
+                "RUSTC_WRAPPER": "wrapper",
+            }
+        )
+        self.assertEqual(
+            cleaned,
+            {"PATH": "/bin", "CARGO_TARGET_DIR": "/tmp/target"},
+        )
 
 
 class CeilingTests(unittest.TestCase):
@@ -262,7 +282,7 @@ class MeasureTests(unittest.TestCase):
                 Path("/bin/true"),
                 Path("/tmp/shim.so"),
                 "parse_typed",
-                "toggle",
+                "relay_instruction_counts::measure_parse_typed",
                 2,
                 None,
             )
@@ -281,7 +301,7 @@ class MeasureTests(unittest.TestCase):
                     Path("/bin/true"),
                     Path("/tmp/shim.so"),
                     "parse_typed",
-                    "toggle",
+                    "relay_instruction_counts::measure_parse_typed",
                     2,
                     None,
                 )
@@ -303,7 +323,7 @@ class MeasureTests(unittest.TestCase):
                     Path("/bin/true"),
                     Path("/tmp/shim.so"),
                     "parse_typed",
-                    "toggle",
+                    "relay_instruction_counts::measure_parse_typed",
                     2,
                     None,
                 )

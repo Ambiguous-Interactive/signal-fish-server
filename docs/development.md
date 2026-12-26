@@ -481,12 +481,13 @@ python3 scripts/check-callgrind-ceilings.py
 
 The required `Callgrind Instruction Ceilings (x86_64)` and `Callgrind Instruction Ceilings (aarch64)` CI jobs run this command on pinned Ubuntu 24.04 runners. It builds
 `benches/relay_instruction_counts.rs` with `[profile.callgrind]` (release codegen, symbols,
-`debug = 0`), compiles a small `getrandom` shim into a temporary directory so randomized hash seeds cannot change map probe paths, and runs Valgrind Callgrind with
-`--toggle-collect` around the measurement function. The parse workloads use the frozen `client_message_parse_corpus.tsv` through the typed and raw production
-parsers. The relay workloads run the production fan-out, projection, and serialization fixture over 16 relays in an 8-player room for frozen v2 JSON binary, v3 JSON text, and
-mixed MessagePack source cohorts. Each workload runs twice; the two instruction counts must match exactly, and the workload ledger must match its checked-in marker. Boundary
-marker functions at the start and end of each measured region must both have collected instructions, so a partial Callgrind toggle fails the gate. The script compares the count
-with `benches/fixtures/callgrind_ceilings.json`, which stores the exact baseline and a 20 percent ceiling per architecture, libc and Valgrind environment, and toolchain.
+`debug = 0`), compiles a small `getrandom` shim into a temporary directory so randomized hash seeds cannot change map probe paths, and runs Valgrind Callgrind over the full
+process. It reads the inclusive instruction cost of the exactly one recorded call to the workload's measurement function, so collection cannot pause inside the workload.
+The parse workloads use the frozen `client_message_parse_corpus.tsv` through the typed and raw production parsers. The relay workloads run the production fan-out, projection,
+and serialization fixture over 16 relays in an 8-player room for frozen v2 JSON binary, v3 JSON text, and mixed MessagePack source cohorts. Each workload runs twice; the two
+instruction counts must match exactly, the measurement function must have exactly one complete call, and the workload ledger must match its checked-in marker. The script also
+strips Cargo profile and compiler-flag override variables before building, so only the checked-in profile and flags apply. It compares the count with
+`benches/fixtures/callgrind_ceilings.json`, which stores the exact baseline and a 20 percent ceiling per architecture, libc and Valgrind environment, and toolchain.
 
 The gate pins Rust 1.94.0, the `[profile.callgrind]` settings, Valgrind 3.19 or later, and Linux `aarch64` or `x86_64`. Baselines record Ubuntu 24.04 (glibc 2.39,
 Valgrind 3.22) on both architectures for CI and Debian 12 (glibc 2.36, Valgrind 3.19) on both architectures for the devcontainer. Checks and refreshes select only the baseline

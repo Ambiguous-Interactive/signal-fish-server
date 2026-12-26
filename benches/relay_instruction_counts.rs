@@ -47,7 +47,7 @@ fn tag_checksum(type_name: &str) -> u64 {
     })
 }
 
-/// Boundary markers prove Callgrind collected the whole measured region.
+/// Stable boundary calls keep setup and validation outside the measured call.
 #[inline(never)]
 fn callgrind_start_marker(seed: u64) -> u64 {
     black_box(seed)

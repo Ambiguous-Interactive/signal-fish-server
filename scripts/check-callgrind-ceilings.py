@@ -28,7 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CEILINGS = ROOT / "benches/fixtures/callgrind_ceilings.json"
@@ -43,10 +43,14 @@ CALLED_FUNCTION_PATTERN = re.compile(r"^cfn=\((\d+)\)(?:\s+(.*))?$")
 POSITION_OR_COST = re.compile(r"^(?:[+-]?\d+|\*)$")
 MARKER_PREFIX = "CALLGRIND_WORKLOAD "
 REFRESH_COMMAND = "python3 scripts/check-callgrind-ceilings.py --refresh"
-SENTINEL_SYMBOLS: tuple[str, ...] = (
-    "relay_instruction_counts::callgrind_start_marker",
-    "relay_instruction_counts::callgrind_end_marker",
-)
+CARGO_ENV_OVERRIDE_EXACT = {
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_INCREMENTAL",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+}
 
 RANDOM_SHIM_SOURCE = """\
 #include <stddef.h>
@@ -144,13 +148,15 @@ def _cost_value(line: str) -> int | None:
     return None
 
 
-def function_self_cost(text: str, symbol: str) -> int:
-    """Return collected instructions attributed to a function symbol."""
+def function_call_cost(text: str, symbol: str) -> tuple[int, int]:
+    """Return (call count, inclusive instructions) for exact function calls."""
     names: dict[str, str] = {}
-    current = ""
     called = ""
+    pending_calls = 0
+    pending_symbol = ""
     skip_call_cost = False
-    total = 0
+    total_calls = 0
+    total_cost = 0
     for raw in text.splitlines():
         line = raw.strip()
         match = FUNCTION_PATTERN.match(line)
@@ -158,7 +164,6 @@ def function_self_cost(text: str, symbol: str) -> int:
             identifier, name = match.group(1), match.group(2)
             if name:
                 names[identifier] = name
-            current = names.get(identifier, "")
             called = ""
             skip_call_cost = False
             continue
@@ -171,19 +176,28 @@ def function_self_cost(text: str, symbol: str) -> int:
             skip_call_cost = False
             continue
         if line.startswith("calls="):
-            skip_call_cost = bool(called)
+            if called == symbol:
+                fields = line.split()
+                count_text = fields[0].split("=", 1)[1] if fields else ""
+                pending_calls = int(count_text) if count_text.isdigit() else 0
+                pending_symbol = called
+                skip_call_cost = True
+            else:
+                pending_calls = 0
+                pending_symbol = ""
+                skip_call_cost = bool(called)
+            called = ""
             continue
         if skip_call_cost:
             skip_call_cost = False
             value = _cost_value(line)
-            if value is not None and symbol in called:
-                total += value
-            called = ""
+            if value is not None and pending_symbol == symbol:
+                total_calls += pending_calls
+                total_cost += value
+            pending_calls = 0
+            pending_symbol = ""
             continue
-        value = _cost_value(line)
-        if value is not None and current and symbol in current:
-            total += value
-    return total
+    return total_calls, total_cost
 
 
 def load_ceilings(path: Path) -> dict[str, Any]:
@@ -217,9 +231,11 @@ def load_ceilings(path: Path) -> dict[str, Any]:
             raise CeilingError(f"{path}: workload names must be non-empty strings")
         if not isinstance(entry, dict):
             raise CeilingError(f"{path}: workload {name} must be an object")
-        toggle = entry.get("toggle")
-        if not isinstance(toggle, str) or not toggle:
-            raise CeilingError(f"{path}: workload {name} needs a non-empty toggle string")
+        function = entry.get("function")
+        if not isinstance(function, str) or not function:
+            raise CeilingError(
+                f"{path}: workload {name} needs a non-empty function string"
+            )
         marker = entry.get("marker")
         if not isinstance(marker, str) or not marker.startswith(MARKER_PREFIX):
             raise CeilingError(
@@ -347,6 +363,21 @@ def render_cargo_diagnostics(stdout: str) -> str:
     return "".join(rendered)
 
 
+def cargo_build_environment(base: Mapping[str, str]) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for key, value in base.items():
+        if key in CARGO_ENV_OVERRIDE_EXACT:
+            continue
+        if key.startswith(("CARGO_PROFILE_", "CARGO_BUILD_", "CARGO_UNSTABLE_")):
+            continue
+        if key.startswith("CARGO_TARGET_") and key.endswith(
+            ("_RUSTFLAGS", "_LINKER", "_RUSTC", "_RUNNER", "_WRAPPER")
+        ):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
 def build_bench() -> Path:
     cargo = shutil.which("cargo")
     if cargo is None:
@@ -367,6 +398,7 @@ def build_bench() -> Path:
     result = subprocess.run(
         command,
         cwd=ROOT,
+        env=cargo_build_environment(os.environ),
         text=True,
         capture_output=True,
         check=False,
@@ -437,15 +469,12 @@ def valgrind_command(
     valgrind: str,
     binary: Path,
     workload: str,
-    toggle: str,
     output: Path,
 ) -> list[str]:
     return [
         valgrind,
         "--command-line-only=yes",
         "--tool=callgrind",
-        "--collect-atstart=no",
-        f"--toggle-collect={toggle}",
         f"--callgrind-out-file={output}",
         str(binary),
         workload,
@@ -455,7 +484,7 @@ def valgrind_command(
 def run_valgrind_once(
     binary: Path,
     workload: str,
-    toggle: str,
+    function: str,
     shim: Path,
     keep_directory: Path | None,
     run_index: int,
@@ -476,7 +505,7 @@ def run_valgrind_once(
         env["LD_PRELOAD"] = (
             str(shim) if not existing_preload else f"{shim}:{existing_preload}"
         )
-        command = valgrind_command(valgrind, binary, workload, toggle, output)
+        command = valgrind_command(valgrind, binary, workload, output)
         result = subprocess.run(
             command,
             cwd=ROOT,
@@ -496,13 +525,13 @@ def run_valgrind_once(
             raise CeilingError(
                 f"{workload}: Callgrind did not write its output file; check the Valgrind command"
             ) from error
-        instructions = parse_callgrind_summary(callgrind_output, workload)
-        for sentinel in SENTINEL_SYMBOLS:
-            if function_self_cost(callgrind_output, sentinel) <= 0:
-                raise CeilingError(
-                    f"{workload}: Callgrind did not collect {sentinel}; collection stopped "
-                    "before the measured region completed"
-                )
+        parse_callgrind_summary(callgrind_output, workload)
+        calls, instructions = function_call_cost(callgrind_output, function)
+        if calls != 1 or instructions <= 0:
+            raise CeilingError(
+                f"{workload}: expected exactly one complete Callgrind call to {function}, "
+                f"found calls={calls}, inclusive_ir={instructions}"
+            )
         return instructions, marker
 
 
@@ -510,7 +539,7 @@ def measure_workload(
     binary: Path,
     shim: Path,
     workload: str,
-    toggle: str,
+    function: str,
     runs: int,
     keep_directory: Path | None,
 ) -> tuple[int, str]:
@@ -518,7 +547,7 @@ def measure_workload(
     markers: list[str] = []
     for run_index in range(1, runs + 1):
         instructions, marker = run_valgrind_once(
-            binary, workload, toggle, shim, keep_directory, run_index
+            binary, workload, function, shim, keep_directory, run_index
         )
         measurements.append(instructions)
         markers.append(marker)
@@ -645,7 +674,7 @@ def main(argv: list[str] | None = None) -> int:
                     binary,
                     shim,
                     name,
-                    entry["toggle"],
+                    entry["function"],
                     arguments.runs,
                     keep_directory,
                 )

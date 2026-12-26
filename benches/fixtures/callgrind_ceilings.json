@@ -5,7 +5,7 @@
   "margin_percent": 20,
   "workloads": {
     "parse_typed": {
-      "toggle": "relay_instruction_counts::measure_parse_typed",
+      "function": "relay_instruction_counts::measure_parse_typed",
       "marker": "CALLGRIND_WORKLOAD name=parse_typed parses=224 payload_bytes=200944 tag_checksum=5480406893206467382",
       "baselines": {
         "aarch64": [
@@ -51,7 +51,7 @@
       }
     },
     "parse_raw": {
-      "toggle": "relay_instruction_counts::measure_parse_raw",
+      "function": "relay_instruction_counts::measure_parse_raw",
       "marker": "CALLGRIND_WORKLOAD name=parse_raw parses=224 payload_bytes=200984 tag_checksum=5480406893206467382",
       "baselines": {
         "aarch64": [
@@ -97,7 +97,7 @@
       }
     },
     "relay_v2_json_binary": {
-      "toggle": "relay_instruction_counts::measure_relay_serialization",
+      "function": "relay_instruction_counts::measure_relay_serialization",
       "marker": "CALLGRIND_WORKLOAD name=relay_v2_json_binary room_size=8 relays=16 materialized=112 text_frames=0 binary_frames=112 wire_bytes=111265 json_encodes=0 message_pack_encodes=0 message_pack_decodes=0 unsupported_format=0 output_sha256=f6e7550d6bfabf94854e85e0af17fe4fef9442ad87b5c7dae8f828ebad51a2fc",
       "baselines": {
         "aarch64": [
@@ -143,7 +143,7 @@
       }
     },
     "relay_v3_json_text": {
-      "toggle": "relay_instruction_counts::measure_relay_serialization",
+      "function": "relay_instruction_counts::measure_relay_serialization",
       "marker": "CALLGRIND_WORKLOAD name=relay_v3_json_text room_size=8 relays=16 materialized=112 text_frames=112 binary_frames=0 wire_bytes=125426 json_encodes=16 message_pack_encodes=0 message_pack_decodes=0 unsupported_format=0 output_sha256=6df7968184506c610fad591b78f3dcb3d322c304c84a0340b46b3f72a11e1fc7",
       "baselines": {
         "aarch64": [
@@ -189,7 +189,7 @@
       }
     },
     "relay_mixed_message_pack_source": {
-      "toggle": "relay_instruction_counts::measure_relay_serialization",
+      "function": "relay_instruction_counts::measure_relay_serialization",
       "marker": "CALLGRIND_WORKLOAD name=relay_mixed_message_pack_source room_size=8 relays=16 materialized=112 text_frames=64 binary_frames=48 wire_bytes=121274 json_encodes=16 message_pack_encodes=32 message_pack_decodes=16 unsupported_format=0 output_sha256=4e86b395579c5869a7242ca2497dc4d6fe4026909d141bf9518b6592c3aa8e68",
       "baselines": {
         "aarch64": [
