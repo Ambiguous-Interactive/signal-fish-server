@@ -25,11 +25,16 @@
 //! - Guard detection is name-based (`fn validate*`). Every such function in
 //!   `src/config/` is a real validation guard today; a future non-guard
 //!   `validate*` function that merely mentions a field would mask it here.
+//! - Repository-only test modules wired through `#[path = "..."]` behind a
+//!   test-only cfg are skipped, as is their inline `mod tests` tail.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::visit::Visit;
+use syn::{Attribute, Meta, Token};
 
 /// Numeric fields that are deliberately NOT covered by a startup validation
 /// guard, with the reason each is safe to leave unguarded. Every entry must
@@ -196,6 +201,39 @@ fn test_detector_flags_unvalidated_numeric_fields_only() {
     );
 }
 
+#[test]
+fn test_repository_only_test_modules_are_not_scanned_as_config_files() {
+    let fixture = tempfile::tempdir().expect("fixture directory must be created");
+    fs::write(
+        fixture.path().join("config.rs"),
+        "#[cfg(all(test, signal_fish_repository_tests))]\n\
+         #[path = \"config_tests.rs\"]\n\
+         mod tests;\n\
+         #[path = \"production_tests.rs\"]\n\
+         mod production;\n\
+         #[cfg(signal_fish_repository_tests)]\n\
+         #[path = \"repository_cfg.rs\"]\n\
+         mod repository_cfg;\n",
+    )
+    .expect("declaring module must be written");
+    fs::write(fixture.path().join("config_tests.rs"), "").expect("test module must be written");
+    fs::write(fixture.path().join("production_tests.rs"), "")
+        .expect("production module must be written");
+    fs::write(fixture.path().join("repository_cfg.rs"), "")
+        .expect("repository cfg module must be written");
+
+    let files = rust_source_files(fixture.path());
+    assert_eq!(
+        files,
+        vec![
+            fixture.path().join("config.rs"),
+            fixture.path().join("production_tests.rs"),
+            fixture.path().join("repository_cfg.rs"),
+        ],
+        "only modules declared behind a cfg that requires test may be skipped"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Mechanics
 // ---------------------------------------------------------------------------
@@ -342,9 +380,99 @@ fn collect_rust_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_rust_source_files(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else if path.extension().is_some_and(|extension| extension == "rs")
+            && !is_repository_only_test_module(&path)
+        {
             files.push(path);
         }
+    }
+}
+
+/// True only when a sibling module declares this file through `#[path = "..."]`
+/// under a test-only cfg. Test-like file names alone are not enough.
+fn is_repository_only_test_module(path: &Path) -> bool {
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if candidate
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("rs")
+            || candidate == path
+        {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&content) else {
+            continue;
+        };
+        let declares_test_module = parsed.items.iter().any(|item| {
+            let syn::Item::Mod(module) = item else {
+                return false;
+            };
+            if module.content.is_some() || !module.attrs.iter().any(attribute_is_test_only_cfg) {
+                return false;
+            }
+            module.attrs.iter().any(|attribute| {
+                attribute.path().is_ident("path")
+                    && matches!(
+                        &attribute.meta,
+                        Meta::NameValue(name_value)
+                            if matches!(
+                                &name_value.value,
+                                syn::Expr::Lit(expression)
+                                    if matches!(
+                                        &expression.lit,
+                                        syn::Lit::Str(literal)
+                                            if literal.value() == file_name
+                                    )
+                            )
+                    )
+            })
+        });
+        if declares_test_module {
+            return true;
+        }
+    }
+    false
+}
+
+fn attribute_is_test_only_cfg(attribute: &Attribute) -> bool {
+    let Meta::List(list) = &attribute.meta else {
+        return false;
+    };
+    if !attribute.path().is_ident("cfg") {
+        return false;
+    }
+    let Ok(meta) = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+    else {
+        return false;
+    };
+    meta.len() == 1 && meta.first().is_some_and(meta_requires_test)
+}
+
+fn meta_requires_test(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => {
+            let Ok(items) =
+                Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+            else {
+                return false;
+            };
+            items.iter().any(meta_requires_test)
+        }
+        _ => false,
     }
 }
 

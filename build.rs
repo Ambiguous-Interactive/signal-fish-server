@@ -1,6 +1,8 @@
 use std::path::Path;
 
-const REPOSITORY_ONLY_TEST_MODULES: [&str; 31] = [
+const REPOSITORY_ONLY_TEST_MODULES: [&str; 41] = [
+    "src/config/loader_tests.rs",
+    "src/config/validation_tests.rs",
     "src/coordination/coordination_tests.rs",
     "src/coordination/outbound_queue_tests.rs",
     "src/coordination/room_authority_transfer_tests.rs",
@@ -10,6 +12,9 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 31] = [
     "src/database/database_tests.rs",
     "src/database/member_mutation_tests.rs",
     "src/database/room_code_tests.rs",
+    "src/protocol/protocol_tests.rs",
+    "src/protocol/raw_relay_tests.rs",
+    "src/protocol/room_state_tests.rs",
     "src/reconnection_tests.rs",
     "src/security/lean_tls_tests.rs",
     "src/server/app_admission_tests.rs",
@@ -17,6 +22,7 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 31] = [
     "src/server/connection_manager_tests.rs",
     "src/server/dashboard_cache_tests.rs",
     "src/server/game_data_tests.rs",
+    "src/server/heartbeat_tests.rs",
     "src/server/maintenance_admission_tests.rs",
     "src/server/message_coordinator_tests.rs",
     "src/server/message_router_tests.rs",
@@ -27,11 +33,15 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 31] = [
     "src/server/session_policy_tests.rs",
     "src/server/signaling_tests.rs",
     "src/server/spectator_service_tests.rs",
+    "src/session_member_tests.rs",
+    "src/trace_validation_tests.rs",
     "src/websocket/connection_tests.rs",
     "src/websocket/core_rooms_tests.rs",
+    "src/websocket/prometheus_tests.rs",
     "src/websocket/reconnect_partial_write_tests.rs",
     "src/websocket/reconnect_tls_write_tests.rs",
     "src/websocket/sending_tests.rs",
+    "src/websocket/token_binding_tests.rs",
 ];
 
 fn main() {
