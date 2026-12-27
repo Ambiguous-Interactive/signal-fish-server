@@ -1827,6 +1827,7 @@ impl InMemoryDatabase {
 
     /// Hold room storage exclusively to test cancellation before a snapshot read.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) async fn hold_room_reads_for_test(
         &self,
     ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<RoomId, Room>> {
@@ -2219,6 +2220,7 @@ impl InMemoryDatabase {
     }
 
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) async fn wait_for_paused_get_room_by_id_for_test(&self) {
         self.get_room_by_id_reached.notified().await;
     }
@@ -2314,6 +2316,7 @@ impl InMemoryDatabase {
     /// `request_room_authority` call (see the `fail_request_room_authority_once`
     /// field doc).
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) fn fail_next_request_room_authority_for_test(&self) {
         self.fail_request_room_authority_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2352,6 +2355,7 @@ impl InMemoryDatabase {
     }
 
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) fn fail_remove_spectator_from_room_for_test(&self, fail: bool) {
         self.fail_remove_spectator_from_room
             .store(fail, std::sync::atomic::Ordering::Relaxed);
@@ -4377,7 +4381,7 @@ fn percentile_index(max_index: usize, per_mille: usize) -> usize {
 #[cfg(all(test, signal_fish_repository_tests))]
 mod member_mutation_tests;
 
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 mod room_code_tests;
 
 #[cfg(test)]

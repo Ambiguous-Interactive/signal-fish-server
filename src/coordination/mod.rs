@@ -181,28 +181,6 @@ pub struct RoomEventMutationGuard {
     lease: Arc<RoomEventMutationLease>,
 }
 
-#[cfg(test)]
-impl RoomEventMutationGuard {
-    pub(crate) fn mutation_attempt_count_for_test(&self) -> usize {
-        self.lease
-            ._lane
-            .mutation_attempts
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub(crate) async fn wait_for_mutation_attempt_after_for_test(&self, attempts: usize) {
-        loop {
-            let notification = self.lease._lane.mutation_attempt_notify.notified();
-            tokio::pin!(notification);
-            notification.as_mut().enable();
-            if self.mutation_attempt_count_for_test() > attempts {
-                return;
-            }
-            notification.await;
-        }
-    }
-}
-
 struct RoomEventMutationLease {
     _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
     _lane: Arc<RoomEventLane>,
@@ -2958,7 +2936,7 @@ pub struct MembershipUpdate {
     pub instance_id: String,
 }
 
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 mod room_signal_tests;
 
 #[cfg(test)]

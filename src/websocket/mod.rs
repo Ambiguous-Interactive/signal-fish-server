@@ -24,7 +24,7 @@ mod batching;
 mod connection;
 #[cfg(all(feature = "core-runtimes", unix))]
 mod core_home;
-#[cfg(all(test, feature = "core-runtimes", unix))]
+#[cfg(all(test, signal_fish_repository_tests, feature = "core-runtimes", unix))]
 mod core_rooms_tests;
 #[cfg(all(feature = "core-runtimes", unix))]
 mod core_threads;

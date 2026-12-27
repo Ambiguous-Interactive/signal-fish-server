@@ -588,6 +588,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 #[path = "dashboard_cache_tests.rs"]
 mod publication_tests;
