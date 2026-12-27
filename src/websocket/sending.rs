@@ -7,10 +7,11 @@ use crate::protocol::compact::{
     encode_compact_server_frame, CompactCodecRelay, CompactCodecSection, CompactDelivery,
     CompactServerFrame,
 };
+use crate::protocol::raw_relay::PAYLOAD_MAX_DEPTH;
 use crate::protocol::relay_value::RelayValue;
 use crate::protocol::{
     msgpack_depth_within, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
-    ServerMessage, SpectatorInfo, MSGPACK_MAX_NESTING_DEPTH,
+    ServerMessage, SpectatorInfo,
 };
 use crate::server::EnhancedGameServer;
 use axum::extract::ws::{Message, WebSocket};
@@ -3512,24 +3513,34 @@ fn decode_binary_to_json(
     encoding: GameDataEncoding,
     payload: &[u8],
 ) -> Result<serde_json::Value, String> {
+    let max_depth = usize::from(PAYLOAD_MAX_DEPTH);
     match encoding {
         GameDataEncoding::MessagePack => {
-            // Enforce the wire's nesting contract before any recursive
-            // decode. rmp-serde 1.3 carries only an internal 1024-level
-            // guard; the 128-level wire budget stays independent of that
-            // implementation detail and matches serde_json's JSON limit.
-            if !msgpack_depth_within(payload, MSGPACK_MAX_NESTING_DEPTH) {
+            // Enforce the JSON fallback payload depth before any recursive
+            // decode. The text relay allows 125 container levels because the
+            // GameData envelope uses two of serde_json's 128-container limit.
+            // rmp-serde 1.3 carries only an internal 1024-level guard; the
+            // payload budget stays independent of that implementation detail.
+            if !msgpack_depth_within(payload, max_depth) {
                 return Err(format!(
-                    "MessagePack nesting exceeds the {MSGPACK_MAX_NESTING_DEPTH}-level decode limit"
+                    "MessagePack nesting exceeds the {PAYLOAD_MAX_DEPTH}-level decode limit"
                 ));
             }
             from_slice(payload)
                 .map(|RelayValue(value)| value)
                 .map_err(|err| err.to_string())
         }
-        GameDataEncoding::Json => serde_json::from_slice(payload)
-            .map(|RelayValue(value)| value)
-            .map_err(|err| err.to_string()),
+        GameDataEncoding::Json => {
+            let value: serde_json::Value = serde_json::from_slice(payload)
+                .map(|RelayValue(value)| value)
+                .map_err(|err| err.to_string())?;
+            if !json_payload_depth_within(payload, max_depth) {
+                return Err(format!(
+                    "JSON nesting exceeds the {PAYLOAD_MAX_DEPTH}-level decode limit"
+                ));
+            }
+            Ok(value)
+        }
         // Opaque byte-oriented encodings (rkyv, protobuf) cannot be converted
         // to JSON without their schema. Cross-format delivery reports these as
         // `unsupported_format` gaps instead of guessing a lossy shape.
@@ -3539,6 +3550,42 @@ fn decode_binary_to_json(
             encoding.as_wire_str()
         )),
     }
+}
+
+/// True when a valid JSON payload nests at most `limit` containers.
+///
+/// The caller parses the payload first, so this scan can count the raw
+/// structure without a second decode. It reads the bytes instead of the
+/// decoded value because duplicate object members are overwritten in the
+/// value and could otherwise hide a deep member.
+fn json_payload_depth_within(payload: &[u8], limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in payload {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > limit {
+                    return false;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
 }
 
 #[cfg(all(test, signal_fish_repository_tests))]

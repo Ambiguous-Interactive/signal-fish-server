@@ -102,24 +102,23 @@ pub fn decode_v3_binary_game_data(wire: &[u8]) -> Result<V3BinaryGameDataFrame, 
     })
 }
 
-/// Maximum MessagePack nesting the server decodes into a recursive value.
+/// Maximum MessagePack nesting the token-bound binary envelope scan admits.
 ///
 /// serde_json refuses JSON deeper than 128 levels during decode; rmp-serde
 /// 1.3 carries only its own internal 1024-level guard, an implementation
-/// detail of one dependency version rather than a wire contract, and it
-/// allows nesting JSON game data could never reach at the same boundary. 128
-/// keeps both wire encodings symmetric with serde_json's default and makes
-/// the conversion budget independent of the decoder's internal limit.
+/// detail of one dependency version rather than a wire contract. JSON
+/// game-data conversion uses the smaller `raw_relay::PAYLOAD_MAX_DEPTH`
+/// payload limit because the emitted `GameData` envelope uses two of those
+/// levels.
 pub const MSGPACK_MAX_NESTING_DEPTH: usize = 128;
 
 /// Check MessagePack nesting with an explicit stack, not recursion.
 ///
-/// Returns `true` when the payload stays within [`MSGPACK_MAX_NESTING_DEPTH`]
-/// container levels. Depth is judged wherever the structure is readable; any
-/// byte-level truncation or malformed marker also returns `true`: this
-/// scanner only answers the depth question, and the real decoder owns every
-/// other error, so the caller never reports a shallower error than the
-/// decoder would.
+/// Returns `true` when the payload stays within `limit` container levels.
+/// Depth is judged wherever the structure is readable; any byte-level
+/// truncation or malformed marker also returns `true`: this scanner only
+/// answers the depth question, and the real decoder owns every other error,
+/// so the caller never reports a shallower error than the decoder would.
 pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
     // Fixed-size sibling stack: its capacity IS the enforced limit, so the
     // walk never allocates. The conversion path runs per relay in mixed

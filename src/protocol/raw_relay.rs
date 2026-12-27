@@ -51,11 +51,13 @@ use super::messages::deserialize_present_optional;
 use super::relay_value::refuse_private_key;
 use super::types::{PlayerId, SessionGeneration};
 
-/// Container levels that a relayed payload can nest.
+/// Container levels that a relayed JSON payload can nest.
 ///
 /// serde_json refuses the 128th open container, so a document holds at most
-/// 127. The envelope object and the content object use two of them.
-const PAYLOAD_MAX_DEPTH: u8 = 125;
+/// 127. The envelope object and the content object use two of them. This
+/// applies to text payloads and binary-to-JSON conversions, which use the
+/// same `GameData` envelope.
+pub(crate) const PAYLOAD_MAX_DEPTH: u8 = 125;
 
 /// The number of keys that the payload check compares on the stack for each
 /// object, before it moves the object's keys to a heap stack (#1929).

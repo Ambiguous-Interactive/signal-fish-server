@@ -691,7 +691,7 @@ For a recipient whose negotiated format differs, the server attempts a JSON `Gam
 encodings cannot be converted without their application schema: the recipient instead gets an `unsupported_format` DeliveryReport followed by `UNSUPPORTED_GAME_DATA_FORMAT` (or
 just the legacy error on v2). Deployments advertise `message_pack` by default and `rkyv`/`protobuf` only behind their opt-in knobs (issue #627). The uniform v3 envelope still
 covers every internal binary encoding so no v3 binary delivery can lose its sender identity or accountability stamp. A JSON or MessagePack payload that has a reserved
-`$serde_json::private::` object key, or that does not decode, also gets no JSON fallback and is reported in the same way.
+`$serde_json::private::` object key, that does not decode, or that nests deeper than the 125-container relay payload limit, also gets no JSON fallback and is reported in the same way.
 
 `from_player` is the UUID's canonical 16-octet sequence, in network byte order; it is not the UTF-8 bytes of the hyphenated UUID string. Decoders must require a MessagePack binary
 value of exactly 16 bytes and render those bytes as the usual lowercase hyphenated UUID for application-facing identifiers.
