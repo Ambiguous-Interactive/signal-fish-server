@@ -210,12 +210,17 @@ fn test_repository_only_test_modules_are_not_scanned_as_config_files() {
          #[path = \"config_tests.rs\"]\n\
          mod tests;\n\
          #[path = \"production_tests.rs\"]\n\
-         mod production;\n",
+         mod production;\n\
+         #[cfg(signal_fish_repository_tests)]\n\
+         #[path = \"repository_cfg.rs\"]\n\
+         mod repository_cfg;\n",
     )
     .expect("declaring module must be written");
     fs::write(fixture.path().join("config_tests.rs"), "").expect("test module must be written");
     fs::write(fixture.path().join("production_tests.rs"), "")
         .expect("production module must be written");
+    fs::write(fixture.path().join("repository_cfg.rs"), "")
+        .expect("repository cfg module must be written");
 
     let files = rust_source_files(fixture.path());
     assert_eq!(
@@ -223,8 +228,9 @@ fn test_repository_only_test_modules_are_not_scanned_as_config_files() {
         vec![
             fixture.path().join("config.rs"),
             fixture.path().join("production_tests.rs"),
+            fixture.path().join("repository_cfg.rs"),
         ],
-        "only modules declared behind a test-only cfg may be skipped"
+        "only modules declared behind a cfg that requires test may be skipped"
     );
 }
 
@@ -452,19 +458,19 @@ fn attribute_is_test_only_cfg(attribute: &Attribute) -> bool {
     else {
         return false;
     };
-    meta.len() == 1 && meta.first().is_some_and(meta_is_test_only_cfg)
+    meta.len() == 1 && meta.first().is_some_and(meta_requires_test)
 }
 
-fn meta_is_test_only_cfg(meta: &Meta) -> bool {
+fn meta_requires_test(meta: &Meta) -> bool {
     match meta {
-        Meta::Path(path) => path.is_ident("test") || path.is_ident("signal_fish_repository_tests"),
+        Meta::Path(path) => path.is_ident("test"),
         Meta::List(list) if list.path.is_ident("all") => {
             let Ok(items) =
                 Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
             else {
                 return false;
             };
-            !items.is_empty() && items.iter().all(meta_is_test_only_cfg)
+            items.iter().any(meta_requires_test)
         }
         _ => false,
     }
