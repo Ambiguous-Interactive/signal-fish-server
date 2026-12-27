@@ -283,6 +283,9 @@ Leave the current room.
 
 ```
 
+If the connection is not in a room, the legacy form answers `Error` with `NOT_IN_ROOM`; the correlated `RoomOperation` form answers `OperationFailed`
+with `NOT_IN_ROOM`. A storage failure in the legacy form answers `Error` with `STORAGE_ERROR`.
+
 ### Ping
 
 Heartbeat ping. Server responds with `Pong`.

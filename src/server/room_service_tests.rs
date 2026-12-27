@@ -10650,9 +10650,18 @@ async fn leave_storage_error_preserves_membership_routing_and_reconnect_token() 
         .expect("routing lookup succeeds")
         .expect("room has routed members");
     assert!(routed.contains(&fixture.leaver));
-    assert_no_queued_message(
+    assert_next_message_matches(
         &mut fixture.leaver_rx,
-        "storage failure must not acknowledge an uncommitted leave",
+        "storage failure must report an error instead of acknowledging the leave",
+        |message| {
+            matches!(
+                message,
+                ServerMessage::Error {
+                    error_code: Some(ErrorCode::StorageError),
+                    ..
+                }
+            )
+        },
     );
     assert_no_queued_message(
         &mut fixture.survivor_rx,
@@ -10673,6 +10682,59 @@ async fn leave_storage_error_preserves_membership_routing_and_reconnect_token() 
     assert_eq!(
         armed_token, fixture.reconnect_token,
         "a retryable storage failure must preserve the token already held by the client"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn unseated_leave_answers_not_in_room_for_legacy_and_correlated_forms() {
+    let server = create_test_server().await;
+    let (player, mut receiver) = register_client(&server, "127.0.0.1:48104".parse().unwrap()).await;
+
+    server
+        .handle_client_message(&player, crate::protocol::ClientMessage::LeaveRoom)
+        .await;
+    assert_next_message_matches(
+        &mut receiver,
+        "legacy unseated leave answers NOT_IN_ROOM",
+        |message| {
+            matches!(
+                message,
+                ServerMessage::Error {
+                    message,
+                    error_code: Some(ErrorCode::NotInRoom),
+                } if message == "Not currently in a room"
+            )
+        },
+    );
+
+    server.set_client_room_operation_ids(&player, true);
+    let operation_id = uuid::Uuid::from_u128(0x48104);
+    server
+        .handle_client_message(
+            &player,
+            crate::protocol::ClientMessage::RoomOperation {
+                operation_id,
+                operation: Box::new(crate::protocol::RoomOperationRequest::LeaveRoom),
+            },
+        )
+        .await;
+    assert_next_message_matches(
+        &mut receiver,
+        "correlated unseated leave keeps OperationFailed",
+        |message| {
+            matches!(
+                message,
+                ServerMessage::RoomOperationResult {
+                    operation_id: received,
+                    result,
+                } if *received == operation_id
+                    && matches!(
+                        result.as_ref(),
+                        crate::protocol::RoomOperationResult::OperationFailed { .. }
+                    )
+            )
+        },
     );
 }
 
