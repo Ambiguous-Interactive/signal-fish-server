@@ -66,7 +66,7 @@ mod movable {
     }
 
     impl ChildHandle {
-        #[cfg(test)]
+        #[cfg(all(test, signal_fish_repository_tests))]
         pub(in crate::websocket) fn abort(&self) {
             match self {
                 Self::Plain(task) => task.abort(),

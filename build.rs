@@ -1,9 +1,13 @@
 use std::path::Path;
 
-const REPOSITORY_ONLY_TEST_MODULES: [&str; 25] = [
+const REPOSITORY_ONLY_TEST_MODULES: [&str; 31] = [
+    "src/coordination/coordination_tests.rs",
+    "src/coordination/outbound_queue_tests.rs",
     "src/coordination/room_authority_transfer_tests.rs",
+    "src/coordination/room_coordinator_tests.rs",
     "src/coordination/room_ready_commit_tests.rs",
     "src/coordination/room_signal_tests.rs",
+    "src/database/database_tests.rs",
     "src/database/member_mutation_tests.rs",
     "src/database/room_code_tests.rs",
     "src/reconnection_tests.rs",
@@ -23,9 +27,11 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 25] = [
     "src/server/session_policy_tests.rs",
     "src/server/signaling_tests.rs",
     "src/server/spectator_service_tests.rs",
+    "src/websocket/connection_tests.rs",
     "src/websocket/core_rooms_tests.rs",
     "src/websocket/reconnect_partial_write_tests.rs",
     "src/websocket/reconnect_tls_write_tests.rs",
+    "src/websocket/sending_tests.rs",
 ];
 
 fn main() {
