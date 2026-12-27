@@ -392,7 +392,7 @@ impl ClientLifecycle {
         let _ = self.home.set(home);
     }
 
-    #[cfg(all(test, feature = "core-runtimes", unix))]
+    #[cfg(all(test, signal_fish_repository_tests, feature = "core-runtimes", unix))]
     pub(crate) fn home(&self) -> Option<&Arc<crate::websocket::ConnectionHome>> {
         self.home.get()
     }

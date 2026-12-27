@@ -110,13 +110,6 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
             },
         ),
         (
-            "src/coordination/mod.rs",
-            Exemption {
-                reason: "progress deadline loop",
-                test_module_only: true,
-            },
-        ),
-        (
             "src/server.rs",
             Exemption {
                 reason: "test-only unix_now() helper in connect_token_tests mints tokens \
@@ -334,6 +327,11 @@ fn server_src_reads_time_only_through_injectable_or_tokio_seams() {
         // Panics loudly on read failure: a scan that silently skips files is
         // a false-negative factory.
         let content = read_file(path);
+        // Whole-file test modules (repository-only `*_tests.rs`) are wired
+        // behind the gate in their declaring module file.
+        if is_test_gated_module_file(path) {
+            continue;
+        }
         // Module-level `#[cfg(test)]`: the marker's next non-blank line must
         // declare a `mod`. A struct-field attribute (e.g. a test-only field
         // mid-file) does not start the test region.
@@ -558,8 +556,7 @@ fn cfg_test_gated_regions(lines: &[&str]) -> (Vec<bool>, i64) {
 
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        let is_gate_attribute =
-            trimmed == "#[cfg(test)]" || trimmed == "#[cfg(signal_fish_repository_tests)]";
+        let is_gate_attribute = is_repository_test_cfg_attribute(trimmed);
         if is_gate_attribute {
             pending_gate = Some(depth);
         } else if let Some(gate_depth) = pending_gate {
@@ -844,6 +841,15 @@ fn declaring_module_file(path: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
+fn is_repository_test_cfg_attribute(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        "#[cfg(test)]"
+            | "#[cfg(signal_fish_repository_tests)]"
+            | "#[cfg(all(test, signal_fish_repository_tests))]"
+    )
+}
+
 /// True if the file is wired into the crate behind `#[cfg(test)]` /
 /// `#[cfg(signal_fish_repository_tests)]` (the repository-only `*_tests.rs`
 /// modules), so its whole content is test code.
@@ -852,9 +858,8 @@ fn is_test_gated_module_file(path: &Path) -> bool {
         return false;
     };
     let content = read_file(&declaring);
-    let stem = match path.file_stem().and_then(|stem| stem.to_str()) {
-        Some(stem) => stem,
-        None => return false,
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
     };
     let lines: Vec<&str> = content.lines().collect();
     for (index, line) in lines.iter().enumerate() {
@@ -873,8 +878,72 @@ fn is_test_gated_module_file(path: &Path) -> bool {
             if !attr.starts_with("#[") {
                 break;
             }
-            if attr.contains("cfg(test)") || attr.contains("cfg(signal_fish_repository_tests)") {
+            if is_repository_test_cfg_attribute(attr) {
                 return true;
+            }
+        }
+    }
+
+    // A repository-only test module can use `#[path = "..."] mod tests;`
+    // beside the file that declares it (for example `src/websocket/connection.rs`
+    // -> `src/websocket/connection_tests.rs`). Find such a declaration in the
+    // same directory and require its attribute block to carry a test cfg.
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    let Some(target_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if candidate.extension().and_then(|ext| ext.to_str()) != Some("rs") || candidate == path {
+            continue;
+        }
+        let candidate_lines: Vec<String> =
+            read_file(&candidate).lines().map(str::to_owned).collect();
+        for (index, line) in candidate_lines.iter().enumerate() {
+            let trimmed = line.trim();
+            let declares_module = trimmed.ends_with(';')
+                && (trimmed.starts_with("mod ")
+                    || trimmed.starts_with("pub mod ")
+                    || trimmed.starts_with("pub(crate) mod ")
+                    || trimmed.starts_with("pub(super) mod "));
+            if !declares_module {
+                continue;
+            }
+            let mut test_gated = false;
+            let mut attributed_path = None;
+            for attribute in candidate_lines[..index].iter().rev() {
+                let attr = attribute.trim();
+                if !attr.starts_with("#[") {
+                    break;
+                }
+                if is_repository_test_cfg_attribute(attr) {
+                    test_gated = true;
+                }
+                if let Some(rest) = attr.strip_prefix("#[path = \"") {
+                    if let Some(relative) = rest.strip_suffix("\"]") {
+                        attributed_path = Some(relative);
+                    }
+                }
+            }
+            if !test_gated {
+                continue;
+            }
+            if let Some(relative) = attributed_path {
+                if Path::new(relative)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    == Some(target_name)
+                    && candidate
+                        .parent()
+                        .is_some_and(|parent| parent.join(relative) == path)
+                {
+                    return true;
+                }
             }
         }
     }

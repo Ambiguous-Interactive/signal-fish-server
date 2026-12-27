@@ -6,10 +6,16 @@ mod common;
 
 use common::repo_root;
 
-const REPOSITORY_ONLY_TEST_MODULES: [&str; 25] = [
+const PUBLISHED_CRATE_MAX_BYTES: u64 = 1_000_000;
+
+const REPOSITORY_ONLY_TEST_MODULES: [&str; 31] = [
+    "src/coordination/coordination_tests.rs",
+    "src/coordination/outbound_queue_tests.rs",
     "src/coordination/room_authority_transfer_tests.rs",
+    "src/coordination/room_coordinator_tests.rs",
     "src/coordination/room_ready_commit_tests.rs",
     "src/coordination/room_signal_tests.rs",
+    "src/database/database_tests.rs",
     "src/database/member_mutation_tests.rs",
     "src/database/room_code_tests.rs",
     "src/reconnection_tests.rs",
@@ -29,9 +35,11 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 25] = [
     "src/server/session_policy_tests.rs",
     "src/server/signaling_tests.rs",
     "src/server/spectator_service_tests.rs",
+    "src/websocket/connection_tests.rs",
     "src/websocket/core_rooms_tests.rs",
     "src/websocket/reconnect_partial_write_tests.rs",
     "src/websocket/reconnect_tls_write_tests.rs",
+    "src/websocket/sending_tests.rs",
 ];
 
 #[test]
@@ -312,6 +320,26 @@ fn published_crate_contains_only_runtime_sources_and_metadata() {
     assert!(
         warnings.contains("is not included in the published package"),
         "Cargo must explain that repository-only test/benchmark targets are intentionally omitted"
+    );
+
+    let archive = PathBuf::from(package_test_target)
+        .join("package")
+        .join(format!(
+            "{}-{}.crate",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION")
+        ));
+    let archive_size = std::fs::metadata(&archive)
+        .unwrap_or_else(|error| {
+            panic!(
+                "published crate archive {} must exist after packaging: {error}",
+                archive.display()
+            )
+        })
+        .len();
+    assert!(
+        archive_size <= PUBLISHED_CRATE_MAX_BYTES,
+        "published crate archive is {archive_size} bytes, above the {PUBLISHED_CRATE_MAX_BYTES}-byte ceiling; exclude test modules or runtime-unused sources from Cargo.toml"
     );
 
     let packaged_manifest = repo_root()

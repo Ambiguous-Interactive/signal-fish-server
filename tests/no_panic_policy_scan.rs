@@ -1576,7 +1576,7 @@ fn attr_is_test_only(attr: &Attribute) -> bool {
 
 fn cfg_meta_is_test_only(meta: &Meta) -> bool {
     match meta {
-        Meta::Path(path) => path.is_ident("test"),
+        Meta::Path(path) => path.is_ident("test") || path.is_ident("signal_fish_repository_tests"),
         Meta::List(list) if list.path.is_ident("all") => {
             cfg_list_items(list).is_some_and(|items| items.iter().any(cfg_meta_is_test_only))
         }
