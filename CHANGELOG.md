@@ -26,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- MessagePack game data with extra bytes after its first value is no longer converted to JSON. The server refuses the conversion with an `unsupported_format`
+  report, so JSON and MessagePack recipients in one room see the same data. Token-bound binary frames with trailing bytes are also refused (#2204).
 - JSON fallback from a binary MessagePack or JSON payload now refuses payloads deeper than 125 containers, including items hidden by duplicate JSON object members,
   with an `unsupported_format` report. Before, the server could send a converted `GameData` frame that a JSON client rejects at its recursion limit (#2202).
 - The server now refuses a `GameData`, `Signal`, or custom `connection_info` payload that has an object key starting with `$serde_json::private::`, with an `INVALID_INPUT`

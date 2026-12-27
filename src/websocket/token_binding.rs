@@ -1,5 +1,5 @@
 use crate::protocol::raw_relay::{parse_raw_game_data, RawRelayMessage};
-use crate::protocol::{msgpack_depth_within, ClientMessage, ErrorCode, MSGPACK_MAX_NESTING_DEPTH};
+use crate::protocol::{msgpack_scan, ClientMessage, ErrorCode, MSGPACK_MAX_NESTING_DEPTH};
 use crate::security::{
     derive_server_nonce_secret, ActiveTokenBinding, ClientCertificateFingerprint,
     TokenBindingChallenge, TokenBindingError, TokenBindingProof, TokenBoundBinaryFrame,
@@ -248,8 +248,16 @@ pub(super) fn parse_binary_message(
     // values while skipping unknown members. Enforce the 128-level wire
     // contract before decode rather than leaning on the decoder's internal
     // recursion guard.
-    if !msgpack_depth_within(raw, MSGPACK_MAX_NESTING_DEPTH) {
+    let scan = msgpack_scan(raw, MSGPACK_MAX_NESTING_DEPTH);
+    if !scan.within_depth {
         return Err(TokenBindingViolation::MalformedEnvelope);
+    }
+    if scan.has_trailing_bytes(raw.len()) {
+        return Err(TokenBindingViolation::InvalidBinaryEnvelope(
+            rmp_serde::decode::Error::Syntax(
+                "trailing bytes after MessagePack envelope".to_string(),
+            ),
+        ));
     }
     let frame: TokenBoundBinaryFrame =
         rmp_serde::from_slice(raw).map_err(TokenBindingViolation::InvalidBinaryEnvelope)?;
@@ -1046,6 +1054,42 @@ mod tests {
             parse_binary_message(&encoded, &handshake).expect("verify binary envelope"),
             payload
         );
+    }
+
+    /// #2204: a token-bound binary envelope is one complete MessagePack map.
+    /// Bytes after the map must fail closed instead of being ignored while the
+    /// signed payload verifies.
+    #[test]
+    fn token_binding_refuses_binary_envelope_trailing_bytes() {
+        let secret: Arc<[u8]> = Arc::from([4_u8; 32]);
+        let handshake = handshake_with_secret(Arc::clone(&secret), false, None);
+        let payload = vec![0x81, 0xa4, b'd', b'a', b't', b'a', 0x01];
+        let frame = TokenBoundBinaryFrame {
+            token_binding: proof(
+                secret.as_ref(),
+                TOKEN_BINDING_BINARY_DOMAIN,
+                &payload,
+                1,
+                None,
+            ),
+            payload: payload.clone(),
+        };
+        let encoded = rmp_serde::to_vec_named(&frame).expect("encode binary envelope");
+        assert_eq!(
+            parse_binary_message(&encoded, &handshake).expect("valid envelope still verifies"),
+            payload
+        );
+        let mut with_suffix = encoded;
+        with_suffix.push(0x79);
+        let error = parse_binary_message(&with_suffix, &handshake)
+            .expect_err("envelope trailing bytes must fail closed");
+        assert!(matches!(
+            error,
+            TokenBindingViolation::InvalidBinaryEnvelope(_)
+        ));
+        assert_eq!(error.user_message(), "Invalid token-bound binary frame");
+        assert!(error.should_disconnect());
+        assert!(!format!("{error}").contains("trailing bytes after MessagePack"));
     }
 
     /// In non-fingerprint mode, the signed payload must be exactly the
