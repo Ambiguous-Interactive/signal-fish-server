@@ -44,6 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A failed reconnect now keeps the socket's earlier game-data epoch, so a later join cannot reuse an epoch and sequence number that peers already saw (#2172).
 - A repaired panicked join now includes both `epoch` and `seq` in the v3 `PlayerJoined` snapshot, so recipients can follow the joiner's relay tail (#2173).
 - A spectator join that races the shutdown drain now either finishes before the drain starts or returns `SERVER_DRAINING` with no baseline, route, or spectator row left behind (#2174).
+- A refused codec frame from a replaced socket no longer ends the reconnected player's codec stream, so the next valid stream frame still relays (#826).
 
 ## [0.17.0] - 2026-12-20
 

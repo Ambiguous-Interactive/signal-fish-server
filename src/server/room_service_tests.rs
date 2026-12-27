@@ -6279,6 +6279,301 @@ async fn assert_old_game_data_cannot_relay_after_reconnect(library_router: bool)
     )));
 }
 
+/// #826: a refused codec frame from the replaced socket must not clear the
+/// reconnected player's codec stream. Current-socket refusals still clear it.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn stale_codec_refusal_preserves_replacement_stream() {
+    use crate::protocol::compact::{
+        encode_compact_client_frame, CompactClientFrame, CompactCodecSection, CompactDelivery,
+        GameDataCodec, GameDataCodecSet,
+    };
+    use crate::protocol::{GameDataEncoding, ServerMessage};
+
+    let mut fixture = setup_joined_pair_with_reconnection().await;
+    let old_lifecycle = fixture
+        .server
+        .client_lifecycle(&fixture.leaver)
+        .expect("old sender lifecycle");
+    let survivor_profile = NegotiatedProtocol {
+        version: 3,
+        transports: vec![crate::protocol::Transport::Relay],
+        topologies: vec![crate::protocol::Topology::Relay],
+    };
+    fixture
+        .server
+        .set_client_protocol(&fixture.survivor, survivor_profile);
+    fixture
+        .server
+        .set_client_game_data_format(&fixture.survivor, GameDataEncoding::MessagePack);
+    fixture
+        .server
+        .set_client_compact_game_data(&fixture.survivor, true);
+    fixture
+        .server
+        .set_client_game_data_codecs(&fixture.survivor, GameDataCodecSet::all());
+    drain_queued_messages(&mut fixture.leaver_rx);
+    drain_queued_messages(&mut fixture.survivor_rx);
+
+    fixture.server.unregister_client(&fixture.leaver).await;
+    let (replacement, mut replacement_rx) =
+        register_client(&fixture.server, "127.0.0.1:48106".parse().unwrap()).await;
+    fixture.server.set_client_protocol(
+        &replacement,
+        NegotiatedProtocol {
+            version: 3,
+            transports: vec![crate::protocol::Transport::Relay],
+            topologies: vec![crate::protocol::Topology::Relay],
+        },
+    );
+    fixture
+        .server
+        .set_client_game_data_format(&replacement, GameDataEncoding::MessagePack);
+    fixture
+        .server
+        .set_client_compact_game_data(&replacement, true);
+    fixture
+        .server
+        .set_client_game_data_codecs(&replacement, GameDataCodecSet::all());
+    assert!(
+        fixture
+            .server
+            .handle_reconnect(
+                &replacement,
+                &fixture.leaver,
+                &fixture.room_id,
+                &fixture.reconnect_token,
+            )
+            .await
+    );
+    let baseline = drain_queued_messages(&mut replacement_rx);
+    assert!(
+        baseline
+            .iter()
+            .any(|message| matches!(message.as_ref(), ServerMessage::Reconnected(_))),
+        "reconnect baseline: {baseline:?}"
+    );
+    drain_queued_messages(&mut fixture.survivor_rx);
+    let current_lifecycle = fixture
+        .server
+        .client_lifecycle(&fixture.leaver)
+        .expect("replacement lifecycle");
+    assert!(
+        !Arc::ptr_eq(&old_lifecycle, &current_lifecycle),
+        "reconnect installs a new lifecycle"
+    );
+    assert_eq!(
+        fixture
+            .server
+            .connection_manager
+            .game_data_codecs(&fixture.leaver),
+        GameDataCodecSet::all(),
+        "the replacement negotiated codecs"
+    );
+    let highest = fixture
+        .server
+        .connection_manager
+        .highest_room_index(&fixture.room_id)
+        .expect("the room issued a member index");
+
+    let encode_codec_frame = |encoding: GameDataEncoding,
+                              section: CompactCodecSection,
+                              payload: &[u8]|
+     -> bytes::Bytes {
+        let mut wire = Vec::new();
+        encode_compact_client_frame(
+            &CompactClientFrame::Broadcast {
+                encoding,
+                delivery: CompactDelivery::Reliable,
+                codec: Some(section),
+                payload,
+            },
+            &mut wire,
+        )
+        .expect("compact codec frame encodes");
+        bytes::Bytes::from(wire)
+    };
+    let assert_relay = |receiver: &mut mpsc::Receiver<Arc<ServerMessage>>,
+                        payload: &'static [u8],
+                        context: &str| {
+        let messages = drain_queued_messages(receiver);
+        assert_eq!(
+            messages.len(),
+            1,
+            "{context}: unexpected recipient messages: {messages:?}"
+        );
+        match messages[0].as_ref() {
+            ServerMessage::GameDataBinary {
+                from_player,
+                payload: actual,
+                codec: Some(_),
+                ..
+            } => {
+                assert_eq!(*from_player, fixture.leaver, "{context}: sender");
+                assert_eq!(
+                    actual.as_ref(),
+                    payload,
+                    "{context}: codec body must relay unchanged"
+                );
+            }
+            other => panic!("{context}: expected a codec relay, got {other:?}"),
+        }
+    };
+    let assert_no_error = |receiver: &mut mpsc::Receiver<Arc<ServerMessage>>, context: &str| {
+        let messages = drain_queued_messages(receiver);
+        assert!(
+            messages.is_empty(),
+            "{context}: unexpected sender messages: {messages:?}"
+        );
+    };
+
+    let reset = CompactCodecSection::reset(GameDataCodec::ZstdStream, highest);
+    fixture
+        .server
+        .handle_compact_game_data_frame_from_lifecycle(
+            &fixture.leaver,
+            encode_codec_frame(GameDataEncoding::MessagePack, reset, b"reset"),
+            Arc::clone(&current_lifecycle),
+        )
+        .await;
+    assert_relay(&mut fixture.survivor_rx, b"reset", "current reset");
+    assert_no_error(&mut replacement_rx, "current reset");
+
+    // Refused compact codec frames from the previous socket must not end the
+    // replacement's stream. The decode and format checks both refuse before
+    // the binary handler's source check.
+    let stale_refusals: [(&str, &str, bytes::Bytes, &'static [u8]); 2] = [
+        (
+            "stale malformed refusal",
+            "follow-on after a stale malformed refusal",
+            bytes::Bytes::from_static(&[0x84, 0x40, 0x01]),
+            b"after-malformed",
+        ),
+        (
+            "stale format refusal",
+            "follow-on after a stale format refusal",
+            encode_codec_frame(
+                GameDataEncoding::Json,
+                CompactCodecSection::new(GameDataCodec::ZstdStream),
+                b"mismatched",
+            ),
+            b"after-mismatch",
+        ),
+    ];
+    for (refusal_context, follow_context, stale_wire, payload) in stale_refusals {
+        fixture
+            .server
+            .handle_compact_game_data_frame_from_lifecycle(
+                &fixture.leaver,
+                stale_wire,
+                Arc::clone(&old_lifecycle),
+            )
+            .await;
+        assert_no_error(&mut replacement_rx, refusal_context);
+        assert!(drain_queued_messages(&mut fixture.survivor_rx).is_empty());
+        fixture
+            .server
+            .handle_compact_game_data_frame_from_lifecycle(
+                &fixture.leaver,
+                encode_codec_frame(
+                    GameDataEncoding::MessagePack,
+                    CompactCodecSection::new(GameDataCodec::ZstdStream),
+                    payload,
+                ),
+                Arc::clone(&current_lifecycle),
+            )
+            .await;
+        assert_relay(&mut fixture.survivor_rx, payload, follow_context);
+        assert_no_error(&mut replacement_rx, follow_context);
+    }
+
+    // A stale oversized codec frame is dropped by the binary handler's source
+    // check before its payload cap. It must not end the replacement's stream.
+    let oversized_body = vec![0x5a; fixture.server.config().max_message_size + 1];
+    fixture
+        .server
+        .handle_compact_game_data_frame_from_lifecycle(
+            &fixture.leaver,
+            encode_codec_frame(
+                GameDataEncoding::MessagePack,
+                CompactCodecSection::new(GameDataCodec::ZstdStream),
+                &oversized_body,
+            ),
+            Arc::clone(&old_lifecycle),
+        )
+        .await;
+    assert_no_error(&mut replacement_rx, "stale oversized refusal");
+    assert!(drain_queued_messages(&mut fixture.survivor_rx).is_empty());
+    fixture
+        .server
+        .handle_compact_game_data_frame_from_lifecycle(
+            &fixture.leaver,
+            encode_codec_frame(
+                GameDataEncoding::MessagePack,
+                CompactCodecSection::new(GameDataCodec::ZstdStream),
+                b"after-oversized",
+            ),
+            Arc::clone(&current_lifecycle),
+        )
+        .await;
+    assert_relay(
+        &mut fixture.survivor_rx,
+        b"after-oversized",
+        "follow-on after a stale oversized frame",
+    );
+    assert_no_error(
+        &mut replacement_rx,
+        "follow-on after a stale oversized frame",
+    );
+
+    // Control: the same malformed frame from the current socket must still
+    // end its stream and require a reset before the next follow-on relays.
+    fixture
+        .server
+        .handle_compact_game_data_frame_from_lifecycle(
+            &fixture.leaver,
+            bytes::Bytes::from_static(&[0x84, 0x40, 0x01]),
+            Arc::clone(&current_lifecycle),
+        )
+        .await;
+    let refusal = drain_queued_messages(&mut replacement_rx);
+    assert!(
+        refusal.iter().any(|message| matches!(
+            message.as_ref(),
+            ServerMessage::Error {
+                error_code: Some(ErrorCode::InvalidInput),
+                ..
+            }
+        )),
+        "current refusal must reach the current socket: {refusal:?}"
+    );
+    assert!(drain_queued_messages(&mut fixture.survivor_rx).is_empty());
+    fixture
+        .server
+        .handle_compact_game_data_frame_from_lifecycle(
+            &fixture.leaver,
+            encode_codec_frame(
+                GameDataEncoding::MessagePack,
+                CompactCodecSection::new(GameDataCodec::ZstdStream),
+                b"after-current-refusal",
+            ),
+            Arc::clone(&current_lifecycle),
+        )
+        .await;
+    let refusal = drain_queued_messages(&mut replacement_rx);
+    assert!(
+        refusal.iter().any(|message| matches!(
+            message.as_ref(),
+            ServerMessage::Error {
+                message,
+                error_code: Some(ErrorCode::InvalidInput),
+            } if message.contains("reset")
+        )),
+        "current refusal must require a reset: {refusal:?}"
+    );
+    assert!(drain_queued_messages(&mut fixture.survivor_rx).is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn disconnect_queued_during_leave_does_not_arm_a_reconnect() {

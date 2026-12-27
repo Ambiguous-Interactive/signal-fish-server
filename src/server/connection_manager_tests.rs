@@ -3903,7 +3903,17 @@ async fn codec_stream_lives_for_one_incarnation() {
         .expect("a follow-on frame stamps");
     assert_eq!(relay.stream_basis, Some(1));
 
-    manager.end_codec_stream(&a);
+    let stale_lifecycle = Arc::new(ClientLifecycle::new(a));
+    manager.end_codec_stream(&a, Some(&stale_lifecycle));
+    assert_eq!(
+        manager.check_codec_frame(&a, &room, follow),
+        Ok(()),
+        "a stale source lifecycle must not end the current stream"
+    );
+    let current_lifecycle = manager
+        .client_lifecycle(&a)
+        .expect("current lifecycle exists");
+    manager.end_codec_stream(&a, Some(&current_lifecycle));
     assert_eq!(
         manager.check_codec_frame(&a, &room, follow),
         Err(CodecRefusal::StreamNotStarted(GameDataCodec::ZstdStream))

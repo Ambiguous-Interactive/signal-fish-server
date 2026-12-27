@@ -1612,12 +1612,19 @@ impl ConnectionManager {
         })
     }
 
-    /// End `player_id`'s codec stream (#2057): its next stateful frame must
-    /// be a reset. The server calls this when it refuses a codec frame, so a
-    /// recipient never gets a stream frame after a gap in the stream.
-    pub(super) fn end_codec_stream(&self, player_id: &PlayerId) {
+    /// End `player_id`'s codec stream (#2057) when the source lifecycle still
+    /// owns the ID. A refusal from a replaced socket must not end the
+    /// replacement connection's stream (#826). `None` is the lifecycle-free
+    /// library entry.
+    pub(super) fn end_codec_stream(
+        &self,
+        player_id: &PlayerId,
+        source_lifecycle: Option<&Arc<ClientLifecycle>>,
+    ) {
         if let Some(mut client) = self.clients.get_mut(player_id) {
-            client.codecs.stream = None;
+            if source_lifecycle.is_none_or(|source| Arc::ptr_eq(&client.lifecycle, source)) {
+                client.codecs.stream = None;
+            }
         }
     }
 

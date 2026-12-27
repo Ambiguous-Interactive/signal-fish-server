@@ -658,7 +658,8 @@ impl EnhancedGameServer {
         };
         if let Some(message) = refusal {
             if has_codec {
-                self.connection_manager.end_codec_stream(player_id);
+                self.connection_manager
+                    .end_codec_stream(player_id, Some(&source_lifecycle));
             }
             tracing::debug!(%player_id, %message, "Refused compact game data frame");
             let _ = self
@@ -837,14 +838,16 @@ impl EnhancedGameServer {
         delivery: CompactDelivery,
         codec: Option<CompactCodecSection>,
     ) {
-        // Every refused codec frame ends the sender's codec stream (#2057).
-        let end_codec_stream = || {
-            if codec.is_some() {
-                self.connection_manager.end_codec_stream(player_id);
-            }
-        };
         let source_lifecycle =
             source_lifecycle.or_else(|| self.connection_manager.client_lifecycle(player_id));
+        // Every refused codec frame ends the sender's codec stream (#2057),
+        // only while that source socket still owns the ID (#826).
+        let end_codec_stream = || {
+            if codec.is_some() {
+                self.connection_manager
+                    .end_codec_stream(player_id, source_lifecycle.as_ref());
+            }
+        };
         let source_close = source_lifecycle.as_ref().and_then(|lifecycle| {
             self.connection_manager
                 .close_signal_for_lifecycle(player_id, lifecycle)
