@@ -1448,6 +1448,7 @@ impl ConnectionManager {
 
     /// Set the next compact sender index of `room_id`, for exhaustion tests.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(super) fn set_next_sender_index_for_test(&self, room_id: RoomId, next: u64) {
         self.sender_indexes.entry(room_id).or_default().next = next;
     }
@@ -1661,6 +1662,7 @@ impl ConnectionManager {
 
     /// The number of owner entries `room_id` holds, for leak tests.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(super) fn sender_index_owner_count(&self, room_id: &RoomId) -> usize {
         self.sender_indexes
             .get(room_id)
@@ -2242,6 +2244,7 @@ impl ConnectionManager {
     /// and then leak a duplicate stamp into the old room. `None` cancels that
     /// stale relay without consuming a sequence number.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub fn next_relay_stamp_in_room(
         &self,
         player_id: &PlayerId,
@@ -2395,6 +2398,7 @@ impl ConnectionManager {
     /// Production metadata reads must use [`Self::current_relay_stamp_in_room`]
     /// so an epoch cannot be projected across a concurrent room transition.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub fn game_data_epoch(&self, player_id: &PlayerId) -> Option<u32> {
         self.clients
             .get(player_id)
@@ -2467,6 +2471,7 @@ impl ConnectionManager {
     /// Current and prior membership generation for the player, for tests that
     /// pin advance/rollback symmetry of the delivery state.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) fn delivery_generation_for_test(
         &self,
         player_id: &PlayerId,
@@ -2834,6 +2839,7 @@ impl ConnectionManager {
     }
 
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub fn remove_client(&self, player_id: &PlayerId) -> Option<ClientConnection> {
         // Test fixtures use this convenience to simulate a complete departure;
         // honor the production ordering invariant by clearing membership (and
@@ -3050,6 +3056,6 @@ impl ConnectionManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 #[path = "connection_manager_tests.rs"]
 mod tests;

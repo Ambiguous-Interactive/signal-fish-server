@@ -1163,10 +1163,12 @@ impl InMemoryRoomOperationCoordinator {
 mod tests {
     use super::*;
 
+    #[cfg(signal_fish_repository_tests)]
     mod authority_transfer_tests {
         include!("room_authority_transfer_tests.rs");
     }
 
+    #[cfg(signal_fish_repository_tests)]
     mod ready_commit_tests {
         include!("room_ready_commit_tests.rs");
     }
@@ -2084,6 +2086,7 @@ mod tests {
         }
 
         /// Return completed broadcasts in their publication order.
+        #[cfg(signal_fish_repository_tests)]
         async fn broadcasts(&self) -> Vec<BroadcastEvent> {
             self.broadcasts.lock().await.clone()
         }

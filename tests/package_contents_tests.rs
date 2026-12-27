@@ -6,17 +6,63 @@ mod common;
 
 use common::repo_root;
 
-const REPOSITORY_ONLY_TEST_MODULES: [&str; 9] = [
+const REPOSITORY_ONLY_TEST_MODULES: [&str; 25] = [
+    "src/coordination/room_authority_transfer_tests.rs",
+    "src/coordination/room_ready_commit_tests.rs",
+    "src/coordination/room_signal_tests.rs",
     "src/database/member_mutation_tests.rs",
+    "src/database/room_code_tests.rs",
+    "src/reconnection_tests.rs",
+    "src/security/lean_tls_tests.rs",
     "src/server/app_admission_tests.rs",
+    "src/server/authority_tests.rs",
+    "src/server/connection_manager_tests.rs",
+    "src/server/dashboard_cache_tests.rs",
     "src/server/game_data_tests.rs",
+    "src/server/maintenance_admission_tests.rs",
     "src/server/message_coordinator_tests.rs",
     "src/server/message_router_tests.rs",
+    "src/server/moderation_tests.rs",
     "src/server/ready_state_tests.rs",
+    "src/server/reconnection_replay_tests.rs",
     "src/server/room_service_tests.rs",
     "src/server/session_policy_tests.rs",
     "src/server/signaling_tests.rs",
+    "src/server/spectator_service_tests.rs",
+    "src/websocket/core_rooms_tests.rs",
+    "src/websocket/reconnect_partial_write_tests.rs",
+    "src/websocket/reconnect_tls_write_tests.rs",
 ];
+
+#[test]
+fn repository_only_test_module_inventory_matches_tracked_test_modules() {
+    let tracked = command_stdout("git", &["ls-files", "src"])
+        .lines()
+        .filter(|path| {
+            path.ends_with("_tests.rs") || path.ends_with("_test.rs") || path.ends_with("/tests.rs")
+        })
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    let inventoried = REPOSITORY_ONLY_TEST_MODULES
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect::<BTreeSet<_>>();
+    let missing = tracked
+        .difference(&inventoried)
+        .cloned()
+        .collect::<Vec<_>>();
+    let unexpected = inventoried
+        .difference(&tracked)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    assert!(
+        missing.is_empty() && unexpected.is_empty(),
+        "standalone repository test module inventory drifted from tracked src files\n\
+         missing from REPOSITORY_ONLY_TEST_MODULES: {missing:#?}\n\
+         listed but not a tracked test module: {unexpected:#?}"
+    );
+}
 
 fn command_output(program: &str, args: &[&str]) -> Output {
     let output = Command::new(program)

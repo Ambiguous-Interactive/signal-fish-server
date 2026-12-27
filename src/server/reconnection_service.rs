@@ -2776,6 +2776,6 @@ impl EnhancedGameServer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 #[path = "reconnection_replay_tests.rs"]
 mod replay_budget_tests;

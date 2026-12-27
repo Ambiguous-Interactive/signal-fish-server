@@ -50,3 +50,24 @@ async fn canceled_signal_admission_releases_lane_without_stranding_mutation() {
     drop(sequencer.lock(room).await);
     assert!(sequencer.lanes.lock().unwrap().is_empty());
 }
+
+impl RoomEventMutationGuard {
+    pub(crate) fn mutation_attempt_count_for_test(&self) -> usize {
+        self.lease
+            ._lane
+            .mutation_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_for_mutation_attempt_after_for_test(&self, attempts: usize) {
+        loop {
+            let notification = self.lease._lane.mutation_attempt_notify.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if self.mutation_attempt_count_for_test() > attempts {
+                return;
+            }
+            notification.await;
+        }
+    }
+}

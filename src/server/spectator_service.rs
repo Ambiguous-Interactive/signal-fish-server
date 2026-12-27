@@ -1,7 +1,7 @@
 use super::signaling::sorted_routed_player_ids;
 use std::collections::HashMap;
 use std::future::Future;
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -85,16 +85,16 @@ pub(crate) struct SpectatorService {
     shutdown_drain_rx: watch::Receiver<bool>,
     /// Dev-only panic-injection slot for the owned spectator join transaction
     /// (mirrors `EnhancedGameServer::owned_room_operation_panic`).
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     join_panic_point: Arc<AtomicU8>,
     /// Dev-only panic-injection slot for the owned spectator detach
     /// transaction (same discipline as [`Self::join_panic_point`]).
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     detach_panic_point: Arc<AtomicU8>,
 }
 
 /// Where an injected owned-transaction panic fires (test-only).
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpectatorJoinPanicPoint {
     /// Fires inside the `Ok(true)` arm of the durable spectator admission,
@@ -108,7 +108,7 @@ pub(crate) enum SpectatorJoinPanicPoint {
 }
 
 /// Where an injected owned-detach panic fires (test-only).
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpectatorDetachPanicPoint {
     /// Fires after the durable spectator removal committed, BEFORE the local
@@ -191,9 +191,9 @@ impl SpectatorService {
             shutdown_drain_timing,
             shutdown_drain_commit_gate,
             shutdown_drain_rx,
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             join_panic_point: Arc::new(AtomicU8::new(0)),
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             detach_panic_point: Arc::new(AtomicU8::new(0)),
         }
     }
@@ -683,7 +683,7 @@ impl SpectatorService {
                         Some(ErrorCode::ServerDraining),
                     ));
                 }
-                #[cfg(test)]
+                #[cfg(all(test, signal_fish_repository_tests))]
                 self.trigger_spectator_join_panic_for_test(
                     SpectatorJoinPanicPoint::JoinAfterDurableAdmission,
                 );
@@ -699,7 +699,7 @@ impl SpectatorService {
                 *pending_rollback
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((room.id, true));
-                #[cfg(test)]
+                #[cfg(all(test, signal_fish_repository_tests))]
                 self.trigger_spectator_join_panic_for_test(
                     SpectatorJoinPanicPoint::JoinAfterGenerationAdvance,
                 );
@@ -985,6 +985,7 @@ impl SpectatorService {
     }
 
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) async fn leave(&self, player_id: &PlayerId) -> Result<(), SpectatorError> {
         self.leave_operation_from_lifecycle(player_id, None, None)
             .await
@@ -1394,7 +1395,7 @@ impl SpectatorService {
         let mut delivery = None;
         let mut publication_completed = false;
         let local_completion = std::panic::AssertUnwindSafe(async {
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             self.trigger_spectator_detach_panic_for_test(
                 SpectatorDetachPanicPoint::DetachAfterDurableRemove,
             );
@@ -1410,7 +1411,7 @@ impl SpectatorService {
                 None => true,
             };
             self.spectator_rooms.remove(player_id);
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             self.trigger_spectator_detach_panic_for_test(
                 SpectatorDetachPanicPoint::DetachAfterLocalCompletion,
             );
@@ -1649,6 +1650,6 @@ impl SpectatorService {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 #[path = "spectator_service_tests.rs"]
 mod tests;

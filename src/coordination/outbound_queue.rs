@@ -1395,6 +1395,7 @@ impl OutboundSender {
     /// sender-half view for the scrape-time queue-depth/age gauges.
     /// Observability only; never a deadline input.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) fn depth_and_oldest(&self) -> (usize, Option<Instant>) {
         self.shared.depth_and_oldest()
     }
@@ -1412,12 +1413,14 @@ impl OutboundSender {
 
     /// Observe the next scrape before it waits for queue state.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) fn sample_started_for_test(&self, started: std::sync::mpsc::Sender<()>) {
         *self.shared.sample_started.lock().unwrap() = Some(started);
     }
 
     /// Keep queue state held while a test drives independent registry work.
     #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) fn with_state_locked_for_test(&self, action: impl FnOnce()) {
         let _state = self.shared.state();
         action();

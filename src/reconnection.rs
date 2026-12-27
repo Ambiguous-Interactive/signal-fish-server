@@ -1757,6 +1757,6 @@ fn reconnection_identity_matches(expected: Option<&str>, provided: Option<&str>)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 #[path = "reconnection_tests.rs"]
 mod tests;

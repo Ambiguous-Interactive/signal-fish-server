@@ -3662,6 +3662,7 @@ async fn handle_socket_supervised(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(signal_fish_repository_tests)]
     include!("reconnect_partial_write_tests.rs");
 
     use super::*;
