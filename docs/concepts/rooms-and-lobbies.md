@@ -194,8 +194,9 @@ capability; see [Authority](authority.md#moderation-powers)):
 
 ### Bans
 
-`BanPlayer { player_id }` evicts a seated member exactly like a kick (close code `4007`, no reconnection) **and** records the id on the room's ban list. While the room lives, the
-banned id cannot rejoin as a player or a spectator (`BANNED`). `UnbanPlayer { player_id }` lifts a ban (idempotent).
+`BanPlayer { player_id }` evicts a live seat like a kick (close code `4007`) **and** records the id on the room's ban list. While the room lives, the banned id cannot rejoin as a
+player or a spectator (`BANNED`). A pending reconnect record stays claimable, but reconnect is refused with `BANNED` until `UnbanPlayer { player_id }` lifts the ban (idempotent); an
+unban inside the reconnect window lets the same token restore the seat.
 
 Bans are room-scoped and in-memory: they expire when the room dies and never extend across rooms or instances. They protect one room's community for one room's lifetime -- use
 app-level (tenant) controls for anything broader.

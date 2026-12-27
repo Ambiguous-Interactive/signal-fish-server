@@ -163,8 +163,9 @@ The authority holds a set of moderation operations (v3 only, via the `room_opera
 - **`KickPlayer`** removes a seated player from the room — or tombstones this room's pending reconnection record. The target's connection closes with close code `4007` (`kicked`)
   unless the target is live in another room, the remaining members see the usual `PlayerLeft` roster delta, and the kicked seat is never reconnectable. Use it to evict a disruptive
   player instead of waiting for them to leave.
-- **`BanPlayer`** evicts exactly like `KickPlayer` **and** records the player id on the room's ban list: while the room lives, the banned id cannot rejoin it as a player or a
-  spectator (`BANNED`). **`UnbanPlayer`** lifts a ban (idempotent). Bans are room-scoped and in-memory: they expire when the room dies, and no cross-room or cross-instance effect
+- **`BanPlayer`** evicts a live seat like `KickPlayer` **and** records the player id on the room's ban list: while the room lives, the banned id cannot rejoin it as a player or a
+  spectator (`BANNED`). A pending reconnection record stays claimable, but reconnect is refused with `BANNED` while the ban lives; `UnbanPlayer` inside the window lets the same token
+  restore the seat. **`UnbanPlayer`** lifts a ban (idempotent). Bans are room-scoped and in-memory: they expire when the room dies, and no cross-room or cross-instance effect
   exists.
 - **`RegenerateRoomCode`** replaces the room code with a fresh one. Existing members stay connected; the old code stops resolving immediately. Use it when an invite code leaks: the
   room survives, and only holders of the new code can send new joiners. The rotation result (`RoomCodeRegenerated`) is delivered only to the authority, who shares the new code with

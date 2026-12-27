@@ -257,8 +257,8 @@ impl EnhancedGameServer {
             return;
         };
         if matches!(eviction, PlayerEviction::Ban) {
-            // One room gate covers the ban, the reconnect tombstone, and
-            // removal. A failed ban write must leave the target in place.
+            // One room gate covers the ban, the eviction, and any kick
+            // tombstone. A failed ban write must leave the target in place.
             if let Err(error) = self.database.set_room_ban(&room_id, &target_id, true).await {
                 tracing::error!(
                     %authority_id, %target_id, %room_id, %error,
@@ -281,6 +281,7 @@ impl EnhancedGameServer {
             &target_id,
             room_id,
             target_seated_in_row,
+            eviction,
             room_event_guard,
         )
         .await;
@@ -1587,8 +1588,9 @@ impl EnhancedGameServer {
         }
         // A disconnect with reconnection enabled removes the durable member
         // and arms a pending record; from the room's perspective that seat is
-        // still held until the window closes. Evicting such a seat tombstones
-        // the record instead of removing an already-absent row.
+        // still held until the window closes. Evicting such a seat removes
+        // no absent row: a kick tombstones the record, while a ban keeps it
+        // claimable and refuses it through the room ban list.
         let target_seated_in_row = room.player.is_some();
         if !target_seated_in_row {
             let pending_record_room = match &self.reconnection_manager {
@@ -1615,14 +1617,15 @@ impl EnhancedGameServer {
     ///
     /// Callers have validated authority and target membership via
     /// [`Self::resolve_kick_style_target`] and still hold the authority
-    /// lifecycle guard and any live target guard. The server tombstones a
-    /// pending record for this room before durable removal. A target still
-    /// routed in this room receives a
-    /// best-effort farewell and the `4007 kicked` close, and the seat is
-    /// removed through the ordinary departure machinery. A target whose live
-    /// route is in another room — a seated route or a spectator session —
-    /// means this room's row is stale residue or a tombstoned record: its
-    /// live membership, the reconnection credential for its actual room, its
+    /// lifecycle guard and any live target guard. A kick tombstones this
+    /// room's pending record before durable removal; a ban keeps the record
+    /// claimable because its ban list already refuses reconnection until an
+    /// unban. A target still routed in this room receives a best-effort
+    /// farewell and the `4007 kicked` close, and the seat is removed through
+    /// the ordinary departure machinery. A target whose live route is in
+    /// another room — a seated route or a spectator session — means this
+    /// room's row is stale residue or a pending/tombstoned record: its live
+    /// membership, the reconnection credential for its actual room, its
     /// farewell, and its connection are untouched (issue #396).
     async fn evict_member_by_authority(
         self: &Arc<Self>,
@@ -1630,6 +1633,7 @@ impl EnhancedGameServer {
         target_id: &PlayerId,
         room_id: RoomId,
         target_seated_in_row: bool,
+        eviction: PlayerEviction,
         room_event_guard: RoomEventMutationGuard,
     ) {
         // The target's live route decides what this eviction removes: a
@@ -1640,12 +1644,17 @@ impl EnhancedGameServer {
         // its farewell, credential, and close all belong to the room it is
         // actually in (issue #396).
 
-        // Reconnect checks the tombstone under this same room gate. It
-        // either restored before admission (and we hold the new target
-        // lifecycle), or it will see the tombstone before restoring.
-        if let Some(manager) = &self.reconnection_manager {
-            if manager.pending_reconnection_room(target_id).await == Some(room_id) {
-                manager.mark_reconnection_kicked(target_id).await;
+        // A kick tombstones the pending record under this same room gate, so
+        // reconnect either restored before admission (and we hold the new
+        // target lifecycle) or sees the tombstone before restoring. A ban
+        // keeps the record claimable: its durable ban write and this eviction
+        // share the room gate, and the reconnect restore refuses a banned
+        // record with BANNED while a mid-window unban still honors the token.
+        if matches!(eviction, PlayerEviction::Kick) {
+            if let Some(manager) = &self.reconnection_manager {
+                if manager.pending_reconnection_room(target_id).await == Some(room_id) {
+                    manager.mark_reconnection_kicked(target_id).await;
+                }
             }
         }
 
@@ -1721,10 +1730,10 @@ impl EnhancedGameServer {
             // so the honest `PlayerLeft` is suppressed and peers reconcile
             // the roster from their next baseline (the same degradation
             // class as the leave path's no-watermark branch).
-            // The removal and the tombstone above are serialized against an
-            // in-flight claim through the room mutation gate: a claim that
+            // The removal and any kick tombstone above are serialized against
+            // an in-flight claim through the room mutation gate: a claim that
             // restores after this gate re-reads the room, finds no seat, and
-            // observes the tombstone.
+            // observes the kick tombstone or the room ban list.
             match self
                 .database
                 .remove_player_from_room(&room_id, target_id)
@@ -1736,8 +1745,8 @@ impl EnhancedGameServer {
                 }
                 Err(error) => {
                     // Keep the seat in the durable-detach backlog like the
-                    // leave path's storage-error branch; the tombstone still
-                    // blocks every claim.
+                    // leave path's storage-error branch; the kick tombstone
+                    // or room ban list still blocks every claim.
                     tracing::error!(
                         %target_id,
                         %room_id,
