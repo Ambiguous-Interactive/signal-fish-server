@@ -386,6 +386,124 @@ fn binary_json_fallback_respects_the_text_relay_payload_depth() {
     assert!(json_payload_depth_within(br#"{"s":"\"[[[["}"#, 1));
 }
 
+/// #2204: MessagePack-to-JSON fallback accepts only one complete MessagePack
+/// value. Trailing bytes must refuse the conversion with the existing
+/// `unsupported_format` path, never silently drop the suffix for JSON
+/// recipients while MessagePack recipients get the full payload.
+#[test]
+fn binary_json_fallback_refuses_message_pack_trailing_bytes() {
+    let valid = rmp_serde::to_vec_named(&serde_json::json!({"x": 1}))
+        .expect("encode valid MessagePack fixture");
+    let mut value_with_suffix = valid.clone();
+    value_with_suffix.push(0x79);
+    let scalar_with_suffix = vec![0x79; 150];
+
+    assert_eq!(
+        decode_binary_to_json(GameDataEncoding::MessagePack, &valid)
+            .expect("one complete MessagePack value still converts"),
+        serde_json::json!({"x": 1})
+    );
+    for payload in [&value_with_suffix, &scalar_with_suffix] {
+        let error = decode_binary_to_json(GameDataEncoding::MessagePack, payload)
+            .expect_err("MessagePack trailing bytes must refuse conversion");
+        assert!(
+            error.contains("trailing bytes"),
+            "refusal must name trailing bytes: {error}"
+        );
+    }
+
+    let trailing_message = ServerMessage::GameDataBinary {
+        from_player: player_a(),
+        encoding: GameDataEncoding::MessagePack,
+        payload: Bytes::from(value_with_suffix),
+        seq: Some(1),
+        epoch: Some(1),
+        class: None,
+        key: None,
+        sender_index: None,
+        codec: None,
+    };
+    for supports_v3 in [false, true] {
+        let preflight = preflight_binary_fallback(&trailing_message, GameDataEncoding::Json, None);
+        assert!(
+            matches!(
+                preflight,
+                BinaryFallbackPreflight::Undeliverable(ref reason) if reason.contains("trailing bytes")
+            ),
+            "legacy fallback preflight must refuse trailing bytes"
+        );
+        for preflight in [
+            BinaryFallbackPreflight::NotNeeded,
+            preflight_binary_fallback(&trailing_message, GameDataEncoding::Json, None),
+        ] {
+            let result = materialize_game_data_frame(
+                &trailing_message,
+                supports_v3,
+                GameDataEncoding::Json,
+                preflight,
+                None,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(GameDataMaterializationError::Undeliverable(ref reason))
+                        if reason.contains("trailing bytes")
+                ),
+                "legacy fallback frame must refuse trailing bytes"
+            );
+        }
+    }
+
+    let cached = RelayFrameCache::for_message(&trailing_message).expect("binary fallback cache");
+    for relay_cache in [None, Some(&cached)] {
+        let preflight =
+            preflight_binary_fallback(&trailing_message, GameDataEncoding::Json, relay_cache);
+        assert!(
+            matches!(
+                preflight,
+                BinaryFallbackPreflight::Undeliverable(ref reason) if reason.contains("trailing bytes")
+            ),
+            "cached and uncached preflight must refuse trailing bytes"
+        );
+    }
+    assert!(
+        matches!(
+            cached.decoded_fallback.get(),
+            Some(Err(reason)) if reason.contains("trailing bytes")
+        ),
+        "the shared fallback cache must retain the refusal"
+    );
+
+    let compact = compact_binary_message(
+        GameDataEncoding::MessagePack,
+        trailing_message_payload(),
+        Some(crate::protocol::DeliveryClass::Latest),
+        Some(7),
+    );
+    for preflight in [
+        BinaryFallbackPreflight::NotNeeded,
+        preflight_binary_fallback(&compact, GameDataEncoding::Json, None),
+    ] {
+        let result =
+            materialize_compact_game_data_frame(&compact, GameDataEncoding::Json, preflight, None);
+        assert!(
+            matches!(
+                result,
+                Err(GameDataMaterializationError::Undeliverable(ref reason))
+                    if reason.contains("trailing bytes")
+            ),
+            "compact fallback frame must refuse trailing bytes"
+        );
+    }
+}
+
+fn trailing_message_payload() -> Vec<u8> {
+    let mut payload = rmp_serde::to_vec_named(&serde_json::json!({"x": 1}))
+        .expect("encode valid MessagePack fixture");
+    payload.push(0x79);
+    payload
+}
+
 const PLAYER_A_STR: &str = "00112233-4455-6677-8899-aabbccddeeff";
 
 fn player_a() -> Uuid {

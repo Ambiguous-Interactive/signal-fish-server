@@ -10,7 +10,7 @@ use crate::protocol::compact::{
 use crate::protocol::raw_relay::PAYLOAD_MAX_DEPTH;
 use crate::protocol::relay_value::RelayValue;
 use crate::protocol::{
-    msgpack_depth_within, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
+    msgpack_scan, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
     ServerMessage, SpectatorInfo,
 };
 use crate::server::EnhancedGameServer;
@@ -3521,10 +3521,16 @@ fn decode_binary_to_json(
             // GameData envelope uses two of serde_json's 128-container limit.
             // rmp-serde 1.3 carries only an internal 1024-level guard; the
             // payload budget stays independent of that implementation detail.
-            if !msgpack_depth_within(payload, max_depth) {
+            let scan = msgpack_scan(payload, max_depth);
+            if !scan.within_depth {
                 return Err(format!(
                     "MessagePack nesting exceeds the {PAYLOAD_MAX_DEPTH}-level decode limit"
                 ));
+            }
+            if scan.has_trailing_bytes(payload.len()) {
+                return Err(
+                    "MessagePack payload has trailing bytes after the first value".to_string(),
+                );
             }
             from_slice(payload)
                 .map(|RelayValue(value)| value)

@@ -112,14 +112,34 @@ pub fn decode_v3_binary_game_data(wire: &[u8]) -> Result<V3BinaryGameDataFrame, 
 /// levels.
 pub const MSGPACK_MAX_NESTING_DEPTH: usize = 128;
 
-/// Check MessagePack nesting with an explicit stack, not recursion.
+/// Structural scan of a MessagePack payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MessagePackScan {
+    /// True when every container in the payload stays within the limit.
+    pub(crate) within_depth: bool,
+    /// Byte offset just after the first complete value, when one is readable.
+    /// `None` means the payload is empty, truncated, or malformed before any
+    /// value completes.
+    pub(crate) first_value_end: Option<usize>,
+}
+
+impl MessagePackScan {
+    /// True when a complete first value is followed by any bytes.
+    pub(crate) const fn has_trailing_bytes(self, payload_len: usize) -> bool {
+        match self.first_value_end {
+            Some(value_end) => value_end < payload_len,
+            None => false,
+        }
+    }
+}
+
+/// Scan MessagePack structure with an explicit stack, not recursion.
 ///
-/// Returns `true` when the payload stays within `limit` container levels.
-/// Depth is judged wherever the structure is readable; any byte-level
-/// truncation or malformed marker also returns `true`: this scanner only
-/// answers the depth question, and the real decoder owns every other error,
-/// so the caller never reports a shallower error than the decoder would.
-pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
+/// The scanner tracks both the container depth and the end of the first
+/// complete value. Byte-level truncation and malformed markers do not count as
+/// depth violations: the decoder owns those errors, and callers only use the
+/// value end after seeing a complete first value.
+pub(crate) fn msgpack_scan(payload: &[u8], limit: usize) -> MessagePackScan {
     // Fixed-size sibling stack: its capacity IS the enforced limit, so the
     // walk never allocates. The conversion path runs per relay in mixed
     // rooms, and the #558 allocation ceilings count every operation and byte
@@ -128,6 +148,28 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
     let mut open = [0u32; MSGPACK_MAX_NESTING_DEPTH];
     let mut depth = 0usize;
     let mut cursor = payload;
+    let payload_len = payload.len();
+    let mut first_value_end = None;
+
+    // A byte-level truncation or malformed marker is the decoder's error.
+    macro_rules! malformed {
+        () => {
+            return MessagePackScan {
+                within_depth: true,
+                first_value_end,
+            };
+        };
+    }
+
+    // Exceeding the container limit ends the scan before any recursive decode.
+    macro_rules! too_deep {
+        () => {
+            return MessagePackScan {
+                within_depth: false,
+                first_value_end,
+            };
+        };
+    }
 
     // Consume one sibling slot at the current depth, closing any containers
     // that just ran out of elements.
@@ -148,11 +190,11 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
         };
     }
 
-    // Enter one container level. `false` means the payload exceeds the limit.
+    // Enter one container level. A depth violation ends the scan.
     macro_rules! enter_container {
         ($siblings:expr) => {{
             if depth >= limit {
-                return false;
+                too_deep!();
             }
             match open.get_mut(depth) {
                 Some(slot) => {
@@ -163,7 +205,9 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
                     *slot = u32::try_from($siblings).unwrap_or(u32::MAX);
                     depth = depth.saturating_add(1);
                 }
-                None => return false,
+                None => {
+                    too_deep!();
+                }
             }
         }};
     }
@@ -199,7 +243,7 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
             0xde | 0xdf => {
                 let size = if marker == 0xde { 2 } else { 4 };
                 let Some((entries, tail)) = read_len(rest, size) else {
-                    return true;
+                    malformed!();
                 };
                 enter_container!(entries.saturating_mul(2));
                 tail
@@ -212,7 +256,7 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
             0xdc | 0xdd => {
                 let size = if marker == 0xdc { 2 } else { 4 };
                 let Some((count, tail)) = read_len(rest, size) else {
-                    return true;
+                    malformed!();
                 };
                 enter_container!(count);
                 tail
@@ -220,7 +264,7 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
             // fixstr / str8 / str16 / str32: opaque bytes, never containers.
             0xa0..=0xbf => {
                 let Some(tail) = skip_bytes(rest, u64::from(marker & 0x1f)) else {
-                    return true;
+                    malformed!();
                 };
                 tail
             }
@@ -231,10 +275,10 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
                     _ => 4,
                 };
                 let Some((len, tail)) = read_len(rest, size) else {
-                    return true;
+                    malformed!();
                 };
                 let Some(skipped) = skip_bytes(tail, len) else {
-                    return true;
+                    malformed!();
                 };
                 skipped
             }
@@ -246,10 +290,10 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
                     _ => 4,
                 };
                 let Some((len, tail)) = read_len(rest, size) else {
-                    return true;
+                    malformed!();
                 };
                 let Some(skipped) = skip_bytes(tail, len) else {
-                    return true;
+                    malformed!();
                 };
                 skipped
             }
@@ -261,13 +305,13 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
                     _ => 4,
                 };
                 let Some((len, tail)) = read_len(rest, size) else {
-                    return true;
+                    malformed!();
                 };
                 let Some(total) = len.checked_add(1) else {
-                    return true;
+                    malformed!();
                 };
                 let Some(skipped) = skip_bytes(tail, total) else {
-                    return true;
+                    malformed!();
                 };
                 skipped
             }
@@ -281,10 +325,10 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
                     _ => 16,
                 };
                 let Some(total) = size.checked_add(1) else {
-                    return true;
+                    malformed!();
                 };
                 let Some(skipped) = skip_bytes(rest, total) else {
-                    return true;
+                    malformed!();
                 };
                 skipped
             }
@@ -292,7 +336,7 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
             0xca | 0xcb => {
                 let size = if marker == 0xca { 4 } else { 8 };
                 let Some((_, tail)) = rest.split_at_checked(size) else {
-                    return true;
+                    malformed!();
                 };
                 tail
             }
@@ -305,7 +349,7 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
                     _ => 8,
                 };
                 let Some((_, tail)) = rest.split_at_checked(size) else {
-                    return true;
+                    malformed!();
                 };
                 tail
             }
@@ -313,8 +357,35 @@ pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
             // with no payload bytes.
             _ => rest,
         };
+        // Close containers whose last element just completed. Once the first
+        // root value closes, remember where it ended so callers can refuse
+        // trailing bytes instead of letting a decoder ignore them.
+        while depth > 0 {
+            let top = open.get(depth.saturating_sub(1)).copied().unwrap_or(0);
+            if top != 0 {
+                break;
+            }
+            depth = depth.saturating_sub(1);
+        }
+        if first_value_end.is_none() && depth == 0 {
+            first_value_end = Some(payload_len.saturating_sub(cursor.len()));
+        }
     }
-    true
+    MessagePackScan {
+        within_depth: true,
+        first_value_end,
+    }
+}
+
+/// Check MessagePack nesting with an explicit stack, not recursion.
+///
+/// Returns `true` when the payload stays within `limit` container levels.
+/// Depth is judged wherever the structure is readable; any byte-level
+/// truncation or malformed marker also returns `true`: this scanner only
+/// answers the depth question, and the real decoder owns every other error,
+/// so the caller never reports a shallower error than the decoder would.
+pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
+    msgpack_scan(payload, limit).within_depth
 }
 
 fn read_string<'a>(remaining: &mut &'a [u8], field: &str) -> Result<&'a str, String> {
@@ -469,6 +540,85 @@ mod tests {
             &chain(MSGPACK_MAX_NESTING_DEPTH + 1)[..MSGPACK_MAX_NESTING_DEPTH + 1],
             MSGPACK_MAX_NESTING_DEPTH
         ));
+    }
+
+    #[test]
+    fn scan_reports_the_end_of_one_complete_value() {
+        let named = rmp_serde::to_vec_named(&serde_json::json!({
+            "nested": [1, 2.5, "text", true, null, {"k": [3]}],
+        }))
+        .expect("encode MessagePack map");
+        let wires: [(&str, Vec<u8>, usize); 16] = [
+            ("nil", vec![0xc0], 1),
+            ("positive fixint", vec![0x79], 1),
+            ("negative fixint", vec![0xff], 1),
+            ("empty array", vec![0x90], 1),
+            ("empty map", vec![0x80], 1),
+            ("nested arrays", vec![0x92, 0x90, 0x91, 0xc0], 4),
+            ("array16", vec![0xdc, 0x00, 0x02, 0x01, 0x02], 5),
+            ("map16", vec![0xde, 0x00, 0x01, 0xa1, b'k', 0x01], 6),
+            ("fixstr", vec![0xa1, b'a'], 2),
+            ("str8", vec![0xd9, 0x01, b'a'], 3),
+            ("bin8", vec![0xc4, 0x02, 0x00, 0x01], 4),
+            ("fixext1", vec![0xd4, 0x00, 0xff], 3),
+            ("ext8", vec![0xc7, 0x01, 0x00, 0xff], 4),
+            ("float64", vec![0xcb, 0, 0, 0, 0, 0, 0, 0, 0], 9),
+            ("uint8", vec![0xcc, 0x01], 2),
+            ("named MessagePack map", named.clone(), named.len()),
+        ];
+        for (name, wire, expected_end) in wires {
+            let scan = msgpack_scan(&wire, MSGPACK_MAX_NESTING_DEPTH);
+            assert!(scan.within_depth, "{name}: within depth");
+            assert_eq!(
+                scan.first_value_end,
+                Some(expected_end),
+                "{name}: value end"
+            );
+            assert!(
+                !scan.has_trailing_bytes(wire.len()),
+                "{name}: no trailing bytes"
+            );
+
+            let mut trailing = wire.clone();
+            trailing.push(0x79);
+            let scan = msgpack_scan(&trailing, MSGPACK_MAX_NESTING_DEPTH);
+            assert_eq!(
+                scan.first_value_end,
+                Some(expected_end),
+                "{name}: end stays before trailing bytes"
+            );
+            assert!(
+                scan.has_trailing_bytes(trailing.len()),
+                "{name}: trailing byte is detected"
+            );
+
+            let mut truncated_tail = wire.clone();
+            truncated_tail.push(0x91);
+            let scan = msgpack_scan(&truncated_tail, MSGPACK_MAX_NESTING_DEPTH);
+            assert!(
+                scan.has_trailing_bytes(truncated_tail.len()),
+                "{name}: trailing truncated value still counts as trailing bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_has_no_value_end_for_empty_or_malformed_input() {
+        let malformed: [(&str, Vec<u8>); 7] = [
+            ("empty", Vec::new()),
+            ("truncated array", vec![0x91]),
+            ("truncated map entry", vec![0x81, 0xa1, b'k']),
+            ("truncated string", vec![0xa2, b'a']),
+            ("truncated bin", vec![0xc4, 0x02, 0x00]),
+            ("truncated ext", vec![0xc7, 0x02, 0x00, 0x00]),
+            ("truncated float", vec![0xca, 0x00]),
+        ];
+        for (name, wire) in malformed {
+            let scan = msgpack_scan(&wire, MSGPACK_MAX_NESTING_DEPTH);
+            assert!(scan.within_depth, "{name}: malformed input is not deep");
+            assert_eq!(scan.first_value_end, None, "{name}: no complete value");
+            assert!(!scan.has_trailing_bytes(wire.len()), "{name}");
+        }
     }
 
     /// A canonical five-field envelope: bin-marked 16-byte UUID, string
