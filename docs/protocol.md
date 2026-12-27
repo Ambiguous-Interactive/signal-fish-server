@@ -930,11 +930,12 @@ A token-bound client appends the compact tag to a codec frame too. The tag cover
 - A frame with X = 1 from a connection without the capability. The error text is the same as before codecs: `compact frame header has the reserved bit set`.
 - A codec byte with a reserved bit set, a reserved codec id, or a codec that the connection did not negotiate.
 - A reset of `zstd`, or `zstd_stream` on a frame that is not a reliable broadcast.
-- A `zstd_stream` frame that is not a reset when the sender has no stream. A sender has no stream at the start of each incarnation and after each refused codec frame.
+- A `zstd_stream` frame that is not a reset when the sender has no stream. A sender has no stream at the start of each incarnation and after each refused codec frame from that connection.
 - A reset `basis` above the highest index that the room has issued.
 - An addressed codec frame to a target that did not negotiate the codec.
 
-Each refused codec frame ends the sender's stream. Its next `zstd_stream` frame must be a reset.
+Each refused codec frame from the current socket ends its stream. Its next `zstd_stream` frame must be a reset. A refused frame from a replaced socket does not end the
+replacement socket's stream.
 
 **Room indexes.** The sender indexes of compact frames are also the room indexes of the codec barrier. A codec spectator takes the next value of the same room counter when it
 joins. A codec recipient reads each member's room index, codec ids and format:
@@ -983,8 +984,8 @@ room index. Reset with a basis at or above `by`.
   compressed body can be larger than its input, and a `zstd_stream` body cannot be dropped once it is encoded: the encoder state has moved on. So check before you encode. Use
   `zstd_stream`, or build a batch, only when the decoded size is at most `limit - (limit / 256 + 128)`. When that value is not positive, use neither. Send any other payload
   with `zstd` when its body is smaller than the payload, else without a codec. A `zstd` body has no state: when it is above the limit, the payload is too, and the server
-  refuses the frame with `MESSAGE_TOO_LARGE` as it does without codecs. The server ends the sender's stream at each refused codec frame, so a refused `zstd_stream` frame loses
-  its payload and makes the sender's next stream frame a reset.
+  refuses the frame with `MESSAGE_TOO_LARGE` as it does without codecs. The server ends the sender's stream at each refused codec frame from the current socket, so a refused
+  `zstd_stream` frame loses its payload and makes the sender's next stream frame a reset.
 - **Stream recovery.** Start a recovery for a sender on a failed `zstd_stream` body from it, and on an `unsupported_format` `DeliveryReport` gap from it while you hold its
   `zstd_stream` decoder state. Such a gap can hide a stream frame, and a later stream frame can depend on it. The other gap reasons (`latest_superseded`, `latest_dropped_full`,
   `volatile_dropped`) cover only `latest` and `volatile` frames, which never use `zstd_stream`, so they start no recovery. In a recovery, drop the sender's decoder state, ignore
