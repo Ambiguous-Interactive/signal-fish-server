@@ -7,10 +7,11 @@ use crate::protocol::compact::{
     encode_compact_server_frame, CompactCodecRelay, CompactCodecSection, CompactDelivery,
     CompactServerFrame,
 };
+use crate::protocol::raw_relay::PAYLOAD_MAX_DEPTH;
 use crate::protocol::relay_value::RelayValue;
 use crate::protocol::{
     msgpack_depth_within, ErrorCode, GameDataEncoding, PlayerId, PlayerInfo, RoomOperationResult,
-    ServerMessage, SpectatorInfo, MSGPACK_MAX_NESTING_DEPTH,
+    ServerMessage, SpectatorInfo,
 };
 use crate::server::EnhancedGameServer;
 use axum::extract::ws::{Message, WebSocket};
@@ -3512,24 +3513,34 @@ fn decode_binary_to_json(
     encoding: GameDataEncoding,
     payload: &[u8],
 ) -> Result<serde_json::Value, String> {
+    let max_depth = usize::from(PAYLOAD_MAX_DEPTH);
     match encoding {
         GameDataEncoding::MessagePack => {
-            // Enforce the wire's nesting contract before any recursive
-            // decode. rmp-serde 1.3 carries only an internal 1024-level
-            // guard; the 128-level wire budget stays independent of that
-            // implementation detail and matches serde_json's JSON limit.
-            if !msgpack_depth_within(payload, MSGPACK_MAX_NESTING_DEPTH) {
+            // Enforce the JSON fallback payload depth before any recursive
+            // decode. The text relay allows 125 container levels because the
+            // GameData envelope uses two of serde_json's 128-container limit.
+            // rmp-serde 1.3 carries only an internal 1024-level guard; the
+            // payload budget stays independent of that implementation detail.
+            if !msgpack_depth_within(payload, max_depth) {
                 return Err(format!(
-                    "MessagePack nesting exceeds the {MSGPACK_MAX_NESTING_DEPTH}-level decode limit"
+                    "MessagePack nesting exceeds the {PAYLOAD_MAX_DEPTH}-level decode limit"
                 ));
             }
             from_slice(payload)
                 .map(|RelayValue(value)| value)
                 .map_err(|err| err.to_string())
         }
-        GameDataEncoding::Json => serde_json::from_slice(payload)
-            .map(|RelayValue(value)| value)
-            .map_err(|err| err.to_string()),
+        GameDataEncoding::Json => {
+            let value: serde_json::Value = serde_json::from_slice(payload)
+                .map(|RelayValue(value)| value)
+                .map_err(|err| err.to_string())?;
+            if !json_value_depth_within(&value, max_depth) {
+                return Err(format!(
+                    "JSON nesting exceeds the {PAYLOAD_MAX_DEPTH}-level decode limit"
+                ));
+            }
+            Ok(value)
+        }
         // Opaque byte-oriented encodings (rkyv, protobuf) cannot be converted
         // to JSON without their schema. Cross-format delivery reports these as
         // `unsupported_format` gaps instead of guessing a lossy shape.
@@ -3539,6 +3550,25 @@ fn decode_binary_to_json(
             encoding.as_wire_str()
         )),
     }
+}
+
+/// True when `value` nests at most `limit` JSON containers.
+fn json_value_depth_within(value: &serde_json::Value, limit: usize) -> bool {
+    fn check(value: &serde_json::Value, depth: usize, limit: usize) -> bool {
+        match value {
+            serde_json::Value::Array(items) => {
+                depth < limit && items.iter().all(|item| check(item, depth + 1, limit))
+            }
+            serde_json::Value::Object(members) => {
+                depth < limit && members.values().all(|item| check(item, depth + 1, limit))
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => true,
+        }
+    }
+    check(value, 0, limit)
 }
 
 #[cfg(all(test, signal_fish_repository_tests))]

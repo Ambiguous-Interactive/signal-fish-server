@@ -1,7 +1,7 @@
 use super::*;
 use crate::protocol::{
-    decode_v3_binary_game_data, msgpack_depth_within, ConnectionInfo, LobbyState, PlayerInfo,
-    ReconnectedPayload, ReplayStatus, RoomId, ServerMessage, SpectatorInfo, SpectatorJoinedPayload,
+    decode_v3_binary_game_data, ConnectionInfo, LobbyState, PlayerInfo, ReconnectedPayload,
+    ReplayStatus, RoomId, ServerMessage, SpectatorInfo, SpectatorJoinedPayload,
     V3BinaryGameDataFrame as DecodedV3BinaryGameDataFrame,
 };
 use jiff::Timestamp;
@@ -272,30 +272,111 @@ fn binary_conversion_refuses_raw_value_keys_at_every_position() {
     }
 }
 
-/// The limit is exact and ours, not the decoder's: a chain at the boundary
-/// decodes to a `Value`, one deeper is refused by the guard alone.
+/// #2202: binary-to-JSON conversion uses the text relay payload depth (125
+/// containers inside the two-container `GameData` envelope), so every emitted
+/// JSON frame stays inside serde_json's 128-container recursion limit.
 #[test]
-fn message_pack_depth_limit_is_exact() {
-    let chain = |levels: usize| {
+fn binary_json_fallback_respects_the_text_relay_payload_depth() {
+    const PAYLOAD_DEPTH: usize = 125;
+    let msgpack_chain = |levels: usize| {
         let mut wire = vec![0x91u8; levels];
         wire.push(0xc0);
         wire
     };
-    let at_limit = chain(MSGPACK_MAX_NESTING_DEPTH);
-    assert!(msgpack_depth_within(&at_limit, MSGPACK_MAX_NESTING_DEPTH));
-    let decoded = decode_binary_to_json(GameDataEncoding::MessagePack, &at_limit)
-        .expect("a boundary-depth tree stays decodable");
+    let json_chain =
+        |levels: usize| format!("{}null{}", "[".repeat(levels), "]".repeat(levels)).into_bytes();
     let mut expected = serde_json::Value::Null;
-    for _ in 0..MSGPACK_MAX_NESTING_DEPTH {
+    for _ in 0..PAYLOAD_DEPTH {
         expected = serde_json::Value::Array(vec![expected]);
     }
-    assert_eq!(decoded, expected);
 
-    let over_limit = chain(MSGPACK_MAX_NESTING_DEPTH + 1);
-    assert!(!msgpack_depth_within(
-        &over_limit,
-        MSGPACK_MAX_NESTING_DEPTH
-    ));
+    for (encoding, at_limit, over_limit) in [
+        (
+            GameDataEncoding::MessagePack,
+            msgpack_chain(PAYLOAD_DEPTH),
+            msgpack_chain(PAYLOAD_DEPTH + 1),
+        ),
+        (
+            GameDataEncoding::Json,
+            json_chain(PAYLOAD_DEPTH),
+            json_chain(PAYLOAD_DEPTH + 1),
+        ),
+    ] {
+        let decoded = decode_binary_to_json(encoding, &at_limit)
+            .unwrap_or_else(|error| panic!("{encoding:?} boundary refused: {error}"));
+        assert_eq!(decoded, expected, "{encoding:?} boundary");
+
+        let recipient_format = match encoding {
+            GameDataEncoding::MessagePack => GameDataEncoding::Json,
+            _ => GameDataEncoding::MessagePack,
+        };
+        let message = ServerMessage::GameDataBinary {
+            from_player: player_a(),
+            encoding,
+            payload: Bytes::from(at_limit),
+            seq: Some(1),
+            epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
+            codec: None,
+        };
+        let frame = materialize_game_data_frame(
+            &message,
+            true,
+            recipient_format,
+            BinaryFallbackPreflight::NotNeeded,
+            None,
+        )
+        .expect("boundary fallback materializes");
+        let wire = text_of(&frame);
+        let parsed: ServerMessage = serde_json::from_str(wire)
+            .unwrap_or_else(|error| panic!("{encoding:?} fallback frame did not parse: {error}"));
+        assert!(matches!(parsed, ServerMessage::GameData { .. }));
+
+        let error = decode_binary_to_json(encoding, &over_limit)
+            .expect_err("a payload one container past the JSON relay depth must refuse");
+        assert!(
+            error.contains("125"),
+            "{encoding:?} refusal must name the 125-level limit: {error}"
+        );
+
+        let message = ServerMessage::GameDataBinary {
+            from_player: player_a(),
+            encoding,
+            payload: Bytes::from(over_limit),
+            seq: Some(1),
+            epoch: Some(1),
+            class: None,
+            key: None,
+            sender_index: None,
+            codec: None,
+        };
+        let preflight = preflight_binary_fallback(&message, recipient_format, None);
+        assert!(
+            matches!(
+                preflight,
+                BinaryFallbackPreflight::Undeliverable(reason) if reason.contains("125")
+            ),
+            "{encoding:?} over-limit preflight did not return an Undeliverable naming 125"
+        );
+    }
+
+    let wrap = |value: serde_json::Value, object: bool| match object {
+        true => serde_json::Value::Object(serde_json::Map::from_iter([("k".to_string(), value)])),
+        false => serde_json::Value::Array(vec![value]),
+    };
+    for object in [false, true] {
+        let mut value = serde_json::Value::Null;
+        for _ in 0..PAYLOAD_DEPTH {
+            value = wrap(value, object);
+        }
+        assert!(json_value_depth_within(&value, PAYLOAD_DEPTH));
+        assert!(!json_value_depth_within(
+            &wrap(value, object),
+            PAYLOAD_DEPTH
+        ));
+    }
 }
 
 const PLAYER_A_STR: &str = "00112233-4455-6677-8899-aabbccddeeff";

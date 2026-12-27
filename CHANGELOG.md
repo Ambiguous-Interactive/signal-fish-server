@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- JSON fallback from a binary MessagePack or JSON payload now refuses payloads deeper than 125 containers with an `unsupported_format` report. Before, the server could
+  send a converted `GameData` frame that a JSON client rejects at its recursion limit (#2202).
 - The server now refuses a `GameData`, `Signal`, or custom `connection_info` payload that has an object key starting with `$serde_json::private::`, with an `INVALID_INPUT`
   error. Before, a Rust client that turns on serde_json's `raw_value` feature could read the text of such a key as embedded JSON, and get a value that the sender did not send.
   A MessagePack payload with such a key still reaches MessagePack recipients unchanged, and a JSON recipient gets an `unsupported_format` gap (#1960).
