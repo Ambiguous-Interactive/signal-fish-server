@@ -1581,6 +1581,38 @@ impl EnhancedGameServer {
         }
     }
 
+    /// Send one failed leave reply: a correlated room-operation result or a
+    /// legacy top-level error. A closing source socket gets no reply.
+    async fn send_leave_failure(
+        &self,
+        player_id: &PlayerId,
+        operation_id: Option<crate::protocol::RoomOperationId>,
+        source_close: Option<&ConnectionCloseSignal>,
+        message: &str,
+        error_code: ErrorCode,
+    ) {
+        if source_close.is_some_and(|close| close.requested_reason().is_some()) {
+            return;
+        }
+        if let Some(operation_id) = operation_id {
+            let _ = self
+                .send_room_operation_failure_to_player(
+                    player_id,
+                    operation_id,
+                    message,
+                    Some(error_code),
+                )
+                .await;
+        } else if let Some(close) = source_close {
+            self.send_error_to_player_on_socket(player_id, close, message.to_string(), error_code)
+                .await;
+        } else {
+            let _ = self
+                .send_error_to_player(player_id, message.to_string(), Some(error_code))
+                .await;
+        }
+    }
+
     async fn leave_room_owned(
         self: Arc<Self>,
         player_id: PlayerId,
@@ -1734,17 +1766,15 @@ impl EnhancedGameServer {
                     .map(|progress| progress.room_id)
                     .or(self.get_client_room(player_id).await)
                 else {
-                    if let Some(operation_id) = operation_id.filter(|_| {
-                        source_close.is_none_or(|close| close.requested_reason().is_none())
-                    }) {
-                        let _ = self
-                            .send_room_operation_failure_to_player(
-                                player_id,
-                                operation_id,
-                                "Not currently in a room",
-                                Some(crate::protocol::ErrorCode::NotInRoom),
-                            )
-                            .await;
+                    if notify_player {
+                        self.send_leave_failure(
+                            player_id,
+                            operation_id,
+                            source_close,
+                            "Not currently in a room",
+                            crate::protocol::ErrorCode::NotInRoom,
+                        )
+                        .await;
                     }
                     return;
                 };
@@ -1811,16 +1841,14 @@ impl EnhancedGameServer {
                     // role when the durable outcome is unknown.
                     tracing::error!(%player_id, %room_id, error = %e, "Failed to remove player from room");
                     drop(room_event_guard);
-                    if let Some(operation_id) = operation_id {
-                        let _ = self
-                            .send_room_operation_failure_to_player(
-                                player_id,
-                                operation_id,
-                                "Failed to leave room",
-                                Some(crate::protocol::ErrorCode::StorageError),
-                            )
-                            .await;
-                    }
+                    self.send_leave_failure(
+                        player_id,
+                        operation_id,
+                        refresh_source_close,
+                        "Failed to leave room",
+                        crate::protocol::ErrorCode::StorageError,
+                    )
+                    .await;
                     return;
                 }
 
