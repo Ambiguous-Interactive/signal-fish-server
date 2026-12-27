@@ -3534,7 +3534,7 @@ fn decode_binary_to_json(
             let value: serde_json::Value = serde_json::from_slice(payload)
                 .map(|RelayValue(value)| value)
                 .map_err(|err| err.to_string())?;
-            if !json_value_depth_within(&value, max_depth) {
+            if !json_payload_depth_within(payload, max_depth) {
                 return Err(format!(
                     "JSON nesting exceeds the {PAYLOAD_MAX_DEPTH}-level decode limit"
                 ));
@@ -3552,23 +3552,40 @@ fn decode_binary_to_json(
     }
 }
 
-/// True when `value` nests at most `limit` JSON containers.
-fn json_value_depth_within(value: &serde_json::Value, limit: usize) -> bool {
-    fn check(value: &serde_json::Value, depth: usize, limit: usize) -> bool {
-        match value {
-            serde_json::Value::Array(items) => {
-                depth < limit && items.iter().all(|item| check(item, depth + 1, limit))
+/// True when a valid JSON payload nests at most `limit` containers.
+///
+/// The caller parses the payload first, so this scan can count the raw
+/// structure without a second decode. It reads the bytes instead of the
+/// decoded value because duplicate object members are overwritten in the
+/// value and could otherwise hide a deep member.
+fn json_payload_depth_within(payload: &[u8], limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in payload {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
             }
-            serde_json::Value::Object(members) => {
-                depth < limit && members.values().all(|item| check(item, depth + 1, limit))
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > limit {
+                    return false;
+                }
             }
-            serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::String(_) => true,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
         }
     }
-    check(value, 0, limit)
+    true
 }
 
 #[cfg(all(test, signal_fish_repository_tests))]

@@ -362,21 +362,28 @@ fn binary_json_fallback_respects_the_text_relay_payload_depth() {
         );
     }
 
-    let wrap = |value: serde_json::Value, object: bool| match object {
-        true => serde_json::Value::Object(serde_json::Map::from_iter([("k".to_string(), value)])),
-        false => serde_json::Value::Array(vec![value]),
-    };
-    for object in [false, true] {
-        let mut value = serde_json::Value::Null;
-        for _ in 0..PAYLOAD_DEPTH {
-            value = wrap(value, object);
-        }
-        assert!(json_value_depth_within(&value, PAYLOAD_DEPTH));
-        assert!(!json_value_depth_within(
-            &wrap(value, object),
-            PAYLOAD_DEPTH
-        ));
-    }
+    // A duplicate member must not hide an over-limit value after the value
+    // map keeps only the last member.
+    let hidden = format!(
+        "{{\"k\":{},\"k\":0}}",
+        String::from_utf8(json_chain(PAYLOAD_DEPTH)).expect("JSON chain is UTF-8")
+    );
+    let error = decode_binary_to_json(GameDataEncoding::Json, hidden.as_bytes())
+        .expect_err("a duplicate member must not hide an over-limit depth");
+    assert!(error.contains("125"), "{error}");
+
+    // Raw scanning counts objects and arrays and ignores brackets in strings.
+    let object_chain =
+        |levels: usize| format!("{}null{}", "{\"k\":".repeat(levels), "}".repeat(levels));
+    assert!(json_payload_depth_within(
+        object_chain(PAYLOAD_DEPTH).as_bytes(),
+        PAYLOAD_DEPTH
+    ));
+    assert!(!json_payload_depth_within(
+        object_chain(PAYLOAD_DEPTH + 1).as_bytes(),
+        PAYLOAD_DEPTH
+    ));
+    assert!(json_payload_depth_within(br#"{"s":"\"[[[["}"#, 1));
 }
 
 const PLAYER_A_STR: &str = "00112233-4455-6677-8899-aabbccddeeff";
