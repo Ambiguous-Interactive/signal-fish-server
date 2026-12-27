@@ -1109,7 +1109,7 @@ the close frame keeps `4007`. The server uses the standard RFC 6455 `1000`, `100
 | `4004` | `idle_timeout` | No inbound frame was observed strictly before the `websocket.idle_timeout_secs` deadline |
 | `4005` | `room_inactive` | The assigned room exceeded `server.inactive_room_timeout` and was deleted; the client must join or create a new room |
 | `4006` | `inbound_rate_limited` | The connection exhausted its per-window inbound error-reply budget (`rate_limit.max_inbound_error_replies`). Every polite per-frame reply charges the budget: an `Error`, `RoomJoinFailed`, `SpectatorJoinFailed`, or `ReconnectionFailed` refusal, an `AuthenticationError` handshake refusal, an `AuthorityResponse` denial or internal-error reply, a room-operation or moderation failure envelope, or the `Pong` answering an application `Ping`. This includes failure replies to admitted frames (a storage error, for example). Admitted and answered traffic carries its own per-kind budgets and never counts, and neither does the recipient-side undeliverable-format advisory (coalesced to at most one notice per sending player per second). Reconnect and stay within the budget |
-| `4007` | `kicked` | The room's authority removed this member via the `KickPlayer` room operation; the seat is removed or the pending reconnection record tombstoned, and reconnection is not offered. Join again with a valid room code |
+| `4007` | `kicked` | The room's authority removed this member via the `KickPlayer` or `BanPlayer` room operation; the live seat is removed, and a kick tombstones the pending reconnection record. Join again with a valid room code |
 | `1000` | `unregistered` | Normal closure (leave, replaced connection, ordinary teardown) |
 | `1009` | `outbound_message_too_large` | A complete encoded server application message exceeded the advertised outbound payload limit; no prefix of that message was written |
 | `1011` | `admission_failed` | An internal failure stopped connection admission before an identity reached the socket handler; open a new connection |
@@ -1721,10 +1721,11 @@ The moderation operations are authority-only (v3 only):
   close before admitting the write. An admitted change can finish during disconnect. The result `RoomAccessUpdated { requires_password }` goes to the original socket. After
   reconnect, the authority can send a new operation if it still wants the change.
 - `BanPlayer` names a seated `player_id` or the holder of this room's pending reconnection record. The server records the id on the room's in-memory ban list and evicts the target
-  as it does for `KickPlayer`. The banned id cannot rejoin as a player or spectator while the room lives. A tombstoned reconnect record is refused with `KICKED`. A claimable record
-  for a banned id is refused with `BANNED` and can be used after an unban within the reconnect window. If the server detects or requests closure of the authority's WebSocket while
-  the ban waits for admission, it cancels the ban. An admitted ban still completes and the remaining members receive the departure when the server removes a seated member. The
-  requester receives `PlayerBanned` on success if it stays connected.
+  as it does for `KickPlayer`. The banned id cannot rejoin as a player or spectator while the room lives. A `BanPlayer` eviction keeps a pending reconnect record claimable: reconnect
+  while banned is refused with `BANNED` without consuming the token, and an unban within the reconnect window lets the same token restore the seat. A record already tombstoned by an
+  earlier `KickPlayer` is still refused with `KICKED`. If the server detects or requests closure of the authority's WebSocket while the ban waits for admission, it cancels the ban.
+  An admitted ban still completes and the remaining members receive the departure when the server removes a seated member. The requester receives `PlayerBanned` on success if it
+  stays connected.
 - `UnbanPlayer` lifts a room ban (idempotent). The server cancels the unban if it detects or requests WebSocket closure before admitting the write. An admitted write can complete
   during disconnect. The requester receives `PlayerUnbanned` if the result reaches the original socket. After reconnect, the authority can send a new unban if it still wants to
   lift the ban.

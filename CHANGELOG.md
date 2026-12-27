@@ -48,6 +48,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A refused codec frame from a replaced socket no longer ends the reconnected player's codec stream, so the next valid stream frame still relays (#826).
 - Legacy `LeaveRoom` now answers `Error` with `NOT_IN_ROOM` when the connection is not in a room, and `STORAGE_ERROR` when the stored leave fails,
   instead of sending no reply. The correlated form keeps its `OperationFailed` result (#2198).
+- `BanPlayer` on a disconnected seat keeps its reconnect token claimable: reconnect answers `BANNED` while banned, and `UnbanPlayer` inside the window restores the seat (#2199).
 
 ## [0.17.0] - 2026-12-20
 

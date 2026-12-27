@@ -188,7 +188,7 @@ F379 records the scope and negative controls.
 | `JoinAsSpectator` | A10, A14 | Same spectator admission transaction; correlated result |
 | `LeaveSpectator` | A10, A14 | Same spectator departure transaction; correlated result |
 | `KickPlayer` | A05, A09, A15 | Authority check, target lifecycle, reconnect tombstone, close |
-| `BanPlayer` | A05, A09, A15 | Authority check, target lifecycle, reconnect tombstone, ban perimeter, close |
+| `BanPlayer` | A05, A09, A15 | Authority check, target lifecycle, claimable pending record, ban perimeter, close |
 | `UnbanPlayer` | A09 | Authority check, room-scoped ban removal, correlated result |
 | `RegenerateRoomCode` | A07, A09 | Admission serialization, authorization, uncertain response recovery |
 | `SetRoomAccess` | A07, A09 | Admission serialization, authorization, uncertain response recovery |
@@ -19865,7 +19865,7 @@ All three controls pass on Linux ARM64 (Nextest `0246d9bc`). The real socket
 reconnects the authority, retains the target in the roster, and receives no
 replayed departure for it. The target can still exchange messages with the
 server. The open-source control observes a departure before the correlated
-ban result for a live target and a tombstone for a pending target.
+ban result for a live target and a kept claimable record for a pending target.
 
 The first candidate still held the source lifecycle while a failed ban
 write waited for reply routing (Nextest `27d47953`). The refusal now lets

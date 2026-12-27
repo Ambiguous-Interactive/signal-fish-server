@@ -1883,9 +1883,9 @@ async fn kick_and_ban_refuse_a_spectator_target() {
 /// eviction of a pending-record holder must not reach into another room.
 /// The holder's live spectator session in a different room is a live
 /// membership elsewhere — it receives neither the farewell nor the `4007`
-/// close; only the record (tombstoned) and, for a ban, the room A ban bit
-/// are removed. Red-first: `get_client_room` saw only seated routes, so the
-/// close fired on the unrelated spectator socket.
+/// close; a kick tombstones the record, while a ban keeps it claimable and
+/// records the room A ban bit. Red-first: `get_client_room` saw only seated
+/// routes, so the close fired on the unrelated spectator socket.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn evicting_a_record_holder_leaves_their_other_room_spectator_session_alive() {
@@ -1996,15 +1996,39 @@ async fn evicting_a_record_holder_leaves_their_other_room_spectator_session_aliv
             "{operation}: the spectator role must survive the eviction"
         );
 
-        // The room A credential is still terminated: the record is
-        // tombstoned, and a ban additionally records the ban bit.
-        let claim = reconnection_manager
-            .claim_reconnection(&uuid::Uuid::new_v4(), &target, &room_a_id, "any-token")
-            .await;
-        assert!(
-            matches!(claim, Err(crate::reconnection::ReconnectionError::Kicked)),
-            "{operation}: the record must be tombstoned, got {claim:?}"
-        );
+        // A kick tombstones the room A credential. A ban keeps the record
+        // claimable and records the ban bit so the ban perimeter refuses it.
+        if operation == "kick" {
+            let claim = reconnection_manager
+                .claim_reconnection(&uuid::Uuid::new_v4(), &target, &room_a_id, "any-token")
+                .await;
+            assert!(
+                matches!(claim, Err(crate::reconnection::ReconnectionError::Kicked)),
+                "{operation}: the record must be tombstoned, got {claim:?}"
+            );
+        } else {
+            assert!(
+                !reconnection_manager.is_reconnection_kicked(&target).await,
+                "{operation}: a ban must not tombstone the record"
+            );
+            assert_eq!(
+                reconnection_manager
+                    .pending_reconnection_room(&target)
+                    .await,
+                Some(room_a_id),
+                "{operation}: a ban must keep the pending record"
+            );
+            let claim = reconnection_manager
+                .claim_reconnection(&uuid::Uuid::new_v4(), &target, &room_a_id, "any-token")
+                .await;
+            assert!(
+                matches!(
+                    claim,
+                    Err(crate::reconnection::ReconnectionError::TokenMismatch)
+                ),
+                "{operation}: a wrong token must still reach the claimable record, got {claim:?}"
+            );
+        }
         let room_a = server
             .database
             .get_room_by_id(&room_a_id)
@@ -2961,6 +2985,192 @@ async fn banned_players_pending_record_cannot_restore_the_seat() {
     } else {
         panic!("reconnection manager must be active for this test");
     }
+}
+
+/// #2199: a ban on a disconnected pending seat keeps the record claimable.
+/// Reconnect answers `BANNED` without consuming the token, and an unban
+/// inside the reconnect window lets the same token restore the seat.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn banned_pending_record_stays_claimable_for_reconnect_after_unban() {
+    use crate::coordination::ClientDeliveryHandle;
+
+    let server = create_test_server_with(ServerConfig::default()).await;
+    let (authority, mut authority_rx) =
+        register_client(&server, "127.0.0.1:48261".parse().unwrap()).await;
+    let (target, mut target_rx) =
+        register_client(&server, "127.0.0.1:48262".parse().unwrap()).await;
+
+    join_seated_player(&server, &authority, &mut authority_rx, "BANREC", "host").await;
+    join_seated_player(&server, &target, &mut target_rx, "BANREC", "guest").await;
+    let room_id = server
+        .get_client_room(&target)
+        .await
+        .expect("target seated");
+    let manager = server
+        .reconnection_manager()
+        .expect("reconnection is enabled");
+    let token = manager.pre_issue_token(target, room_id).await;
+
+    // A real disconnect arms the pending record and clears the live route.
+    server.unregister_client(&target).await;
+    assert_eq!(
+        manager.pending_reconnection_room(&target).await,
+        Some(room_id),
+        "disconnect must arm a claimable record"
+    );
+    drain_receiver(&mut authority_rx);
+
+    // The authority bans the absent seat. The record must stay claimable so
+    // the ban perimeter, not a kick tombstone, owns the refusal.
+    server
+        .handle_ban_player_operation(&authority, RoomOperationId::new_v4(), target)
+        .await;
+    let banned = room_access_result(&mut authority_rx).await;
+    assert!(
+        matches!(banned, RoomOperationResult::PlayerBanned { player_id } if player_id == target),
+        "expected PlayerBanned, got {banned:?}"
+    );
+    assert!(
+        !manager.is_reconnection_kicked(&target).await,
+        "BanPlayer must not tombstone the pending record"
+    );
+    assert_eq!(
+        manager.pending_reconnection_room(&target).await,
+        Some(room_id),
+        "BanPlayer must keep the pending record"
+    );
+    let room = server
+        .database
+        .get_room_by_id(&room_id)
+        .await
+        .expect("room lookup succeeds")
+        .expect("room remains present");
+    assert!(room.is_banned(&target), "ban must persist");
+
+    let register_transient = |addr: &'static str| {
+        let server = Arc::clone(&server);
+        async move {
+            let (sender, receiver) = mpsc::channel(8);
+            let socket = server
+                .connection_manager
+                .register_client(
+                    sender.clone(),
+                    ConnectionCloseSignal::detached(),
+                    addr.parse().unwrap(),
+                    server.instance_id,
+                )
+                .await
+                .expect("socket registration succeeds");
+            server
+                .message_coordinator
+                .register_local_client(
+                    socket,
+                    None,
+                    ClientDeliveryHandle::new(sender, ConnectionCloseSignal::detached()),
+                )
+                .await
+                .expect("socket coordinator route registers");
+            (socket, receiver)
+        }
+    };
+
+    // A reconnect while banned is refused with BANNED and leaves the token
+    // claimable.
+    let (banned_socket, mut banned_rx) = register_transient("127.0.0.1:48263").await;
+    let banned_effective = Arc::new(tokio::sync::RwLock::new(banned_socket));
+    assert!(
+        !server
+            .handle_reconnect_with_identity_operation(
+                &banned_socket,
+                &target,
+                &room_id,
+                &token,
+                Arc::clone(&banned_effective),
+                Some(RoomOperationId::new_v4()),
+            )
+            .await,
+        "a banned reconnect must not restore the seat"
+    );
+    let failure = recv_until(&mut banned_rx, |message| {
+        matches!(
+            message,
+            ServerMessage::ReconnectionFailed { .. } | ServerMessage::RoomOperationResult { .. }
+        )
+    })
+    .await;
+    let refused_code = match failure.as_ref() {
+        ServerMessage::ReconnectionFailed { error_code, .. } => Some(error_code.clone()),
+        ServerMessage::RoomOperationResult { result, .. } => match result.as_ref() {
+            RoomOperationResult::ReconnectionFailed { error_code, .. } => Some(error_code.clone()),
+            other => panic!("expected a reconnect refusal result, got {other:?}"),
+        },
+        other => panic!("expected a reconnect refusal, got {other:?}"),
+    };
+    assert!(
+        matches!(refused_code.as_ref(), Some(ErrorCode::Banned)),
+        "the ban refusal must surface BANNED, got {refused_code:?}"
+    );
+    assert!(
+        !manager.is_reconnection_kicked(&target).await,
+        "a refused banned reconnect must not tombstone the record"
+    );
+    assert_eq!(
+        manager.pending_reconnection_room(&target).await,
+        Some(room_id),
+        "a refused banned reconnect must leave the record claimable"
+    );
+    server.unregister_client(&banned_socket).await;
+
+    // The authority lifts the ban within the window; the same token works.
+    server
+        .handle_unban_player_operation(&authority, RoomOperationId::new_v4(), target)
+        .await;
+    let unbanned = room_access_result(&mut authority_rx).await;
+    assert!(
+        matches!(unbanned, RoomOperationResult::PlayerUnbanned { player_id } if player_id == target),
+        "expected PlayerUnbanned, got {unbanned:?}"
+    );
+
+    let (reconnect_socket, mut reconnect_rx) = register_transient("127.0.0.1:48264").await;
+    let reconnect_effective = Arc::new(tokio::sync::RwLock::new(reconnect_socket));
+    assert!(
+        server
+            .handle_reconnect_with_identity_operation(
+                &reconnect_socket,
+                &target,
+                &room_id,
+                &token,
+                reconnect_effective,
+                Some(RoomOperationId::new_v4()),
+            )
+            .await,
+        "the same token must restore the seat after an unban"
+    );
+    let restored = recv_until(&mut reconnect_rx, |message| {
+        matches!(
+            message,
+            ServerMessage::Reconnected(_) | ServerMessage::RoomOperationResult { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(
+            restored.as_ref(),
+            ServerMessage::Reconnected(payload) if payload.player_id == target && payload.room_id == room_id
+        ) || matches!(
+            restored.as_ref(),
+            ServerMessage::RoomOperationResult { result, .. }
+                if matches!(result.as_ref(), RoomOperationResult::Reconnected(payload)
+                    if payload.player_id == target && payload.room_id == room_id)
+        ),
+        "expected a reconnect baseline, got {restored:?}"
+    );
+    assert_eq!(server.get_client_room(&target).await, Some(room_id));
+    assert!(
+        !manager.has_pending_reconnection(&target).await,
+        "a successful reconnect must consume the pending record"
+    );
 }
 
 /// A room seal gates fresh admissions only: a pending reconnection record
@@ -6428,7 +6638,8 @@ async fn qualify_queued_eviction(ban: bool) {
         );
         assert_eq!(
             reconnect.is_reconnection_kicked(&target).await,
-            pending_target && !close_source
+            pending_target && !close_source && !ban,
+            "only an admitted kick tombstones a pending record (ban={ban}, close={close_source}, pending={pending_target})"
         );
         assert_eq!(
             reconnect.has_pre_issued_token(&target).await,
