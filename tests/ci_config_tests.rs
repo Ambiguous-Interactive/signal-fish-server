@@ -37003,6 +37003,17 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
             "ci.yml must contain {required} for the Python tooling gate"
         );
     }
+    let hook_baselines = read_live_file(&root.join(".github/workflows/hook-baselines.yml"));
+    for required in [
+        "UV_VERSION: 0.13.15",
+        "uses: astral-sh/setup-uv@v10.4.2",
+        "version: ${{ env.UV_VERSION }}",
+    ] {
+        assert!(
+            hook_baselines.contains(required),
+            "hook-baselines.yml must contain {required} for uv parity"
+        );
+    }
     let dockerfile = read_live_file(&root.join(".devcontainer/Dockerfile"));
     for required in [
         "ARG UV_VERSION=0.13.15",

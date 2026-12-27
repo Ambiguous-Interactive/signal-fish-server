@@ -69,8 +69,8 @@ class PythonToolingChecks(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ["/tools/ruff", "format", "."],
                 ["/tools/ruff", "check", "--fix", "."],
+                ["/tools/ruff", "format", "."],
                 ["/tools/mypy"],
             ],
         )

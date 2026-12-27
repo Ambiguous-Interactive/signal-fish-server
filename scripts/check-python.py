@@ -37,11 +37,15 @@ def run_tool(name: str, arguments: Sequence[str]) -> int:
 
 def build_commands(fix: bool) -> list[tuple[str, list[str]]]:
     """Return the ordered tool commands for check or fix mode."""
-    format_arguments = ["format", "."] if fix else ["format", "--check", "."]
-    lint_arguments = ["check", "--fix", "."] if fix else ["check", "."]
+    if fix:
+        return [
+            ("ruff", ["check", "--fix", "."]),
+            ("ruff", ["format", "."]),
+            ("mypy", []),
+        ]
     return [
-        ("ruff", format_arguments),
-        ("ruff", lint_arguments),
+        ("ruff", ["format", "--check", "."]),
+        ("ruff", ["check", "."]),
         ("mypy", []),
     ]
 

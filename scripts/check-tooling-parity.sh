@@ -74,6 +74,7 @@ cd "$REPO_ROOT"
 
 DOC_VALIDATION_WORKFLOW=".github/workflows/doc-validation.yml"
 CI_WORKFLOW=".github/workflows/ci.yml"
+HOOK_BASELINES_WORKFLOW=".github/workflows/hook-baselines.yml"
 PYPROJECT_TOML="pyproject.toml"
 MUTATION_WORKFLOW=".github/workflows/mutation.yml"
 VERIFICATION_NIGHTLY_WORKFLOW=".github/workflows/verification-nightly.yml"
@@ -216,6 +217,7 @@ DOCKERFILE_YQ_VERSION=$(extract_docker_arg_value "YQ_VERSION" "$DEVCONTAINER_DOC
 WORKFLOW_TAPLO_VERSION=$(extract_workflow_env_value "TAPLO_CLI_VERSION" "$DOC_VALIDATION_WORKFLOW")
 DOCKERFILE_TAPLO_VERSION=$(extract_docker_arg_value "TAPLO_CLI_VERSION" "$DEVCONTAINER_DOCKERFILE")
 WORKFLOW_UV_VERSION=$(extract_workflow_env_value "UV_VERSION" "$CI_WORKFLOW")
+HOOK_BASELINES_UV_VERSION=$(extract_workflow_env_value "UV_VERSION" "$HOOK_BASELINES_WORKFLOW")
 DOCKERFILE_UV_VERSION=$(extract_docker_arg_value "UV_VERSION" "$DEVCONTAINER_DOCKERFILE")
 PROJECT_UV_VERSION=$(sed -nE 's/^required-version = "([^"]+)"$/\1/p' "$PYPROJECT_TOML" 2>/dev/null | head -n 1)
 
@@ -234,6 +236,9 @@ fi
 if [ -z "$WORKFLOW_UV_VERSION" ]; then
     error_item "Could not extract UV_VERSION from $CI_WORKFLOW"
 fi
+if [ -z "$HOOK_BASELINES_UV_VERSION" ]; then
+    error_item "Could not extract UV_VERSION from $HOOK_BASELINES_WORKFLOW"
+fi
 if [ -z "$DOCKERFILE_UV_VERSION" ]; then
     error_item "Could not extract ARG UV_VERSION from $DEVCONTAINER_DOCKERFILE"
 fi
@@ -249,6 +254,9 @@ if [ -n "$WORKFLOW_TAPLO_VERSION" ] && [ -n "$DOCKERFILE_TAPLO_VERSION" ]; then
 fi
 if [ -n "$WORKFLOW_UV_VERSION" ] && [ -n "$DOCKERFILE_UV_VERSION" ]; then
     assert_equal "uv version parity" "$WORKFLOW_UV_VERSION" "$DOCKERFILE_UV_VERSION"
+fi
+if [ -n "$WORKFLOW_UV_VERSION" ] && [ -n "$HOOK_BASELINES_UV_VERSION" ]; then
+    assert_equal "hook-baselines uv version parity" "$WORKFLOW_UV_VERSION" "$HOOK_BASELINES_UV_VERSION"
 fi
 if [ -n "$WORKFLOW_UV_VERSION" ] && [ -n "$PROJECT_UV_VERSION" ]; then
     assert_equal "uv project required-version parity" "$WORKFLOW_UV_VERSION" "$PROJECT_UV_VERSION"
