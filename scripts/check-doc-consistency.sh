@@ -942,7 +942,7 @@ is_internal_path() {
         .gitignore|.dockerignore)
             return 0
             ;;
-        clippy.toml|deny.toml|tarpaulin.toml|rust-toolchain.toml|mkdocs.yml|requirements-docs.txt)
+        clippy.toml|deny.toml|tarpaulin.toml|rust-toolchain.toml|mkdocs.yml|requirements-docs.txt|pyproject.toml|uv.lock)
             return 0
             ;;
         *)

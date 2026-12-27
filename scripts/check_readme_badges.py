@@ -100,9 +100,7 @@ def _fence_body(line: str, strip_containers: bool = True) -> str:
 
 def _opening_fence(line: str) -> tuple[str, int, bool] | None:
     """Return the fence character, length, and container handling for a line."""
-    strip_containers = bool(
-        _BLOCKQUOTE_PREFIX.match(line) or _LIST_PREFIX.match(line)
-    )
+    strip_containers = bool(_BLOCKQUOTE_PREFIX.match(line) or _LIST_PREFIX.match(line))
     body = _fence_body(line, strip_containers)
     if not body or body[0] not in "`~":
         return None
@@ -118,9 +116,7 @@ def _opening_fence(line: str) -> tuple[str, int, bool] | None:
     return fence, length, strip_containers
 
 
-def _closing_fence(
-    line: str, fence: str, length: int, strip_containers: bool
-) -> bool:
+def _closing_fence(line: str, fence: str, length: int, strip_containers: bool) -> bool:
     """Return whether the line closes a fence of the given character and length."""
     body = _fence_body(line, strip_containers)
     if not body:

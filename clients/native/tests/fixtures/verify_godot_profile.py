@@ -76,7 +76,9 @@ def _verify_godot_phase(
         if channel.get("id") != identifier:
             _fail(errors, f"godot phase {number} {label} id={channel.get('id')}")
         if channel.get("ordered") is not ordered:
-            _fail(errors, f"godot phase {number} {label} ordered={channel.get('ordered')}")
+            _fail(
+                errors, f"godot phase {number} {label} ordered={channel.get('ordered')}"
+            )
         expected_lifetime = None if (not stable and label == "reliable") else lifetime
         if channel.get("lifetime") != expected_lifetime:
             _fail(
@@ -168,13 +170,22 @@ def verify(assessment_path: Path, native_jsonl: Path, *, stable: bool) -> list[s
             received = set(phase.get("received") or [])
             if not {"reliable", "unreliable"}.issubset(received):
                 _fail(errors, f"reference phase {number} missing labels: {received}")
-            for field in ("snapshot_sent", "snapshot_received", "snapshot_acknowledged"):
+            for field in (
+                "snapshot_sent",
+                "snapshot_received",
+                "snapshot_acknowledged",
+            ):
                 if phase.get(field) != 128:
-                    _fail(errors, f"reference phase {number} {field}={phase.get(field)}")
+                    _fail(
+                        errors, f"reference phase {number} {field}={phase.get(field)}"
+                    )
             retirement = phase.get("retirement") or {}
             closed = set(retirement.get("closed_labels") or [])
             if not set(LABELS).issubset(closed):
-                _fail(errors, f"reference phase {number} did not retire all labels: {closed}")
+                _fail(
+                    errors,
+                    f"reference phase {number} did not retire all labels: {closed}",
+                )
             if phase.get("remote_closed") is not True:
                 _fail(errors, f"reference phase {number} remote link stayed open")
 
@@ -234,9 +245,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assessment", type=Path, required=True)
     parser.add_argument("--native-jsonl", type=Path, required=True)
-    parser.add_argument(
-        "--profile", choices=("stable", "intended"), default="stable"
-    )
+    parser.add_argument("--profile", choices=("stable", "intended"), default="stable")
     options = parser.parse_args()
     errors = verify(
         options.assessment,

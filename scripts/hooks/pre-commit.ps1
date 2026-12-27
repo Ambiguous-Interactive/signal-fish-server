@@ -86,7 +86,8 @@ $script:ChangelogInternalPathGlobs = [string[]]@(
     # VCS and Docker ignore files
     ".gitignore", ".dockerignore",
     # Build tool configs
-    "clippy.toml", "deny.toml", "tarpaulin.toml", "rust-toolchain.toml", "mkdocs.yml", "requirements-docs.txt"
+    "clippy.toml", "deny.toml", "tarpaulin.toml", "rust-toolchain.toml", "mkdocs.yml", "requirements-docs.txt",
+    "pyproject.toml", "uv.lock"
 )
 # [Unreleased] bullets must describe user-visible change only (issue #722).
 # Case-insensitive .NET regexes; the prefix tolerates indentation and markup

@@ -5,11 +5,11 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import statistics
 import subprocess
 import time
+from pathlib import Path
 
 PROBE = "room_spool::tests::room_spool_replay_memory_profile"
 
@@ -30,7 +30,9 @@ def run_attempt(binary, root, rooms, sends, mode, name):
     started = time.monotonic()
     log = root / f"{name}.log"
     with log.open("xb") as output:
-        child = subprocess.Popen(args, env=environment, stdout=output, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(
+            args, env=environment, stdout=output, stderr=subprocess.STDOUT
+        )
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
     lines = log.read_text().splitlines()
@@ -42,7 +44,10 @@ def run_attempt(binary, root, rooms, sends, mode, name):
         "peak_rss_kib": usage.ru_maxrss,
         "stdout": str(log),
     }
-    for key, prefix in [("digest", "ROOM_SPOOL_DIGEST "), ("spool_bytes", "ROOM_SPOOL_BYTES ")]:
+    for key, prefix in [
+        ("digest", "ROOM_SPOOL_DIGEST "),
+        ("spool_bytes", "ROOM_SPOOL_BYTES "),
+    ]:
         for line in lines:
             if line.startswith(prefix):
                 evidence[key] = line.removeprefix(prefix)
@@ -63,11 +68,16 @@ def main():
         binary_digest = hashlib.file_digest(source, "sha256").hexdigest()
     repository = Path(git("rev-parse", "--show-toplevel"))
     measured_sources = sorted((repository / "tests/capacity_runner").rglob("*.rs"))
-    measured_sources += [repository / name for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]]
+    measured_sources += [
+        repository / name
+        for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+    ]
     metadata = {
         "revision": git("rev-parse", "HEAD"),
         "current_source_sha256": {
-            str(path.relative_to(repository)): hashlib.sha256(path.read_bytes()).hexdigest()
+            str(path.relative_to(repository)): hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
             for path in measured_sources
         },
         "binary": str(binary),
@@ -110,14 +120,20 @@ def main():
                         selected = f"{mode}{suffix}"
                         observations.append(attempt(selected, f"{repeat}-{selected}"))
                 digests = {record.get("digest") for record in observations}
-                if any(record["exit"] for record in observations) or None in digests or len(digests) != 1:
+                if (
+                    any(record["exit"] for record in observations)
+                    or None in digests
+                    or len(digests) != 1
+                ):
                     failures.append(f"{cell.name} {comparison}")
                     continue
                 summary[comparison] = {"digest": digests.pop()}
                 for mode in ["legacy", "partitioned"]:
                     selected = f"{mode}{suffix}"
                     samples = [
-                        record["peak_rss_kib"] for record in observations if record["mode"] == selected
+                        record["peak_rss_kib"]
+                        for record in observations
+                        if record["mode"] == selected
                     ]
                     summary[comparison][mode] = {
                         "median_peak_rss_kib": statistics.median(samples),

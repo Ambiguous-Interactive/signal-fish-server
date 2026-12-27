@@ -3,12 +3,13 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+from typing import Any, Callable
 
 APP_LOGIN = "bot-auto-commit[bot]"
 VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
@@ -32,7 +33,9 @@ def command(*args, env=None):
     return subprocess.check_output(args, env=env, text=True).strip()
 
 
-def api(path, *, paginate=False, payload=None, method="POST", headers=(), allow_empty=False):
+def api(
+    path, *, paginate=False, payload=None, method="POST", headers=(), allow_empty=False
+):
     args = ["gh", "api", path]
     for header in headers:
         args += ["--header", header]
@@ -41,7 +44,8 @@ def api(path, *, paginate=False, payload=None, method="POST", headers=(), allow_
     if payload is not None:
         args += ["--method", method, "--input", "-"]
     output = subprocess.check_output(
-        args, input=json.dumps(payload) if payload is not None else None,
+        args,
+        input=json.dumps(payload) if payload is not None else None,
         text=True,
     )
     if allow_empty and not output.strip():
@@ -83,15 +87,30 @@ def container_digest(repo, tag, source):
     image = f"ghcr.io/{repo.lower()}"
     version = tag[1:]
     result = subprocess.run(
-        ["bash", "scripts/verify-release-image.sh", image, source, version, tag, version],
-        env=os.environ | {"GITHUB_OUTPUT": ""}, capture_output=True, text=True, check=False,
+        [
+            "bash",
+            "scripts/verify-release-image.sh",
+            image,
+            source,
+            version,
+            tag,
+            version,
+        ],
+        env=os.environ | {"GITHUB_OUTPUT": ""},
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if result.returncode:
         if "could not inspect release image tag" in result.stderr and re.search(
-            r"not found|manifest unknown|name unknown", result.stderr, re.IGNORECASE,
+            r"not found|manifest unknown|name unknown",
+            result.stderr,
+            re.IGNORECASE,
         ):
             return None
-        raise ReleaseError(f"GHCR verification failed for {tag}: {result.stderr.strip()}")
+        raise ReleaseError(
+            f"GHCR verification failed for {tag}: {result.stderr.strip()}"
+        )
     digest = result.stdout.strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ReleaseError(f"GHCR verification returned an invalid digest for {tag}.")
@@ -107,16 +126,24 @@ def release_complete(releases, tag, source, annotated, crate_exists, repo):
     release = matches[0]
     lines = release["body"].splitlines()
     sources = [line for line in lines if line.startswith("Source revision:")]
-    digests = [line for line in lines if line.startswith("Multi-architecture manifest digest:")]
+    digests = [
+        line for line in lines if line.startswith("Multi-architecture manifest digest:")
+    ]
     if (
-        release["name"] != tag or release["draft"] is not False
-        or release["prerelease"] is not False or not annotated
+        release["name"] != tag
+        or release["draft"] is not False
+        or release["prerelease"] is not False
+        or not annotated
         or sources != [f"Source revision: `{source}`"]
         or len(digests) != 1
-        or not re.fullmatch(r"Multi-architecture manifest digest: `sha256:[0-9a-f]{64}`", digests[0])
+        or not re.fullmatch(
+            r"Multi-architecture manifest digest: `sha256:[0-9a-f]{64}`", digests[0]
+        )
     ):
         raise ReleaseError(f"GitHub Release {tag} conflicts with the reviewed source.")
-    uploaded = {asset["name"] for asset in release["assets"] if asset["state"] == "uploaded"}
+    uploaded = {
+        asset["name"] for asset in release["assets"] if asset["state"] == "uploaded"
+    }
     if not crate_exists or not asset_names(tag) <= uploaded:
         return False
     digest = container_digest(repo, tag, source)
@@ -129,12 +156,18 @@ def release_complete(releases, tag, source, annotated, crate_exists, repo):
 
 def decide(repo):
     head = command("git", "rev-parse", "HEAD")
-    version = command("bash", "scripts/read-toml-string.sh", "Cargo.toml", "version", "package")
+    version = command(
+        "bash", "scripts/read-toml-string.sh", "Cargo.toml", "version", "package"
+    )
     if not re.fullmatch(VERSION, version):
         raise ReleaseError("Cargo.toml has no canonical release version.")
     tag = f"v{version}"
     source = command(
-        "bash", "scripts/find-release-version-introduction.sh", ".", head, version,
+        "bash",
+        "scripts/find-release-version-introduction.sh",
+        ".",
+        head,
+        version,
         "scripts/read-toml-string.sh",
     )
     ref = f"refs/tags/{tag}"
@@ -150,7 +183,8 @@ def decide(repo):
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
         result = Path(scratch) / "crate"
         env = os.environ | {
-            "RELEASE_VERSION": version, "RELEASE_SOURCE_REVISION": source,
+            "RELEASE_VERSION": version,
+            "RELEASE_SOURCE_REVISION": source,
             "RELEASE_OUTPUT_FILE": str(result),
         }
         command("bash", "scripts/check-crates-io-release.sh", env=env)
@@ -160,7 +194,12 @@ def decide(repo):
     pages = api(f"repos/{repo}/releases?per_page=100", paginate=True)
     releases = [release for page in pages for release in page]
     complete = release_complete(
-        releases, tag, source, bool(advertised), crate_state == "exists=true", repo,
+        releases,
+        tag,
+        source,
+        bool(advertised),
+        crate_state == "exists=true",
+        repo,
     )
     notes = Path("CHANGELOG.md").read_text(encoding="utf-8")
     unreleased = re.search(r"^## \[Unreleased\]\n(.*?)(?=^## |\Z)", notes, re.M | re.S)
@@ -172,24 +211,34 @@ def decide(repo):
         reason = "source already released" if head == source else "no unreleased notes"
         summary(f"Weekly release skipped ({reason}).")
     else:
-        summary(f"Weekly release decision: {action} (current release {tag} at {source}).")
+        summary(
+            f"Weekly release decision: {action} (current release {tag} at {source})."
+        )
     output(action=action, source=source)
 
 
 def previous_date():
     base = command("git", "rev-parse", "HEAD")
-    refs = command("git", "ls-remote", "--heads", "origin", f"refs/heads/release/v*-weekly-{base}")
+    refs = command(
+        "git", "ls-remote", "--heads", "origin", f"refs/heads/release/v*-weekly-{base}"
+    )
     if not refs:
         return
-    match = re.fullmatch(rf"({SHA})\t(refs/heads/release/v({VERSION})-weekly-{base})", refs)
+    match = re.fullmatch(
+        rf"({SHA})\t(refs/heads/release/v({VERSION})-weekly-{base})", refs
+    )
     if not match:
-        raise ReleaseError("Multiple or malformed weekly branches match the preparation base.")
+        raise ReleaseError(
+            "Multiple or malformed weekly branches match the preparation base."
+        )
     old_head, ref, version = match.groups()
     command("git", "fetch", "--no-tags", "origin", ref)
     if command("git", "rev-parse", "FETCH_HEAD") != old_head:
         raise ReleaseError("The existing weekly branch moved while reading its date.")
     changelog = command("git", "show", f"{old_head}:CHANGELOG.md")
-    dates = re.findall(rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})$", changelog, re.M)
+    dates = re.findall(
+        rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})$", changelog, re.M
+    )
     if len(dates) != 1:
         raise ReleaseError("The existing weekly branch has no unique release date.")
     output(date=dates[0])
@@ -201,25 +250,36 @@ def repo_name(ref):
 
 def verify_pr(pr, repo, default, branch, head):
     if not (
-        pr["state"] == "open" and pr["draft"] is False and pr["user"]["login"] == APP_LOGIN
-        and pr["head"]["ref"] == branch and pr["head"]["sha"] == head
+        pr["state"] == "open"
+        and pr["draft"] is False
+        and pr["user"]["login"] == APP_LOGIN
+        and pr["head"]["ref"] == branch
+        and pr["head"]["sha"] == head
         and repo_name(pr["head"]) == repo
-        and pr["base"]["ref"] == default and repo_name(pr["base"]) == repo
+        and pr["base"]["ref"] == default
+        and repo_name(pr["base"]) == repo
     ):
         raise ReleaseError("The weekly PR is closed, untrusted, or changed identity.")
 
 
 def prepare_pr(repo, default, version, branch):
-    pages = api(f"repos/{repo}/pulls?state=open&base={default}&per_page=100", paginate=True)
+    pages = api(
+        f"repos/{repo}/pulls?state=open&base={default}&per_page=100", paginate=True
+    )
     stale = []
     for pr in (pr for page in pages for pr in page):
         ref = pr["head"]["ref"]
-        if ref.startswith(f"release/v{version}-refresh-") or ref == f"release/v{version}":
+        if (
+            ref.startswith(f"release/v{version}-refresh-")
+            or ref == f"release/v{version}"
+        ):
             if repo_name(pr["head"]) == repo:
                 summary(f"Weekly preparation deferred to manual PR #{pr['number']}.")
                 output(defer="true")
                 return
-        if ref != branch and re.fullmatch(rf"release/v{re.escape(version)}-weekly-{SHA}", ref):
+        if ref != branch and re.fullmatch(
+            rf"release/v{re.escape(version)}-weekly-{SHA}", ref
+        ):
             if pr["user"]["login"] == APP_LOGIN and repo_name(pr["head"]) == repo:
                 stale.append(str(pr["number"]))
     output(stale=" ".join(stale))
@@ -234,8 +294,12 @@ def retire(repo, default, version, branch, numbers):
         if pr["state"] == "closed":
             continue
         old_branch = pr["head"]["ref"]
-        if old_branch == branch or not re.fullmatch(rf"release/v{re.escape(version)}-weekly-{SHA}", old_branch):
-            raise ReleaseError(f"PR #{number} is outside the superseded weekly namespace.")
+        if old_branch == branch or not re.fullmatch(
+            rf"release/v{re.escape(version)}-weekly-{SHA}", old_branch
+        ):
+            raise ReleaseError(
+                f"PR #{number} is outside the superseded weekly namespace."
+            )
         verify_pr(pr, repo, default, old_branch, pr["head"]["sha"])
         if api(path, method="PATCH", payload={"state": "closed"})["state"] != "closed":
             raise ReleaseError(f"GitHub did not close superseded weekly PR #{number}.")
@@ -255,20 +319,29 @@ def checks_passed(repo, branch, head, number):
             continue
         run = runs[0]
         if (
-            run["head_sha"] != head or run["head_branch"] != branch or run["event"] != "pull_request"
-            or (run["pull_requests"] and not any(pr["number"] == number for pr in run["pull_requests"]))
+            run["head_sha"] != head
+            or run["head_branch"] != branch
+            or run["event"] != "pull_request"
+            or (
+                run["pull_requests"]
+                and not any(pr["number"] == number for pr in run["pull_requests"])
+            )
         ):
             raise ReleaseError(f"{workflow} returned a run outside the expected PR.")
         if run["status"] != "completed":
             ready = False
         elif run["conclusion"] != "success":
-            raise ReleaseError(f"{workflow} concluded {run['conclusion']} on PR #{number}.")
+            raise ReleaseError(
+                f"{workflow} concluded {run['conclusion']} on PR #{number}."
+            )
     return ready
 
 
 def verify_base(repo, default, base):
     if api(f"repos/{repo}/git/ref/heads/{default}")["object"]["sha"] != base:
-        raise ReleaseError("The default branch advanced. Prepare again from its new head.")
+        raise ReleaseError(
+            "The default branch advanced. Prepare again from its new head."
+        )
 
 
 def wait_for_checks(repo, default, branch, base, head, number):
@@ -293,11 +366,20 @@ def merge(repo, default, branch, base, head, number):
     # GitHub's merge API accepts an expected head SHA. Check the base as late
     # as possible and require an exact tree before handing off publication.
     verify_base(repo, default, base)
-    reply = json.loads(command(
-        "gh", "api", "--method", "PUT", f"{path}/merge",
-        "-f", "merge_method=squash", "-f", f"sha={head}",
-        env=os.environ | {"GH_TOKEN": token},
-    ))
+    reply = json.loads(
+        command(
+            "gh",
+            "api",
+            "--method",
+            "PUT",
+            f"{path}/merge",
+            "-f",
+            "merge_method=squash",
+            "-f",
+            f"sha={head}",
+            env=os.environ | {"GH_TOKEN": token},
+        )
+    )
     source = reply["sha"]
     if reply["merged"] is not True or not re.fullmatch(SHA, source):
         raise ReleaseError("GitHub did not confirm the release PR merge.")
@@ -339,7 +421,7 @@ def dispatch(repo, default, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="action", required=True)
-    for name, args in {
+    for name, parameters in {
         "decide": (),
         "previous-date": (),
         "prepare-pr": ("version", "branch"),
@@ -349,9 +431,9 @@ def main():
         "dispatch": ("source",),
     }.items():
         sub = subcommands.add_parser(name)
-        for arg in args:
-            sub.add_argument(arg, type=int if arg == "number" else str)
-    args = vars(parser.parse_args())
+        for parameter in parameters:
+            sub.add_argument(parameter, type=int if parameter == "number" else str)
+    args: dict[str, Any] = vars(parser.parse_args())
     action = args.pop("action")
     if action == "previous-date":
         previous_date()
@@ -359,16 +441,26 @@ def main():
         args["repo"] = os.environ["GITHUB_REPOSITORY"]
         if action != "decide":
             args["default"] = os.environ["DEFAULT_BRANCH"]
-        {
-            "decide": decide, "prepare-pr": prepare_pr, "retire": retire,
+        handlers: dict[str, Callable[..., object]] = {
+            "decide": decide,
+            "prepare-pr": prepare_pr,
+            "retire": retire,
             "wait": wait_for_checks,
-            "merge": merge, "dispatch": dispatch,
-        }[action](**args)
+            "merge": merge,
+            "dispatch": dispatch,
+        }
+        handlers[action](**args)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ReleaseError, subprocess.CalledProcessError, KeyError, TypeError, ValueError) as exc:
+    except (
+        ReleaseError,
+        subprocess.CalledProcessError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

@@ -226,6 +226,8 @@ INTERNAL_PATHS=(
     "rust-toolchain.toml"
     "mkdocs.yml"
     "requirements-docs.txt"
+    "pyproject.toml"
+    "uv.lock"
 )
 
 for path in "${INTERNAL_PATHS[@]}"; do

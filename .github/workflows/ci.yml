@@ -93,6 +93,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  UV_VERSION: 0.13.15
 
 jobs:
   # Fast-fail gate. A single cheap "does it format and compile" pass that the
@@ -122,6 +123,13 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 2
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.11"
+      - name: Check Python tooling
+        run: uv run --frozen python scripts/check-python.py
       - name: Read Rust toolchain
         id: toolchain
         shell: bash
@@ -165,6 +173,8 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_perf_cpu_buckets.py
       - name: Check Callgrind ceiling controls
         run: python3 -m unittest discover -s scripts -p test_check_callgrind_ceilings.py
+      - name: Check Python tooling entrypoint controls
+        run: python3 -m unittest discover -s scripts -p test_check_python.py
 
   # Event-dependent OS cohort for the lint/nextest matrices (issues #513 and
   # #512): macOS bills at 10x and Windows at 2x Linux per minute and the
@@ -698,7 +708,7 @@ jobs:
                 PLAN.md|AGENTS.md|CLAUDE.md|pre-push.txt) ;;
                 logs_*.zip) ;;
                 Dockerfile|README.md) ;;
-                clippy.toml|deny.toml|tarpaulin.toml|rust-toolchain.toml|mkdocs.yml|requirements-docs.txt) ;;
+                clippy.toml|deny.toml|tarpaulin.toml|rust-toolchain.toml|mkdocs.yml|requirements-docs.txt|pyproject.toml|uv.lock) ;;
                 CHANGELOG.md) ;;
                 *) NON_INTERNAL="true"; break ;;
               esac

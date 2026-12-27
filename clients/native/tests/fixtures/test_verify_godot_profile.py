@@ -131,7 +131,11 @@ class VerifyGodotProfileTests(unittest.TestCase):
             assessment_path = root / "assessment.json"
             native_path = root / "native.jsonl"
             assessment_path.write_text(json.dumps(data or assessment()))
-            rows = native if isinstance(native, list) else [native or native_snapshot(None)]
+            rows = (
+                native
+                if isinstance(native, list)
+                else [native or native_snapshot(None)]
+            )
             native_path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
             return verify_godot_profile.verify(
                 assessment_path, native_path, stable=stable
@@ -245,7 +249,9 @@ class VerifyGodotProfileTests(unittest.TestCase):
         }
         errors = self.verify(native=[native_snapshot(None), later])
         self.assertTrue(
-            any("native snapshot missing ordered settings" in error for error in errors),
+            any(
+                "native snapshot missing ordered settings" in error for error in errors
+            ),
             errors,
         )
 

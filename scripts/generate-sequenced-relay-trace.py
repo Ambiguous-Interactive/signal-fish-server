@@ -84,17 +84,25 @@ def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def require_object(value: Any, line_number: int) -> dict[str, Any]:
     if not isinstance(value, dict):
-        raise TraceInputError(f"line {line_number}: every JSONL record must be an object")
+        raise TraceInputError(
+            f"line {line_number}: every JSONL record must be an object"
+        )
     return value
 
 
-def require_exact_keys(record: dict[str, Any], required: set[str], context: str) -> None:
+def require_exact_keys(
+    record: dict[str, Any], required: set[str], context: str
+) -> None:
     missing = required - record.keys()
     extra = record.keys() - required
     if missing:
-        raise TraceInputError(f"{context}: missing field(s): {', '.join(sorted(missing))}")
+        raise TraceInputError(
+            f"{context}: missing field(s): {', '.join(sorted(missing))}"
+        )
     if extra:
-        raise TraceInputError(f"{context}: unknown field(s): {', '.join(sorted(extra))}")
+        raise TraceInputError(
+            f"{context}: unknown field(s): {', '.join(sorted(extra))}"
+        )
 
 
 def require_uint(
@@ -152,9 +160,7 @@ def parse_event(record: dict[str, Any], context: str) -> Event:
     sender = record["sender"]
     if not isinstance(sender, str) or SENDER_RE.fullmatch(sender) is None:
         raise TraceInputError(f"{context}: sender must match s[1-9][0-9]*")
-    epoch = require_uint(
-        record, "epoch", context, positive=True, maximum=MAX_EPOCH
-    )
+    epoch = require_uint(record, "epoch", context, positive=True, maximum=MAX_EPOCH)
     if action == "Data":
         return Event(
             action,
@@ -190,9 +196,7 @@ def parse_event(record: dict[str, Any], context: str) -> Event:
         receiver,
         sender,
         epoch,
-        require_uint(
-            record, field, context, positive=False, maximum=MAX_SEQUENCE
-        ),
+        require_uint(record, field, context, positive=False, maximum=MAX_SEQUENCE),
     )
 
 
@@ -230,7 +234,10 @@ def validate_snapshot_blocks(events: list[Event], trace_id: str) -> None:
             cursor = index + 1
             while cursor < len(events):
                 baseline = events[cursor]
-                if baseline.action != "ReceiverBaseline" or baseline.receiver != event.receiver:
+                if (
+                    baseline.action != "ReceiverBaseline"
+                    or baseline.receiver != event.receiver
+                ):
                     break
                 actual.append(baseline.sender)
                 cursor += 1
@@ -301,7 +308,9 @@ def parse_corpus(path: Path) -> list[Trace]:
     if size == 0:
         raise TraceInputError("trace input is empty")
     if size > MAX_INPUT_BYTES:
-        raise TraceInputError(f"trace input is {size} bytes; limit is {MAX_INPUT_BYTES} bytes")
+        raise TraceInputError(
+            f"trace input is {size} bytes; limit is {MAX_INPUT_BYTES} bytes"
+        )
 
     traces: list[Trace] = []
     active_id: str | None = None
@@ -310,16 +319,22 @@ def parse_corpus(path: Path) -> list[Trace]:
     with path.open("r", encoding="utf-8") as source:
         for line_number, raw_line in enumerate(source, start=1):
             if not raw_line.strip():
-                raise TraceInputError(f"line {line_number}: blank JSONL records are forbidden")
+                raise TraceInputError(
+                    f"line {line_number}: blank JSONL records are forbidden"
+                )
             try:
                 record = require_object(
                     json.loads(raw_line, object_pairs_hook=reject_duplicate_keys),
                     line_number,
                 )
             except json.JSONDecodeError as error:
-                raise TraceInputError(f"line {line_number}: invalid JSON: {error.msg}") from error
+                raise TraceInputError(
+                    f"line {line_number}: invalid JSON: {error.msg}"
+                ) from error
             if record.get("schema") != SCHEMA:
-                raise TraceInputError(f"line {line_number}: schema must be exactly {SCHEMA!r}")
+                raise TraceInputError(
+                    f"line {line_number}: schema must be exactly {SCHEMA!r}"
+                )
             kind = record.get("kind")
             context = f"line {line_number} ({kind or 'missing kind'})"
             if kind == "header":
@@ -331,27 +346,46 @@ def parse_corpus(path: Path) -> list[Trace]:
                 if active_id is not None:
                     raise TraceInputError(f"{context}: previous trace has no footer")
                 trace_id = record["trace_id"]
-                if not isinstance(trace_id, str) or TRACE_ID_RE.fullmatch(trace_id) is None:
+                if (
+                    not isinstance(trace_id, str)
+                    or TRACE_ID_RE.fullmatch(trace_id) is None
+                ):
                     raise TraceInputError(
                         f"{context}: trace_id must match [A-Za-z0-9._-]{{1,128}}"
                     )
                 if trace_id in seen_ids:
                     raise TraceInputError(f"{context}: duplicate trace_id {trace_id!r}")
-                if record["protocol_version"] != 3 or isinstance(record["protocol_version"], bool):
-                    raise TraceInputError(f"{context}: protocol_version must be exactly 3")
+                if record["protocol_version"] != 3 or isinstance(
+                    record["protocol_version"], bool
+                ):
+                    raise TraceInputError(
+                        f"{context}: protocol_version must be exactly 3"
+                    )
                 active_id = trace_id
                 active_events = []
             elif kind == "event":
                 if active_id is None:
                     raise TraceInputError(f"{context}: event appears outside a trace")
-                if record.get("trace_id") != active_id or not isinstance(record.get("trace_id"), str):
-                    raise TraceInputError(f"{context}: trace_id does not match active header")
+                if record.get("trace_id") != active_id or not isinstance(
+                    record.get("trace_id"), str
+                ):
+                    raise TraceInputError(
+                        f"{context}: trace_id does not match active header"
+                    )
                 expected_seq = len(active_events) + 1
                 seq = record.get("seq")
-                if not isinstance(seq, int) or isinstance(seq, bool) or seq != expected_seq:
-                    raise TraceInputError(f"{context}: seq must be contiguous; expected {expected_seq}")
+                if (
+                    not isinstance(seq, int)
+                    or isinstance(seq, bool)
+                    or seq != expected_seq
+                ):
+                    raise TraceInputError(
+                        f"{context}: seq must be contiguous; expected {expected_seq}"
+                    )
                 if len(active_events) >= MAX_EVENTS_PER_TRACE:
-                    raise TraceInputError(f"{context}: trace exceeds {MAX_EVENTS_PER_TRACE} events")
+                    raise TraceInputError(
+                        f"{context}: trace exceeds {MAX_EVENTS_PER_TRACE} events"
+                    )
                 active_events.append(parse_event(record, context))
             elif kind == "footer":
                 require_exact_keys(
@@ -361,24 +395,46 @@ def parse_corpus(path: Path) -> list[Trace]:
                 )
                 if active_id is None:
                     raise TraceInputError(f"{context}: footer appears outside a trace")
-                if record["trace_id"] != active_id or not isinstance(record["trace_id"], str):
-                    raise TraceInputError(f"{context}: trace_id does not match active header")
+                if record["trace_id"] != active_id or not isinstance(
+                    record["trace_id"], str
+                ):
+                    raise TraceInputError(
+                        f"{context}: trace_id does not match active header"
+                    )
                 count = record["event_count"]
-                if not isinstance(count, int) or isinstance(count, bool) or count != len(active_events):
-                    raise TraceInputError(f"{context}: event_count must equal {len(active_events)}")
+                if (
+                    not isinstance(count, int)
+                    or isinstance(count, bool)
+                    or count != len(active_events)
+                ):
+                    raise TraceInputError(
+                        f"{context}: event_count must equal {len(active_events)}"
+                    )
                 if not active_events:
                     raise TraceInputError(f"{context}: an empty trace is not useful")
                 validate_snapshot_blocks(active_events, active_id)
-                pairs = sorted({(event.receiver, event.sender) for event in active_events if event.sender})
+                pairs = sorted(
+                    {
+                        (event.receiver, event.sender)
+                        for event in active_events
+                        if event.sender
+                    }
+                )
                 receivers = sorted({event.receiver for event in active_events})
-                traces.append(Trace(active_id, tuple(active_events), tuple(pairs), tuple(receivers)))
+                traces.append(
+                    Trace(
+                        active_id, tuple(active_events), tuple(pairs), tuple(receivers)
+                    )
+                )
                 if len(traces) > MAX_TRACES:
                     raise TraceInputError(f"corpus exceeds {MAX_TRACES} traces")
                 seen_ids.add(active_id)
                 active_id = None
                 active_events = []
             else:
-                raise TraceInputError(f"{context}: kind must be header, event, or footer")
+                raise TraceInputError(
+                    f"{context}: kind must be header, event, or footer"
+                )
     if active_id is not None:
         raise TraceInputError("final trace has no footer")
     if not traces:
@@ -402,12 +458,18 @@ def seed_trace(trace: Trace, bug: str) -> Trace:
     highest_epoch: dict[tuple[str, str], int] = {}
     for index, event in enumerate(events):
         if event.action in {"ReceiverReconnect", "ReceiverReset"}:
-            last = {key: value for key, value in last.items() if key[0] != event.receiver}
+            last = {
+                key: value for key, value in last.items() if key[0] != event.receiver
+            }
             last_data = {
-                key: value for key, value in last_data.items() if key[0] != event.receiver
+                key: value
+                for key, value in last_data.items()
+                if key[0] != event.receiver
             }
             highest_epoch = {
-                key: value for key, value in highest_epoch.items() if key[0] != event.receiver
+                key: value
+                for key, value in highest_epoch.items()
+                if key[0] != event.receiver
             }
             continue
         stream = (event.receiver, event.sender, event.epoch)
@@ -469,7 +531,9 @@ def tla_set(values: list[str]) -> str:
 def generate_input(traces: list[Trace]) -> str:
     ids = [tla_string(trace.trace_id) for trace in traces]
     max_epoch = max(event.epoch for trace in traces for event in trace.events)
-    max_sequence = max(max(event.value1, event.value2) for trace in traces for event in trace.events)
+    max_sequence = max(
+        max(event.value1, event.value2) for trace in traces for event in trace.events
+    )
     lines = [
         "-------------------- MODULE GeneratedSequencedRelayTrace --------------------",
         "EXTENDS Naturals, Sequences",
@@ -483,15 +547,23 @@ def generate_input(traces: list[Trace]) -> str:
         (
             "TracePairs",
             lambda trace: tla_set(
-                [f"<<{tla_string(receiver)}, {tla_string(sender)}>>" for receiver, sender in trace.pairs]
+                [
+                    f"<<{tla_string(receiver)}, {tla_string(sender)}>>"
+                    for receiver, sender in trace.pairs
+                ]
             ),
         ),
-        ("TraceReceivers", lambda trace: tla_set([tla_string(value) for value in trace.receivers])),
+        (
+            "TraceReceivers",
+            lambda trace: tla_set([tla_string(value) for value in trace.receivers]),
+        ),
     ]:
         lines.append(f"{name} == [id \\in TraceIds |-> CASE")
         for index, trace in enumerate(traces):
             prefix = "    " if index == 0 else " [] "
-            lines.append(f"{prefix}id = {tla_string(trace.trace_id)} -> {render(trace)}")
+            lines.append(
+                f"{prefix}id = {tla_string(trace.trace_id)} -> {render(trace)}"
+            )
         lines.extend(["]", ""])
     lines.append("Traces == [id \\in TraceIds |-> CASE")
     for index, trace in enumerate(traces):
@@ -512,7 +584,14 @@ def generate_input(traces: list[Trace]) -> str:
         sequence = "<<" + ",\n            ".join(rendered) + ">>"
         prefix = "    " if index == 0 else " [] "
         lines.append(f"{prefix}id = {tla_string(trace.trace_id)} -> {sequence}")
-    lines.extend(["]", "", "=============================================================================", ""])
+    lines.extend(
+        [
+            "]",
+            "",
+            "=============================================================================",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -521,8 +600,13 @@ def write_bundle(output_dir: Path, traces: list[Trace]) -> None:
     if any(output_dir.iterdir()):
         raise TraceInputError(f"output directory must be empty: {output_dir}")
     repo_root = Path(__file__).resolve().parent.parent
-    shutil.copyfile(repo_root / "formal/tla/SequencedRelayTrace.tla", output_dir / "SequencedRelayTrace.tla")
-    (output_dir / "GeneratedSequencedRelayTrace.tla").write_text(generate_input(traces), encoding="utf-8")
+    shutil.copyfile(
+        repo_root / "formal/tla/SequencedRelayTrace.tla",
+        output_dir / "SequencedRelayTrace.tla",
+    )
+    (output_dir / "GeneratedSequencedRelayTrace.tla").write_text(
+        generate_input(traces), encoding="utf-8"
+    )
     (output_dir / "SequencedRelayTrace_Generated.cfg").write_text(
         "SPECIFICATION TraceSpec\n"
         "INVARIANTS\n"
@@ -534,8 +618,12 @@ def write_bundle(output_dir: Path, traces: list[Trace]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, type=Path, help="sequenced-relay JSONL corpus")
-    parser.add_argument("--output-dir", required=True, type=Path, help="empty bundle directory")
+    parser.add_argument(
+        "--input", required=True, type=Path, help="sequenced-relay JSONL corpus"
+    )
+    parser.add_argument(
+        "--output-dir", required=True, type=Path, help="empty bundle directory"
+    )
     parser.add_argument(
         "--seeded-bug",
         choices=["duplicate-data", "silent-gap", "backward-epoch", "late-lifecycle"],
@@ -567,7 +655,9 @@ def main() -> int:
         return 2
     event_count = sum(len(trace.events) for trace in traces)
     mode = args.seeded_bug or "positive"
-    print(f"Generated {mode} TLC bundle: {len(traces)} trace(s), {event_count} event(s) -> {args.output_dir}")
+    print(
+        f"Generated {mode} TLC bundle: {len(traces)} trace(s), {event_count} event(s) -> {args.output_dir}"
+    )
     return 0
 
 

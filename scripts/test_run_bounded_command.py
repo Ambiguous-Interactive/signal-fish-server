@@ -1,6 +1,6 @@
 """Behavioral controls for the bounded command supervisor."""
+
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -8,6 +8,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from pathlib import Path
 
 RUNNER = Path(__file__).with_name("run-bounded-command.py")
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -93,11 +94,15 @@ class BoundedCommandTests(unittest.TestCase):
             elapsed = time.monotonic() - started
 
             self.assertEqual(completed.returncode, 124, completed.stderr)
-            self.assertLess(elapsed, 8, "the supervisor must not wait for the descendant")
+            self.assertLess(
+                elapsed, 8, "the supervisor must not wait for the descendant"
+            )
             self.assertIn("parent-waiting", log)
             self.assertIn("descendant-alive", log)
             child_pid = int(child_pid_file.read_text())
-            self.assertTrue(wait_for_pid_exit(child_pid), f"descendant {child_pid} survived")
+            self.assertTrue(
+                wait_for_pid_exit(child_pid), f"descendant {child_pid} survived"
+            )
 
     def test_success_retains_output_and_status(self):
         completed, log = self.run_helper(
@@ -108,9 +113,7 @@ class BoundedCommandTests(unittest.TestCase):
         self.assertIn("bounded-command-ok", completed.stdout)
 
     def test_failure_status_is_preserved(self):
-        completed, log = self.run_helper(
-            [sys.executable, "-c", "raise SystemExit(7)"]
-        )
+        completed, log = self.run_helper([sys.executable, "-c", "raise SystemExit(7)"])
         self.assertEqual(completed.returncode, 7, completed.stderr)
         self.assertEqual(log, "")
 
@@ -157,7 +160,9 @@ class BoundedCommandTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn("parent-exits", log)
             child_pid = int(child_pid_file.read_text())
-            self.assertTrue(wait_for_pid_exit(child_pid), f"descendant {child_pid} survived")
+            self.assertTrue(
+                wait_for_pid_exit(child_pid), f"descendant {child_pid} survived"
+            )
 
     def test_sigterm_to_supervisor_retires_its_group(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -215,7 +220,9 @@ class BoundedCommandTests(unittest.TestCase):
             _, stderr = supervisor.communicate(timeout=10)
 
             self.assertEqual(supervisor.returncode, 143, stderr)
-            self.assertTrue(wait_for_pid_exit(child_pid), f"descendant {child_pid} survived")
+            self.assertTrue(
+                wait_for_pid_exit(child_pid), f"descendant {child_pid} survived"
+            )
 
     def test_invalid_deadlines_are_rejected(self):
         for arguments, message in [

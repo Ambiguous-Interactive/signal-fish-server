@@ -544,14 +544,31 @@ cargo fmt --check
 ./scripts/check-links-fast.sh --staged
 ```
 
+### Python Tooling
+
+`pyproject.toml` and `uv.lock` define one pinned Python environment for scripts,
+Ruff, and mypy. Ruff owns formatting and lint. mypy checks every script body and
+uses strict checks for the migrated checkers.
+
+```bash
+uv sync --frozen
+uv run --frozen python scripts/check-python.py
+# Apply Ruff formatting and safe lint fixes, then type-check.
+uv run --frozen python scripts/check-python.py --fix
+```
+
+Add each newly migrated module to the strict `[[tool.mypy.overrides]]` list in
+`pyproject.toml`.
+
 ### Full CI Validation Locally
 
 Python 3.11 or newer must be available as `python3` or `python` on `PATH` for
-the repository script checks.
+the repository script checks. uv 0.13.15 and `uv.lock` drive the Python tooling.
 
 ```bash
 # Explicit deep diagnosis; routine iteration uses scripts/dev-loop.sh
 python3 -c 'import tomllib'
+uv run --frozen python scripts/check-python.py
 cargo fmt --check
 cargo clippy --all-targets --all-features
 cargo test --all-features

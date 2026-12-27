@@ -5,11 +5,9 @@ No third-party packages. Cleanup is Linux-only and never touches unmarked data.
 """
 
 import argparse
-from contextlib import contextmanager
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -18,6 +16,8 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 
 OWNER = "signal-fish-dev-storage-v1"
 GIB = 1024**3
@@ -39,7 +39,10 @@ def write_json(path, data):
             try:
                 temporary.unlink(missing_ok=True)
             except OSError as error:
-                print(f"[storage] Could not remove metadata temporary file: {error}", file=sys.stderr)
+                print(
+                    f"[storage] Could not remove metadata temporary file: {error}",
+                    file=sys.stderr,
+                )
 
 
 @contextmanager
@@ -62,9 +65,11 @@ def allocated_bytes(path):
     seen = set()
     total = 0
     for parent, directories, files in os.walk(path, followlinks=False):
-        for entry in [Path(parent), *(Path(parent) / x for x in files),
-                      *(Path(parent) / x for x in directories
-                        if (Path(parent) / x).is_symlink())]:
+        for entry in [
+            Path(parent),
+            *(Path(parent) / x for x in files),
+            *(Path(parent) / x for x in directories if (Path(parent) / x).is_symlink()),
+        ]:
             info = entry.lstat()
             identity = (info.st_dev, info.st_ino)
             if identity not in seen:
@@ -135,8 +140,11 @@ def remove_run(path, lease_fd, repository, validate):
 def mounted_below(path):
     """Detect bind mounts too; os.path.ismount alone misses same-device binds."""
     for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
-        mount = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)),
-                            line.split()[4]))
+        mount = Path(
+            re.sub(
+                r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), line.split()[4]
+            )
+        )
         if mount == path or path in mount.parents:
             return True
     return False
@@ -175,9 +183,12 @@ class Manager:
             raise ValueError("Not a managed directory")
         root = path if directory_fd is None else Path(f"/proc/self/fd/{directory_fd}")
         metadata = regular_json(root / "run.json")
-        if (not isinstance(metadata, dict) or metadata.get("owner") != OWNER
-                or metadata.get("repository") != str(self.repository)
-                or metadata.get("state") not in {"running", "failed", "complete"}):
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("owner") != OWNER
+            or metadata.get("repository") != str(self.repository)
+            or metadata.get("state") not in {"running", "failed", "complete"}
+        ):
             raise ValueError("Run ownership or state mismatch")
         if os.path.lexists(root / ".keep"):
             raise ValueError("Pinned run")
@@ -189,8 +200,12 @@ class Manager:
         timestamp = metadata.get("completed")
         if timestamp is None:
             timestamp = metadata.get("created")
-        if (not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp)
-                or timestamp <= 0 or timestamp > time.time() + 60):
+        if (
+            not isinstance(timestamp, (int, float))
+            or not math.isfinite(timestamp)
+            or timestamp <= 0
+            or timestamp > time.time() + 60
+        ):
             raise ValueError("Invalid run timestamp")
         # Refuse source trees and nested mounts, even if someone moved one here.
         for parent, directories, files in os.walk(root, followlinks=False):
@@ -203,8 +218,14 @@ class Manager:
         return timestamp, allocated_bytes(root)
 
     def clean(self, apply=False, budget=DEFAULT_BUDGET):
-        result = {"candidates": [], "preserved": [], "removed_bytes": 0,
-                  "retained_bytes": 0, "busy": False, "apply": apply}
+        result = {
+            "candidates": [],
+            "preserved": [],
+            "removed_bytes": 0,
+            "retained_bytes": 0,
+            "busy": False,
+            "apply": apply,
+        }
         self.validate_path()
         if not self.base.exists():
             return result
@@ -220,19 +241,30 @@ class Manager:
                             timestamp, size = self.inspect_run(path)
                         rows.append((timestamp, path, size))
                     except (OSError, ValueError, TypeError) as error:
-                        result["preserved"].append({"path": str(path), "reason": str(error)})
+                        result["preserved"].append(
+                            {"path": str(path), "reason": str(error)}
+                        )
                 retained = sum(row[2] for row in rows)
                 for timestamp, path, size in sorted(rows):
-                    reason = "expired" if time.time() - timestamp >= RETENTION else "budget"
+                    reason = (
+                        "expired" if time.time() - timestamp >= RETENTION else "budget"
+                    )
                     if reason == "budget" and retained <= budget:
                         continue
                     # Recheck while holding the lease throughout deletion.
                     with lock_file(path / "lease") as lease_fd:
                         self.inspect_run(path)
-                        result["candidates"].append({"path": str(path), "allocated_bytes": size,
-                                                     "reason": reason})
+                        result["candidates"].append(
+                            {
+                                "path": str(path),
+                                "allocated_bytes": size,
+                                "reason": reason,
+                            }
+                        )
                         if apply:
-                            remove_run(path, lease_fd, self.repository, self.inspect_run)
+                            remove_run(
+                                path, lease_fd, self.repository, self.inspect_run
+                            )
                             result["removed_bytes"] += size
                     retained -= size
                 result["retained_bytes"] = retained
@@ -248,8 +280,13 @@ class Manager:
             work = path / "work"
             work.mkdir()
             (path / "lease").touch()
-            metadata = {"owner": OWNER, "repository": str(self.repository),
-                        "created": time.time(), "completed": None, "state": "running"}
+            metadata = {
+                "owner": OWNER,
+                "repository": str(self.repository),
+                "created": time.time(),
+                "completed": None,
+                "state": "running",
+            }
             initial_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 write_json(path / "run.json", metadata)
@@ -259,15 +296,22 @@ class Manager:
                     # preserve any unexpected files instead of deleting a tree.
                     os.rmdir("work", dir_fd=initial_fd)
                     os.unlink("lease", dir_fd=initial_fd)
-                    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    parent_fd = os.open(
+                        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    )
                     try:
-                        current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                        current = os.stat(
+                            path.name, dir_fd=parent_fd, follow_symlinks=False
+                        )
                         if os.path.samestat(os.fstat(initial_fd), current):
                             os.rmdir(path.name, dir_fd=parent_fd)
                     finally:
                         os.close(parent_fd)
                 except OSError as error:
-                    print(f"[storage] Initial run cleanup skipped: {error}", file=sys.stderr)
+                    print(
+                        f"[storage] Initial run cleanup skipped: {error}",
+                        file=sys.stderr,
+                    )
                 raise
             finally:
                 os.close(initial_fd)
@@ -275,10 +319,14 @@ class Manager:
             lease = lock_file(path / "lease")
             descriptor = lease.__enter__()
         print(f"[storage] Scratch: {work}", file=sys.stderr)
-        environment = dict(os.environ, SIGNAL_FISH_SCRATCH_DIR=str(work), TMPDIR=str(work),
-                           CARGO_TARGET_DIR=str(work / "target"),
-                           CARGO_BUILD_BUILD_DIR=str(work / "target"),
-                           NESTED_CARGO_TARGET_DIR=str(work / "policy-target"))
+        environment = dict(
+            os.environ,
+            SIGNAL_FISH_SCRATCH_DIR=str(work),
+            TMPDIR=str(work),
+            CARGO_TARGET_DIR=str(work / "target"),
+            CARGO_BUILD_BUILD_DIR=str(work / "target"),
+            NESTED_CARGO_TARGET_DIR=str(work / "policy-target"),
+        )
         status = 127
         child = None
         old_term = signal.getsignal(signal.SIGTERM)
@@ -288,8 +336,13 @@ class Manager:
 
         signal.signal(signal.SIGTERM, interrupted)
         try:
-            child = subprocess.Popen(command, cwd=self.repository, env=environment,
-                                     pass_fds=(descriptor,), start_new_session=True)
+            child = subprocess.Popen(
+                command,
+                cwd=self.repository,
+                env=environment,
+                pass_fds=(descriptor,),
+                start_new_session=True,
+            )
             status = child.wait()
         except KeyboardInterrupt:
             status = 130
@@ -304,11 +357,16 @@ class Manager:
             print(f"[storage] {error}", file=sys.stderr)
         finally:
             signal.signal(signal.SIGTERM, old_term)
-            metadata.update(completed=time.time(), state="complete" if status == 0 else "failed")
+            metadata.update(
+                completed=time.time(), state="complete" if status == 0 else "failed"
+            )
             try:
                 write_json(path / "run.json", metadata)
             except (OSError, ValueError, TypeError) as error:
-                print(f"[storage] Could not save completion metadata: {error}", file=sys.stderr)
+                print(
+                    f"[storage] Could not save completion metadata: {error}",
+                    file=sys.stderr,
+                )
             finally:
                 # Delete only when all processes holding the inherited lease exit.
                 lease.__exit__(None, None, None)
@@ -318,7 +376,9 @@ class Manager:
                     with lock_file(path / "lease") as lease_fd:
                         if shutil.rmtree.avoids_symlink_attacks:
                             self.inspect_run(path)
-                            remove_run(path, lease_fd, self.repository, self.inspect_run)
+                            remove_run(
+                                path, lease_fd, self.repository, self.inspect_run
+                            )
             self.clean(apply=True)
         except (OSError, ValueError, TypeError) as error:
             print(f"[storage] Post-run cleanup skipped: {error}", file=sys.stderr)
@@ -327,9 +387,15 @@ class Manager:
 
 def capture(command, timeout=15):
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-        return {"command": command, "status": result.returncode,
-                "stdout": result.stdout, "stderr": result.stderr}
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=timeout
+        )
+        return {
+            "command": command,
+            "status": result.returncode,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        }
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
         return {"command": command, "error": str(error)}
 
@@ -348,9 +414,14 @@ def docker_records(result, fields):
                     raise ValueError(f"Docker record has invalid {name}")
             if "mounts" in fields:
                 for mount in row["mounts"]:
-                    if (not isinstance(mount, dict) or not isinstance(mount.get("Type"), str)
-                            or (mount["Type"] == "volume"
-                                and not isinstance(mount.get("Name"), str))):
+                    if (
+                        not isinstance(mount, dict)
+                        or not isinstance(mount.get("Type"), str)
+                        or (
+                            mount["Type"] == "volume"
+                            and not isinstance(mount.get("Name"), str)
+                        )
+                    ):
                         raise ValueError("Docker record has an invalid mount")
         return rows
     except (ValueError, KeyError, TypeError) as error:
@@ -359,9 +430,16 @@ def docker_records(result, fields):
 
 
 def report(repository, docker=False, docker_timeout=20):
-    paths = [repository / "target", repository / "node_modules",
-             repository / "clients/browser/node_modules", Path.home(), Path("/tmp"),
-             Path("/vscode"), Path("/usr/local/cargo"), Path("/usr/local/rustup")]
+    paths = [
+        repository / "target",
+        repository / "node_modules",
+        repository / "clients/browser/node_modules",
+        Path.home(),
+        Path("/tmp"),
+        Path("/vscode"),
+        Path("/usr/local/cargo"),
+        Path("/usr/local/rustup"),
+    ]
     measurements = []
     filesystems = []
     for path in paths:
@@ -374,26 +452,51 @@ def report(repository, docker=False, docker_timeout=20):
         measurements.append(measurement)
         try:
             filesystem = os.statvfs(path)
-            filesystems.append({"path": str(path), "device": path.stat().st_dev,
-                                "total_bytes": filesystem.f_blocks * filesystem.f_frsize,
-                                "available_bytes": filesystem.f_bavail * filesystem.f_frsize})
+            filesystems.append(
+                {
+                    "path": str(path),
+                    "device": path.stat().st_dev,
+                    "total_bytes": filesystem.f_blocks * filesystem.f_frsize,
+                    "available_bytes": filesystem.f_bavail * filesystem.f_frsize,
+                }
+            )
         except OSError as error:
             filesystems.append({"path": str(path), "error": str(error)})
-    result = {"collected_at": time.time(), "repository": str(repository),
-              "measurements": measurements, "filesystems": filesystems,
-              "mounts": capture(["findmnt", "--json", "-o", "TARGET,SOURCE,FSTYPE"]),
-              "target_breakdown": capture(["du", "-x", "--max-depth=1", "-B1",
-                                            str(repository / "target")], timeout=20),
-              "notes": ["Overlapping paths and shared filesystem totals must not be summed.",
-                        "Removed allocated bytes are estimates; verify filesystem and host deltas.",
-                        "Warm target warning: 40 GiB; explicit maintenance threshold: 60 GiB."]}
-    target = next((x.get("allocated_bytes") for x in measurements
-                   if x["path"] == str(repository / "target")), None)
-    result["target_budget"] = {"allocated_bytes": target, "warning_bytes": 40 * GIB,
-                               "maintenance_bytes": 60 * GIB,
-                               "state": "unknown" if target is None else
-                               "maintenance" if target >= 60 * GIB else
-                               "warning" if target >= 40 * GIB else "ok"}
+    result = {
+        "collected_at": time.time(),
+        "repository": str(repository),
+        "measurements": measurements,
+        "filesystems": filesystems,
+        "mounts": capture(["findmnt", "--json", "-o", "TARGET,SOURCE,FSTYPE"]),
+        "target_breakdown": capture(
+            ["du", "-x", "--max-depth=1", "-B1", str(repository / "target")], timeout=20
+        ),
+        "notes": [
+            "Overlapping paths and shared filesystem totals must not be summed.",
+            "Removed allocated bytes are estimates; verify filesystem and host deltas.",
+            "Warm target warning: 40 GiB; explicit maintenance threshold: 60 GiB.",
+        ],
+    }
+    target = next(
+        (
+            x.get("allocated_bytes")
+            for x in measurements
+            if x["path"] == str(repository / "target")
+        ),
+        None,
+    )
+    result["target_budget"] = {
+        "allocated_bytes": target,
+        "warning_bytes": 40 * GIB,
+        "maintenance_bytes": 60 * GIB,
+        "state": "unknown"
+        if target is None
+        else "maintenance"
+        if target >= 60 * GIB
+        else "warning"
+        if target >= 40 * GIB
+        else "ok",
+    }
     if docker:
         commands = {
             "version": ["docker", "version", "--format", "{{json .Server}}"],
@@ -404,8 +507,10 @@ def report(repository, docker=False, docker_timeout=20):
             "builder_policy": ["docker", "buildx", "inspect", "default"],
             "accounting": ["docker", "system", "df"],
         }
-        result["docker"] = {name: capture(command, timeout=docker_timeout)
-                            for name, command in commands.items()}
+        result["docker"] = {
+            name: capture(command, timeout=docker_timeout)
+            for name, command in commands.items()
+        }
         # Inspect only selected fields. Never record container environments.
         containers = result["docker"]["containers"]
         listed = docker_records(containers, {"ID": str})
@@ -413,11 +518,20 @@ def report(repository, docker=False, docker_timeout=20):
             ids = [row["ID"] for row in listed]
             result["docker"]["references"] = []
             for offset in range(0, len(ids), 64):
-                result["docker"]["references"].append(capture([
-                    "docker", "inspect", "--format",
-                    '{"id":{{json .Id}},"image":{{json .Image}},"state":{{json .State.Status}},'
-                    '"project":{{json (index .Config.Labels "devcontainer.local_folder")}},'
-                    '"mounts":{{json .Mounts}}}', *ids[offset:offset + 64]], timeout=10))
+                result["docker"]["references"].append(
+                    capture(
+                        [
+                            "docker",
+                            "inspect",
+                            "--format",
+                            '{"id":{{json .Id}},"image":{{json .Image}},"state":{{json .State.Status}},'
+                            '"project":{{json (index .Config.Labels "devcontainer.local_folder")}},'
+                            '"mounts":{{json .Mounts}}}',
+                            *ids[offset : offset + 64],
+                        ],
+                        timeout=10,
+                    )
+                )
             references = []
             for batch in result["docker"]["references"]:
                 rows = docker_records(batch, {"mounts": list})
@@ -427,13 +541,20 @@ def report(repository, docker=False, docker_timeout=20):
             listed_volumes = docker_records(volumes, {"Name": str})
             if listed_volumes is not None:
                 names = {row["Name"] for row in listed_volumes}
-                used = {mount["Name"] for row in references for mount in row["mounts"]
-                        if mount["Type"] == "volume"}
+                used = {
+                    mount["Name"]
+                    for row in references
+                    for mount in row["mounts"]
+                    if mount["Type"] == "volume"
+                }
                 result["docker"]["reference_summary"] = {
-                    "containers_listed": len(ids), "containers_inspected": len(references),
-                    "volumes_listed": len(names), "volumes_referenced": len(used),
+                    "containers_listed": len(ids),
+                    "containers_inspected": len(references),
+                    "volumes_listed": len(names),
+                    "volumes_referenced": len(used),
                     "unreferenced_in_snapshot": sorted(names - used)
-                    if len(references) == len(ids) else None,
+                    if len(references) == len(ids)
+                    else None,
                     "note": "Snapshot only. Recheck all live references before any host removal.",
                 }
     return result
@@ -441,19 +562,31 @@ def report(repository, docker=False, docker_timeout=20):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument(
+        "--root", type=Path, default=Path(__file__).resolve().parents[1]
+    )
     commands = parser.add_subparsers(dest="command", required=True)
-    reporting = commands.add_parser("report", help="Read-only allocated-space inventory")
+    reporting = commands.add_parser(
+        "report", help="Read-only allocated-space inventory"
+    )
     reporting.add_argument("--json", action="store_true")
-    reporting.add_argument("--docker", action="store_true", help="Also collect host Docker references")
-    reporting.add_argument("--docker-timeout", type=int, default=20,
-                           help="Per-query Docker timeout in seconds (1-300; default: 20)")
+    reporting.add_argument(
+        "--docker", action="store_true", help="Also collect host Docker references"
+    )
+    reporting.add_argument(
+        "--docker-timeout",
+        type=int,
+        default=20,
+        help="Per-query Docker timeout in seconds (1-300; default: 20)",
+    )
     cleaning = commands.add_parser("clean", help="Clean only marker-owned scratch runs")
     mode = cleaning.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
     cleaning.add_argument("--budget-gib", type=float, default=20)
-    running = commands.add_parser("run-scratch", help="Run an isolated disposable build")
+    running = commands.add_parser(
+        "run-scratch", help="Run an isolated disposable build"
+    )
     running.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     manager = Manager(args.root)
@@ -477,16 +610,22 @@ def main():
             else:
                 for item in result["measurements"]:
                     size = item.get("allocated_bytes")
-                    print(f"{size / GIB:.2f} GiB\t{item['path']}" if size is not None
-                          else f"UNKNOWN\t{item['path']}: {item}")
+                    print(
+                        f"{size / GIB:.2f} GiB\t{item['path']}"
+                        if size is not None
+                        else f"UNKNOWN\t{item['path']}: {item}"
+                    )
                 for item in result["filesystems"]:
                     if "error" in item:
                         print(f"ERROR\t{item['path']}: {item['error']}")
                 for name in ("mounts", "target_breakdown"):
                     item = result[name]
                     if "error" in item or item.get("status", 0) != 0:
-                        error = (item.get("error") or item.get("stderr")
-                                 or f"command exited with status {item.get('status')}")
+                        error = (
+                            item.get("error")
+                            or item.get("stderr")
+                            or f"command exited with status {item.get('status')}"
+                        )
                         print(f"ERROR\t{name}: {error}")
                 print("Target budget: " + result["target_budget"]["state"])
                 for note in result["notes"]:

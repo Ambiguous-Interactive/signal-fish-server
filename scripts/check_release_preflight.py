@@ -335,9 +335,7 @@ class Preflight:
                 self.default_branch,
                 run_metadata,
             ):
-                print(
-                    f"OK: '{workflow_name}' passed on commit {self.commit_sha}"
-                )
+                print(f"OK: '{workflow_name}' passed on commit {self.commit_sha}")
             else:
                 self.failed = True
             return

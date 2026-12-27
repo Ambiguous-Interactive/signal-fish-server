@@ -9,13 +9,14 @@ wrapped step appears to hang until the job limit. This runner starts the
 command in a new session, captures its output to a log, and always retires the
 entire process group after the direct child exits.
 """
+
 import argparse
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 POLL_SECONDS = 0.25
 KILL_WAIT_SECONDS = 5
@@ -102,7 +103,9 @@ def main():
     parser.add_argument("--no-print-log", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     arguments = parser.parse_args()
-    command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
+    command = (
+        arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
+    )
     if not command:
         parser.error("a command is required after --")
     try:
@@ -131,7 +134,9 @@ def main():
                     start_new_session=True,
                 )
             except OSError as error:
-                print(f"could not start command {command[0]!r}: {error}", file=sys.stderr)
+                print(
+                    f"could not start command {command[0]!r}: {error}", file=sys.stderr
+                )
                 exit_code = 127
             else:
                 deadline = time.monotonic() + arguments.timeout_seconds

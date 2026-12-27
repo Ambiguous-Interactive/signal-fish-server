@@ -5,12 +5,11 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-from validate_skills import SKILLS_DIR, validate_library
-
+# The sibling import must follow the bytecode guard above.
+from validate_skills import SKILLS_DIR, validate_library  # noqa: E402
 
 INDEX_PATH = SKILLS_DIR / "index.md"
 
@@ -38,16 +37,22 @@ def render_index() -> str:
         "<!-- markdownlint-disable MD013 -->",
         "",
     ]
-    for skill in sorted(metadata, key=lambda item: item.path.relative_to(SKILLS_DIR).as_posix()):
+    for skill in sorted(
+        metadata, key=lambda item: item.path.relative_to(SKILLS_DIR).as_posix()
+    ):
         relative = skill.path.relative_to(SKILLS_DIR).as_posix()
-        lines.append(f"- [{skill.title}]({relative}) (`{skill.name}`) — {skill.description}")
+        lines.append(
+            f"- [{skill.title}]({relative}) (`{skill.name}`) — {skill.description}"
+        )
     lines.extend(["", "<!-- markdownlint-enable MD013 -->"])
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true", help="fail when the catalog is stale")
+    parser.add_argument(
+        "--check", action="store_true", help="fail when the catalog is stale"
+    )
     args = parser.parse_args()
     try:
         expected = render_index()
@@ -56,8 +61,14 @@ def main() -> int:
         return 1
 
     if args.check:
-        if not INDEX_PATH.is_file() or INDEX_PATH.read_text(encoding="utf-8") != expected:
-            print("Skills index is out of date; run generate_skills_index.py.", file=sys.stderr)
+        if (
+            not INDEX_PATH.is_file()
+            or INDEX_PATH.read_text(encoding="utf-8") != expected
+        ):
+            print(
+                "Skills index is out of date; run generate_skills_index.py.",
+                file=sys.stderr,
+            )
             return 1
         print("Skills index is up to date.")
         return 0

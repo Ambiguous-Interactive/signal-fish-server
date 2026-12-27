@@ -4,21 +4,25 @@ import contextlib
 import importlib.util
 import io
 import math
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
     "perf_cpu_buckets", Path(__file__).with_name("perf_cpu_buckets.py")
 )
+assert spec is not None
+assert spec.loader is not None
 buckets = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = buckets
 spec.loader.exec_module(buckets)
 
 BINARY = "/srv/signal-fish-server"
 LIBC = "/usr/lib/aarch64-linux-gnu/libc.so.6"
-SERVER_TASK = "signal_fish_server::websocket::connection::handle_socket_supervised::{{closure}}"
+SERVER_TASK = (
+    "signal_fish_server::websocket::connection::handle_socket_supervised::{{closure}}"
+)
 HARNESS = "tokio::runtime::task::harness::Harness<T,S>::poll"
 
 
@@ -34,17 +38,31 @@ def sample(*frames: tuple[str, str]) -> str:
 CASES = [
     (
         "copy inside tungstenite counts as tungstenite",
-        [("__memcpy_generic", LIBC), ("tungstenite::protocol::frame::Frame::format", BINARY), (SERVER_TASK, BINARY)],
+        [
+            ("__memcpy_generic", LIBC),
+            ("tungstenite::protocol::frame::Frame::format", BINARY),
+            (SERVER_TASK, BINARY),
+        ],
         "tungstenite",
     ),
     (
         "allocation under server code is a primitive",
-        [("_int_malloc", LIBC), ("malloc", LIBC), ("alloc::raw_vec::finish_grow", BINARY), (SERVER_TASK, BINARY), (HARNESS, BINARY)],
+        [
+            ("_int_malloc", LIBC),
+            ("malloc", LIBC),
+            ("alloc::raw_vec::finish_grow", BINARY),
+            (SERVER_TASK, BINARY),
+            (HARNESS, BINARY),
+        ],
         "alloc_memcpy",
     ),
     (
         "outline atomic under server code",
-        [("__aarch64_cas8_acq_rel", BINARY), ("alloc::sync::Arc<T>::drop_slow", BINARY), (SERVER_TASK, BINARY)],
+        [
+            ("__aarch64_cas8_acq_rel", BINARY),
+            ("alloc::sync::Arc<T>::drop_slow", BINARY),
+            (SERVER_TASK, BINARY),
+        ],
         "locks_atomics",
     ),
     (
@@ -62,7 +80,10 @@ CASES = [
         [
             ("__kernel_clock_gettime", "[vdso]"),
             ("std::sys::pal::unix::time::Instant::now", BINARY),
-            ("signal_fish_server::server::game_data::while_relay_open::{{closure}}", BINARY),
+            (
+                "signal_fish_server::server::game_data::while_relay_open::{{closure}}",
+                BINARY,
+            ),
             (HARNESS, BINARY),
         ],
         "clock",
@@ -92,12 +113,19 @@ CASES = [
     ),
     (
         "Value tree drop",
-        [("free", LIBC), ("core::ptr::drop_in_place<serde_json::value::Value>", BINARY), (SERVER_TASK, BINARY)],
+        [
+            ("free", LIBC),
+            ("core::ptr::drop_in_place<serde_json::value::Value>", BINARY),
+            (SERVER_TASK, BINARY),
+        ],
         "json_value",
     ),
     (
         "payload size walk",
-        [("signal_fish_server::server::game_data::game_data_json_len", BINARY), (SERVER_TASK, BINARY)],
+        [
+            ("signal_fish_server::server::game_data::game_data_json_len", BINARY),
+            (SERVER_TASK, BINARY),
+        ],
         "json_value",
     ),
     (
@@ -136,7 +164,10 @@ CASES = [
     ),
     (
         "log formatting",
-        [("tracing_subscriber::fmt::format::Format<F,T>::format_event", BINARY), (SERVER_TASK, BINARY)],
+        [
+            ("tracing_subscriber::fmt::format::Format<F,T>::format_event", BINARY),
+            (SERVER_TASK, BINARY),
+        ],
         "tracing",
     ),
     # Stacks copied from a real `perf script --no-inline` capture (#1926, C4).
@@ -145,9 +176,15 @@ CASES = [
         [
             ("__send@GLIBC_2.17", LIBC),
             ("tokio::net::tcp::stream::TcpStream::poll_write_priv", BINARY),
-            ("<hyper_util::common::rewind::Rewind<T> as hyper::rt::io::Write>::poll_write", BINARY),
+            (
+                "<hyper_util::common::rewind::Rewind<T> as hyper::rt::io::Write>::poll_write",
+                BINARY,
+            ),
             ("tungstenite::protocol::frame::FrameCodec::write_out_buffer", BINARY),
-            ("signal_fish_server::websocket::sending::send_materialized_frame::{{closure}}", BINARY),
+            (
+                "signal_fish_server::websocket::sending::send_materialized_frame::{{closure}}",
+                BINARY,
+            ),
         ],
         "socket_io",
     ),
@@ -160,7 +197,10 @@ CASES = [
         "copy inside the server writer that serde_json encodes into",
         [
             ("__memcpy_generic", LIBC),
-            ("<signal_fish_server::websocket::sending::FallibleVecWriter as std::io::Write>::write_all", BINARY),
+            (
+                "<signal_fish_server::websocket::sending::FallibleVecWriter as std::io::Write>::write_all",
+                BINARY,
+            ),
             ("serde_json::ser::format_escaped_str", BINARY),
             (SERVER_TASK, BINARY),
         ],
@@ -178,12 +218,21 @@ CASES = [
     ),
     (
         "outbound size estimate walks the Value tree",
-        [("signal_fish_server::websocket::sending::estimated_json_value_len_bounded", BINARY), (SERVER_TASK, BINARY)],
+        [
+            (
+                "signal_fish_server::websocket::sending::estimated_json_value_len_bounded",
+                BINARY,
+            ),
+            (SERVER_TASK, BINARY),
+        ],
         "json_value",
     ),
     (
         "tokio I/O driver readiness",
-        [("tokio::runtime::io::registration::Registration::poll_ready", BINARY), (SERVER_TASK, BINARY)],
+        [
+            ("tokio::runtime::io::registration::Registration::poll_ready", BINARY),
+            (SERVER_TASK, BINARY),
+        ],
         "tokio_scheduler",
     ),
     ("unresolved leaf", [("[unknown]", LIBC)], "other"),
@@ -225,7 +274,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(list(buckets.parse_samples(io.StringIO(text)))), 2)
 
     def test_header_padded_with_leading_spaces_keeps_its_frames(self):
-        text = sample(("malloc", LIBC), (SERVER_TASK, BINARY)).replace("tokio-rt-worker", " short-name", 1)
+        text = sample(("malloc", LIBC), (SERVER_TASK, BINARY)).replace(
+            "tokio-rt-worker", " short-name", 1
+        )
         [frames] = list(buckets.parse_samples(io.StringIO(text)))
         self.assertEqual([frame.symbol for frame in frames], ["malloc", SERVER_TASK])
 
@@ -236,7 +287,10 @@ class ParseTests(unittest.TestCase):
             "signal-fish-ser 4241 100.000002:          1 cycles:u:      ec0f4 malloc+0x4 (/usr/lib/libc.so.6)\n"
         )
         parsed = list(buckets.parse_samples(io.StringIO(text)))
-        self.assertEqual([buckets.classify(frames) for frames in parsed], ["json_decode", "alloc_memcpy"])
+        self.assertEqual(
+            [buckets.classify(frames) for frames in parsed],
+            ["json_decode", "alloc_memcpy"],
+        )
 
 
 class ShareTests(unittest.TestCase):
@@ -264,16 +318,24 @@ class ShareTests(unittest.TestCase):
 
     def test_user_side_socket_samples_stay_out_of_the_kernel_row(self):
         text = sample(("mio::io_source::IoSource<T>::do_io", BINARY))
-        shares = buckets.bucket_shares(buckets.attribute(io.StringIO(text)), utime=25, stime=75)
+        shares = buckets.bucket_shares(
+            buckets.attribute(io.StringIO(text)), utime=25, stime=75
+        )
         self.assertAlmostEqual(shares["kernel network and syscalls (stime)"], 0.75)
-        self.assertAlmostEqual(shares["socket I/O and syscall stubs (user space)"], 0.25)
+        self.assertAlmostEqual(
+            shares["socket I/O and syscall stubs (user space)"], 0.25
+        )
 
     def test_a_repeated_pattern_counts_each_sample_once(self):
-        result = buckets.attribute(io.StringIO(sample(("malloc", LIBC))), ["malloc", "malloc"])
+        result = buckets.attribute(
+            io.StringIO(sample(("malloc", LIBC))), ["malloc", "malloc"]
+        )
         self.assertEqual(result.patterns, {"malloc": 1})
 
     def test_a_pattern_with_no_match_reports_zero(self):
-        result = buckets.attribute(io.StringIO(sample(("malloc", LIBC))), ["effective_player_id"])
+        result = buckets.attribute(
+            io.StringIO(sample(("malloc", LIBC))), ["effective_player_id"]
+        )
         self.assertEqual(result.patterns, {"effective_player_id": 0})
 
 
@@ -284,7 +346,10 @@ class MainTests(unittest.TestCase):
                 path = Path(directory) / "perf.txt"
                 path.write_text(sample(("tcp_sendmsg", dso), ("__libc_sendto", LIBC)))
                 error = io.StringIO()
-                with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                with (
+                    contextlib.redirect_stderr(error),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
                     code = buckets.main([str(path), "--utime", "1", "--stime", "1"])
                 self.assertEqual(code, 2)
                 self.assertIn("--all-user", error.getvalue())
@@ -299,13 +364,19 @@ class MainTests(unittest.TestCase):
             path = Path(directory) / "perf.txt"
             path.write_text(sample(("malloc", "inlined"), ("malloc", LIBC)))
             error = io.StringIO()
-            with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+            with (
+                contextlib.redirect_stderr(error),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 code = buckets.main([str(path)])
         self.assertEqual(code, 0)
         self.assertIn("--no-inline", error.getvalue())
 
     def test_a_bad_pattern_is_a_usage_error(self):
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as raised,
+        ):
             buckets.main(["-", "--stack-contains", "("])
         self.assertEqual(raised.exception.code, 2)
 

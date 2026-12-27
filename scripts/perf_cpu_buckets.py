@@ -21,10 +21,10 @@ and user buckets are scaled by the `utime` share.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import json
 import re
 import sys
+from dataclasses import dataclass, field
 from typing import Iterable, Iterator, Sequence, TextIO
 
 # Component owners, tested on each frame in this order.
@@ -50,11 +50,16 @@ COMPONENTS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|game_data_json_len|estimated_json_value_len"
         ),
     ),
-    ("tungstenite", re.compile(r"\btungstenite::|tokio_tungstenite::|axum::extract::ws::")),
+    (
+        "tungstenite",
+        re.compile(r"\btungstenite::|tokio_tungstenite::|axum::extract::ws::"),
+    ),
     ("tokio_timer", re.compile(r"tokio::(runtime::)?time::")),
     (
         "tokio_scheduler",
-        re.compile(r"tokio::runtime::(scheduler|task|park|driver|io|context|coop|blocking)"),
+        re.compile(
+            r"tokio::runtime::(scheduler|task|park|driver|io|context|coop|blocking)"
+        ),
     ),
     ("socket_io", re.compile(r"tokio::(net|io)::|\bmio::")),
     ("tracing", re.compile(r"\btracing(_core|_subscriber)?::")),
@@ -69,9 +74,7 @@ TRANSPARENT = re.compile(r" as std::io::Write>::")
 PRIMITIVES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "clock",
-        re.compile(
-            r"clock_gettime|Instant::now|SystemTime::now|time::Timespec::now"
-        ),
+        re.compile(r"clock_gettime|Instant::now|SystemTime::now|time::Timespec::now"),
     ),
     (
         "locks_atomics",
@@ -132,7 +135,9 @@ CLASS_TO_BUCKET: dict[str, str] = {
     "other": "other",
 }
 
-FRAME = re.compile(r"^\s+[0-9a-f]+\s+(?P<symbol>.*?)(?:\+0x[0-9a-f]+)?\s+\((?P<dso>[^)]*)\)\s*$")
+FRAME = re.compile(
+    r"^\s+[0-9a-f]+\s+(?P<symbol>.*?)(?:\+0x[0-9a-f]+)?\s+\((?P<dso>[^)]*)\)\s*$"
+)
 # A sample header: `comm tid[/pid] [cpu] seconds.micros:`. `perf script`
 # pads short command names with leading spaces.
 HEADER = re.compile(r"^\s*\S.*?\s\d+(?:/\d+)?\s+(?:\[\d+\]\s+)?\d+\.\d+:")
@@ -145,7 +150,9 @@ HEADER_LEAF = re.compile(
 
 # Bracketed DSOs that are user-space mappings. Any other bracketed DSO, such
 # as `[kernel.kallsyms]` or a module like `[ext4]`, is kernel code.
-USER_SPACE_DSO = re.compile(r"^\[(vdso|vsyscall|vectors|sigpage|uprobes|heap|stack|unknown|anon.*|jit.*)\]$")
+USER_SPACE_DSO = re.compile(
+    r"^\[(vdso|vsyscall|vectors|sigpage|uprobes|heap|stack|unknown|anon.*|jit.*)\]$"
+)
 
 
 @dataclass(frozen=True)
@@ -249,10 +256,14 @@ def bucket_shares(result: Attribution, utime: int, stime: int) -> dict[str, floa
     return shares
 
 
-def render(result: Attribution, utime: int, stime: int, as_json: bool, out: TextIO) -> None:
+def render(
+    result: Attribution, utime: int, stime: int, as_json: bool, out: TextIO
+) -> None:
     shares = bucket_shares(result, utime, stime)
     pattern_shares = {
-        text: (utime / (utime + stime) if utime + stime else 1.0) * count / result.samples
+        text: (utime / (utime + stime) if utime + stime else 1.0)
+        * count
+        / result.samples
         for text, count in result.patterns.items()
         if result.samples
     }

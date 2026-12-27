@@ -89,10 +89,7 @@ class Checker:
     ) -> None:
         self.checks += 1
         if actual == expected:
-            print(
-                f"{self.paint(self.green, '✓ PASS')}: "
-                f"{file_name} ({field}={actual})"
-            )
+            print(f"{self.paint(self.green, '✓ PASS')}: {file_name} ({field}={actual})")
             return
         print(
             f"{self.paint(self.red, '✗ FAIL')}: {file_name} "
@@ -126,9 +123,7 @@ class Checker:
         if not (self.root / "Dockerfile").is_file():
             self.check_missing("Dockerfile")
             return
-        self.check_file(
-            "Dockerfile", "rust", self.msrv_short, self.dockerfile_rust()
-        )
+        self.check_file("Dockerfile", "rust", self.msrv_short, self.dockerfile_rust())
 
     def dockerfile_rust(self) -> str:
         # Use the first FROM line with a numeric rust: tag, like the previous
@@ -136,9 +131,11 @@ class Checker:
         # 1.88 and 1.88.0 forms. An unparsable tag returns the line so the
         # comparison fails instead of skipping to a later stage.
         try:
-            lines = (self.root / "Dockerfile").read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
+            lines = (
+                (self.root / "Dockerfile")
+                .read_text(encoding="utf-8", errors="replace")
+                .splitlines()
+            )
         except OSError:
             return ""
         for line in lines:
@@ -168,8 +165,7 @@ class Checker:
         target = ".devcontainer/Dockerfile"
         if comment is None:
             print(
-                f"{self.paint(self.yellow, '⚠ INFO')}: "
-                f"{target} (no MSRV comment found)"
+                f"{self.paint(self.yellow, '⚠ INFO')}: {target} (no MSRV comment found)"
             )
             print(f"  Consider adding: # Project MSRV: {self.msrv}")
             return
@@ -221,9 +217,7 @@ class Checker:
 
         if not (self.root / "Cargo.toml").is_file():
             print(
-                self.paint(
-                    self.red, "ERROR: Cargo.toml not found in repository root"
-                )
+                self.paint(self.red, "ERROR: Cargo.toml not found in repository root")
             )
             return 2
 
@@ -247,9 +241,7 @@ class Checker:
         print("Verifying consistency across configuration files...")
         print("==========================================")
 
-        self.check_toml(
-            "rust-toolchain.toml", "channel", "toolchain", "channel", True
-        )
+        self.check_toml("rust-toolchain.toml", "channel", "toolchain", "channel", True)
         self.check_toml("clippy.toml", "msrv", None, "msrv", False)
         self.check_dockerfile()
         # Missing standalone manifests are hard failures: a move must update

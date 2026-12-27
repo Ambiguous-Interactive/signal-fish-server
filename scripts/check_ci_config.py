@@ -36,10 +36,10 @@ ERROR = "\033[1;31m[ERROR]\033[0m"
 OK = "\033[1;32m[OK]\033[0m"
 
 HEALTHCHECK_PATTERN = re.compile(
-    r'curl -fsS --max-time 2 http://localhost:([0-9]+)/v2/health '
-    r'[|][|] curl -fkSs --max-time 2 --config '
+    r"curl -fsS --max-time 2 http://localhost:([0-9]+)/v2/health "
+    r"[|][|] curl -fkSs --max-time 2 --config "
     r'"[$][{]SF_HEALTHCHECK_CURL_CONFIG:-/dev/null[}]" '
-    r'https://localhost:([0-9]+)/v2/health [|][|] exit 1'
+    r"https://localhost:([0-9]+)/v2/health [|][|] exit 1"
 )
 
 FROM_PATTERN = re.compile(r"^from(?:\s|$)")
@@ -121,7 +121,7 @@ def run_batch_command(
     *,
     stdout: Optional[int] = None,
     stderr: Optional[int] = None,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[bytes]:
     """Run a Windows batch launcher through the command interpreter.
 
     The executable is always quoted because ``cmd.exe`` treats ``&`` outside
@@ -145,7 +145,7 @@ def run_command(
     *,
     stdout: Optional[int] = None,
     stderr: Optional[int] = None,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[bytes]:
     """Run a command after resolving it on PATH.
 
     Real ``.exe`` tools run directly. Windows ``.cmd`` and ``.bat`` shims run
@@ -574,9 +574,7 @@ def check_smoke_test(reporter: Reporter) -> None:
     reporter.info("Checking CI smoke test configuration...")
     workflow = read_text(CI_WORKFLOW)
     if workflow is None:
-        reporter.warn(
-            f"{CI_WORKFLOW} not found — skipping smoke test check."
-        )
+        reporter.warn(f"{CI_WORKFLOW} not found — skipping smoke test check.")
         return
 
     if "Smoke test" not in workflow:

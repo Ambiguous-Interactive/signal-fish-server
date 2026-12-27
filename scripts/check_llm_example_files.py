@@ -250,8 +250,7 @@ def main(argv: Sequence[str]) -> int:
         print("Policy:")
         print("  - Parent skills may summarize examples and link out")
         print(
-            "  - Each concrete example must live in the skill's references/ "
-            "directory"
+            "  - Each concrete example must live in the skill's references/ directory"
         )
         print()
         print("How to fix:")

@@ -1,10 +1,10 @@
 """Keep one open issue for each scheduled workflow that fails on main (#2147)."""
 
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from weekly_release import api, summary
 
@@ -19,7 +19,8 @@ def scheduled_workflows(directory):
     return sorted(
         path.name
         for path in directory.iterdir()
-        if path.suffix in (".yml", ".yaml") and CRON.search(path.read_text(encoding="utf-8"))
+        if path.suffix in (".yml", ".yaml")
+        and CRON.search(path.read_text(encoding="utf-8"))
     )
 
 
@@ -32,14 +33,16 @@ def finished_runs(runs):
     return [
         run
         for run in runs
-        if run["status"] == "completed" and run["conclusion"] not in ("skipped", "neutral")
+        if run["status"] == "completed"
+        and run["conclusion"] not in ("skipped", "neutral")
     ]
 
 
 def failure_body(workflow, runs):
     latest = runs[0]
     streak = next(
-        (index for index, run in enumerate(runs) if run["conclusion"] == "success"), None
+        (index for index, run in enumerate(runs) if run["conclusion"] == "success"),
+        None,
     )
     failed = runs if streak is None else runs[:streak]
     count = f"at least {len(failed)}" if streak is None else str(len(failed))
@@ -68,7 +71,11 @@ def report(repo, workflow, issue):
             return "green"
         path = f"repos/{repo}/issues/{issue['number']}"
         api(f"{path}/comments", payload={"body": f"Green again: {runs[0]['html_url']}"})
-        api(path, payload={"state": "closed", "state_reason": "completed"}, method="PATCH")
+        api(
+            path,
+            payload={"state": "closed", "state_reason": "completed"},
+            method="PATCH",
+        )
         return f"green again, closed #{issue['number']}"
     body = failure_body(workflow, runs)
     if issue is None:
@@ -82,7 +89,11 @@ def report(repo, workflow, issue):
         )
         return f"failed, opened #{created['number']}"
     if issue["body"].strip() != body.strip():
-        api(f"repos/{repo}/issues/{issue['number']}", payload={"body": body}, method="PATCH")
+        api(
+            f"repos/{repo}/issues/{issue['number']}",
+            payload={"body": body},
+            method="PATCH",
+        )
         return f"failed, updated #{issue['number']}"
     return f"failed, #{issue['number']} is current"
 

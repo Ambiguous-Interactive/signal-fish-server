@@ -1,0 +1,82 @@
+[project]
+name = "signal-fish-server-tools"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+package = false
+required-version = "0.13.15"
+
+[dependency-groups]
+dev = [
+    "mypy==2.5.0",
+    "ruff==0.17.8",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+extend-exclude = [
+    "**/.lake",
+    "**/.lake-host",
+    "**/.venv",
+    "**/node_modules",
+    "**/progress",
+    "**/site",
+    "**/target",
+    "**/third_party",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+files = ["scripts"]
+python_version = "3.11"
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+warn_redundant_casts = true
+warn_unused_configs = true
+warn_unused_ignores = true
+
+# Migrated checkers must stay strictly typed. Add each newly migrated module
+# here and keep the full strict option set on every entry.
+[[tool.mypy.overrides]]
+module = [
+    "check-callgrind-ceilings",
+    "check-python",
+    "check_ci_config",
+    "check_dockerfile_portability",
+    "check_internal_links",
+    "check_llm_example_files",
+    "check_llm_file_sizes",
+    "check_markdown_link_text",
+    "check_msrv_consistency",
+    "check_readme_badges",
+    "check_release_preflight",
+    "check_workflow_hygiene",
+    "check_workflow_toolchain",
+    "markdown_code_spans",
+    "npm_audit_gate",
+    "perf_cpu_buckets",
+    "read_toml_string",
+    "test_check_python",
+    "validate_lychee_config",
+]
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_untyped_decorators = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+extra_checks = true
+no_implicit_reexport = true
+warn_return_any = true

@@ -4,12 +4,11 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import time
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 CRATE = Path("formal/source-linked/kani")
@@ -17,22 +16,31 @@ SOURCE = Path("src/protocol_core.rs")
 VERSION = "0.68.0"
 CONTRACTS = {
     "negotiation_respects_ceilings": {
-        "server ceiling", "client ceiling", "preserve client below ceiling",
+        "server ceiling",
+        "client ceiling",
+        "preserve client below ceiling",
         "downgrade to server ceiling",
     },
     "negotiation_defaults_and_refusal": {
-        "missing version uses floor", "below-floor client remains rejectable",
+        "missing version uses floor",
+        "below-floor client remains rejectable",
     },
     "capability_aggregation_through_eight_members": {
-        "empty room never upgrades", "every member must support upgrade",
+        "empty room never upgrades",
+        "every member must support upgrade",
         "nonempty all-supported room upgrades",
     },
 }
 COVERS = {
     "negotiation_respects_ceilings": set(),
-    "negotiation_defaults_and_refusal": {"v2 refusal reachable", "full range reachable"},
+    "negotiation_defaults_and_refusal": {
+        "v2 refusal reachable",
+        "full range reachable",
+    },
     "capability_aggregation_through_eight_members": {
-        "empty room reachable", "full supported room reachable", "full rejected room reachable",
+        "empty room reachable",
+        "full supported room reachable",
+        "full rejected room reachable",
     },
 }
 HARNESSES = set(CONTRACTS)
@@ -87,7 +95,9 @@ def check_report(report, expected_harnesses, expected_failure=None):
             raise RuntimeError("mutant harness did not report failure")
         if not failures or any(check["category"] != "assertion" for check in failures):
             raise RuntimeError("mutant did not fail solely on contract assertions")
-        if not any(check["description"].strip('"') == expected_failure for check in failures):
+        if not any(
+            check["description"].strip('"') == expected_failure for check in failures
+        ):
             raise RuntimeError("mutant did not fail the intended contract")
     else:
         if failures or any(item["status"] != "Success" for item in results):
@@ -95,33 +105,48 @@ def check_report(report, expected_harnesses, expected_failure=None):
         for item in results:
             harness = item["harness_id"]
             covers = [check for check in item["checks"] if check["category"] == "cover"]
-            if ({check["description"] for check in covers} != COVERS[harness]
-                    or len(covers) != len(COVERS[harness])):
-                raise RuntimeError(f"{harness}: missing or unexpected reachability witness")
+            if {check["description"] for check in covers} != COVERS[harness] or len(
+                covers
+            ) != len(COVERS[harness]):
+                raise RuntimeError(
+                    f"{harness}: missing or unexpected reachability witness"
+                )
             if any(check["status"] != "Satisfied" for check in covers):
                 raise RuntimeError(f"{harness}: a required witness was not satisfied")
             contracts = [
-                check for check in item["checks"] if check["category"] == "assertion"
+                check
+                for check in item["checks"]
+                if check["category"] == "assertion"
                 and check["description"].strip('"') in CONTRACTS[harness]
             ]
-            if (len(contracts) != len(CONTRACTS[harness]) or
-                    {check["description"].strip('"'): check["status"] for check in contracts}
-                    != dict.fromkeys(CONTRACTS[harness], "Success")):
-                raise RuntimeError(f"{harness}: a named contract is absent, unreachable, or unproved")
+            if len(contracts) != len(CONTRACTS[harness]) or {
+                check["description"].strip('"'): check["status"] for check in contracts
+            } != dict.fromkeys(CONTRACTS[harness], "Success"):
+                raise RuntimeError(
+                    f"{harness}: a named contract is absent, unreachable, or unproved"
+                )
 
 
 def run(root, output, name, harness=None, expected_failure=None):
     report_path = output / f"{name}.json"
     report_path.unlink(missing_ok=True)
     command = [
-        "cargo", "kani", "--manifest-path", str(root / CRATE / "Cargo.toml"),
-        "-Z", "unstable-options", "--export-json", str(report_path),
+        "cargo",
+        "kani",
+        "--manifest-path",
+        str(root / CRATE / "Cargo.toml"),
+        "-Z",
+        "unstable-options",
+        "--export-json",
+        str(report_path),
     ]
     if harness:
         command += ["--harness", harness, "--exact"]
     start = time.monotonic()
     with (output / f"{name}.log").open("w") as log:
-        result = subprocess.run(command, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=300)
+        result = subprocess.run(
+            command, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=300
+        )
     elapsed = time.monotonic() - start
     if not report_path.is_file():
         raise RuntimeError(f"{name}: no verification report; inspect {name}.log")
@@ -151,10 +176,15 @@ def main():
                 text = original.decode()
                 if text.count(before) != 1:
                     raise RuntimeError(f"{name}: mutation anchor drifted")
-                with tempfile.TemporaryDirectory(prefix="signal-fish-kani-") as temporary:
+                with tempfile.TemporaryDirectory(
+                    prefix="signal-fish-kani-"
+                ) as temporary:
                     root = Path(temporary)
-                    shutil.copytree(ROOT / CRATE, root / CRATE,
-                                    ignore=shutil.ignore_patterns("target", "__pycache__"))
+                    shutil.copytree(
+                        ROOT / CRATE,
+                        root / CRATE,
+                        ignore=shutil.ignore_patterns("target", "__pycache__"),
+                    )
                     (root / SOURCE).parent.mkdir(parents=True)
                     (root / SOURCE).write_text(text.replace(before, after, 1))
                     records.append(run(root, output, name, harness, failure))
@@ -163,14 +193,20 @@ def main():
     finally:
         unchanged = (ROOT / SOURCE).read_bytes() == original
         lock_unchanged = (ROOT / CRATE / "Cargo.lock").read_bytes() == original_lock
-        (output / "results.json").write_text(json.dumps({
-            "kani_version": VERSION,
-            "completed": completed and unchanged and lock_unchanged,
-            "source_sha256": hashlib.sha256(original).hexdigest(),
-            "source_unchanged": unchanged,
-            "lock_unchanged": lock_unchanged,
-            "runs": records,
-        }, indent=2) + "\n")
+        (output / "results.json").write_text(
+            json.dumps(
+                {
+                    "kani_version": VERSION,
+                    "completed": completed and unchanged and lock_unchanged,
+                    "source_sha256": hashlib.sha256(original).hexdigest(),
+                    "source_unchanged": unchanged,
+                    "lock_unchanged": lock_unchanged,
+                    "runs": records,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
         if not unchanged:
             raise RuntimeError("production source changed during verification")
         if not lock_unchanged:
