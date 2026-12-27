@@ -280,7 +280,7 @@ impl ErrorCode {
 
             // Authority errors (4xxx)
             Self::AuthorityNotSupported => {
-                "Authority features are not enabled on this server. Check your server configuration."
+                "The room was created with supports_authority: false, so no member can ever hold authority."
             }
             Self::AuthorityConflict => {
                 "Another client has already claimed authority. Only one client can have authority at a time."
@@ -313,7 +313,7 @@ impl ErrorCode {
 
             // Spectator errors (7xxx)
             Self::SpectatorNotAllowed => {
-                "Spectator mode is not enabled for this room. Only players can join."
+                "You are seated in a player room. Leave the current player room before joining as a spectator."
             }
             Self::TooManySpectators => {
                 "The room has reached its maximum spectator capacity. Try again later."
@@ -322,7 +322,7 @@ impl ErrorCode {
                 "You are not a spectator in this room. This action is only available to spectators."
             }
             Self::SpectatorJoinFailed => {
-                "Failed to join as a spectator. The room may be full or spectating may be disabled."
+                "Failed to join as a spectator. The client is already spectating, the connection closed or was replaced, the join response could not be delivered, or admission failed unexpectedly."
             }
 
             // Signaling errors (8xxx)
@@ -536,6 +536,26 @@ mod tests {
         assert!(ErrorCode::AuthorityConflict
             .description()
             .contains("already claimed"));
+    }
+
+    #[test]
+    fn corrected_descriptions_match_their_emission_sites() {
+        for (code, expected) in [
+            (
+                ErrorCode::AuthorityNotSupported,
+                "The room was created with supports_authority: false, so no member can ever hold authority.",
+            ),
+            (
+                ErrorCode::SpectatorNotAllowed,
+                "You are seated in a player room. Leave the current player room before joining as a spectator.",
+            ),
+            (
+                ErrorCode::SpectatorJoinFailed,
+                "Failed to join as a spectator. The client is already spectating, the connection closed or was replaced, the join response could not be delivered, or admission failed unexpectedly.",
+            ),
+        ] {
+            assert_eq!(code.description(), expected, "ErrorCode::{code:?}");
+        }
     }
 
     #[test]

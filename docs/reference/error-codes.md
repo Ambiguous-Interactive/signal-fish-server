@@ -118,7 +118,7 @@ Errors related to the authority system, which designates a single client as the 
 
 | Error Code | Description |
 |---|---|
-| `AUTHORITY_NOT_SUPPORTED` | This room was created with `supports_authority: false`, so no member can ever hold the role. |
+| `AUTHORITY_NOT_SUPPORTED` | The room was created with `supports_authority: false`, so no member can ever hold authority. |
 | `AUTHORITY_CONFLICT` | Another client currently holds authority in this room. Retry after an `AuthorityChanged` clears it. |
 | `AUTHORITY_DENIED` | You are not a member of this room, or you released a role you do not hold. |
 
@@ -148,10 +148,10 @@ Errors related to spectator (read-only observer) mode.
 
 | Error Code | Description |
 |---|---|
-| `SPECTATOR_NOT_ALLOWED` | Spectator mode is not enabled for this room. |
+| `SPECTATOR_NOT_ALLOWED` | You are seated in a player room. Leave the current player room before joining as a spectator. |
 | `TOO_MANY_SPECTATORS` | The room has reached its maximum spectator capacity. |
 | `NOT_A_SPECTATOR` | You are not a spectator in this room. |
-| `SPECTATOR_JOIN_FAILED` | Failed to join as a spectator. The room may be full or spectating disabled. |
+| `SPECTATOR_JOIN_FAILED` | Failed to join as a spectator. The client is already spectating, the connection closed or was replaced, the join response could not be delivered, or admission failed unexpectedly. |
 
 ### Signaling Errors (8xxx)
 
@@ -308,8 +308,10 @@ replayable; see [Application identification](../authentication.md).
 `SPECTATOR_JOIN_FAILED`, `SPECTATOR_NOT_ALLOWED`, `INVALID_PLAYER_NAME`, `INVALID_GAME_NAME`, `INVALID_ROOM_CODE`, `RATE_LIMIT_EXCEEDED`, `ROOM_NOT_FOUND`, `TOO_MANY_SPECTATORS`,
 or `STORAGE_ERROR`
 
-Spectator mode must be enabled for the room. Verify the room exists, supports spectators, and has not reached its spectator capacity limit. These codes arrive on a
-`SpectatorJoinFailed` message, not on `Error`: every `JoinAsSpectator` is answered by `SpectatorJoined` or `SpectatorJoinFailed`.
+A seated player must leave the current player room before joining as a spectator; that conflict uses `SPECTATOR_NOT_ALLOWED`. Otherwise, verify the room exists, the request
+input is valid, the room has not reached its spectator capacity limit, and the connection stays open. `SPECTATOR_JOIN_FAILED` covers a repeated spectator join, a closing or
+replaced connection, a join response that could not be delivered, and an unexpected admission failure. These codes arrive on a `SpectatorJoinFailed` message, not on `Error`:
+every `JoinAsSpectator` is answered by `SpectatorJoined` or `SpectatorJoinFailed`.
 
 ---
 

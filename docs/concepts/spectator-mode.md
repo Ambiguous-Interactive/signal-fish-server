@@ -205,8 +205,8 @@ updated delivery handle after one retry, it closes the spectator connection and 
 
 ## When Spectator Join Fails
 
-If the room does not exist, admission input is invalid, the shared room-admission attempt budget is exhausted, or spectating is not allowed, the server responds with a
-`SpectatorJoinFailed` carrying the reason and an `error_code` (for a missing room, the literal reason is `Room not found`):
+If the room does not exist, admission input is invalid, the shared room-admission attempt budget is exhausted, or the client is seated in a player room, the server responds
+with a `SpectatorJoinFailed` carrying the reason and an `error_code` (for a missing room, the literal reason is `Room not found`):
 
 ```json
 {

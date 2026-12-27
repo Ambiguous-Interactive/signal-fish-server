@@ -55,6 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Legacy `LeaveRoom` now answers `Error` with `NOT_IN_ROOM` when the connection is not in a room, and `STORAGE_ERROR` when the stored leave fails,
   instead of sending no reply. The correlated form keeps its `OperationFailed` result (#2198).
 - `BanPlayer` on a disconnected seat keeps its reconnect token claimable: reconnect answers `BANNED` while banned, and `UnbanPlayer` inside the window restores the seat (#2199).
+- Error descriptions for `SPECTATOR_NOT_ALLOWED`, `SPECTATOR_JOIN_FAILED`, and `AUTHORITY_NOT_SUPPORTED` now match the actual refusal causes (#2203).
 
 ## [0.17.0] - 2026-12-20
 

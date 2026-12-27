@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use common::{read_file, read_live_file, repo_root};
 use serde_json::Value;
 use signal_fish_server::config::ProtocolConfig;
+use signal_fish_server::protocol::ErrorCode;
 
 fn docs_dir() -> PathBuf {
     repo_root().join("docs")
@@ -683,6 +684,37 @@ fn error_code_reference_documents_every_error_code() {
          src/protocol/error_codes.rs: {missing:?}",
         missing.len()
     );
+}
+
+#[test]
+fn error_code_reference_rows_match_corrected_descriptions() {
+    let root = repo_root();
+    let doc = read_file(&root.join("docs/reference/error-codes.md"));
+    for code in [
+        ErrorCode::AuthorityNotSupported,
+        ErrorCode::SpectatorNotAllowed,
+        ErrorCode::SpectatorJoinFailed,
+    ] {
+        let token = serde_json::to_string(&code).expect("serialize error code");
+        let token = token.trim_matches('"');
+        let prefix = format!("| `{token}` | ");
+        let row = doc
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| {
+                panic!("docs/reference/error-codes.md is missing table row for {token}")
+            });
+        let documented = row
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(" |"))
+            .unwrap_or_else(|| panic!("malformed table row for {token}: {row}"))
+            .replace('`', "");
+        assert_eq!(
+            documented,
+            code.description(),
+            "docs/reference/error-codes.md row for {token}"
+        );
+    }
 }
 
 #[test]
