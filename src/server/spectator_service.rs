@@ -249,7 +249,7 @@ impl SpectatorService {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) async fn join(
         &self,
         player_id: &PlayerId,
@@ -261,7 +261,7 @@ impl SpectatorService {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) async fn join_operation(
         &self,
         player_id: &PlayerId,

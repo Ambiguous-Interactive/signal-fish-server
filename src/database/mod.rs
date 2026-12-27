@@ -1521,9 +1521,9 @@ struct CleanupEventEntry {
 /// Simple in-memory database for testing and single-instance deployments
 pub struct InMemoryDatabase {
     rooms: std::sync::Arc<tokio::sync::RwLock<HashMap<RoomId, Room>>>,
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     fail_update_player_last_seen_once: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     fail_update_room_activity_once: std::sync::atomic::AtomicBool,
     /// Per-session lifecycle records (issues #708, #763): every create,
     /// join, leave, and close path below funnels through this registry.
@@ -1806,19 +1806,19 @@ impl InMemoryDatabase {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn fail_next_player_heartbeat_for_test(&self) {
         self.fail_update_player_last_seen_once
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn fail_next_room_heartbeat_for_test(&self) {
         self.fail_update_room_activity_once
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) async fn hold_room_writes_for_test(
         &self,
     ) -> tokio::sync::RwLockReadGuard<'_, HashMap<RoomId, Room>> {
@@ -1897,9 +1897,9 @@ impl InMemoryDatabase {
     pub fn new() -> Self {
         Self {
             rooms: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             fail_update_player_last_seen_once: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             fail_update_room_activity_once: std::sync::atomic::AtomicBool::new(false),
             session_records: std::sync::Arc::new(crate::session_records::SessionRecords::new()),
             room_codes: std::sync::Arc::new(tokio::sync::RwLock::new(RoomCodeIndex::default())),
@@ -2397,7 +2397,7 @@ impl InMemoryDatabase {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) async fn backdate_room_activity_for_test(
         &self,
         room_id: &RoomId,
@@ -2453,7 +2453,7 @@ enum RoomLiveness {
     /// hosts whose monotonic epoch is younger than the simulated age (fresh
     /// CI virtual machines), so tests store the emulated idle duration
     /// directly; production refreshes replace this state wholesale.
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     AgedFor(std::time::Duration),
 }
 
@@ -2464,7 +2464,7 @@ impl RoomLiveness {
             Self::Live(stamp) => {
                 jiff::SignedDuration::try_from(stamp.elapsed()).unwrap_or(jiff::SignedDuration::MAX)
             }
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             Self::AgedFor(idle) => {
                 jiff::SignedDuration::try_from(*idle).unwrap_or(jiff::SignedDuration::MAX)
             }
@@ -3664,7 +3664,7 @@ impl GameDatabase for InMemoryDatabase {
     }
 
     async fn update_room_activity(&self, room_id: &RoomId) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(all(test, signal_fish_repository_tests))]
         if self
             .fail_update_room_activity_once
             .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -3887,7 +3887,7 @@ impl GameDatabase for InMemoryDatabase {
     }
 
     async fn update_player_last_seen(&self, _player_id: &PlayerId) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(all(test, signal_fish_repository_tests))]
         if self
             .fail_update_player_last_seen_once
             .swap(false, std::sync::atomic::Ordering::AcqRel)
