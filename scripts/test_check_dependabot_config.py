@@ -393,7 +393,7 @@ class DependabotConfigCheckerTests(unittest.TestCase):
         config = (
             "version: 2\n"
             "updates: [\n"
-            "  # entry comment\n"
+            "  # entry, comment\n"
             "  {\n"
             "    package-ecosystem: cargo,\n"
             "    directory: /,\n"
