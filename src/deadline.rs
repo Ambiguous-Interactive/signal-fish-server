@@ -166,8 +166,10 @@ pub(crate) fn saturating_after(start: Instant, duration: Duration) -> Instant {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(signal_fish_repository_tests)]
     use std::future::Future;
 
+    #[cfg(signal_fish_repository_tests)]
     pub(crate) async fn park_before_first_tick<F: std::future::Future>(
         mut future: std::pin::Pin<&mut F>,
     ) {
