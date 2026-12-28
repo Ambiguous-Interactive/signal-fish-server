@@ -408,6 +408,22 @@ class DependabotConfigCheckerTests(unittest.TestCase):
                     "[ERROR] Could not parse .github/dependabot.yml:", result.stdout
                 )
 
+    def test_multiline_quoted_values_are_accepted(self) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    open-pull-requests-limit: 2",
+            '    target-branch: "release',
+            '      update"',
+            "    commit-message: 'one",
+            "      two'",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
     def test_multiline_flow_entry_passes(self) -> None:
         config = (
             "version: 2\n"

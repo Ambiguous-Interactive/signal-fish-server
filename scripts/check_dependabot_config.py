@@ -609,6 +609,30 @@ def _entry_from_values(
     )
 
 
+def _collect_quoted_scalar(
+    text: str,
+    item_lines: list[tuple[int, str]],
+    next_index: int,
+    min_indent: int | None = None,
+) -> tuple[str, int]:
+    while True:
+        try:
+            parse_scalar(text)
+            return text, next_index
+        except ConfigError as error:
+            if "unterminated" not in str(error):
+                raise
+            if next_index >= len(item_lines):
+                raise
+            if (
+                min_indent is not None
+                and leading_indent(item_lines[next_index][1]) <= min_indent
+            ):
+                raise ConfigError("malformed update entry indentation") from error
+            text += "\n" + item_lines[next_index][1].strip()
+            next_index += 1
+
+
 def _validate_item_structure(item_lines: list[tuple[int, str]]) -> None:
     index = 0
     total = len(item_lines)
@@ -645,8 +669,9 @@ def _validate_item_structure(item_lines: list[tuple[int, str]]) -> None:
             index = end_index + 1
             continue
         if token.startswith(('"', "'")):
-            parse_scalar(token)
-        elif token.startswith(("|", ">")):
+            _, index = _collect_quoted_scalar(token, item_lines, index + 1)
+            continue
+        if token.startswith(("|", ">")):
             index += 1
             while index < total and leading_indent(item_lines[index][1]) > indent:
                 index += 1
@@ -692,12 +717,18 @@ def _parse_block_item(
         pair = split_mapping_key(first_raw[position:])
         if pair is None:
             raise ConfigError(f"malformed update entry: {first_content.strip()}")
-        values[pair[0]] = (pair[1], first_index)
-        pending_child = strip_yaml_comment(pair[1]).strip() == ""
+        raw_value = pair[1]
+        if strip_yaml_comment(raw_value).strip().startswith(('"', "'")):
+            raw_value, _ = _collect_quoted_scalar(raw_value, item_lines, 1, key_indent)
+        values[pair[0]] = (raw_value, first_index)
+        pending_child = strip_yaml_comment(raw_value).strip() == ""
 
-    for line_index, raw_line in item_lines[1:]:
+    item_index = 1
+    while item_index < len(item_lines):
+        line_index, raw_line = item_lines[item_index]
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
+            item_index += 1
             continue
         indent = leading_indent(raw_line)
         if key_indent is None:
@@ -708,9 +739,11 @@ def _parse_block_item(
             raise ConfigError("malformed update entry indentation")
         if indent > key_indent:
             pending_child = False
+            item_index += 1
             continue
         if _sequence_item_content(raw_line) is not None:
             if pending_child:
+                item_index += 1
                 continue
             raise ConfigError(f"malformed update entry: {stripped}")
         pair = split_mapping_key(raw_line[indent:])
@@ -718,8 +751,15 @@ def _parse_block_item(
             raise ConfigError(f"malformed update entry: {stripped}")
         if pair[0] in values:
             raise ConfigError(f"duplicate update entry key: {pair[0]}")
-        values[pair[0]] = (pair[1], line_index)
-        pending_child = strip_yaml_comment(pair[1]).strip() == ""
+        raw_value = pair[1]
+        next_index = item_index + 1
+        if strip_yaml_comment(raw_value).strip().startswith(('"', "'")):
+            raw_value, next_index = _collect_quoted_scalar(
+                raw_value, item_lines, next_index, key_indent
+            )
+        values[pair[0]] = (raw_value, line_index)
+        pending_child = strip_yaml_comment(raw_value).strip() == ""
+        item_index = next_index
     return _entry_from_values(values, first_index)
 
 
