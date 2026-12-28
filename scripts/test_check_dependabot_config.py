@@ -352,6 +352,19 @@ class DependabotConfigCheckerTests(unittest.TestCase):
             "configured open-pull-requests-limit=2",
         )
 
+    def test_oversized_integer_scalar_fails_without_traceback(self) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            f"    open-pull-requests-limit: {'9' * 5000}",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("integer scalar is too large", result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+
     def test_malformed_nested_values_fail_closed(self) -> None:
         for bad_line in (
             "    schedule: [weekly",

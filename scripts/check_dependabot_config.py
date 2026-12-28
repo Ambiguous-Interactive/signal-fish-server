@@ -283,7 +283,10 @@ def parse_scalar(raw_value: str) -> Scalar:
     if lowered in {"true", "false"}:
         return lowered == "true"
     if PLAIN_INTEGER.fullmatch(value):
-        return int(value)
+        try:
+            return int(value)
+        except ValueError as error:
+            raise ConfigError("integer scalar is too large") from error
     return value
 
 
@@ -894,7 +897,16 @@ def check_config(path: Path, reporter: Reporter) -> bool:
             match = INLINE_PR_LIMIT.search(comment_line)
             if match is None:
                 continue
-            commented_limit = int(match.group(1))
+            commented_digits = match.group(1)
+            try:
+                commented_limit = int(commented_digits)
+            except ValueError:
+                mismatches.append(
+                    f"  ecosystem={entry.package_ecosystem!r} "
+                    f"directory={entry.directory!r}: comment limit "
+                    f"{commented_digits!r} is too large"
+                )
+                continue
             if commented_limit != entry.limit:
                 mismatches.append(
                     f"  ecosystem={entry.package_ecosystem!r} "
