@@ -1,6 +1,7 @@
 use std::path::Path;
 
-const REPOSITORY_ONLY_TEST_MODULES: [&str; 41] = [
+const REPOSITORY_ONLY_TEST_MODULES: [&str; 51] = [
+    "src/auth/middleware_tests.rs",
     "src/config/loader_tests.rs",
     "src/config/validation_tests.rs",
     "src/coordination/coordination_tests.rs",
@@ -12,10 +13,14 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 41] = [
     "src/database/database_tests.rs",
     "src/database/member_mutation_tests.rs",
     "src/database/room_code_tests.rs",
+    "src/metrics_tests.rs",
+    "src/protocol/binary_tests.rs",
     "src/protocol/protocol_tests.rs",
     "src/protocol/raw_relay_tests.rs",
     "src/protocol/room_state_tests.rs",
+    "src/rate_limit_tests.rs",
     "src/reconnection_tests.rs",
+    "src/security/connect_token_tests.rs",
     "src/security/lean_tls_tests.rs",
     "src/server/app_admission_tests.rs",
     "src/server/authority_tests.rs",
@@ -33,13 +38,18 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 41] = [
     "src/server/session_policy_tests.rs",
     "src/server/signaling_tests.rs",
     "src/server/spectator_service_tests.rs",
+    "src/session_admission_tests.rs",
     "src/session_member_tests.rs",
+    "src/session_records_tests.rs",
     "src/trace_validation_tests.rs",
+    "src/websocket/batching_tests.rs",
     "src/websocket/connection_tests.rs",
     "src/websocket/core_rooms_tests.rs",
+    "src/websocket/metrics_tests.rs",
     "src/websocket/prometheus_tests.rs",
     "src/websocket/reconnect_partial_write_tests.rs",
     "src/websocket/reconnect_tls_write_tests.rs",
+    "src/websocket/routes_tests.rs",
     "src/websocket/sending_tests.rs",
     "src/websocket/token_binding_tests.rs",
 ];

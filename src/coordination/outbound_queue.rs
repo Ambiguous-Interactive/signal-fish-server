@@ -1458,7 +1458,7 @@ impl Drop for OutboundReceiver {
 
 /// Create one bounded outbound queue. Zero capacities are normalized to one;
 /// production config validation supplies larger values before reaching here.
-#[cfg(test)]
+#[cfg(all(test, signal_fish_repository_tests))]
 pub fn channel(
     data_capacity: usize,
     control_capacity: usize,
@@ -2895,7 +2895,7 @@ impl OutboundReceiver {
     /// report's age stays observability only — its own write expires by write
     /// progress, not queue age. Test-only: the production scrape reads the
     /// same walk through the connection's sender half.
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn oldest_enqueued_at(&self) -> Option<Instant> {
         self.shared.state().depth_and_oldest().1
     }

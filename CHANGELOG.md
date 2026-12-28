@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - The published crate no longer includes ten more inline test modules, which makes the crate download smaller (#2000).
+- The published crate no longer includes the next ten large inline test modules, which makes the crate download smaller (#2000).
 - The Ping schedule now shares the writer and the WebSocket read buffer starts at 512 B, which uses less idle memory (#636). Stalled writes still close at the Pong timeout.
 
 ### Fixed
