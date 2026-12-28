@@ -352,6 +352,28 @@ class DependabotConfigCheckerTests(unittest.TestCase):
             "configured open-pull-requests-limit=2",
         )
 
+    def test_yaml_integer_notations_are_accepted(self) -> None:
+        cases = (
+            ("0x2", 2),
+            ("0o2", 2),
+            ("0b10", 2),
+            ("+2", 2),
+            ("2_0", 20),
+        )
+        for notation, value in cases:
+            with self.subTest(notation=notation):
+                config = fixture_config(
+                    f"  # PR limit: {value}",
+                    "  - package-ecosystem: cargo",
+                    "    directory: /",
+                    f"    open-pull-requests-limit: {notation}",
+                )
+
+                result = self.run_fixture(config)
+
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
     def test_oversized_integer_scalar_fails_without_traceback(self) -> None:
         config = fixture_config(
             "  - package-ecosystem: cargo",

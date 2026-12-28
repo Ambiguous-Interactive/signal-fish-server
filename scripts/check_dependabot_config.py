@@ -42,7 +42,6 @@ RELATIVE_PR_LIMIT = re.compile(
     re.IGNORECASE,
 )
 INLINE_PR_LIMIT = re.compile(r"PR\s+limit[:\s(]\s*(\d+)", re.IGNORECASE)
-PLAIN_INTEGER = re.compile(r"[+-]?[0-9]+")
 HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 Scalar = str | int | float | bool | None
@@ -259,6 +258,43 @@ def _parse_single_quoted(value: str) -> tuple[str, str]:
     raise ConfigError("unterminated single-quoted scalar")
 
 
+def _parse_plain_integer(value: str) -> int | None:
+    body = value
+    sign = 1
+    if body.startswith(("+", "-")):
+        sign = -1 if body[0] == "-" else 1
+        body = body[1:]
+    if not body:
+        return None
+    lowered = body.lower()
+    if lowered.startswith("0x"):
+        base = 16
+        digits = body[2:]
+    elif lowered.startswith("0o"):
+        base = 8
+        digits = body[2:]
+    elif lowered.startswith("0b"):
+        base = 2
+        digits = body[2:]
+    else:
+        base = 10
+        digits = body
+    if not digits or digits.startswith("_") or digits.endswith("_"):
+        return None
+    valid_digits = {
+        2: frozenset("01_"),
+        8: frozenset("01234567_"),
+        10: frozenset("0123456789_"),
+        16: frozenset("0123456789abcdefABCDEF_"),
+    }[base]
+    if any(digit not in valid_digits for digit in digits):
+        return None
+    try:
+        return sign * int(digits.replace("_", ""), base)
+    except ValueError as error:
+        raise ConfigError("integer scalar is too large") from error
+
+
 def parse_scalar(raw_value: str) -> Scalar:
     """Parse one scalar value and resolve the YAML plain scalar types we need."""
     value = raw_value.strip()
@@ -282,11 +318,9 @@ def parse_scalar(raw_value: str) -> Scalar:
         return None
     if lowered in {"true", "false"}:
         return lowered == "true"
-    if PLAIN_INTEGER.fullmatch(value):
-        try:
-            return int(value)
-        except ValueError as error:
-            raise ConfigError("integer scalar is too large") from error
+    parsed_integer = _parse_plain_integer(value)
+    if parsed_integer is not None:
+        return parsed_integer
     return value
 
 
