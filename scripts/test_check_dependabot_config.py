@@ -248,19 +248,41 @@ class DependabotConfigCheckerTests(unittest.TestCase):
             "configured open-pull-requests-limit=2",
         )
 
-    def test_present_null_limit_counts_as_defined(self) -> None:
+    def test_null_or_non_integer_limit_fails_closed(self) -> None:
+        for limit_value in ("", " null", ' "2"'):
+            with self.subTest(limit_value=limit_value):
+                config = fixture_config(
+                    "  - package-ecosystem: cargo",
+                    "    directory: /",
+                    f"    open-pull-requests-limit:{limit_value}",
+                )
+
+                result = self.run_fixture(config)
+
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(
+                    "[ERROR] The following update entries have an invalid "
+                    "open-pull-requests-limit:",
+                    result.stdout,
+                )
+                self.assertIn("ecosystem='cargo' directory='/'", result.stdout)
+
+    def test_comment_before_entry_is_checked_when_ecosystem_is_not_first_key(
+        self,
+    ) -> None:
         config = fixture_config(
-            "  - package-ecosystem: cargo",
-            "    directory: /",
-            "    open-pull-requests-limit:",
+            "  # PR limit: 5",
+            "  - directory: /",
+            "    package-ecosystem: cargo",
+            "    open-pull-requests-limit: 2",
         )
 
         result = self.run_fixture(config)
 
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(
-            "[OK] All update entries have open-pull-requests-limit defined",
-            result.stdout,
+        self.assert_fails_with(
+            result,
+            "ecosystem='cargo' directory='/': comment says 5, "
+            "configured open-pull-requests-limit=2",
         )
 
     def test_non_sequence_updates_fails_closed_with_error(self) -> None:

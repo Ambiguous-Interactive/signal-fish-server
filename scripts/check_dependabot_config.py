@@ -420,8 +420,13 @@ def _sequence_item_content(line: str) -> str | None:
     return None
 
 
+def _is_integer_limit(limit: Scalar) -> bool:
+    return isinstance(limit, int) and not isinstance(limit, bool)
+
+
 def _entry_from_values(
     values: dict[str, tuple[str, int]],
+    item_line: int | None = None,
 ) -> UpdateEntry:
     ecosystem_pair = values.get("package-ecosystem")
     if ecosystem_pair is None:
@@ -432,7 +437,7 @@ def _entry_from_values(
         ecosystem = (
             ecosystem_scalar if isinstance(ecosystem_scalar, str) else UNKNOWN_ECOSYSTEM
         )
-        entry_line = ecosystem_pair[1]
+        entry_line = item_line if item_line is not None else ecosystem_pair[1]
     directory_pair = values.get("directory")
     if directory_pair is None:
         directory = DEFAULT_DIRECTORY
@@ -472,6 +477,7 @@ def _parse_block_item(
         flow = _parse_flow_mapping(first_content)
         return _entry_from_values(
             {key: (value, first_index) for key, value in flow.items()},
+            first_index,
         )
 
     key_indent: int | None = None
@@ -496,7 +502,7 @@ def _parse_block_item(
         pair = split_mapping_key(raw_line[indent:])
         if pair is not None:
             values[pair[0]] = (pair[1], line_index)
-    return _entry_from_values(values)
+    return _entry_from_values(values, first_index)
 
 
 def _parse_flow_updates(raw_value: str, line_index: int) -> list[UpdateEntry]:
@@ -512,6 +518,7 @@ def _parse_flow_updates(raw_value: str, line_index: int) -> list[UpdateEntry]:
         entries.append(
             _entry_from_values(
                 {key: (item, line_index) for key, item in flow.items()},
+                line_index,
             )
         )
     return entries
@@ -664,12 +671,34 @@ def check_config(path: Path, reporter: Reporter) -> bool:
     else:
         reporter.success("All update entries have open-pull-requests-limit defined")
 
+    invalid_limits = [
+        entry
+        for entry in entries
+        if entry.has_limit and not _is_integer_limit(entry.limit)
+    ]
+    if invalid_limits:
+        reporter.error(
+            "The following update entries have an invalid open-pull-requests-limit:"
+        )
+        for entry in invalid_limits:
+            print(
+                f"  ecosystem={entry.package_ecosystem!r} "
+                f"directory={entry.directory!r}: value={entry.limit!r}"
+            )
+        fix = "  Fix:" if not reporter.color else f"{YELLOW}  Fix:{RESET}"
+        print(f"{fix} Use an integer value such as 'open-pull-requests-limit: 2'.")
+        print()
+
     reporter.info(
         "Check 3: Inline PR limit numbers in comments match configured values..."
     )
     mismatches: list[str] = []
     for entry in entries:
-        if not entry.has_limit or entry.limit is None or entry.entry_line is None:
+        if (
+            not entry.has_limit
+            or not _is_integer_limit(entry.limit)
+            or entry.entry_line is None
+        ):
             continue
         for comment_line in _preceding_comment_lines(lines, entry.entry_line):
             match = INLINE_PR_LIMIT.search(comment_line)
