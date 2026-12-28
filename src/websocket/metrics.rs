@@ -597,6 +597,8 @@ pub async fn metrics_handler(
             let mut sample = serde_json::json!({
                 "fetchedAt": TimestampDisplay(entry.fetched_at, TimestampSuffix::Offset).to_string(),
                 "activeRooms": entry.active_rooms,
+                "activeConnections": entry.active_connections,
+                "roomsCreated": entry.rooms_created,
                 "roomsByGame": entry.rooms_by_game,
                 "playerPercentiles": entry.player_percentiles,
                 "gamePercentiles": entry.game_percentiles,
@@ -1412,7 +1414,18 @@ mod tests {
         );
     }
 
-    async fn build_metrics_test_server(mut config: ServerConfig) -> Arc<EnhancedGameServer> {
+    async fn build_metrics_test_server(config: ServerConfig) -> Arc<EnhancedGameServer> {
+        build_metrics_test_server_with_metrics_config(
+            config,
+            crate::config::MetricsConfig::default(),
+        )
+        .await
+    }
+
+    async fn build_metrics_test_server_with_metrics_config(
+        mut config: ServerConfig,
+        metrics_config: crate::config::MetricsConfig,
+    ) -> Arc<EnhancedGameServer> {
         config.require_metrics_auth = true;
         EnhancedGameServer::new(
             config,
@@ -1421,13 +1434,80 @@ mod tests {
             crate::config::SessionConfig::default(),
             crate::config::TurnConfig::default(),
             DatabaseConfig::InMemory,
-            crate::config::MetricsConfig::default(),
+            metrics_config,
             crate::config::CoordinationConfig::default(),
             crate::config::TransportSecurityConfig::default(),
             Vec::new(),
         )
         .await
         .expect("create test server")
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn metrics_history_records_connection_and_room_creation_fields() {
+        let server = build_metrics_test_server_with_metrics_config(
+            ServerConfig {
+                metrics_auth_token: Some("test-metrics-token".to_string()),
+                ..ServerConfig::default()
+            },
+            crate::config::MetricsConfig {
+                dashboard_cache_refresh_interval_secs: 1,
+                dashboard_cache_ttl_secs: 1,
+                dashboard_cache_history_window_secs: 1,
+                dashboard_cache_history_fields: vec![
+                    crate::config::DashboardHistoryField::ActiveConnections,
+                    crate::config::DashboardHistoryField::RoomsCreated,
+                ],
+            },
+        )
+        .await;
+        server.metrics().increment_connections();
+        server.metrics().increment_rooms_created();
+
+        let mut sampled = false;
+        for _ in 0..1000 {
+            let view = server.dashboard_metrics_view().await;
+            if view
+                .history
+                .last()
+                .and_then(|entry| entry.active_connections)
+                == Some(1)
+            {
+                sampled = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sampled,
+            "the cache must record a history sample with the connection field"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            "Bearer test-metrics-token"
+                .parse()
+                .expect("static header value"),
+        );
+        let response = metrics_handler(
+            headers,
+            State(Arc::clone(&server)),
+            axum::extract::Query(MetricsQuery {
+                include_snapshot: false,
+            }),
+        )
+        .await
+        .expect("metrics handler responds")
+        .0;
+        let sample = &response["dashboardCache"]["history"][0];
+        assert_eq!(sample["activeConnections"], serde_json::json!(1));
+        assert_eq!(sample["roomsCreated"], serde_json::json!(1));
+        assert_eq!(sample["activeRooms"], serde_json::Value::Null);
+        assert_eq!(sample["roomsByGame"], serde_json::Value::Null);
+        assert_eq!(sample["playerPercentiles"], serde_json::Value::Null);
+        assert_eq!(sample["gamePercentiles"], serde_json::Value::Null);
     }
 
     /// A room row with every variable-length field at a realistic maximum,

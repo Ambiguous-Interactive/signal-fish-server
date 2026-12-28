@@ -9,6 +9,8 @@ fn sample(rooms: usize) -> DashboardMetricsSnapshot {
             HashMap::from([("p95".to_string(), 4.0)]),
         )]),
         active_rooms: rooms,
+        active_connections: 0,
+        rooms_created: 0,
         fetched_at: jiff::Timestamp::new(i64::try_from(rooms).unwrap(), 0).unwrap(),
         fetched_at_instant: tokio::time::Instant::now(),
     }
@@ -121,6 +123,43 @@ async fn refresh_keeps_selected_history_and_last_success_after_error() {
             assert_eq!(recovered.history.last().unwrap().active_rooms, Some(9));
         }
     }
+}
+
+/// Selecting the connection and room-creation history fields records their
+/// metrics values instead of silently falling back to `active_rooms`.
+#[tokio::test(start_paused = true)]
+async fn selected_connection_and_room_history_fields_are_recorded() {
+    let metrics = Arc::new(crate::metrics::ServerMetrics::new());
+    metrics.increment_connections();
+    metrics.increment_rooms_created();
+    let cache = DashboardMetricsCache::new(
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        metrics,
+        4,
+        &[
+            DashboardHistoryField::ActiveConnections,
+            DashboardHistoryField::RoomsCreated,
+        ],
+    );
+    cache.record_refresh_result(Ok(sample(3))).await;
+    let view = cache.view().await;
+    let entry = &view.history[0];
+    assert_eq!(
+        entry.active_rooms, None,
+        "selecting only connection and room-creation fields must not fall back to active_rooms"
+    );
+    let serialized = serde_json::to_value(entry).expect("history entry serializes");
+    assert_eq!(
+        serialized.get("active_connections"),
+        Some(&serde_json::json!(1)),
+        "active_connections must carry the sampled connection count"
+    );
+    assert_eq!(
+        serialized.get("rooms_created"),
+        Some(&serde_json::json!(1)),
+        "rooms_created must carry the sampled room-creation count"
+    );
 }
 
 /// Measure full-history rollover without copying returned dashboard views.

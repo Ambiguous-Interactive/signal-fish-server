@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -93,6 +94,11 @@ struct DashboardMetricsSnapshot {
     player_percentiles: HashMap<String, f64>,
     game_percentiles: HashMap<String, HashMap<String, f64>>,
     active_rooms: usize,
+    /// Sampled from the server-wide connection gauge when the snapshot publishes.
+    active_connections: u64,
+    /// Sampled from the server-wide cumulative room-creation counter when the
+    /// snapshot publishes.
+    rooms_created: u64,
     /// Wall clock (durable record): the absolute sample stamp surfaced in the
     /// dashboard payload, history, and the prometheus last-refresh gauge.
     fetched_at: jiff::Timestamp,
@@ -109,6 +115,10 @@ pub struct DashboardHistoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_rooms: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_connections: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rooms_created: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rooms_by_game: Option<HashMap<String, usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub player_percentiles: Option<HashMap<String, f64>>,
@@ -121,6 +131,10 @@ impl DashboardHistoryEntry {
         Self {
             fetched_at: snapshot.fetched_at,
             active_rooms: fields.active_rooms.then_some(snapshot.active_rooms),
+            active_connections: fields
+                .active_connections
+                .then_some(snapshot.active_connections),
+            rooms_created: fields.rooms_created.then_some(snapshot.rooms_created),
             rooms_by_game: fields.rooms_by_game.then(|| snapshot.rooms_by_game.clone()),
             player_percentiles: fields
                 .player_percentiles
@@ -234,7 +248,13 @@ impl DashboardMetricsCache {
 
     async fn record_refresh_result(&self, result: Result<DashboardMetricsSnapshot>) {
         match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                // Connection and room-creation history comes from the live
+                // server-wide counters; stamp them when the storage snapshot
+                // publishes so every sample carries that refresh's values.
+                snapshot.active_connections =
+                    self.metrics.active_connections.load(Ordering::Relaxed);
+                snapshot.rooms_created = self.metrics.rooms_created.load(Ordering::Relaxed);
                 let fetched_at = snapshot.fetched_at;
                 {
                     let mut guard = self.inner.write().await;
@@ -269,6 +289,8 @@ impl DashboardMetricsCache {
             player_percentiles,
             game_percentiles,
             active_rooms,
+            active_connections: 0,
+            rooms_created: 0,
             // Wall clock (durable record): absolute sample stamp; the
             // staleness decision reads `fetched_at_instant` instead.
             fetched_at: jiff::Timestamp::now(),
@@ -338,6 +360,8 @@ impl Drop for DashboardMetricsCache {
 #[derive(Debug, Clone)]
 struct HistoryFields {
     active_rooms: bool,
+    active_connections: bool,
+    rooms_created: bool,
     rooms_by_game: bool,
     player_percentiles: bool,
     game_percentiles: bool,
@@ -347,6 +371,8 @@ impl HistoryFields {
     fn from_fields(fields: &[DashboardHistoryField]) -> Self {
         let mut settings = Self {
             active_rooms: false,
+            active_connections: false,
+            rooms_created: false,
             rooms_by_game: false,
             player_percentiles: false,
             game_percentiles: false,
@@ -355,17 +381,19 @@ impl HistoryFields {
         for field in fields {
             match field {
                 DashboardHistoryField::ActiveRooms => settings.active_rooms = true,
+                DashboardHistoryField::ActiveConnections => settings.active_connections = true,
+                DashboardHistoryField::RoomsCreated => settings.rooms_created = true,
                 DashboardHistoryField::RoomsByGame => settings.rooms_by_game = true,
                 DashboardHistoryField::PlayerPercentiles => {
                     settings.player_percentiles = true;
                 }
                 DashboardHistoryField::GamePercentiles => settings.game_percentiles = true,
-                // Minimal stub variants don't track history
-                DashboardHistoryField::ActiveConnections | DashboardHistoryField::RoomsCreated => {}
             }
         }
 
         if !(settings.active_rooms
+            || settings.active_connections
+            || settings.rooms_created
             || settings.rooms_by_game
             || settings.player_percentiles
             || settings.game_percentiles)
@@ -409,6 +437,8 @@ mod tests {
             player_percentiles: HashMap::new(),
             game_percentiles: HashMap::new(),
             active_rooms: 0,
+            active_connections: 0,
+            rooms_created: 0,
             fetched_at: jiff::Timestamp::now(),
             fetched_at_instant: tokio::time::Instant::now(),
         };
@@ -568,6 +598,8 @@ mod tests {
                 HashMap::from([("p95".into(), 4.0)]),
             )]),
             active_rooms: 42,
+            active_connections: 7,
+            rooms_created: 9,
             fetched_at: jiff::Timestamp::now(),
             fetched_at_instant: tokio::time::Instant::now(),
         };
@@ -579,6 +611,8 @@ mod tests {
 
         let entry = DashboardHistoryEntry::from_snapshot(&snapshot, &fields);
         assert_eq!(entry.active_rooms, Some(42));
+        assert!(entry.active_connections.is_none());
+        assert!(entry.rooms_created.is_none());
         assert!(entry.rooms_by_game.is_none());
         assert!(entry.game_percentiles.is_none());
         let player_data = entry

@@ -62,7 +62,7 @@ audit conclusion. Findings below describe only the exact paths investigated.
 | A16 | `server/heartbeat.rs`, `maintenance.rs`, `deadline.rs`, `distributed.rs`, `retry.rs` | Ping, deadlines, clock jumps, lease ownership, GC, stale cleanup | Initial; stale expiry cleanup in F32; delayed first-tick overflow in F36; interrupted heartbeat retry in F224 |
 | A17 | `server/shutdown.rs`, `main.rs`, deployment configs | Drain, restart, room routing, directional partitions, process failure | Initial; plain HTTP response loss repaired in F12; idle grace after socket teardown repaired in F420; shared monotonic grace repaired in F421; embedded HTTP shutdown wait bounded in F422; listener release repaired for plain TCP in F423 and TLS in F424 |
 | A18 | `config/`, `rate_limit.rs`, `server.rs`, `lib.rs` | Construction validation, safe limits, public embedder contract, feature combinations | Initial; invalid binding aliases in F34; room-code frame bounds in F35; timer overflow in F36 |
-| A19 | Metrics, logging, admin, dashboard cache, session records | Bounded resources, accounting consistency, diagnostic claims | Initial; credential diagnostics reviewed in F08 |
+| A19 | Metrics, logging, admin, dashboard cache, session records | Bounded resources, accounting consistency, diagnostic claims | Initial; credential diagnostics reviewed in F08; dashboard history connection and room-creation fields repaired in F427 |
 | A20 | Native, browser, Fortress, WASM clients | Event application, numeric precision, interop, reconnect, generation resets | Initial; stale peer exchange evidence recorded in F16; invalid probe receipts recorded in F17; buffered ICE rejection recorded in F20; duplicate data-channel replacement recorded in F23; unsupported admission and reset/reopen failure recorded in F24; retired poller retention in F25; unread required-label announcement growth in F26; incoming message backlog in F27; browser input and output retention in F28; native stdout stalls in F29; native stderr stalls in F30; nominated ICE path evidence in F33; native remote shutdown and stream termination in F37; required delivery modes in F39; SCTP reset/reopen lifetime in F40; retired channel retention in F41; browser peer-requested retries in F42; native late retries in F43; browser authoritative replacement waits in F44; wall-clock duration changes in F45; authoritative recovery events in F46; peer incarnation link fencing in F47; closed browser channel registration in F49; blocked browser negotiation in F50; serial planned-peer deadline renewal in F54; handshake command windows in F55; blocked WebSocket writes and swallowed signaling failures in F56; expired ready negotiation results in F57; expired WebSocket upgrades in F58; buffered receive deadline bypass in F59; late native write completion in F60; shortened native Pong response windows in F61; latched reference-client readiness in F62; crippled browser SDP in F66; native exchange send loss in F67; native receipt cutoffs in F84; browser linger expiry in F85; native held-send windows in F86; replacement-link probes in F87; expired relay sends in F88; relay receipt admission in F89; terminal callback formation in F91; queued keepalive liveness in F97; admitted native receipt retention in F101; local closing notification in F102; browser state history in session 486; native fragmentation/reset histories in session 504; native stdout receive ownership in F197; premature native rebuild success in F198 |
 | A21 | `formal/`, `trace_validation.rs` | Model/source correspondence, fairness, finite bounds, trace completeness, negative controls | Initial |
 | A22 | Tests, helpers, fuzz targets, CI | Oracle independence, missing/duplicate events, skips, mutations, features and platforms | Initial; registry preparation failures recorded in F11; false exchange-success oracle recorded in F17; Windows backpressure fixtures in F75; transport failure summaries in F97; closed-epoch delivery evidence in F130; initial join cancellation and state-matched allocation evidence in F228 |
@@ -20460,3 +20460,35 @@ The retained log has no backtrace. The reproduction forces the close window
 with a test-only subscriber; it proves the panic mechanism, not the original
 Windows schedule. The causal link is the leaked current span, the only raw
 guard found in the source sweep. #1426 closes with this evidence.
+
+### F427 — Dashboard history ignored connection and room-creation fields
+
+Issue: #2220 (A19 audit probe). Base:
+`a945d5a6895f5e32772e60b6afd381b6a55eadec`; Linux ARM64, Rust 1.94.0.
+The hypothesis was that `metrics.dashboard_cache_history_fields` accepts
+`active_connections` and `rooms_created` but never records them.
+
+`DashboardHistoryField` parses both tokens and `docs/configuration.md` lists
+it as a dashboard history field setting. `HistoryFields::from_fields` ignored
+both values as "minimal stub variants", and `DashboardHistoryEntry` had no
+fields for them. Selecting only these two values left every supported-field
+flag false, so the fallback enabled `active_rooms` instead.
+
+Red on base: the focused test
+`selected_connection_and_room_history_fields_are_recorded` failed in Nextest
+`aadd1b0f-5557-459a-9ba5-a570207c8926` with
+`left: Some(3)` against expected `None` for `active_rooms`. The cache never
+read the configured values.
+
+The history snapshot now stamps `ServerMetrics.active_connections` and
+`ServerMetrics.rooms_created` when a refresh publishes, records the selected
+fields with `Option` presence, and the `/metrics` history JSON emits
+`activeConnections` and `roomsCreated`. Selecting either field alone no longer
+enables the `active_rooms` fallback. The focused cache and `/metrics` handler
+controls pass in Nextest `e47a7cb7-4dff-4d69-a22d-6209a8654fa3`; all 64
+dashboard and metrics filter tests pass in Nextest
+`1f749b1f-c39e-473f-b2c3-1ae514952256`.
+
+These checks cover the cache and JSON projection, not external dashboard
+consumers or long-running scrape behavior. The wider A01–A22 audit remains
+open.
