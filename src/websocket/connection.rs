@@ -628,7 +628,6 @@ async fn write_live_with_pong(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 async fn write_idle_report_with_pong(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     rx: &OutboundReceiver,
