@@ -315,6 +315,39 @@ class DependabotConfigCheckerTests(unittest.TestCase):
                 )
                 self.assertIn("malformed update entry", result.stdout)
 
+    def test_malformed_nested_values_fail_closed(self) -> None:
+        for bad_line in ("    schedule: [weekly", '    description: "unterminated'):
+            with self.subTest(bad_line=bad_line):
+                config = fixture_config(
+                    "  - package-ecosystem: cargo",
+                    "    directory: /",
+                    "    open-pull-requests-limit: 2",
+                    bad_line,
+                )
+
+                result = self.run_fixture(config)
+
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(
+                    "[ERROR] Could not parse .github/dependabot.yml:", result.stdout
+                )
+
+    def test_multiline_flow_entry_passes(self) -> None:
+        config = (
+            "version: 2\n"
+            "updates:\n"
+            "  - {\n"
+            "      package-ecosystem: cargo,\n"
+            "      directory: /,\n"
+            "      open-pull-requests-limit: 2\n"
+            "    }\n"
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
     def test_multiline_flow_updates_sequence_passes(self) -> None:
         config = (
             "version: 2\n"

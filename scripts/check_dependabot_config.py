@@ -552,10 +552,56 @@ def _entry_from_values(
     )
 
 
+def _validate_item_structure(item_lines: list[tuple[int, str]]) -> None:
+    index = 0
+    total = len(item_lines)
+    while index < total:
+        _, raw_line = item_lines[index]
+        indent = leading_indent(raw_line)
+        content = strip_yaml_comment(raw_line).strip()
+        if content.startswith("-") and (len(content) == 1 or content[1] in " \t"):
+            content = content[1:].lstrip()
+        if not content:
+            index += 1
+            continue
+        if content.startswith(("[", "{")):
+            token = content
+        else:
+            pair = split_mapping_key(content)
+            token = pair[1].strip() if pair is not None else content
+        token = strip_yaml_comment(token).strip()
+        if token.startswith(("[", "{")):
+            flow_text = token
+            end_index = index
+            while not _flow_collection_complete(flow_text):
+                end_index += 1
+                if end_index >= total:
+                    raise ConfigError("unterminated flow collection in update entry")
+                flow_text += "\n" + item_lines[end_index][1]
+            stripped_flow = strip_yaml_comment(flow_text).strip()
+            if stripped_flow.startswith("{"):
+                _parse_flow_mapping(stripped_flow)
+            elif not stripped_flow.endswith("]"):
+                raise ConfigError("unterminated flow sequence in update entry")
+            else:
+                _split_flow_items(stripped_flow[1:-1])
+            index = end_index + 1
+            continue
+        if token.startswith(('"', "'")):
+            parse_scalar(token)
+        elif token.startswith(("|", ">")):
+            index += 1
+            while index < total and leading_indent(item_lines[index][1]) > indent:
+                index += 1
+            continue
+        index += 1
+
+
 def _parse_block_item(
     item_indent: int,
     item_lines: list[tuple[int, str]],
 ) -> UpdateEntry:
+    _validate_item_structure(item_lines)
     first_index, first_raw = item_lines[0]
     first_content = _sequence_item_content(first_raw)
     if first_content is None:
@@ -564,7 +610,16 @@ def _parse_block_item(
         first_content = ""
     values: dict[str, tuple[str, int]] = {}
     if first_content.startswith("{"):
-        flow = _parse_flow_mapping(first_content)
+        flow_text = first_content
+        next_index = 1
+        while not _flow_collection_complete(flow_text):
+            if next_index >= len(item_lines):
+                raise ConfigError("update entry must be a mapping")
+            flow_text += "\n" + item_lines[next_index][1]
+            next_index += 1
+        if next_index < len(item_lines):
+            raise ConfigError("malformed update entry after flow mapping")
+        flow = _parse_flow_mapping(flow_text)
         return _entry_from_values(
             {key: (value, first_index) for key, value in flow.items()},
             first_index,
