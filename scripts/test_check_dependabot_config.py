@@ -280,6 +280,17 @@ class DependabotConfigCheckerTests(unittest.TestCase):
                 )
                 self.assertIn("updates must be a sequence of mappings", result.stdout)
 
+    def test_flow_plain_scalar_colon_before_apostrophe_passes(self) -> None:
+        config = fixture_config(
+            "  - {package-ecosystem: pip, directory: /owner:'s-project, "
+            "open-pull-requests-limit: 4}",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
     def test_root_key_after_indented_updates_block_ends_the_sequence(self) -> None:
         config = (
             "version: 2\n"

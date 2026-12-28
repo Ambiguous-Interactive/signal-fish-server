@@ -288,6 +288,7 @@ def _split_flow_items(text: str) -> list[str]:
     closing = {"]": "[", "}": "{"}
     quote: str | None = None
     at_scalar_start = True
+    last_token_quoted = False
     start = 0
     index = 0
     while index < len(text):
@@ -299,6 +300,7 @@ def _split_flow_items(text: str) -> list[str]:
             if char == '"':
                 quote = None
                 at_scalar_start = False
+                last_token_quoted = True
             index += 1
             continue
         if quote == "'":
@@ -308,6 +310,7 @@ def _split_flow_items(text: str) -> list[str]:
                     continue
                 quote = None
                 at_scalar_start = False
+                last_token_quoted = True
             index += 1
             continue
         if char in " \t\r\n":
@@ -316,15 +319,19 @@ def _split_flow_items(text: str) -> list[str]:
         if char in ('"', "'"):
             if at_scalar_start:
                 quote = char
+                last_token_quoted = False
             else:
                 at_scalar_start = False
+                last_token_quoted = False
         elif char in "[{":
             stack.append(char)
             at_scalar_start = True
+            last_token_quoted = False
         elif char in "]}":
             if not stack or stack.pop() != closing[char]:
                 raise ConfigError("unbalanced flow collection")
             at_scalar_start = False
+            last_token_quoted = False
         elif char == ",":
             if not stack:
                 part = text[start:index].strip()
@@ -333,10 +340,17 @@ def _split_flow_items(text: str) -> list[str]:
                 parts.append(part)
                 start = index + 1
             at_scalar_start = True
+            last_token_quoted = False
         elif char == ":":
-            at_scalar_start = True
+            following = text[index + 1] if index + 1 < len(text) else ""
+            is_mapping_colon = last_token_quoted or (
+                following == "" or following in " \t\r\n,]}"
+            )
+            at_scalar_start = is_mapping_colon
+            last_token_quoted = False
         else:
             at_scalar_start = False
+            last_token_quoted = False
         index += 1
     if quote is not None:
         raise ConfigError("unterminated quoted flow scalar")
