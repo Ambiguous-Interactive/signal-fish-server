@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""Validate semantic consistency of ``.github/dependabot.yml``.
+
+The shell entrypoint ``scripts/check-dependabot-config.sh`` keeps the existing
+command-line path and exit codes. This module owns the three checks:
+
+1. Comments do not use relative PR-limit terminology (Higher/Moderate/Lower).
+2. Every ``updates`` entry declares ``open-pull-requests-limit``.
+3. Inline ``PR limit: N`` comment values match the configured limit of the
+   entry they document.
+
+The module uses only the Python standard library. It parses the block-style
+Dependabot configuration plus simple flow mappings and sequences, so local
+callers do not depend on an optional PyYAML installation.
+
+Exit codes:
+    0 = all checks passed
+    1 = one or more validation errors
+    2 = configuration file not found or usage error
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+CONFIG_PATH = ".github/dependabot.yml"
+DEFAULT_DIRECTORY = "/"
+UNKNOWN_ECOSYSTEM = "<unknown>"
+
+RED = "\033[0;31m"
+GREEN = "\033[0;32m"
+YELLOW = "\033[1;33m"
+BLUE = "\033[0;34m"
+RESET = "\033[0m"
+
+RELATIVE_PR_LIMIT = re.compile(
+    r"^[ \t]*#[ \t]*(?:Higher|Moderate|Lower)[ \t]PR[ \t]limit",
+    re.IGNORECASE,
+)
+INLINE_PR_LIMIT = re.compile(r"PR\s+limit[:\s(]\s*(\d+)", re.IGNORECASE)
+PLAIN_INTEGER = re.compile(r"[+-]?[0-9]+")
+HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+Scalar = str | int | float | bool | None
+
+
+class ConfigError(ValueError):
+    """Raised when the Dependabot configuration shape cannot be parsed."""
+
+
+@dataclass
+class Reporter:
+    """Print diagnostics with the repository's shell-compatible format."""
+
+    color: bool
+    errors: int = 0
+
+    def paint(self, code: str, text: str) -> str:
+        if not self.color:
+            return text
+        return f"{code}{text}{RESET}"
+
+    def error(self, message: str) -> None:
+        self.errors += 1
+        print(f"{self.paint(RED, '[ERROR]')} {message}")
+
+    def success(self, message: str) -> None:
+        print(f"{self.paint(GREEN, '[OK]')} {message}")
+
+    def info(self, message: str) -> None:
+        print(f"{self.paint(BLUE, '[INFO]')} {message}")
+
+    def fail(self) -> None:
+        print(
+            f"{self.paint(RED, '[FAIL]')} {self.errors} error(s) found in "
+            f"{CONFIG_PATH}."
+        )
+
+    def pass_check(self) -> None:
+        print(
+            f"{self.paint(GREEN, '[PASS]')} {CONFIG_PATH} looks good — "
+            "all checks passed."
+        )
+
+
+@dataclass(frozen=True)
+class UpdateEntry:
+    """One Dependabot ``updates`` entry and its source locations."""
+
+    entry_line: int | None
+    package_ecosystem: str
+    directory: str
+    has_limit: bool
+    limit: Scalar
+
+
+def color_enabled() -> bool:
+    """Match the shell entrypoint's TTY and NO_COLOR behavior."""
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR", "") == ""
+
+
+def strip_yaml_comment(text: str) -> str:
+    """Remove a YAML comment that starts outside quoted text."""
+    quote: str | None = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote == '"':
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+        elif quote == "'":
+            if char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char == "#" and (index == 0 or text[index - 1] in " \t"):
+            return text[:index]
+        index += 1
+    return text
+
+
+def leading_indent(line: str) -> int:
+    """Return the leading space count and reject tab indentation."""
+    indent = 0
+    for char in line:
+        if char == " ":
+            indent += 1
+        elif char == "\t":
+            raise ConfigError("tab character in indentation")
+        else:
+            break
+    return indent
+
+
+def _parse_double_quoted(value: str) -> tuple[str, str]:
+    result: list[str] = []
+    escapes = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        " ": " ",
+    }
+    index = 1
+    while index < len(value):
+        char = value[index]
+        if char == '"':
+            return "".join(result), value[index + 1 :]
+        if char != "\\":
+            result.append(char)
+            index += 1
+            continue
+        index += 1
+        if index >= len(value):
+            raise ConfigError("unterminated escape in quoted scalar")
+        escape = value[index]
+        if escape == "u":
+            digits = value[index + 1 : index + 5]
+            if len(digits) != 4 or any(digit not in HEX_DIGITS for digit in digits):
+                raise ConfigError("invalid unicode escape in quoted scalar")
+            result.append(chr(int(digits, 16)))
+            index += 5
+            continue
+        if escape not in escapes:
+            raise ConfigError(f"unsupported escape \\{escape} in quoted scalar")
+        result.append(escapes[escape])
+        index += 1
+    raise ConfigError("unterminated double-quoted scalar")
+
+
+def _parse_single_quoted(value: str) -> tuple[str, str]:
+    result: list[str] = []
+    index = 1
+    while index < len(value):
+        char = value[index]
+        if char != "'":
+            result.append(char)
+            index += 1
+            continue
+        if index + 1 < len(value) and value[index + 1] == "'":
+            result.append("'")
+            index += 2
+            continue
+        return "".join(result), value[index + 1 :]
+    raise ConfigError("unterminated single-quoted scalar")
+
+
+def parse_scalar(raw_value: str) -> Scalar:
+    """Parse one scalar value and resolve the YAML plain scalar types we need."""
+    value = raw_value.strip()
+    if not value:
+        return None
+    if value.startswith('"'):
+        parsed, remainder = _parse_double_quoted(value)
+        if strip_yaml_comment(remainder).strip():
+            raise ConfigError("unexpected text after quoted scalar")
+        return parsed
+    if value.startswith("'"):
+        parsed, remainder = _parse_single_quoted(value)
+        if strip_yaml_comment(remainder).strip():
+            raise ConfigError("unexpected text after quoted scalar")
+        return parsed
+    value = strip_yaml_comment(value).strip()
+    if not value:
+        return None
+    lowered = value.lower()
+    if lowered in {"null", "~"}:
+        return None
+    if lowered in {"true", "false"}:
+        return lowered == "true"
+    if PLAIN_INTEGER.fullmatch(value):
+        return int(value)
+    return value
+
+
+def _parse_key(raw_key: str) -> str:
+    key = raw_key.strip()
+    if key.startswith('"'):
+        parsed, remainder = _parse_double_quoted(key)
+        if remainder.strip():
+            raise ConfigError("unexpected text after quoted key")
+        return parsed
+    if key.startswith("'"):
+        parsed, remainder = _parse_single_quoted(key)
+        if remainder.strip():
+            raise ConfigError("unexpected text after quoted key")
+        return parsed
+    return key
+
+
+def split_mapping_key(content: str) -> tuple[str, str] | None:
+    """Split ``key: value`` outside quoted text; return None without a key."""
+    quote: str | None = None
+    index = 0
+    while index < len(content):
+        char = content[index]
+        if quote == '"':
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+        elif quote == "'":
+            if char == "'":
+                if index + 1 < len(content) and content[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char == ":" and (index + 1 == len(content) or content[index + 1] in " \t"):
+            raw_key = content[:index].strip()
+            if not raw_key:
+                return None
+            return _parse_key(raw_key), content[index + 1 :].strip()
+        index += 1
+    return None
+
+
+def _split_flow_items(text: str) -> list[str]:
+    parts: list[str] = []
+    stack: list[str] = []
+    closing = {"]": "[", "}": "{", ")": "("}
+    quote: str | None = None
+    start = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote == '"':
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+        elif quote == "'":
+            if char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char in "[{(":
+            stack.append(char)
+        elif char in "]}":
+            if not stack or stack.pop() != closing[char]:
+                raise ConfigError("unbalanced flow collection")
+        elif char == "," and not stack:
+            part = text[start:index].strip()
+            if part:
+                parts.append(part)
+            start = index + 1
+        index += 1
+    if quote is not None:
+        raise ConfigError("unterminated quoted flow scalar")
+    if stack:
+        raise ConfigError("unterminated flow collection")
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_flow_mapping(text: str) -> dict[str, str]:
+    value = strip_yaml_comment(text).strip()
+    if not (value.startswith("{") and value.endswith("}")):
+        raise ConfigError("update entry must be a mapping")
+    inner = value[1:-1].strip()
+    if not inner:
+        return {}
+    mapping: dict[str, str] = {}
+    for part in _split_flow_items(inner):
+        pair = split_mapping_key(part)
+        if pair is None:
+            raise ConfigError(f"malformed flow mapping entry: {part}")
+        key, raw_value = pair
+        mapping[key] = raw_value
+    return mapping
+
+
+def _sequence_item_content(line: str) -> str | None:
+    stripped = line.lstrip(" ")
+    if stripped == "-":
+        return ""
+    if stripped.startswith("-") and len(stripped) > 1 and stripped[1] in " \t":
+        return stripped[1:].lstrip(" ")
+    return None
+
+
+def _entry_from_values(
+    values: dict[str, tuple[str, int]],
+) -> UpdateEntry:
+    ecosystem_pair = values.get("package-ecosystem")
+    if ecosystem_pair is None:
+        ecosystem = UNKNOWN_ECOSYSTEM
+        entry_line: int | None = None
+    else:
+        ecosystem_scalar = parse_scalar(ecosystem_pair[0])
+        ecosystem = (
+            ecosystem_scalar if isinstance(ecosystem_scalar, str) else UNKNOWN_ECOSYSTEM
+        )
+        entry_line = ecosystem_pair[1]
+    directory_pair = values.get("directory")
+    if directory_pair is None:
+        directory = DEFAULT_DIRECTORY
+    else:
+        directory_scalar = parse_scalar(directory_pair[0])
+        directory = (
+            directory_scalar if isinstance(directory_scalar, str) else DEFAULT_DIRECTORY
+        )
+    limit_pair = values.get("open-pull-requests-limit")
+    if limit_pair is None:
+        limit: Scalar = None
+        has_limit = False
+    else:
+        limit = parse_scalar(limit_pair[0])
+        has_limit = True
+    return UpdateEntry(
+        entry_line=entry_line,
+        package_ecosystem=ecosystem,
+        directory=directory,
+        has_limit=has_limit,
+        limit=limit,
+    )
+
+
+def _parse_block_item(
+    item_indent: int,
+    item_lines: list[tuple[int, str]],
+) -> UpdateEntry:
+    first_index, first_raw = item_lines[0]
+    first_content = _sequence_item_content(first_raw)
+    if first_content is None:
+        raise ConfigError("expected a sequence item")
+    if first_content.lstrip().startswith("#"):
+        first_content = ""
+    values: dict[str, tuple[str, int]] = {}
+    if first_content.startswith("{"):
+        flow = _parse_flow_mapping(first_content)
+        return _entry_from_values(
+            {key: (value, first_index) for key, value in flow.items()},
+        )
+
+    key_indent: int | None = None
+    if first_content.strip():
+        position = leading_indent(first_raw) + 1
+        while position < len(first_raw) and first_raw[position] in " \t":
+            position += 1
+        key_indent = position
+        pair = split_mapping_key(first_raw[position:])
+        if pair is not None:
+            values[pair[0]] = (pair[1], first_index)
+
+    for line_index, raw_line in item_lines[1:]:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = leading_indent(raw_line)
+        if key_indent is None and indent > item_indent:
+            key_indent = indent
+        if key_indent is None or indent != key_indent:
+            continue
+        pair = split_mapping_key(raw_line[indent:])
+        if pair is not None:
+            values[pair[0]] = (pair[1], line_index)
+    return _entry_from_values(values)
+
+
+def _parse_flow_updates(raw_value: str, line_index: int) -> list[UpdateEntry]:
+    value = strip_yaml_comment(raw_value).strip()
+    if not (value.startswith("[") and value.endswith("]")):
+        raise ConfigError("updates must be a sequence")
+    inner = value[1:-1].strip()
+    if not inner:
+        return []
+    entries: list[UpdateEntry] = []
+    for part in _split_flow_items(inner):
+        flow = _parse_flow_mapping(part)
+        entries.append(
+            _entry_from_values(
+                {key: (item, line_index) for key, item in flow.items()},
+            )
+        )
+    return entries
+
+
+def parse_update_entries(text: str) -> list[UpdateEntry]:
+    """Parse the top-level ``updates`` sequence from the configuration."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+    root_indent: int | None = None
+    updates_index: int | None = None
+    updates_indent = 0
+    updates_value = ""
+
+    for index, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped in {"---", "..."}:
+            continue
+        indent = leading_indent(raw_line)
+        if root_indent is None:
+            root_indent = indent
+        if indent != root_indent:
+            continue
+        pair = split_mapping_key(strip_yaml_comment(raw_line).strip())
+        if pair is not None and pair[0] == "updates":
+            updates_index = index
+            updates_indent = indent
+            updates_value = pair[1]
+            break
+
+    if updates_index is None:
+        return []
+    if updates_value.strip():
+        return _parse_flow_updates(updates_value, updates_index)
+
+    entries: list[UpdateEntry] = []
+    item_indent: int | None = None
+    current_lines: list[tuple[int, str]] = []
+    for line_index in range(updates_index + 1, len(lines)):
+        raw_line = lines[line_index]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped in {"---", "..."}:
+            break
+        indent = leading_indent(raw_line)
+        if item_indent is None:
+            if indent < updates_indent:
+                break
+            if indent == updates_indent and _sequence_item_content(raw_line) is None:
+                break
+            if _sequence_item_content(raw_line) is None:
+                raise ConfigError("updates must be a sequence of mappings")
+            item_indent = indent
+        if indent < item_indent:
+            break
+        if indent == item_indent:
+            if _sequence_item_content(raw_line) is None:
+                break
+            if current_lines:
+                entries.append(_parse_block_item(item_indent, current_lines))
+            current_lines = [(line_index, raw_line)]
+            continue
+        current_lines.append((line_index, raw_line))
+    if current_lines:
+        if item_indent is None:
+            raise ConfigError("updates must be a sequence of mappings")
+        entries.append(_parse_block_item(item_indent, current_lines))
+    return entries
+
+
+def _preceding_comment_lines(lines: list[str], line_index: int) -> list[str]:
+    comments: list[str] = []
+    index = line_index - 1
+    while index >= 0:
+        stripped = lines[index].strip()
+        if stripped.startswith("#") or stripped == "":
+            comments.append(stripped)
+            index -= 1
+            continue
+        break
+    return comments
+
+
+def check_config(path: Path, reporter: Reporter) -> bool:
+    """Run all three checks on one configuration file; return success."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        reporter.error(f"Could not read {CONFIG_PATH}: {error}")
+        return False
+    except UnicodeDecodeError as error:
+        reporter.error(f"Could not decode {CONFIG_PATH} as UTF-8: {error}")
+        return False
+
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+
+    reporter.info("Check 1: No relative PR-limit terminology in comments...")
+    relative_hits = [
+        (line_index, line)
+        for line_index, line in enumerate(lines, start=1)
+        if RELATIVE_PR_LIMIT.search(line)
+    ]
+    if relative_hits:
+        reporter.error(
+            "Relative PR-limit terminology found — these comments drift when "
+            "limits change:"
+        )
+        for line_index, line in relative_hits:
+            print(f"  {line_index}:{line}")
+        fix = "  Fix:" if not reporter.color else f"{YELLOW}  Fix:{RESET}"
+        print(
+            f"{fix} Replace with neutral language "
+            "(e.g., 'Consolidated PR limit: ...') or"
+        )
+        print("       exact-value language (e.g., 'PR limit: 2 — reason').")
+        print()
+    else:
+        reporter.success("No relative PR-limit terminology found")
+
+    reporter.info(
+        "Check 2: All update entries have open-pull-requests-limit defined..."
+    )
+    try:
+        entries = parse_update_entries(text)
+    except ConfigError as error:
+        reporter.error(f"Could not parse {CONFIG_PATH}: {error}")
+        return False
+
+    missing = [entry for entry in entries if not entry.has_limit]
+    if missing:
+        reporter.error(
+            "The following update entries are missing open-pull-requests-limit:"
+        )
+        for entry in missing:
+            print(
+                f"  ecosystem={entry.package_ecosystem!r} directory={entry.directory!r}"
+            )
+        fix = "  Fix:" if not reporter.color else f"{YELLOW}  Fix:{RESET}"
+        print(f"{fix} Add 'open-pull-requests-limit: <N>' to each listed entry.")
+        print()
+    else:
+        reporter.success("All update entries have open-pull-requests-limit defined")
+
+    reporter.info(
+        "Check 3: Inline PR limit numbers in comments match configured values..."
+    )
+    mismatches: list[str] = []
+    for entry in entries:
+        if not entry.has_limit or entry.limit is None or entry.entry_line is None:
+            continue
+        for comment_line in _preceding_comment_lines(lines, entry.entry_line):
+            match = INLINE_PR_LIMIT.search(comment_line)
+            if match is None:
+                continue
+            commented_limit = int(match.group(1))
+            if commented_limit != entry.limit:
+                mismatches.append(
+                    f"  ecosystem={entry.package_ecosystem!r} "
+                    f"directory={entry.directory!r}: comment says "
+                    f"{commented_limit}, configured "
+                    f"open-pull-requests-limit={entry.limit}"
+                )
+    if mismatches:
+        reporter.error(
+            "PR limit numbers in comments do not match configured "
+            "open-pull-requests-limit:"
+        )
+        for mismatch in mismatches:
+            print(mismatch)
+        fix = "  Fix:" if not reporter.color else f"{YELLOW}  Fix:{RESET}"
+        print(f"{fix} Update the comment to match the configured value, or update")
+        print("       the configured value to match the intended policy.")
+        print()
+    else:
+        reporter.success("All inline PR limit numbers match configured values")
+    return True
+
+
+def main() -> int:
+    """Run the Dependabot configuration checks."""
+    reporter = Reporter(color=color_enabled())
+    path = Path(CONFIG_PATH)
+    if not path.is_file():
+        print(
+            f"{reporter.paint(RED, '[ERROR]')} {CONFIG_PATH} not found "
+            "(run from repository root)"
+        )
+        return 2
+    print(f"{reporter.paint(BLUE, 'Validating')} {CONFIG_PATH}...", flush=True)
+    print()
+
+    parsed = check_config(path, reporter)
+    print()
+    if reporter.errors > 0 or not parsed:
+        reporter.fail()
+        print()
+        print(
+            f"{reporter.paint(YELLOW, 'Tip:')} Run "
+            "'./scripts/check-dependabot-config.sh' locally to diagnose."
+        )
+        return 1
+    reporter.pass_check()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

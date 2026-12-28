@@ -30,6 +30,7 @@ on:
       - '**/*.yaml'
       - '.yamllint.yml'
       - 'scripts/check-dependabot-config.sh'
+      - 'scripts/check_dependabot_config.py'
       - '.github/workflows/yaml-lint.yml'
 
 concurrency:

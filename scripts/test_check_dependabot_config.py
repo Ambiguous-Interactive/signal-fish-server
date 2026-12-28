@@ -1,0 +1,260 @@
+"""Behavioral controls for the Dependabot configuration checker."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHECKER = REPO_ROOT / "scripts" / "check-dependabot-config.sh"
+BASH = shutil.which("bash") or "bash"
+
+
+def fixture_config(*entries: str) -> str:
+    """Return a Dependabot configuration with the given update entries."""
+    return "version: 2\nupdates:\n" + "\n".join(entries) + "\n"
+
+
+class DependabotConfigCheckerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+
+    def write_config(self, content: str) -> None:
+        path = self.directory / ".github" / "dependabot.yml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode("utf-8"))
+
+    def run_checker(
+        self, *, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        environment = dict(os.environ)
+        environment["NO_COLOR"] = "1"
+        return subprocess.run(
+            [BASH, str(CHECKER)],
+            cwd=cwd or self.directory,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+
+    def run_fixture(self, content: str) -> subprocess.CompletedProcess[str]:
+        self.write_config(content)
+        return self.run_checker()
+
+    def assert_fails_with(
+        self, result: subprocess.CompletedProcess[str], expected: str
+    ) -> None:
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(expected, result.stdout)
+        self.assertIn("[FAIL] ", result.stdout)
+        self.assertNotIn("\x1b[", result.stdout)
+
+    def test_repository_config_passes(self) -> None:
+        result = self.run_checker(cwd=REPO_ROOT)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(
+            "[PASS] .github/dependabot.yml looks good — all checks passed.",
+            result.stdout,
+        )
+        self.assertNotIn("\x1b[", result.stdout)
+
+    def test_valid_fixture_with_quoted_scalars_comments_and_flow_entry_passes(
+        self,
+    ) -> None:
+        config = fixture_config(
+            "  # PR limit: 2",
+            "  - package-ecosystem: 'cargo'",
+            '    directory: "/"',
+            "    schedule:",
+            "      interval: weekly",
+            "    labels:",
+            "      - dependencies",
+            "    open-pull-requests-limit: 2 # keep this low",
+            "  - package-ecosystem: npm",
+            "    directory: /clients/browser",
+            "    open-pull-requests-limit: 1",
+            "  # PR limit(4)",
+            "  - {package-ecosystem: pip, directory: /, open-pull-requests-limit: 4}",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
+    def test_relative_pr_limit_terminology_reports_each_matching_line(self) -> None:
+        config = fixture_config(
+            "  # Higher PR limit: old wording",
+            "  # moderate PR limit: also old",
+            "  # LOWER PR LIMIT: still old",
+            "  # Consolidated PR limit: allowed wording",
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    open-pull-requests-limit: 2",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(
+            "[ERROR] Relative PR-limit terminology found — these comments drift when limits change:",
+            result.stdout,
+        )
+        self.assertIn("  3:  # Higher PR limit: old wording", result.stdout)
+        self.assertIn("  4:  # moderate PR limit: also old", result.stdout)
+        self.assertIn("  5:  # LOWER PR LIMIT: still old", result.stdout)
+        self.assertNotIn("Consolidated PR limit: allowed wording\n", result.stdout)
+        self.assertIn("Fix: Replace with neutral language", result.stdout)
+        self.assertIn(
+            "[FAIL] 1 error(s) found in .github/dependabot.yml.", result.stdout
+        )
+
+    def test_missing_limits_report_each_entry(self) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /one",
+            "  - package-ecosystem: npm",
+            "    directory: /two",
+            "    open-pull-requests-limit: 2",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assert_fails_with(
+            result,
+            "[ERROR] The following update entries are missing open-pull-requests-limit:",
+        )
+        self.assertIn("  ecosystem='cargo' directory='/one'", result.stdout)
+        self.assertNotIn("ecosystem='npm'", result.stdout)
+        self.assertIn(
+            "Fix: Add 'open-pull-requests-limit: <N>' to each listed entry.",
+            result.stdout,
+        )
+
+    def test_inline_limit_comment_mismatch_reports_entry(self) -> None:
+        config = fixture_config(
+            "  # PR limit: 5",
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    open-pull-requests-limit: 2",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assert_fails_with(
+            result,
+            "[ERROR] PR limit numbers in comments do not match configured open-pull-requests-limit:",
+        )
+        self.assertIn(
+            "  ecosystem='cargo' directory='/': comment says 5, "
+            "configured open-pull-requests-limit=2",
+            result.stdout,
+        )
+
+    def test_duplicate_ecosystem_and_directory_entries_use_their_own_comments(
+        self,
+    ) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    open-pull-requests-limit: 1",
+            "  # PR limit: 3",
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    open-pull-requests-limit: 2",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assert_fails_with(
+            result,
+            "ecosystem='cargo' directory='/': comment says 3, "
+            "configured open-pull-requests-limit=2",
+        )
+        self.assertEqual(result.stdout.count("comment says 3"), 1, result.stdout)
+
+    def test_entry_without_directory_still_checks_comment_mismatch(self) -> None:
+        config = fixture_config(
+            "  # PR limit: 5",
+            "  - package-ecosystem: cargo",
+            "    open-pull-requests-limit: 2",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assert_fails_with(
+            result,
+            "ecosystem='cargo' directory='/': comment says 5, "
+            "configured open-pull-requests-limit=2",
+        )
+
+    def test_missing_config_exits_two(self) -> None:
+        result = self.run_checker()
+
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(
+            "[ERROR] .github/dependabot.yml not found (run from repository root)",
+            result.stdout,
+        )
+
+    def test_crlf_line_endings_and_inline_comments_still_match(self) -> None:
+        config = fixture_config(
+            "  # PR limit: 2",
+            "  - package-ecosystem: cargo # server dependencies",
+            "    directory: / # workspace root",
+            "    open-pull-requests-limit: 2 # keep grouped",
+        ).replace("\n", "\r\n")
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
+    def test_flow_style_entry_comment_mismatch_is_reported(self) -> None:
+        config = fixture_config(
+            "  # PR limit: 5",
+            "  - {package-ecosystem: pip, directory: /, open-pull-requests-limit: 2}",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assert_fails_with(
+            result,
+            "ecosystem='pip' directory='/': comment says 5, "
+            "configured open-pull-requests-limit=2",
+        )
+
+    def test_present_null_limit_counts_as_defined(self) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    open-pull-requests-limit:",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(
+            "[OK] All update entries have open-pull-requests-limit defined",
+            result.stdout,
+        )
+
+    def test_non_sequence_updates_fails_closed_with_error(self) -> None:
+        result = self.run_fixture('version: 2\nupdates: "not-a-sequence"\n')
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("[ERROR] ", result.stdout)
+        self.assertIn("updates", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

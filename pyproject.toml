@@ -54,6 +54,7 @@ module = [
     "check-callgrind-ceilings",
     "check-python",
     "check_ci_config",
+    "check_dependabot_config",
     "check_dockerfile_portability",
     "check_internal_links",
     "check_llm_example_files",
