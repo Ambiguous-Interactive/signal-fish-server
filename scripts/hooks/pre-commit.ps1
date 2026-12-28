@@ -23,6 +23,7 @@ $script:PreloadError = $null
 $script:InspectWorktree = $false
 $script:UseWorktreeTextForStagedFiles = $false
 $script:RustPanicPolicyLoaded = $false
+$script:StagedFiles = [string[]]@()
 $script:StagedChangedFileSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 $script:WorktreeChangedFileSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 $script:WorktreeUntrackedFileSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -2085,7 +2086,13 @@ function Test-ChangelogContentVisibility {
     }
 
     $inUnreleased = $false
+    $lineNumber = 0
     $violations = [System.Collections.Generic.List[string]]::new()
+    # The one-line layout rule applies to new entries (issue #2059), so check
+    # it only when CHANGELOG.md is part of the change. Older commit replays
+    # and commits that leave the changelog untouched keep the content
+    # visibility and heading rules.
+    $enforceSingleLineLayout = @($script:StagedFiles) -ccontains "CHANGELOG.md"
     # Keep-a-Changelog kinds repeat across releases, and markdownlint's MD024
     # (siblings_only) only forbids repeats among siblings of one section. The
     # hosted Markdown Lint job owns the whole-repo rule; this check owns the
@@ -2095,6 +2102,7 @@ function Test-ChangelogContentVisibility {
     # hosted MD024 on PR #737).
     $unreleasedHeadings = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($line in ($blob.Stdout -split "`n")) {
+        $lineNumber++
         $text = $line.TrimEnd("`r")
         if ($text -ceq '## [Unreleased]') {
             $inUnreleased = $true
@@ -2107,9 +2115,18 @@ function Test-ChangelogContentVisibility {
         if (-not $inUnreleased) {
             continue
         }
+        if ([string]::IsNullOrWhiteSpace($text)) {
+            continue
+        }
         if ($text.StartsWith('### ', [System.StringComparison]::Ordinal)) {
             if (-not $unreleasedHeadings.Add($text)) {
                 $violations.Add("$text is a duplicate heading under [Unreleased]; append its bullets to the existing section instead")
+            }
+            continue
+        }
+        if (-not $text.StartsWith('- ', [System.StringComparison]::Ordinal)) {
+            if ($enforceSingleLineLayout) {
+                $violations.Add("line $lineNumber must stay on one line (no wrapped text): $text")
             }
             continue
         }
@@ -2122,11 +2139,13 @@ function Test-ChangelogContentVisibility {
     }
 
     if ($violations.Count -gt 0) {
-        Fail "Changelog content" (@(
-                "[Unreleased] entry rules violated:",
-                ($violations | ForEach-Object { "  - $_" }) -join "`n",
-                "Duplicate headings break MD024 (siblings_only); bullets must describe user-visible change only (issue #722)."
-            ) -join "`n")
+        $violationDetails = @($violations | ForEach-Object { "  - $_" }) -join "`n"
+        $message = @(
+            "[Unreleased] entry rules violated:",
+            $violationDetails,
+            "Duplicate headings break MD024 (siblings_only); bullets must describe user-visible change only (issue #722); entries stay on one line when CHANGELOG.md changes (issue #2059)."
+        ) -join "`n"
+        Fail "Changelog content" $message
         return
     }
 

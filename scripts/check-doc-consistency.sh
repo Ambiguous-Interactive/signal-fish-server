@@ -10,6 +10,7 @@
 #    (issue #722 — the changelog records user-visible changes only).
 # 4) Public protocol/.llm references do not drift from canonical wire samples.
 # 5) [Unreleased] bullets stay user-visible: no "Tests:"/"CI:" release notes.
+# 6) [Unreleased] entries stay on one physical line (no manual wrapping).
 #
 # Usage:
 #   ./scripts/check-doc-consistency.sh
@@ -546,8 +547,42 @@ validate_unreleased_user_visibility() {
     done < <(tr -d '\r' < "$file")
 }
 
+# [Unreleased] entries must each stay on one physical line (issue #2059):
+# manual wrapping splits release notes and makes entries harder to scan.
+# Released sections are frozen history and are cleaned in bounded batches.
+validate_unreleased_single_line_layout() {
+    local file="CHANGELOG.md"
+    local in_unreleased=0
+    local line_number=0
+    local line
+    while IFS= read -r line; do
+        line_number=$((line_number + 1))
+        case "$line" in
+            "## [Unreleased]")
+                in_unreleased=1
+                continue
+                ;;
+            "## ["*)
+                in_unreleased=0
+                continue
+                ;;
+        esac
+        [ "$in_unreleased" -eq 1 ] || continue
+        if [[ "$line" =~ ^[[:space:]]*$ ]]; then
+            continue
+        fi
+        case "$line" in
+            "### "*|"- "*)
+                continue
+                ;;
+        esac
+        action_error "CHANGELOG.md [Unreleased] line $line_number must stay on one line (no wrapped text): $line"
+    done < <(tr -d '\r' < "$file")
+}
+
 validate_changelog
 validate_unreleased_user_visibility
+validate_unreleased_single_line_layout
 
 # ---------------------------------------------------------------------------
 # 3) Protocol quick-reference anti-drift checks

@@ -37,7 +37,7 @@ This enforces:
 - [ ] README protocol examples match `src/protocol/messages.rs`
 - [ ] `.llm/context.md` protocol quick reference matches implementation
 - [ ] Dependency snippets using `signal-fish-server` match `Cargo.toml` package version
-- [ ] CHANGELOG entries stay under `## [Unreleased]` and use Keep a Changelog sections
+- [ ] CHANGELOG entries stay under `## [Unreleased]`, use Keep a Changelog sections, and fit on one physical line
 - [ ] No stale message names or removed fields remain in docs/examples
 
 ---

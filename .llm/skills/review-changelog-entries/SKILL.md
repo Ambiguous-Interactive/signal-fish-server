@@ -30,8 +30,8 @@ description: >-
   for internal-only changes, a `Tests:` or `CI:` bullet anywhere under
   `[Unreleased]`, or broken structure under `[Unreleased]`.
 - `WARNING`: Vague wording, missing breaking label, duplicate or conflicting
-  bullets, or an entry longer than two sentences (one is the target;
-  implementation detail belongs in docs, tests, and the ledger).
+  bullets, a wrapped entry, or an entry longer than two sentences (one is the
+  target; implementation detail belongs in docs, tests, and the ledger).
 - `SUGGESTION`: Clarity or concision improvements.
 
 ---
@@ -51,6 +51,7 @@ description: >-
 - [ ] Wording is concise, specific, and externally meaningful
 - [ ] Entry is ONE sentence (two maximum): change plus externally visible
       effect; no implementation mechanics, no counter/seam inventories
+- [ ] Each entry is one physical line with no manual wrapping (issue #2059)
 - [ ] Lines fit the 180-column limit
 - [ ] Duplicate bullets for same unreleased feature were consolidated
 
@@ -78,6 +79,7 @@ PASS: CHANGELOG.md entries are compliant and high quality.
 - Replace implementation-heavy text with user outcomes.
 - Delete `Tests:`/`CI:` bullets outright; the evidence belongs in tests, PRs, and issues.
 - Merge multiple bullets that describe the same unreleased feature adjustment.
+- Join wrapped lines and shorten the text to fit the 180-column limit.
 - Add migration note and `**Breaking:**` marker where compatibility changed.
 
 ---

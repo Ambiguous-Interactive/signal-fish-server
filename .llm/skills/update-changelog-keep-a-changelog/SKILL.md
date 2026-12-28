@@ -47,8 +47,9 @@ description: >-
    hard maximum. Name the change and its externally visible effect. Keep
    mechanics (seam names, counter names, lock orders, red proofs, internal
    budgets) in docs, tests, and the ledger — never in the changelog.
-10. LINE LENGTH: wrap entries at up to 180 columns. Keep a one-sentence entry
-    on one line when it fits.
+10. ONE LINE: keep each entry on one physical line. Do not add manual line
+    breaks. Shorten the entry to fit the 180-column limit instead of wrapping
+    it (issue #2059).
 
 ---
 
@@ -109,6 +110,7 @@ Only include sections that have entries.
 
 - [ ] Change is user-visible and classified as changelog-required
 - [ ] Entry added or updated under `[Unreleased]`
+- [ ] Each entry stays on one physical line and fits 180 columns
 - [ ] Keep a Changelog section names are used
 - [ ] No custom non-standard section categories were introduced
 - [ ] Breaking changes are clearly labeled

@@ -1167,6 +1167,139 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
             must_contain: vec!["No non-internal changed files detected"],
             must_not_contain: vec!["[ERROR]"],
         },
+        // ---------------------------------------------------------------
+        // [Unreleased] single-line entry layout (issue #2059)
+        // ---------------------------------------------------------------
+        ScriptCase {
+            name: "unreleased_wrapped_bullet_fails_single_line_style",
+            overrides: vec![(
+                "CHANGELOG.md",
+                r#"# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Changed
+- A wrapped changelog entry that should be
+  joined onto one line.
+
+## [0.1.0] - 2026-02-15
+
+### Added
+- Initial release.
+
+[Unreleased]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Ambiguous-Interactive/signal-fish-server/releases/tag/v0.1.0
+"#,
+            )],
+            args: vec!["--changed-files", "CHANGELOG.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "[Unreleased] line 11 must stay on one line (no wrapped text)",
+                "  joined onto one line.",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "unreleased_lazy_continuation_fails_single_line_style",
+            overrides: vec![(
+                "CHANGELOG.md",
+                r#"# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Changed
+- A wrapped changelog entry that should be
+joined without indentation.
+
+## [0.1.0] - 2026-02-15
+
+### Added
+- Initial release.
+
+[Unreleased]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Ambiguous-Interactive/signal-fish-server/releases/tag/v0.1.0
+"#,
+            )],
+            args: vec!["--changed-files", "CHANGELOG.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "[Unreleased] line 11 must stay on one line (no wrapped text)",
+                "joined without indentation.",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "unreleased_indented_sub_bullet_fails_single_line_style",
+            overrides: vec![(
+                "CHANGELOG.md",
+                r#"# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Changed
+- A change with a second line:
+  - Nested detail that should be one line.
+
+## [0.1.0] - 2026-02-15
+
+### Added
+- Initial release.
+
+[Unreleased]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Ambiguous-Interactive/signal-fish-server/releases/tag/v0.1.0
+"#,
+            )],
+            args: vec!["--changed-files", "CHANGELOG.md"],
+            expected_exit: 1,
+            must_contain: vec![
+                "[Unreleased] line 11 must stay on one line (no wrapped text)",
+                "Nested detail that should be one line.",
+            ],
+            must_not_contain: vec![],
+        },
+        ScriptCase {
+            name: "released_section_wrapped_bullet_is_not_relinted",
+            overrides: vec![(
+                "CHANGELOG.md",
+                r#"# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Changed
+- Keep docs aligned with protocol payloads.
+
+## [0.1.0] - 2026-02-15
+
+### Added
+- Initial release.
+- A historical wrapped entry that is
+  not re-linted until its cleanup batch.
+
+[Unreleased]: https://github.com/Ambiguous-Interactive/signal-fish-server/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Ambiguous-Interactive/signal-fish-server/releases/tag/v0.1.0
+"#,
+            )],
+            args: vec!["--changed-files", "CHANGELOG.md"],
+            expected_exit: 0,
+            must_contain: vec!["No non-internal changed files detected"],
+            must_not_contain: vec!["[ERROR]"],
+        },
         ScriptCase {
             name: "prose_mentioning_tests_passes_user_visibility_lint",
             overrides: vec![(

@@ -27,6 +27,9 @@ description: >-
    the old marker, while a base without any test module refuses every
    non-blank deletion. Production code above the test module, or after it
    on either side, keeps the file in scope.
+7. `[Unreleased]` entries stay on one physical line (issue #2059). The checker
+   and pre-commit hook reject wrapped or indented continuation lines; shorten
+   the entry instead of wrapping it. Released history is cleaned in batches.
 
 ## Release History Invariants
 
