@@ -292,6 +292,47 @@ class DependabotConfigCheckerTests(unittest.TestCase):
         self.assertIn("[ERROR] ", result.stdout)
         self.assertIn("updates", result.stdout)
 
+    def test_malformed_entry_keys_fail_closed(self) -> None:
+        for entry_lines in (
+            ("  - package-ecosystem cargo", "    open-pull-requests-limit: 2"),
+            (
+                "  - package-ecosystem: cargo",
+                "    open-pull-requests-limit 2",
+            ),
+            (
+                "  - package-ecosystem: cargo",
+                "    directory: /",
+                "    open-pull-requests-limit: 2",
+                "    not a mapping line",
+            ),
+        ):
+            with self.subTest(entry_lines=entry_lines):
+                result = self.run_fixture(fixture_config(*entry_lines))
+
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(
+                    "[ERROR] Could not parse .github/dependabot.yml:", result.stdout
+                )
+                self.assertIn("malformed update entry", result.stdout)
+
+    def test_multiline_flow_updates_sequence_passes(self) -> None:
+        config = (
+            "version: 2\n"
+            "updates: [\n"
+            "  # entry comment\n"
+            "  {\n"
+            "    package-ecosystem: cargo,\n"
+            "    directory: /,\n"
+            "    open-pull-requests-limit: 2\n"
+            "  },\n"
+            "]\n"
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
     def test_empty_block_updates_value_fails_closed(self) -> None:
         result = self.run_fixture("version: 2\nupdates:\n")
 

@@ -104,7 +104,8 @@ def color_enabled() -> bool:
 
 
 def strip_yaml_comment(text: str) -> str:
-    """Remove a YAML comment that starts outside quoted text."""
+    """Remove YAML comments that start outside quoted text."""
+    result: list[str] = []
     quote: str | None = None
     at_scalar_start = True
     last_token_quoted = False
@@ -112,7 +113,9 @@ def strip_yaml_comment(text: str) -> str:
     while index < len(text):
         char = text[index]
         if quote == '"':
-            if char == "\\":
+            result.append(char)
+            if char == "\\" and index + 1 < len(text):
+                result.append(text[index + 1])
                 index += 2
                 continue
             if char == '"':
@@ -120,28 +123,37 @@ def strip_yaml_comment(text: str) -> str:
                 at_scalar_start = False
                 last_token_quoted = True
         elif quote == "'":
+            result.append(char)
             if char == "'":
                 if index + 1 < len(text) and text[index + 1] == "'":
+                    result.append("'")
                     index += 2
                     continue
                 quote = None
                 at_scalar_start = False
                 last_token_quoted = True
-        elif char == "#" and (index == 0 or text[index - 1] in " \t"):
-            return text[:index]
+        elif char == "#" and (index == 0 or text[index - 1] in " \t\r\n"):
+            newline = text.find("\n", index)
+            if newline == -1:
+                break
+            index = newline
+            continue
         elif char in ('"', "'"):
+            result.append(char)
             if at_scalar_start:
                 quote = char
                 last_token_quoted = False
             else:
                 at_scalar_start = False
                 last_token_quoted = False
-        elif char in " \t\r":
-            pass
+        elif char in " \t\r\n":
+            result.append(char)
         elif char in "[{":
+            result.append(char)
             at_scalar_start = True
             last_token_quoted = False
         elif char == ":":
+            result.append(char)
             following = text[index + 1] if index + 1 < len(text) else ""
             is_mapping_colon = last_token_quoted or (
                 following == "" or following in " \t\r\n,]}"
@@ -149,16 +161,19 @@ def strip_yaml_comment(text: str) -> str:
             at_scalar_start = is_mapping_colon
             last_token_quoted = False
         elif char == ",":
+            result.append(char)
             at_scalar_start = True
             last_token_quoted = False
         elif char == "-":
-            at_scalar_start = index == 0 or text[index - 1] in " \t"
+            result.append(char)
+            at_scalar_start = index == 0 or text[index - 1] in " \t\r\n"
             last_token_quoted = False
         else:
+            result.append(char)
             at_scalar_start = False
             last_token_quoted = False
         index += 1
-    return text
+    return "".join(result)
 
 
 def leading_indent(line: str) -> int:
@@ -394,6 +409,79 @@ def _split_flow_items(text: str) -> list[str]:
     return parts
 
 
+def _flow_collection_complete(text: str) -> bool:
+    stack: list[str] = []
+    closing = {"]": "[", "}": "{"}
+    quote: str | None = None
+    at_scalar_start = True
+    last_token_quoted = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote == '"':
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+                at_scalar_start = False
+                last_token_quoted = True
+            index += 1
+            continue
+        if quote == "'":
+            if char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = None
+                at_scalar_start = False
+                last_token_quoted = True
+            index += 1
+            continue
+        if char == "#" and (index == 0 or text[index - 1] in " \t\r\n"):
+            newline = text.find("\n", index)
+            if newline == -1:
+                break
+            index = newline
+            continue
+        if char in " \t\r\n":
+            index += 1
+            continue
+        if char in ('"', "'"):
+            if at_scalar_start:
+                quote = char
+                last_token_quoted = False
+            else:
+                at_scalar_start = False
+                last_token_quoted = False
+        elif char in "[{":
+            stack.append(char)
+            at_scalar_start = True
+            last_token_quoted = False
+        elif char in "]}":
+            if not stack or stack.pop() != closing[char]:
+                return True
+            if not stack:
+                return True
+            at_scalar_start = False
+            last_token_quoted = False
+        elif char == ",":
+            at_scalar_start = True
+            last_token_quoted = False
+        elif char == ":":
+            following = text[index + 1] if index + 1 < len(text) else ""
+            is_mapping_colon = last_token_quoted or (
+                following == "" or following in " \t\r\n,]}"
+            )
+            at_scalar_start = is_mapping_colon
+            last_token_quoted = False
+        else:
+            at_scalar_start = False
+            last_token_quoted = False
+        index += 1
+    return False
+
+
 def _parse_flow_mapping(text: str) -> dict[str, str]:
     value = strip_yaml_comment(text).strip()
     if not (value.startswith("{") and value.endswith("}")):
@@ -481,27 +569,41 @@ def _parse_block_item(
         )
 
     key_indent: int | None = None
+    pending_child = False
     if first_content.strip():
         position = leading_indent(first_raw) + 1
         while position < len(first_raw) and first_raw[position] in " \t":
             position += 1
         key_indent = position
         pair = split_mapping_key(first_raw[position:])
-        if pair is not None:
-            values[pair[0]] = (pair[1], first_index)
+        if pair is None:
+            raise ConfigError(f"malformed update entry: {first_content.strip()}")
+        values[pair[0]] = (pair[1], first_index)
+        pending_child = strip_yaml_comment(pair[1]).strip() == ""
 
     for line_index, raw_line in item_lines[1:]:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         indent = leading_indent(raw_line)
-        if key_indent is None and indent > item_indent:
+        if key_indent is None:
+            if indent <= item_indent:
+                raise ConfigError("malformed update entry indentation")
             key_indent = indent
-        if key_indent is None or indent != key_indent:
+        if indent < key_indent:
+            raise ConfigError("malformed update entry indentation")
+        if indent > key_indent:
+            pending_child = False
             continue
+        if _sequence_item_content(raw_line) is not None:
+            if pending_child:
+                continue
+            raise ConfigError(f"malformed update entry: {stripped}")
         pair = split_mapping_key(raw_line[indent:])
-        if pair is not None:
-            values[pair[0]] = (pair[1], line_index)
+        if pair is None:
+            raise ConfigError(f"malformed update entry: {stripped}")
+        values[pair[0]] = (pair[1], line_index)
+        pending_child = strip_yaml_comment(pair[1]).strip() == ""
     return _entry_from_values(values, first_index)
 
 
@@ -554,7 +656,16 @@ def parse_update_entries(text: str) -> list[UpdateEntry]:
     if updates_index is None:
         return []
     if updates_value.strip():
-        return _parse_flow_updates(updates_value, updates_index)
+        if not updates_value.lstrip().startswith("["):
+            raise ConfigError("updates must be a sequence")
+        flow_value = updates_value
+        next_line_index = updates_index + 1
+        while not _flow_collection_complete(flow_value):
+            if next_line_index >= len(lines):
+                raise ConfigError("updates must be a sequence")
+            flow_value += "\n" + lines[next_line_index]
+            next_line_index += 1
+        return _parse_flow_updates(flow_value, updates_index)
 
     entries: list[UpdateEntry] = []
     item_indent: int | None = None
