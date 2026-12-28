@@ -182,9 +182,13 @@ def check_file(
 
     records.append(FileSize(path=path, lines=lines))
     if lines > MAX_LINES:
-        output.error(f"{path}: {lines} lines (max: {MAX_LINES} — exceeds by {lines - MAX_LINES})")
+        output.error(
+            f"{path}: {lines} lines (max: {MAX_LINES} — exceeds by {lines - MAX_LINES})"
+        )
         if github_actions:
-            print(f"::error file={path}::LLM file exceeds {MAX_LINES}-line limit ({lines} lines)")
+            print(
+                f"::error file={path}::LLM file exceeds {MAX_LINES}-line limit ({lines} lines)"
+            )
         print(f"       Split into focused sub-files of ≤{MAX_LINES} lines.")
         print("       See .llm/skills/manage-skills/SKILL.md for guidance.")
         return CheckResult(CheckStatus.CHECKED, violation=True)
@@ -196,9 +200,13 @@ def check_file(
             print(f"::warning file={path}::LLM file is at the {MAX_LINES}-line limit")
     elif headroom <= WARN_HEADROOM and lines > 0:
         lines_word = "line" if headroom == 1 else "lines"
-        output.warn(f"{path}: {lines} lines ({headroom} {lines_word} from limit — consider trimming)")
+        output.warn(
+            f"{path}: {lines} lines ({headroom} {lines_word} from limit — consider trimming)"
+        )
         if github_actions:
-            print(f"::warning file={path}::LLM file is close to limit ({lines}/{MAX_LINES} lines)")
+            print(
+                f"::warning file={path}::LLM file is close to limit ({lines}/{MAX_LINES} lines)"
+            )
     return CheckResult(CheckStatus.CHECKED)
 
 
@@ -227,7 +235,9 @@ def parse_files(arguments: Sequence[str], output: Output) -> list[str] | None:
     files = list(arguments[1:])
     if not files:
         print(
-            output.tagged("[ERROR]", RED, "--files requires at least one file argument"),
+            output.tagged(
+                "[ERROR]", RED, "--files requires at least one file argument"
+            ),
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -312,7 +322,9 @@ def main(arguments: Sequence[str]) -> int:
                 f"LLM file size check passed with {output.warnings} warning(s)",
             )
         )
-        print("Files at or near the limit should be kept trim to prevent future violations.")
+        print(
+            "Files at or near the limit should be kept trim to prevent future violations."
+        )
         return 0
     output.success(f"All {checked} LLM file(s) are within the {MAX_LINES}-line limit.")
     return 0

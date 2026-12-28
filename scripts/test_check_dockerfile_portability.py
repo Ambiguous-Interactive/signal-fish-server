@@ -736,11 +736,7 @@ class DockerfilePortabilityTests(unittest.TestCase):
 
     def test_continued_line_can_join_a_literal_hash(self):
         path = self.write_dockerfile(
-            "FROM debian:bookworm\n"
-            "RUN <<EOF\n"
-            "echo foo\\\n"
-            "# {a,b}\n"
-            "EOF\n"
+            "FROM debian:bookworm\nRUN <<EOF\necho foo\\\n# {a,b}\nEOF\n"
         )
         result = self.run_checker("--quiet", "--files", str(path))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -825,10 +821,7 @@ class DockerfilePortabilityTests(unittest.TestCase):
 
     def test_continued_substitution_keeps_brace_check(self):
         path = self.write_dockerfile(
-            "FROM debian:bookworm\n"
-            "RUN <<EOF\n"
-            'echo "$\\\n(echo {a,b})"\n'
-            "EOF\n"
+            'FROM debian:bookworm\nRUN <<EOF\necho "$\\\n(echo {a,b})"\nEOF\n'
         )
         result = self.run_checker("--quiet", "--files", str(path))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -836,10 +829,7 @@ class DockerfilePortabilityTests(unittest.TestCase):
 
     def test_escaped_dollar_before_continuation_is_literal(self):
         path = self.write_dockerfile(
-            "FROM debian:bookworm\n"
-            "RUN <<EOF\n"
-            'echo "\\$\\\n(echo {a,b})"\n'
-            "EOF\n"
+            'FROM debian:bookworm\nRUN <<EOF\necho "\\$\\\n(echo {a,b})"\nEOF\n'
         )
         result = self.run_checker("--quiet", "--files", str(path))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1161,21 +1151,14 @@ class DockerfilePortabilityTests(unittest.TestCase):
 
     def test_tab_stripped_heredoc_body_is_shell_source(self):
         path = self.write_dockerfile(
-            "FROM debian:bookworm\n"
-            "RUN <<-EOF\n"
-            "\techo {a,b}\n"
-            "\tEOF\n"
+            "FROM debian:bookworm\nRUN <<-EOF\n\techo {a,b}\n\tEOF\n"
         )
         result = self.run_checker("--quiet", "--files", str(path))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Dockerfile:2: Brace expansion detected", result.stdout)
 
     def test_unterminated_heredoc_is_reported(self):
-        path = self.write_dockerfile(
-            "FROM debian:bookworm\n"
-            "RUN <<EOF\n"
-            "echo hello\n"
-        )
+        path = self.write_dockerfile("FROM debian:bookworm\nRUN <<EOF\necho hello\n")
         result = self.run_checker("--quiet", "--files", str(path))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Unterminated RUN heredoc 'EOF'", result.stdout)
@@ -1350,8 +1333,12 @@ class DockerfilePortabilityTests(unittest.TestCase):
         )
 
     def test_discovery_finds_dockerfile_variants(self):
-        self.write_dockerfile("FROM debian:bookworm\nRUN echo {a,b}\n", "Dockerfile.one")
-        self.write_dockerfile("FROM debian:bookworm\nRUN echo {c,d}\n", "app.Dockerfile")
+        self.write_dockerfile(
+            "FROM debian:bookworm\nRUN echo {a,b}\n", "Dockerfile.one"
+        )
+        self.write_dockerfile(
+            "FROM debian:bookworm\nRUN echo {c,d}\n", "app.Dockerfile"
+        )
         result = self.run_checker("--quiet")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("./Dockerfile.one:2:", result.stdout)
@@ -1479,7 +1466,8 @@ class DockerfilePortabilityTests(unittest.TestCase):
         bin_directory.mkdir()
         for tool in ("dirname", "readlink", "cat"):
             source = shutil.which(tool)
-            self.assertIsNotNone(source, f"{tool} must exist for this control")
+            if source is None:
+                self.fail(f"{tool} must exist for this control")
             os.symlink(source, bin_directory / tool)
         result = subprocess.run(
             [BASH, str(CHECKER), "--help"],

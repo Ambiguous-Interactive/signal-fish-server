@@ -14,13 +14,13 @@ import time
 import unittest
 import zlib
 from pathlib import Path
-
+from typing import Any
 
 TAIL = b"\x00\x00\xff\xff"
 
 
 def encode(frames, level, takeover):
-    contexts = {}
+    contexts: dict[str, Any] = {}
     encoded = []
     for recipient, kind, payload in frames:
         compressor = contexts.get(recipient) if takeover else None
@@ -36,7 +36,7 @@ def encode(frames, level, takeover):
 
 
 def decode(frames, takeover):
-    contexts = {}
+    contexts: dict[str, Any] = {}
     decoded = []
     for recipient, kind, payload in frames:
         decompressor = contexts.get(recipient) if takeover else None
@@ -74,7 +74,13 @@ def read_case(directory, case):
         row = json.loads(line)
         if row["kind"] not in ("text", "binary"):
             raise ValueError("capture contains a non-data frame")
-        frames.append((row["recipient"], row["kind"], base64.b64decode(row["payload"], validate=True)))
+        frames.append(
+            (
+                row["recipient"],
+                row["kind"],
+                base64.b64decode(row["payload"], validate=True),
+            )
+        )
     if len(frames) != case["frames"]:
         raise ValueError("capture frame count mismatch")
     if sum(len(payload) for _, _, payload in frames) != case["wire_bytes"]:
@@ -113,11 +119,16 @@ def measure(directory, repeats):
         "tracked_patch_sha256": hashlib.sha256(git_output("diff", "HEAD")).hexdigest(),
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
         "exporter_executable_sha256": manifest["executable_sha256"],
-        "measurement_script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "measurement_script_sha256": hashlib.sha256(
+            Path(__file__).read_bytes()
+        ).hexdigest(),
         "study_source_sha256": {
             str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (Path("Cargo.toml"), Path("benches/relay_compression_frames.rs"),
-                         Path("benches/support/relay_serialization.rs"))
+            for path in (
+                Path("Cargo.toml"),
+                Path("benches/relay_compression_frames.rs"),
+                Path("benches/support/relay_serialization.rs"),
+            )
         },
         "repeats": repeats,
         "clock": "process_time_ns",
@@ -125,13 +136,26 @@ def measure(directory, repeats):
     }
     workloads = [(case, read_case(directory, case)) for case in manifest["cases"]]
     for length in (6, 96, 1024):
-        frames = [("opaque-control", "binary", hashlib.shake_256(f"{length}:{index}".encode()).digest(length))
-                  for index in range(1024)]
-        workloads.append(({
-            "scenario": f"synthetic_opaque_{length}", "synthetic_control": True,
-            "frames": len(frames), "wire_bytes": length * len(frames),
-            "output_sha256": digest_frames(frames),
-        }, frames))
+        frames = [
+            (
+                "opaque-control",
+                "binary",
+                hashlib.shake_256(f"{length}:{index}".encode()).digest(length),
+            )
+            for index in range(1024)
+        ]
+        workloads.append(
+            (
+                {
+                    "scenario": f"synthetic_opaque_{length}",
+                    "synthetic_control": True,
+                    "frames": len(frames),
+                    "wire_bytes": length * len(frames),
+                    "output_sha256": digest_frames(frames),
+                },
+                frames,
+            )
+        )
     for case, frames in workloads:
         source_bytes = sum(frame_bytes(payload) for _, _, payload in frames)
         if not frames:
@@ -140,11 +164,19 @@ def measure(directory, repeats):
         _, baseline = timed(lambda: [(r, k, bytes(p)) for r, k, p in frames], repeats)
         for takeover in (False, True):
             for level in (1, 6):
-                compressed, compress_cpu = timed(lambda: encode(frames, level, takeover), repeats)
-                restored, decompress_cpu = timed(lambda: decode(compressed, takeover), repeats)
+                compressed, compress_cpu = timed(
+                    lambda: encode(frames, level, takeover), repeats
+                )
+                restored, decompress_cpu = timed(
+                    lambda: decode(compressed, takeover), repeats
+                )
                 if restored != frames:
-                    raise ValueError("compression changed recipient, opcode, order, or exact payload")
-                compressed_bytes = sum(frame_bytes(payload) for _, _, payload in compressed)
+                    raise ValueError(
+                        "compression changed recipient, opcode, order, or exact payload"
+                    )
+                compressed_bytes = sum(
+                    frame_bytes(payload) for _, _, payload in compressed
+                )
                 row = {
                     **case,
                     "takeover": takeover,
@@ -152,12 +184,15 @@ def measure(directory, repeats):
                     "recipients": len({recipient for recipient, _, _ in frames}),
                     "uncompressed_frame_bytes": source_bytes,
                     "compressed_frame_bytes": compressed_bytes,
-                    "frame_bytes_saved_percent": 100 * (1 - compressed_bytes / source_bytes),
+                    "frame_bytes_saved_percent": 100
+                    * (1 - compressed_bytes / source_bytes),
                     "baseline_cpu_ns": baseline,
                     "compress_cpu_ns": compress_cpu,
                     "decompress_cpu_ns": decompress_cpu,
-                    "compress_median_ns_per_frame": statistics.median(compress_cpu) / len(frames),
-                    "decompress_median_ns_per_frame": statistics.median(decompress_cpu) / len(frames),
+                    "compress_median_ns_per_frame": statistics.median(compress_cpu)
+                    / len(frames),
+                    "decompress_median_ns_per_frame": statistics.median(decompress_cpu)
+                    / len(frames),
                     "roundtrip": "exact",
                 }
                 report["cases"].append(row)
@@ -166,14 +201,20 @@ def measure(directory, repeats):
 
 class CompressionControls(unittest.TestCase):
     def test_exact_payload_opcode_recipient_and_interleaved_contexts(self):
-        frames = [(recipient, kind, payload) for _ in range(3) for recipient, kind, payload in [
-            ("a", "text", "雪\0gameplay".encode() * 128),
-            ("b", "binary", bytes(range(256)) * 8),
-            ("a", "binary", b""),
-        ]]
+        frames = [
+            (recipient, kind, payload)
+            for _ in range(3)
+            for recipient, kind, payload in [
+                ("a", "text", "雪\0gameplay".encode() * 128),
+                ("b", "binary", bytes(range(256)) * 8),
+                ("a", "binary", b""),
+            ]
+        ]
         for level in (1, 6):
             for takeover in (False, True):
-                self.assertEqual(decode(encode(frames, level, takeover), takeover), frames)
+                self.assertEqual(
+                    decode(encode(frames, level, takeover), takeover), frames
+                )
 
     def test_takeover_requires_its_own_history(self):
         payload = bytes(range(256)) * 16
@@ -186,8 +227,12 @@ class CompressionControls(unittest.TestCase):
 
     def test_ledger_rejects_changed_bytes_and_opcode(self):
         frames = [("a", "text", b"gameplay")]
-        self.assertNotEqual(digest_frames(frames), digest_frames([("a", "text", b"Gameplay")]))
-        self.assertNotEqual(digest_frames(frames), digest_frames([("a", "binary", b"gameplay")]))
+        self.assertNotEqual(
+            digest_frames(frames), digest_frames([("a", "text", b"Gameplay")])
+        )
+        self.assertNotEqual(
+            digest_frames(frames), digest_frames([("a", "binary", b"gameplay")])
+        )
 
     def test_server_frame_header_thresholds(self):
         for length, header in ((0, 2), (125, 2), (126, 4), (65535, 4), (65536, 10)):
@@ -195,10 +240,18 @@ class CompressionControls(unittest.TestCase):
 
     def test_capture_validation_rejects_corruption_and_incorrect_ledger(self):
         frames = [("a", "text", b"gameplay")]
-        content = json.dumps({"recipient": "a", "kind": "text", "payload": "Z2FtZXBsYXk="}).encode() + b"\n"
+        content = (
+            json.dumps(
+                {"recipient": "a", "kind": "text", "payload": "Z2FtZXBsYXk="}
+            ).encode()
+            + b"\n"
+        )
         case = {
-            "file": "case.jsonl", "corpus_sha256": hashlib.sha256(content).hexdigest(),
-            "frames": 1, "wire_bytes": 8, "output_sha256": digest_frames(frames),
+            "file": "case.jsonl",
+            "corpus_sha256": hashlib.sha256(content).hexdigest(),
+            "frames": 1,
+            "wire_bytes": 8,
+            "output_sha256": digest_frames(frames),
         }
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -219,7 +272,9 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     arguments = parser.parse_args()
     if arguments.self_test:
-        result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(CompressionControls))
+        result = unittest.TextTestRunner().run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(CompressionControls)
+        )
         return 0 if result.wasSuccessful() else 1
     if arguments.directory is None or arguments.output is None or arguments.repeats < 3:
         parser.error("supply a capture directory, --output, and at least three repeats")

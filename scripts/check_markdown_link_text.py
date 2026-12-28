@@ -19,7 +19,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Sequence, TextIO
 
 from markdown_code_spans import mask_code_spans
 
@@ -122,7 +122,7 @@ def configure_stdio() -> None:
             pass
 
 
-def print_usage(stream: object = sys.stdout) -> None:
+def print_usage(stream: TextIO = sys.stdout) -> None:
     """Print the shared usage text."""
     print(USAGE, end="", file=stream)
 
@@ -325,13 +325,17 @@ def rewrite_line(
 
 def read_lines(path: Path) -> list[str]:
     """Read a file without translating line endings."""
-    with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as handle:
+    with open(
+        path, "r", encoding="utf-8", errors="surrogateescape", newline=""
+    ) as handle:
         return handle.readlines()
 
 
 def write_lines(path: Path, lines: Iterable[str]) -> None:
     """Write a file without translating line endings."""
-    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as handle:
+    with open(
+        path, "w", encoding="utf-8", errors="surrogateescape", newline=""
+    ) as handle:
         handle.write("".join(lines))
 
 
@@ -348,7 +352,9 @@ def scan_block(
         line = lines[index]
         masked_line = masked[position : position + len(line)]
         position += len(line)
-        rewritten, violations = rewrite_line(line, masked_line, path_text, index + 1, fix)
+        rewritten, violations = rewrite_line(
+            line, masked_line, path_text, index + 1, fix
+        )
         if violations:
             report.extend(violations)
             if fix:
@@ -511,7 +517,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Run './scripts/check-markdown-link-text.sh --fix' to auto-fix.")
         return EXIT_VIOLATION
 
-    print(f"{palette.green}[OK]{palette.reset} No filename-style internal markdown links found.")
+    print(
+        f"{palette.green}[OK]{palette.reset} No filename-style internal markdown links found."
+    )
     if missing > 0:
         print(
             f"{palette.yellow}[WARN]{palette.reset} Skipped {missing} missing file "

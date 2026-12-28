@@ -1,7 +1,9 @@
 """Controls for the weekly release decision and GitHub handoff."""
-from pathlib import Path
+
 import subprocess
 import unittest
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import weekly_release as weekly
@@ -29,19 +31,29 @@ class WeeklyReleaseTests(unittest.TestCase):
             with self.subTest(branch=branch):
                 result = subprocess.run(
                     [
-                        "bash", "-c", r"""
+                        "bash",
+                        "-c",
+                        r"""
 git() {
     [[ $# -eq 5 && $1 == -c && $3 == push && $4 == origin ]] || return 99
     printf '%s\n' "$5"
 }
 export -f git
 GH_TOKEN=fixture bash "$@"
-""", "bash", str(helper), branch, head,
+""",
+                        "bash",
+                        str(helper),
+                        branch,
+                        head,
                     ],
-                    capture_output=True, text=True, check=False,
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
                 self.assertEqual(result.returncode, expected_status, result.stderr)
-                expected_ref = f"HEAD:refs/heads/{branch}\n" if expected_status == 0 else ""
+                expected_ref = (
+                    f"HEAD:refs/heads/{branch}\n" if expected_status == 0 else ""
+                )
                 self.assertEqual(result.stdout, expected_ref)
 
     def test_changed_pr_identity_blocks_merge(self):
@@ -74,24 +86,34 @@ GH_TOKEN=fixture bash "$@"
 
     def test_missing_assets_are_retried_and_conflicting_source_is_rejected(self):
         tag = "v0.12.0"
-        release = {
+        release: dict[str, Any] = {
             "tag_name": tag,
             "name": tag,
             "draft": False,
             "prerelease": False,
             "body": f"Source revision: `{head}`\nMulti-architecture manifest digest: `sha256:{'c' * 64}`",
-            "assets": [{"name": name, "state": "uploaded"} for name in weekly.asset_names(tag)],
+            "assets": [
+                {"name": name, "state": "uploaded"} for name in weekly.asset_names(tag)
+            ],
         }
         self.assertEqual(len(release["assets"]), 13)
-        with patch.object(weekly, "container_digest", return_value=f"sha256:{'c' * 64}") as probe:
-            self.assertTrue(weekly.release_complete([release], tag, head, True, True, repo))
+        with patch.object(
+            weekly, "container_digest", return_value=f"sha256:{'c' * 64}"
+        ) as probe:
+            self.assertTrue(
+                weekly.release_complete([release], tag, head, True, True, repo)
+            )
             probe.return_value = None
-            self.assertFalse(weekly.release_complete([release], tag, head, True, True, repo))
+            self.assertFalse(
+                weekly.release_complete([release], tag, head, True, True, repo)
+            )
             probe.return_value = f"sha256:{'d' * 64}"
             with self.assertRaises(weekly.ReleaseError):
                 weekly.release_complete([release], tag, head, True, True, repo)
             release["assets"].pop()
-            self.assertFalse(weekly.release_complete([release], tag, head, True, True, repo))
+            self.assertFalse(
+                weekly.release_complete([release], tag, head, True, True, repo)
+            )
             with self.assertRaises(weekly.ReleaseError):
                 weekly.release_complete([release], tag, "d" * 40, True, True, repo)
 
@@ -116,8 +138,15 @@ GH_TOKEN=fixture bash "$@"
                 patch.dict(weekly.os.environ, RELEASE_APP_TOKEN="app-token"),
             ):
                 actual_base = merged if outcome == "advanced" else base
-                result_tree = {"tree": {"sha": merged}} if outcome == "wrong-tree" else tree
-                api.side_effect = [pr, tree, {"object": {"sha": actual_base}}, result_tree]
+                result_tree = (
+                    {"tree": {"sha": merged}} if outcome == "wrong-tree" else tree
+                )
+                api.side_effect = [
+                    pr,
+                    tree,
+                    {"object": {"sha": actual_base}},
+                    result_tree,
+                ]
                 command.return_value = f'{{"merged":true,"sha":"{merged}"}}'
                 if outcome == "advanced":
                     with self.assertRaises(weekly.ReleaseError):
@@ -139,13 +168,22 @@ GH_TOKEN=fixture bash "$@"
 
     def test_dispatch_pins_the_reviewed_source(self):
         with (
-            patch.object(weekly, "api", return_value={"workflow_run_id": 5, "html_url": "https://example.test/5"}) as api,
+            patch.object(
+                weekly,
+                "api",
+                return_value={
+                    "workflow_run_id": 5,
+                    "html_url": "https://example.test/5",
+                },
+            ) as api,
             patch.object(weekly, "summary") as summary,
         ):
             weekly.dispatch(repo, "main", head)
             payload = api.call_args.kwargs["payload"]
             self.assertEqual(payload["inputs"], {"expected_source_revision": head})
-            self.assertEqual(api.call_args.kwargs["headers"], ("X-GitHub-Api-Version: 2026-03-10",))
+            self.assertEqual(
+                api.call_args.kwargs["headers"], ("X-GitHub-Api-Version: 2026-03-10",)
+            )
             self.assertTrue(api.call_args.kwargs["allow_empty"])
             self.assertIn("https://example.test/5", summary.call_args.args[0])
 

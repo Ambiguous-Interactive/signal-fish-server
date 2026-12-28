@@ -22,8 +22,12 @@ target
 # Build artifacts
 /target/
 /node_modules/
+.venv/
 **/__pycache__/
 *.pyc
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
 
 pre-commit.txt
 pre-push.txt

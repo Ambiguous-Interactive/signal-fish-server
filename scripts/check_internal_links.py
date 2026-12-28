@@ -130,10 +130,7 @@ class MarkdownScanner:
             trimmed = LEADING_INDENT.sub("", line)
             if in_fence:
                 closing = (
-                    re.escape(fence_character)
-                    + "{"
-                    + str(fence_width)
-                    + r",}[ \t]*$"
+                    re.escape(fence_character) + "{" + str(fence_width) + r",}[ \t]*$"
                 )
                 if re.match("^" + closing, trimmed):
                     in_fence = False
@@ -172,8 +169,7 @@ class MarkdownScanner:
             masked_line = masked[offset : offset + len(line)]
             offset += len(line) + 1
             occurrences.extend(
-                (line_number, target)
-                for target in extract_link_targets(masked_line)
+                (line_number, target) for target in extract_link_targets(masked_line)
             )
         return occurrences
 
@@ -470,13 +466,10 @@ class Checker:
             selected: list[str] = []
             for tracked_file in tracked.markdown_files:
                 if any(
-                    part in EXCLUDED_DIRECTORIES
-                    for part in tracked_file.split("/")
+                    part in EXCLUDED_DIRECTORIES for part in tracked_file.split("/")
                 ):
                     continue
-                if self.options.mode == "docs" and not tracked_file.startswith(
-                    "docs/"
-                ):
+                if self.options.mode == "docs" and not tracked_file.startswith("docs/"):
                     continue
                 selected.append(tracked_file)
             return selected

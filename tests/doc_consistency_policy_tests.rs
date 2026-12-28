@@ -333,6 +333,8 @@ fn test_ci_dep_detect_internal_paths_match_script() {
         "rust-toolchain.toml",
         "mkdocs.yml",
         "requirements-docs.txt",
+        "pyproject.toml",
+        "uv.lock",
     ];
 
     for file in shared_standalone_files {

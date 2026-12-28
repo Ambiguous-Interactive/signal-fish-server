@@ -31,6 +31,10 @@ ARG YQ_VERSION=v4.54.3
 ARG YQ_AMD64_SHA256=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
 ARG YQ_ARM64_SHA256=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
 ARG TAPLO_CLI_VERSION=0.10.0
+# Keep UV_VERSION in sync with .github/workflows/ci.yml and pyproject.toml.
+ARG UV_VERSION=0.13.15
+ARG UV_X86_64_SHA256=0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+ARG UV_AARCH64_SHA256=9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767
 
 # System dependencies for building with mold linker, TLS, validation tooling,
 # and the native libraries required by the PowerShell/.NET runtime on Debian 12.
@@ -85,6 +89,8 @@ RUN set -eux; \
     powershell_sha256="$POWERSHELL_X64_SHA256"; \
     yq_arch="amd64"; \
     yq_sha256="$YQ_AMD64_SHA256"; \
+    uv_arch="x86_64"; \
+    uv_sha256="$UV_X86_64_SHA256"; \
     ;; \
     arm64) \
     actionlint_arch="arm64"; \
@@ -97,6 +103,8 @@ RUN set -eux; \
     powershell_sha256="$POWERSHELL_ARM64_SHA256"; \
     yq_arch="arm64"; \
     yq_sha256="$YQ_ARM64_SHA256"; \
+    uv_arch="aarch64"; \
+    uv_sha256="$UV_AARCH64_SHA256"; \
     ;; \
     *) \
     echo "Unsupported target architecture: ${TARGETARCH:-$(dpkg --print-architecture)}" >&2; \
@@ -121,6 +129,11 @@ RUN set -eux; \
     yq_binary="yq_linux_${yq_arch}"; \
     download-verified.sh "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/${yq_binary}" "${yq_sha256}" "${yq_binary}"; \
     install -m 0755 "$yq_binary" /usr/local/bin/yq; \
+    uv_archive="uv-${uv_arch}-unknown-linux-gnu.tar.gz"; \
+    download-verified.sh "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${uv_archive}" "${uv_sha256}" "${uv_archive}"; \
+    tar -xzf "$uv_archive"; \
+    install -m 0755 "uv-${uv_arch}-unknown-linux-gnu/uv" /usr/local/bin/uv; \
+    install -m 0755 "uv-${uv_arch}-unknown-linux-gnu/uvx" /usr/local/bin/uvx; \
     powershell_archive="powershell-${POWERSHELL_VERSION}-linux-${powershell_arch}.tar.gz"; \
     download-verified.sh "https://github.com/PowerShell/PowerShell/releases/download/v${POWERSHELL_VERSION}/${powershell_archive}" "${powershell_sha256}" "${powershell_archive}"; \
     mkdir -p /opt/microsoft/powershell/7; \
@@ -140,6 +153,8 @@ RUN set -eux; \
     lychee --version; \
     github-mcp-server --version; \
     yq --version; \
+    uv --version; \
+    uvx --version; \
     yamllint --version; \
     gawk --version; \
     awk 'BEGIN { print "awk ok" }'; \

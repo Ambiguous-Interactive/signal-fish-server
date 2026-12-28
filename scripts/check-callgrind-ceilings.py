@@ -20,7 +20,6 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import re
 import shlex
@@ -28,7 +27,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CEILINGS = ROOT / "benches/fixtures/callgrind_ceilings.json"
@@ -320,11 +320,9 @@ def select_baseline(
     ceilings_path: Path,
 ) -> dict[str, Any]:
     entries = entry["baselines"].get(architecture, [])
-    matches = [
-        values for values in entries if values["environment"] == environment
-    ]
+    matches = [values for values in entries if values["environment"] == environment]
     if len(matches) == 1:
-        return matches[0]
+        return cast(dict[str, Any], matches[0])
     available = ", ".join(
         f"{values['environment']['libc']} / valgrind {values['environment']['valgrind']}"
         for values in entries
@@ -437,7 +435,9 @@ def build_bench() -> Path:
             and message.get("executable")
         ):
             return Path(message["executable"])
-    raise CeilingError(f"cargo did not report an executable for bench target {BENCH_TARGET}")
+    raise CeilingError(
+        f"cargo did not report an executable for bench target {BENCH_TARGET}"
+    )
 
 
 def build_random_shim(directory: Path) -> Path:
@@ -457,7 +457,9 @@ def build_random_shim(directory: Path) -> Path:
         check=False,
     )
     if result.returncode != 0:
-        raise CeilingError(f"failed to build the getrandom shim:\n{result.stderr.strip()}")
+        raise CeilingError(
+            f"failed to build the getrandom shim:\n{result.stderr.strip()}"
+        )
     return output
 
 
@@ -474,9 +476,13 @@ def validate_marker(stdout: str, workload: str) -> str:
     marker = markers[0]
     fields = marker[len(MARKER_PREFIX) :].split()
     if f"name={workload}" not in fields:
-        raise CeilingError(f"{workload}: workload marker does not name this workload: {marker}")
+        raise CeilingError(
+            f"{workload}: workload marker does not name this workload: {marker}"
+        )
     if len(fields) < 2 or any("=" not in field for field in fields):
-        raise CeilingError(f"{workload}: workload marker has no ledger fields: {marker}")
+        raise CeilingError(
+            f"{workload}: workload marker has no ledger fields: {marker}"
+        )
     return marker
 
 
@@ -642,7 +648,10 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     arguments = parse_arguments(argv)
     if arguments.runs < 2:
-        print("error: --runs must be at least 2 so determinism is checked", file=sys.stderr)
+        print(
+            "error: --runs must be at least 2 so determinism is checked",
+            file=sys.stderr,
+        )
         return 2
     try:
         if arguments.refresh and arguments.binary is not None:

@@ -8,7 +8,6 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-
 SKILLS_DIR = Path(__file__).resolve().parents[2]
 LLM_DIR = SKILLS_DIR.parent
 NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -36,22 +35,32 @@ def parse_skill(path: Path) -> SkillMetadata:
         raise ValueError("frontmatter is missing its closing delimiter") from error
 
     frontmatter = lines[1:closing]
-    keys = [match.group(1) for line in frontmatter if (match := re.match(r"^([a-z-]+):", line))]
+    keys = [
+        match.group(1)
+        for line in frontmatter
+        if (match := re.match(r"^([a-z-]+):", line))
+    ]
     if keys != ["name", "description"]:
         raise ValueError("frontmatter must contain exactly `name` then `description`")
 
     name_line = next(line for line in frontmatter if line.startswith("name:"))
     name = name_line.removeprefix("name:").strip()
-    description_line = next(line for line in frontmatter if line.startswith("description:"))
+    description_line = next(
+        line for line in frontmatter if line.startswith("description:")
+    )
     description_value = description_line.removeprefix("description:").strip()
     description_start = frontmatter.index(description_line) + 1
     if description_value in {">", ">-", "|", "|-"}:
-        description = " ".join(line.strip() for line in frontmatter[description_start:]).strip()
+        description = " ".join(
+            line.strip() for line in frontmatter[description_start:]
+        ).strip()
     else:
-        description = description_value.strip('"\'')
+        description = description_value.strip("\"'")
 
     if not NAME_PATTERN.fullmatch(name) or len(name) > 64:
-        raise ValueError("name must be 1-64 lowercase letters, digits, or hyphen-separated words")
+        raise ValueError(
+            "name must be 1-64 lowercase letters, digits, or hyphen-separated words"
+        )
     if name != path.parent.name:
         raise ValueError(f"name `{name}` must match folder `{path.parent.name}`")
     if not description or len(description) > 1024:
@@ -60,7 +69,9 @@ def parse_skill(path: Path) -> SkillMetadata:
         raise ValueError("description must state when to use the skill")
 
     body = lines[closing + 1 :]
-    title = next((line.removeprefix("# ").strip() for line in body if line.startswith("# ")), "")
+    title = next(
+        (line.removeprefix("# ").strip() for line in body if line.startswith("# ")), ""
+    )
     if not title:
         raise ValueError("SKILL.md body must contain a top-level title")
     return SkillMetadata(name=name, description=description, title=title, path=path)
@@ -83,15 +94,21 @@ def validate_markdown_links(path: Path) -> list[str]:
             continue
         file_target = target.split("#", 1)[0].split("?", 1)[0]
         if file_target and not (path.parent / file_target).resolve().exists():
-            errors.append(f"{path.relative_to(LLM_DIR.parent)}: missing link target `{file_target}`")
+            errors.append(
+                f"{path.relative_to(LLM_DIR.parent)}: missing link target `{file_target}`"
+            )
     return errors
 
 
 def validate_library() -> tuple[list[SkillMetadata], list[str]]:
     errors: list[str] = []
-    flat_markdown = [path for path in SKILLS_DIR.glob("*.md") if path.name != "index.md"]
+    flat_markdown = [
+        path for path in SKILLS_DIR.glob("*.md") if path.name != "index.md"
+    ]
     for path in flat_markdown:
-        errors.append(f"{path.relative_to(LLM_DIR.parent)}: flat skill files are not allowed")
+        errors.append(
+            f"{path.relative_to(LLM_DIR.parent)}: flat skill files are not allowed"
+        )
 
     metadata: list[SkillMetadata] = []
     for directory in sorted(path for path in SKILLS_DIR.iterdir() if path.is_dir()):
@@ -111,7 +128,9 @@ def validate_library() -> tuple[list[SkillMetadata], list[str]]:
             resource_dir = directory / resource_dir_name
             if not resource_dir.is_dir():
                 continue
-            for resource in sorted(path for path in resource_dir.rglob("*") if path.is_file()):
+            for resource in sorted(
+                path for path in resource_dir.rglob("*") if path.is_file()
+            ):
                 relative = resource.relative_to(directory).as_posix()
                 if relative not in body:
                     errors.append(
@@ -137,8 +156,12 @@ def main() -> int:
         print(f"Skill validation failed with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
-    reference_count = sum(1 for path in SKILLS_DIR.glob("*/references/**/*") if path.is_file())
-    print(f"Validated {len(metadata)} skills and {reference_count} bundled reference files.")
+    reference_count = sum(
+        1 for path in SKILLS_DIR.glob("*/references/**/*") if path.is_file()
+    )
+    print(
+        f"Validated {len(metadata)} skills and {reference_count} bundled reference files."
+    )
     return 0
 
 

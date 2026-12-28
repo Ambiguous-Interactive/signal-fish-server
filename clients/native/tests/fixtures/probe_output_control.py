@@ -210,9 +210,10 @@ def run_case(bridge, probe, directory, receiver_offers, packet_bytes):
         assert sender_snapshot["sctp"]["last_enqueued_message"]["stream_id"] == 1, (
             sender_snapshot
         )
-        assert sender_snapshot["sctp"]["last_enqueued_message"]["reliability"] == "reliable", (
-            sender_snapshot
-        )
+        assert (
+            sender_snapshot["sctp"]["last_enqueued_message"]["reliability"]
+            == "reliable"
+        ), sender_snapshot
         report["exact_receipts"] = len(receipts)
         report["passed"] = True
     except Exception:

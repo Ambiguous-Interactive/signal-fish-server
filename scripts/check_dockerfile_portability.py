@@ -319,9 +319,7 @@ def dequote_shell_word(raw: str) -> str:
     return "".join(result)
 
 
-def parse_heredoc_operator(
-    value: str, index: int
-) -> Tuple[Optional[HeredocSpec], int]:
+def parse_heredoc_operator(value: str, index: int) -> Tuple[Optional[HeredocSpec], int]:
     """Parse one heredoc redirection that starts at ``index``."""
     cursor = index + 2
     strip_tabs = False
@@ -548,9 +546,7 @@ def mask_shell_data_heredocs(text: str) -> str:
             continue
         inner = text[inner_start:inner_end]
         masked_inner = mask_shell_data_heredocs(inner)
-        masked_text = (
-            masked_text[:inner_start] + masked_inner + masked_text[inner_end:]
-        )
+        masked_text = masked_text[:inner_start] + masked_inner + masked_text[inner_end:]
 
     lines = masked_text.split("\n")
     output: List[str] = []
@@ -792,9 +788,7 @@ def matching_parenthesis(text: str, open_index: int) -> Optional[int]:
                 return index
             word_start = False
         else:
-            word_start = (
-                character.isspace() or character in WORD_SEPARATOR_CHARACTERS
-            )
+            word_start = character.isspace() or character in WORD_SEPARATOR_CHARACTERS
         index += 1
     return None
 
@@ -1088,9 +1082,7 @@ def mask_quoted_shell_source(text: str) -> str:
             word_start = False
             continue
         masked.append(character)
-        word_start = (
-            character.isspace() or character in WORD_SEPARATOR_CHARACTERS
-        )
+        word_start = character.isspace() or character in WORD_SEPARATOR_CHARACTERS
         index += 1
     return "".join(masked)
 
@@ -1160,9 +1152,7 @@ def normalize_shell_source(text: str) -> str:
             word_start = False
             continue
         normalized.append(character)
-        word_start = (
-            character.isspace() or character in WORD_SEPARATOR_CHARACTERS
-        )
+        word_start = character.isspace() or character in WORD_SEPARATOR_CHARACTERS
         index += 1
     return "".join(normalized)
 
@@ -1174,9 +1164,7 @@ def contains_source_command(text: str) -> bool:
     for word_index, word in enumerate(words):
         if raw_word_value(word) != "source":
             continue
-        if follows_redirection(normalized, word) or is_fd_redirection(
-            normalized, word
-        ):
+        if follows_redirection(normalized, word) or is_fd_redirection(normalized, word):
             continue
         if raw_word_command_position(normalized, words, word_index):
             return True
@@ -1285,11 +1273,7 @@ def find_payload_word_after_bash(
         value = raw_word_value(words[word_index])
         if value is None:
             return None
-        if (
-            value.startswith("-")
-            and not value.startswith("--")
-            and "c" in value[1:]
-        ):
+        if value.startswith("-") and not value.startswith("--") and "c" in value[1:]:
             option_index = word_index
             break
     if option_index is None:
@@ -1335,9 +1319,8 @@ def mask_bash_payloads(value: str) -> str:
                 and "c" in option[1:]
             ):
                 payload_index = normalized_index + 1
-                while (
-                    payload_index < len(normalized)
-                    and is_shell_option(normalized[payload_index])
+                while payload_index < len(normalized) and is_shell_option(
+                    normalized[payload_index]
                 ):
                     payload_index += 1
                 if payload_index < len(normalized):
@@ -1374,11 +1357,7 @@ def mask_bash_payloads(value: str) -> str:
         replacement = mask_nested_bash_payloads(
             mask_bash_payload_source(payload_word.raw)
         )
-        masked = (
-            masked[: payload_word.start]
-            + replacement
-            + masked[payload_word.end :]
-        )
+        masked = masked[: payload_word.start] + replacement + masked[payload_word.end :]
         cursor = payload_word.end
     return masked
 
@@ -1462,9 +1441,8 @@ def shell_command_text(command: RunCommand) -> str:
         ):
             continue
         script_index = argument_index + 1
-        while (
-            script_index < len(arguments)
-            and is_shell_option(arguments[script_index])
+        while script_index < len(arguments) and is_shell_option(
+            arguments[script_index]
         ):
             script_index += 1
         if script_index < len(arguments):
@@ -1793,7 +1771,9 @@ def parse_args(arguments: Sequence[str]) -> Options:
             print(USAGE, end="")
             raise SystemExit(EXIT_OK)
         else:
-            raise UsageError(f"Unknown option: {argument}\nUse --help for usage information")
+            raise UsageError(
+                f"Unknown option: {argument}\nUse --help for usage information"
+            )
     return options
 
 
@@ -1836,7 +1816,9 @@ def check_dockerfile(path: Path, name: str, reporter: Reporter) -> None:
         reporter.suggest(
             'Add \'SHELL ["/bin/bash", "-c"]\' before RUN commands that use bash features'
         )
-        reporter.suggest("Or rewrite RUN commands to use POSIX-compatible /bin/sh syntax")
+        reporter.suggest(
+            "Or rewrite RUN commands to use POSIX-compatible /bin/sh syntax"
+        )
 
     if bash_shell_line is not None:
         reporter.info(
@@ -1910,9 +1892,7 @@ def discover_dockerfiles(root: Path) -> List[Path]:
         current = Path(directory)
         if current == root:
             subdirectories[:] = [
-                name
-                for name in subdirectories
-                if name not in EXCLUDED_ROOT_DIRECTORIES
+                name for name in subdirectories if name not in EXCLUDED_ROOT_DIRECTORIES
             ]
         subdirectories.sort()
         for filename in filenames:
@@ -1992,10 +1972,7 @@ def main(arguments: Sequence[str]) -> int:
         if not reporter.quiet:
             print("")
             print("==========================================")
-            print(
-                f"{reporter.paint('1;32', 'ALL PASSED')}: "
-                "No Dockerfiles to check"
-            )
+            print(f"{reporter.paint('1;32', 'ALL PASSED')}: No Dockerfiles to check")
         return EXIT_OK
 
     reporter.info(f"Found {len(dockerfiles)} Dockerfile(s)")

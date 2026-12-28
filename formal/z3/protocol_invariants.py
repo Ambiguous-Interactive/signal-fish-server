@@ -49,6 +49,7 @@ import sys
 from z3 import (
     And,
     Bool,
+    BoolSort,
     Distinct,
     Exists,
     ForAll,
@@ -61,7 +62,6 @@ from z3 import (
     Or,
     Solver,
     Xor,
-    BoolSort,
     sat,
     unsat,
 )
@@ -128,7 +128,6 @@ def selector_chosen_rank(
 def selector_uses_webrtc(desired, en_webrtc, en_direct, a_mesh_w, a_host_w, a_host_d):
     fit_mesh_w = And(MESH <= desired, en_webrtc, a_mesh_w)
     fit_host_w = And(HOST <= desired, en_webrtc, a_host_w)
-    fit_host_d = And(HOST <= desired, en_direct, a_host_d)
     # WebRTC transport iff we settle on mesh+webrtc or host+webrtc.
     return Or(fit_mesh_w, And(Not(fit_mesh_w), fit_host_w))
 
@@ -197,9 +196,7 @@ def proof_set_a() -> None:
     )
     # If chosen==HOST but webrtc rung did NOT fit (so it's host+direct), the
     # webrtc gate must be false.
-    host_direct = And(
-        chosen == HOST, Not(And(HOST <= desired, en_webrtc, a_host_w))
-    )
+    host_direct = And(chosen == HOST, Not(And(HOST <= desired, en_webrtc, a_host_w)))
     s.add(host_direct)
     s.add(uses_webrtc)  # negation of "must be false"
     prove("A6 host+direct plan never enables WebRTC signaling", s)
@@ -239,7 +236,9 @@ def proof_set_b() -> None:
     print("Proof set B — all_support over unbounded members (relay-floor invariant)")
     n = Int("n")
     i = Int("i")
-    version = Function("version", IntSort(), IntSort())  # member i -> negotiated version
+    version = Function(
+        "version", IntSort(), IntSort()
+    )  # member i -> negotiated version
     # member i supports rung r (r in {mesh_w, host_w, host_d}) on its two axes.
     sup = Function("sup", IntSort(), IntSort(), BoolSort())
 
@@ -250,7 +249,9 @@ def proof_set_b() -> None:
 
     def all_support(rung):
         # !members.is_empty() && members.iter().all(...)
-        return And(n > 0, ForAll([i], Implies(And(i >= 0, i < n), member_supports(i, rung))))
+        return And(
+            n > 0, ForAll([i], Implies(And(i >= 0, i < n), member_supports(i, rung)))
+        )
 
     # B1: a single v2 (version<3) member makes EVERY rung's all_support false.
     s = Solver()
@@ -318,7 +319,6 @@ def proof_set_c() -> None:
 def proof_set_d() -> None:
     print("Proof set D — host election determinism")
     n = Int("n")
-    i = Int("i")
     pid = Function("pid", IntSort(), IntSort())  # member i -> player id (distinct)
     joined = Function("joined", IntSort(), IntSort())  # member i -> joined_at tick
 
@@ -326,7 +326,8 @@ def proof_set_d() -> None:
     def earlier(x, y):
         return Or(joined(x) < joined(y), And(joined(x) == joined(y), pid(x) < pid(y)))
 
-    in_range = lambda idx: And(idx >= 0, idx < n)
+    def in_range(idx):
+        return And(idx >= 0, idx < n)
 
     # D1: with distinct ids, the (joined_at, id) key has a UNIQUE minimum — host
     # election is deterministic (no two members tie on the full key).
@@ -334,7 +335,9 @@ def proof_set_d() -> None:
     x, y = Int("x"), Int("y")
     s.add(n > 0)
     # distinct ids assumption (player ids are UUIDs)
-    s.add(ForAll([x, y], Implies(And(in_range(x), in_range(y), x != y), pid(x) != pid(y))))
+    s.add(
+        ForAll([x, y], Implies(And(in_range(x), in_range(y), x != y), pid(x) != pid(y)))
+    )
     # negation: two distinct members compare equal under the key (a real tie)
     s.add(And(in_range(x), in_range(y), x != y))
     s.add(Not(earlier(x, y)))
@@ -353,7 +356,9 @@ def proof_set_d() -> None:
     # to violate determinism is if two members both claim to be the authority,
     # which distinct ids forbid. Prove that's impossible.
     other = Int("other")
-    s.add(ForAll([x, y], Implies(And(in_range(x), in_range(y), x != y), pid(x) != pid(y))))
+    s.add(
+        ForAll([x, y], Implies(And(in_range(x), in_range(y), x != y), pid(x) != pid(y)))
+    )
     s.add(in_range(other), other != auth_member, pid(other) == pid(auth_member))
     prove("D2 a seated authority is the unambiguous host (distinct ids)", s)
 
@@ -568,8 +573,12 @@ def proof_set_i() -> None:
         return a == q + w + d + c + f
 
     nonneg = And(
-        attempts >= 0, queued >= 0, written >= 0,
-        dropped >= 0, ch_closed >= 0, in_flight >= 0,
+        attempts >= 0,
+        queued >= 0,
+        written >= 0,
+        dropped >= 0,
+        ch_closed >= 0,
+        in_flight >= 0,
     )
     pre = conserved(attempts, queued, written, dropped, ch_closed, in_flight)
 
@@ -583,50 +592,90 @@ def proof_set_i() -> None:
     closes(
         "I1 fast enqueue preserves conservation",
         True,
-        attempts + 1, queued + 1, written, dropped, ch_closed, in_flight,
+        attempts + 1,
+        queued + 1,
+        written,
+        dropped,
+        ch_closed,
+        in_flight,
     )
     # I2 backpressured attempt parks in send().await (attempt + in-flight).
     closes(
         "I2 backpressured park preserves conservation",
         True,
-        attempts + 1, queued, written, dropped, ch_closed, in_flight + 1,
+        attempts + 1,
+        queued,
+        written,
+        dropped,
+        ch_closed,
+        in_flight + 1,
     )
     # I3 the parked send lands once a slot frees.
     closes(
         "I3 parked enqueue preserves conservation",
         in_flight >= 1,
-        attempts, queued + 1, written, dropped, ch_closed, in_flight - 1,
+        attempts,
+        queued + 1,
+        written,
+        dropped,
+        ch_closed,
+        in_flight - 1,
     )
     # I4 try_send against a dropped receiver resolves ChannelClosed.
     closes(
         "I4 channel-closed attempt preserves conservation",
         True,
-        attempts + 1, queued, written, dropped, ch_closed + 1, in_flight,
+        attempts + 1,
+        queued,
+        written,
+        dropped,
+        ch_closed + 1,
+        in_flight,
     )
     # I5 the receiver drops while a send is parked.
     closes(
         "I5 parked channel-closed preserves conservation",
         in_flight >= 1,
-        attempts, queued, written, dropped, ch_closed + 1, in_flight - 1,
+        attempts,
+        queued,
+        written,
+        dropped,
+        ch_closed + 1,
+        in_flight - 1,
     )
     # I6 the grace window expires: the parked message drops with the close.
     closes(
         "I6 grace-expiry drop preserves conservation",
         in_flight >= 1,
-        attempts, queued, written, dropped + 1, ch_closed, in_flight - 1,
+        attempts,
+        queued,
+        written,
+        dropped + 1,
+        ch_closed,
+        in_flight - 1,
     )
     # I7 the writer drains one queued message to the socket.
     closes(
         "I7 writer drain preserves conservation",
         queued >= 1,
-        attempts, queued - 1, written + 1, dropped, ch_closed, in_flight,
+        attempts,
+        queued - 1,
+        written + 1,
+        dropped,
+        ch_closed,
+        in_flight,
     )
     # I8 close-finish: finalize bulk-drops the ENTIRE remaining queue
     # (dropped += queued, queued := 0) — for every queue length at once.
     closes(
         "I8 close-finish bulk drop preserves conservation",
         True,
-        attempts, 0, written, dropped + queued, ch_closed, in_flight,
+        attempts,
+        0,
+        written,
+        dropped + queued,
+        ch_closed,
+        in_flight,
     )
 
 
@@ -653,29 +702,39 @@ def proof_set_i() -> None:
 def proof_set_j() -> None:
     print("Proof set J — config-admission closure (validation.rs)")
     # Fields (names follow src/config/*).
-    msg = Int("max_message_size")            # security.max_message_size
-    out = Int("max_outbound_message_size")   # security.max_outbound_message_size
-    sig = Int("max_signal_bytes")            # security.max_signal_bytes
-    ping = Int("ping_timeout")               # server.ping_timeout (seconds)
-    slow = Int("slow_consumer_timeout_ms")   # websocket.slow_consumer_timeout_ms
+    msg = Int("max_message_size")  # security.max_message_size
+    out = Int("max_outbound_message_size")  # security.max_outbound_message_size
+    sig = Int("max_signal_bytes")  # security.max_signal_bytes
+    ping = Int("ping_timeout")  # server.ping_timeout (seconds)
+    slow = Int("slow_consumer_timeout_ms")  # websocket.slow_consumer_timeout_ms
     throttle = Int("heartbeat_throttle_secs")
     inactive = Int("inactive_room_timeout")
-    dmp = Int("default_max_players")         # u8
-    mpl = Int("max_players_limit")           # u8
+    dmp = Int("default_max_players")  # u8
+    mpl = Int("max_players_limit")  # u8
     batching = Bool("enable_batching")
     bim = Int("batch_interval_ms")
     sojourn = Int("max_sojourn_ms")
 
     nonneg = And(
-        msg >= 0, out >= 0, sig >= 0, ping >= 0, slow >= 0,
-        throttle >= 0, inactive >= 0, dmp >= 0, mpl >= 0,
-        bim >= 0, sojourn >= 0, ping <= 2**32,
-        dmp <= 255, mpl <= 255,  # u8 fields
+        msg >= 0,
+        out >= 0,
+        sig >= 0,
+        ping >= 0,
+        slow >= 0,
+        throttle >= 0,
+        inactive >= 0,
+        dmp >= 0,
+        mpl >= 0,
+        bim >= 0,
+        sojourn >= 0,
+        ping <= 2**32,
+        dmp <= 255,
+        mpl <= 255,  # u8 fields
     )
 
-    max_outbound = 64 * 1024 * 1024      # defaults::MAX_OUTBOUND_MESSAGE_SIZE
-    headroom = 256                       # defaults::RELAY_ENVELOPE_HEADROOM_BYTES
-    max_batch_ms = 60_000                # websocket::MAX_BATCH_INTERVAL_MS
+    max_outbound = 64 * 1024 * 1024  # defaults::MAX_OUTBOUND_MESSAGE_SIZE
+    headroom = 256  # defaults::RELAY_ENVELOPE_HEADROOM_BYTES
+    max_batch_ms = 60_000  # websocket::MAX_BATCH_INTERVAL_MS
 
     def accepted(relax_headroom_strictness=False):
         headroom_guard = (
@@ -690,9 +749,9 @@ def proof_set_j() -> None:
             sig > 0,
             sig <= msg,
             mpl > 0,
-            dmp > 0,                         # zero default rejects at request time
-            dmp <= mpl,                      # session-197 capacity pairing
-            inactive > 0,                    # session-197 occupied-room GC deadline
+            dmp > 0,  # zero default rejects at request time
+            dmp <= mpl,  # session-197 capacity pairing
+            inactive > 0,  # session-197 occupied-room GC deadline
             Or(throttle == 0, throttle < inactive),
             Or(ping == 0, slow < ping * 1000),
             Implies(batching, And(bim > 0, bim <= max_batch_ms, sojourn > bim)),
@@ -704,9 +763,18 @@ def proof_set_j() -> None:
     s = Solver()
     s.add(nonneg)
     s.add(
-        msg == 65536, out == 8 * 1024 * 1024, sig == 16384,
-        ping == 30, slow == 5000, throttle == 30, inactive == 3600,
-        dmp == 8, mpl == 100, batching == False, bim == 16, sojourn == 15000,
+        msg == 65536,
+        out == 8 * 1024 * 1024,
+        sig == 16384,
+        ping == 30,
+        slow == 5000,
+        throttle == 30,
+        inactive == 3600,
+        dmp == 8,
+        mpl == 100,
+        Not(batching),
+        bim == 16,
+        sojourn == 15000,
     )
     s.add(accepted())
     witness("J1 the compiled defaults pass the validator (non-vacuity)", s)
@@ -741,8 +809,12 @@ def proof_set_j() -> None:
     s = Solver()
     s.add(nonneg)
     relaxed = And(
-        msg > 0, out > 0, out <= max_outbound, out >= msg + headroom,
-        sig > 0, sig <= msg,
+        msg > 0,
+        out > 0,
+        out <= max_outbound,
+        out >= msg + headroom,
+        sig > 0,
+        sig <= msg,
         mpl > 0,
         dmp > 0,
         slow > 0,
@@ -753,8 +825,11 @@ def proof_set_j() -> None:
     )
     s.add(relaxed)
     s.add(Not(dmp <= mpl))
-    witness("J2 without the capacity-pairing guard, a legal config rejects " \
-            "every default-capacity room", s)
+    witness(
+        "J2 without the capacity-pairing guard, a legal config rejects "
+        "every default-capacity room",
+        s,
+    )
 
     # J3 (necessity of the zero-deadline guard): without `inactive > 0`, a
     # config passes every other guard — including the BUG-1 throttle
@@ -764,8 +839,12 @@ def proof_set_j() -> None:
     s = Solver()
     s.add(nonneg)
     relaxed = And(
-        msg > 0, out > 0, out <= max_outbound, out >= msg + headroom,
-        sig > 0, sig <= msg,
+        msg > 0,
+        out > 0,
+        out <= max_outbound,
+        out >= msg + headroom,
+        sig > 0,
+        sig <= msg,
         mpl > 0,
         dmp > 0,
         dmp <= mpl,
@@ -776,8 +855,11 @@ def proof_set_j() -> None:
     )
     s.add(relaxed)
     s.add(Not(inactive >= 1))
-    witness("J3 without the zero-deadline guard, the throttle-disabled arm " \
-            "reaps occupied rooms", s)
+    witness(
+        "J3 without the zero-deadline guard, the throttle-disabled arm "
+        "reaps occupied rooms",
+        s,
+    )
 
     # J5 (necessity of the STRICT headroom): with only `outbound >= msg`
     # (the old equality-legal pin), a config exists where a maximum-size
@@ -787,8 +869,12 @@ def proof_set_j() -> None:
     s = Solver()
     s.add(nonneg)
     relaxed = And(
-        msg > 0, out > 0, out <= max_outbound, out >= msg,
-        sig > 0, sig <= msg,
+        msg > 0,
+        out > 0,
+        out <= max_outbound,
+        out >= msg,
+        sig > 0,
+        sig <= msg,
         mpl > 0,
         dmp > 0,
         dmp <= mpl,
@@ -800,8 +886,10 @@ def proof_set_j() -> None:
     )
     s.add(relaxed)
     s.add(Not(msg + headroom <= out))
-    witness("J5 with headroom relaxed to equality, a max frame overflows " \
-            "the outbound cap", s)
+    witness(
+        "J5 with headroom relaxed to equality, a max frame overflows the outbound cap",
+        s,
+    )
 
 
 def main() -> int:

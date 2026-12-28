@@ -74,6 +74,8 @@ cd "$REPO_ROOT"
 
 DOC_VALIDATION_WORKFLOW=".github/workflows/doc-validation.yml"
 CI_WORKFLOW=".github/workflows/ci.yml"
+HOOK_BASELINES_WORKFLOW=".github/workflows/hook-baselines.yml"
+PYPROJECT_TOML="pyproject.toml"
 MUTATION_WORKFLOW=".github/workflows/mutation.yml"
 VERIFICATION_NIGHTLY_WORKFLOW=".github/workflows/verification-nightly.yml"
 DEVCONTAINER_DOCKERFILE=".devcontainer/Dockerfile"
@@ -214,6 +216,10 @@ WORKFLOW_YQ_VERSION=$(extract_workflow_env_value "YQ_VERSION" "$DOC_VALIDATION_W
 DOCKERFILE_YQ_VERSION=$(extract_docker_arg_value "YQ_VERSION" "$DEVCONTAINER_DOCKERFILE")
 WORKFLOW_TAPLO_VERSION=$(extract_workflow_env_value "TAPLO_CLI_VERSION" "$DOC_VALIDATION_WORKFLOW")
 DOCKERFILE_TAPLO_VERSION=$(extract_docker_arg_value "TAPLO_CLI_VERSION" "$DEVCONTAINER_DOCKERFILE")
+WORKFLOW_UV_VERSION=$(extract_workflow_env_value "UV_VERSION" "$CI_WORKFLOW")
+HOOK_BASELINES_UV_VERSION=$(extract_workflow_env_value "UV_VERSION" "$HOOK_BASELINES_WORKFLOW")
+DOCKERFILE_UV_VERSION=$(extract_docker_arg_value "UV_VERSION" "$DEVCONTAINER_DOCKERFILE")
+PROJECT_UV_VERSION=$(sed -nE 's/^required-version = "([^"]+)"$/\1/p' "$PYPROJECT_TOML" 2>/dev/null | head -n 1)
 
 if [ -z "$WORKFLOW_YQ_VERSION" ]; then
     error_item "Could not extract YQ_VERSION from $DOC_VALIDATION_WORKFLOW"
@@ -227,12 +233,33 @@ fi
 if [ -z "$DOCKERFILE_TAPLO_VERSION" ]; then
     error_item "Could not extract ARG TAPLO_CLI_VERSION from $DEVCONTAINER_DOCKERFILE"
 fi
+if [ -z "$WORKFLOW_UV_VERSION" ]; then
+    error_item "Could not extract UV_VERSION from $CI_WORKFLOW"
+fi
+if [ -z "$HOOK_BASELINES_UV_VERSION" ]; then
+    error_item "Could not extract UV_VERSION from $HOOK_BASELINES_WORKFLOW"
+fi
+if [ -z "$DOCKERFILE_UV_VERSION" ]; then
+    error_item "Could not extract ARG UV_VERSION from $DEVCONTAINER_DOCKERFILE"
+fi
+if [ -z "$PROJECT_UV_VERSION" ]; then
+    error_item "Could not extract tool.uv required-version from $PYPROJECT_TOML"
+fi
 
 if [ -n "$WORKFLOW_YQ_VERSION" ] && [ -n "$DOCKERFILE_YQ_VERSION" ]; then
     assert_equal "YQ version parity" "$WORKFLOW_YQ_VERSION" "$DOCKERFILE_YQ_VERSION"
 fi
 if [ -n "$WORKFLOW_TAPLO_VERSION" ] && [ -n "$DOCKERFILE_TAPLO_VERSION" ]; then
     assert_equal "TAPLO version parity" "$WORKFLOW_TAPLO_VERSION" "$DOCKERFILE_TAPLO_VERSION"
+fi
+if [ -n "$WORKFLOW_UV_VERSION" ] && [ -n "$DOCKERFILE_UV_VERSION" ]; then
+    assert_equal "uv version parity" "$WORKFLOW_UV_VERSION" "$DOCKERFILE_UV_VERSION"
+fi
+if [ -n "$WORKFLOW_UV_VERSION" ] && [ -n "$HOOK_BASELINES_UV_VERSION" ]; then
+    assert_equal "hook-baselines uv version parity" "$WORKFLOW_UV_VERSION" "$HOOK_BASELINES_UV_VERSION"
+fi
+if [ -n "$WORKFLOW_UV_VERSION" ] && [ -n "$PROJECT_UV_VERSION" ]; then
+    assert_equal "uv project required-version parity" "$WORKFLOW_UV_VERSION" "$PROJECT_UV_VERSION"
 fi
 
 # cargo-nextest pin parity (#597): the devcontainer must install the exact
@@ -290,6 +317,8 @@ assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "cargo fuzz --help" "Devconta
 assert_not_contains_literal "$DEVCONTAINER_DOCKERFILE" "cargo-mutants --version" "Devcontainer avoids unsupported direct cargo-mutants --version smoke check"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "fd --version;" "Devcontainer smoke checks fd"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "yq --version;" "Devcontainer smoke checks yq"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "astral-sh/uv/releases/download" "Devcontainer installs pinned uv release binaries"
+assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "uv --version;" "Devcontainer smoke checks uv"
 assert_contains_literal "$DEVCONTAINER_DOCKERFILE" "taplo --version" "Devcontainer smoke checks taplo"
 assert_contains_literal "$DEVCONTAINER_JSON" "ghcr.io/devcontainers/features/docker-outside-of-docker:1" "Devcontainer enables Docker CLI feature"
 assert_contains_literal "$DEVCONTAINER_JSON" '"moby": false' "Devcontainer uses Docker CE path for docker-outside-of-docker reliability"

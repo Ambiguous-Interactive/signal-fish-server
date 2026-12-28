@@ -18,7 +18,7 @@ import datetime
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 def _header_content(line: str) -> tuple[str, bool] | None:
@@ -64,7 +64,7 @@ def _decode_key(raw: str) -> str:
     raw = raw.strip()
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
         try:
-            return tomllib.loads(f"key = {raw}")["key"]
+            return cast(str, tomllib.loads(f"key = {raw}")["key"])
         except (tomllib.TOMLDecodeError, KeyError):
             return raw[1:-1]
     return raw
@@ -191,7 +191,7 @@ def _declared_sections(text: str) -> dict[str, tuple[list[str], list[int]] | Non
                         owner_prefix = prefix
                         owner_index = array_counts[prefix_canonical] - 1
                         break
-                if owner_prefix is None:
+                if owner_prefix is None or owner_index is None:
                     declared.setdefault(canonical, None)
                 elif canonical not in declared:
                     declared[canonical] = (owner_prefix, [owner_index])
@@ -219,7 +219,11 @@ def _tables(value: Any) -> list[dict[str, Any]]:
         return [value]
     # TOML parses [[table]] as a list of tables. Search every entry in order:
     # the previous reader returned the first matching header or key.
-    if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+    if (
+        isinstance(value, list)
+        and value
+        and all(isinstance(item, dict) for item in value)
+    ):
         return list(value)
     return []
 

@@ -27548,7 +27548,7 @@ fn test_pre_commit_changelog_gate_classification_and_verdicts_when_pwsh_availabl
                     ".rumdl.toml", ".rumdl-version", ".lychee.toml", ".lycheecache", ".typos.toml", ".yamllint.yml",
                     ".gitignore", ".dockerignore",
                     "clippy.toml", "deny.toml", "tarpaulin.toml", "rust-toolchain.toml",
-                    "mkdocs.yml", "requirements-docs.txt"
+                    "mkdocs.yml", "requirements-docs.txt", "pyproject.toml", "uv.lock"
                 )
                 foreach ($path in $internal) {
                     Assert (Test-ChangelogGateInternalPath -Path $path) "$path must classify as internal"
@@ -36359,6 +36359,8 @@ const SHARED_INTERNAL_PATH_PATTERNS: &[&str] = &[
     "rust-toolchain.toml",
     "mkdocs.yml",
     "requirements-docs.txt",
+    "pyproject.toml",
+    "uv.lock",
 ];
 
 #[test]
@@ -36861,6 +36863,177 @@ fn test_tooling_parity_is_enforced_in_local_and_ci_paths() {
         ci_content.contains("Validate CI/devcontainer tool parity")
             && ci_content.contains("bash scripts/check-tooling-parity.sh"),
         "ci.yml must run scripts/check-tooling-parity.sh so parity drift fails in CI."
+    );
+}
+
+#[test]
+fn test_python_tooling_foundation_is_pinned_and_gated() {
+    let root = repo_root();
+    let pyproject_text = read_live_file(&root.join("pyproject.toml"));
+    let pyproject: toml::Value =
+        toml::from_str(&pyproject_text).expect("pyproject.toml must parse as TOML");
+    let tool = pyproject
+        .get("tool")
+        .and_then(toml::Value::as_table)
+        .expect("pyproject.toml must define [tool]");
+    let uv = tool
+        .get("uv")
+        .and_then(toml::Value::as_table)
+        .expect("pyproject.toml must define [tool.uv]");
+    assert_eq!(
+        uv.get("required-version").and_then(toml::Value::as_str),
+        Some("0.13.15"),
+        "tool.uv.required-version must pin the uv release used by CI and the devcontainer."
+    );
+
+    let dev_dependencies = pyproject
+        .get("dependency-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get("dev"))
+        .and_then(toml::Value::as_array)
+        .expect("pyproject.toml must define dependency-groups.dev");
+    let dev_dependencies: Vec<&str> = dev_dependencies
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    for required in ["mypy==2.5.0", "ruff==0.17.8"] {
+        assert!(
+            dev_dependencies.contains(&required),
+            "dependency-groups.dev must pin {required}: {dev_dependencies:?}"
+        );
+    }
+    assert!(root.join("uv.lock").is_file(), "uv.lock must be committed");
+
+    let mypy = tool
+        .get("mypy")
+        .and_then(toml::Value::as_table)
+        .expect("pyproject.toml must define [tool.mypy]");
+    let mypy_files: Vec<&str> = mypy
+        .get("files")
+        .and_then(toml::Value::as_array)
+        .expect("[tool.mypy].files must be an array")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert_eq!(mypy_files, vec!["scripts"]);
+    assert_eq!(
+        mypy.get("check_untyped_defs")
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "mypy must check function bodies even before a module becomes strictly typed."
+    );
+
+    let overrides = mypy
+        .get("overrides")
+        .and_then(toml::Value::as_array)
+        .expect("[tool.mypy] must define strict overrides");
+    let mut strict_modules = BTreeSet::new();
+    for entry in overrides {
+        let table = entry
+            .as_table()
+            .expect("each mypy override must be a table");
+        let modules = table
+            .get("module")
+            .and_then(toml::Value::as_array)
+            .expect("each mypy override must declare module");
+        for module in modules.iter().filter_map(toml::Value::as_str) {
+            strict_modules.insert(module.to_string());
+        }
+        for flag in [
+            "disallow_any_generics",
+            "disallow_incomplete_defs",
+            "disallow_untyped_calls",
+            "disallow_untyped_defs",
+            "extra_checks",
+            "no_implicit_reexport",
+            "warn_return_any",
+        ] {
+            assert_eq!(
+                table.get(flag).and_then(toml::Value::as_bool),
+                Some(true),
+                "strict mypy override must enable {flag}"
+            );
+        }
+    }
+    for required in [
+        "check-callgrind-ceilings",
+        "check-python",
+        "check_ci_config",
+        "check_dockerfile_portability",
+        "check_internal_links",
+        "check_llm_example_files",
+        "check_llm_file_sizes",
+        "check_markdown_link_text",
+        "check_msrv_consistency",
+        "check_readme_badges",
+        "check_release_preflight",
+        "check_workflow_hygiene",
+        "check_workflow_toolchain",
+        "markdown_code_spans",
+        "npm_audit_gate",
+        "perf_cpu_buckets",
+        "read_toml_string",
+        "test_check_python",
+        "validate_lychee_config",
+    ] {
+        assert!(
+            strict_modules.contains(required),
+            "migrated module {required} must stay in the strict mypy override list"
+        );
+    }
+    for module in &strict_modules {
+        let path = root.join("scripts").join(format!("{module}.py"));
+        assert!(
+            path.is_file(),
+            "strict mypy module {module} must resolve to {}",
+            path.display()
+        );
+    }
+
+    let workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
+    for required in [
+        "UV_VERSION: 0.13.15",
+        "uses: astral-sh/setup-uv@v10.4.2",
+        "version: ${{ env.UV_VERSION }}",
+        "uv run --frozen python scripts/check-python.py",
+        "test_check_python.py",
+    ] {
+        assert!(
+            workflow.contains(required),
+            "ci.yml must contain {required} for the Python tooling gate"
+        );
+    }
+    let hook_baselines = read_live_file(&root.join(".github/workflows/hook-baselines.yml"));
+    for required in [
+        "UV_VERSION: 0.13.15",
+        "uses: astral-sh/setup-uv@v10.4.2",
+        "version: ${{ env.UV_VERSION }}",
+    ] {
+        assert!(
+            hook_baselines.contains(required),
+            "hook-baselines.yml must contain {required} for uv parity"
+        );
+    }
+    let dockerfile = read_live_file(&root.join(".devcontainer/Dockerfile"));
+    for required in [
+        "ARG UV_VERSION=0.13.15",
+        "astral-sh/uv/releases/download",
+        "uv --version;",
+    ] {
+        assert!(
+            dockerfile.contains(required),
+            "devcontainer Dockerfile must contain {required} for uv parity"
+        );
+    }
+    let run_local_ci = read_live_file(&root.join("scripts/run-local-ci.sh"));
+    assert!(
+        run_local_ci.contains("uv run --frozen python scripts/check-python.py"),
+        "run-local-ci.sh must run the Python tooling check"
+    );
+    let docs = read_live_file(&root.join("docs/ci-cd-testing.md"));
+    assert!(
+        docs.contains("uv run --frozen python scripts/check-python.py"),
+        "docs/ci-cd-testing.md must document the Python tooling entrypoint"
     );
 }
 

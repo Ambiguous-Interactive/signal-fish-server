@@ -4,9 +4,9 @@ import argparse
 import datetime
 import hashlib
 import json
-from pathlib import Path
 import socket
 import subprocess
+from pathlib import Path
 
 
 def binary_identity(path):

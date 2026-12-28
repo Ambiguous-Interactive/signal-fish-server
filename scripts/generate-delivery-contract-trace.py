@@ -61,7 +61,9 @@ class Trace:
 
 def require_object(value: Any, line_number: int) -> dict[str, Any]:
     if not isinstance(value, dict):
-        raise TraceInputError(f"line {line_number}: every JSONL record must be an object")
+        raise TraceInputError(
+            f"line {line_number}: every JSONL record must be an object"
+        )
     return value
 
 
@@ -71,9 +73,13 @@ def require_exact_keys(
     missing = required - record.keys()
     extra = record.keys() - required - optional
     if missing:
-        raise TraceInputError(f"{context}: missing field(s): {', '.join(sorted(missing))}")
+        raise TraceInputError(
+            f"{context}: missing field(s): {', '.join(sorted(missing))}"
+        )
     if extra:
-        raise TraceInputError(f"{context}: unknown field(s): {', '.join(sorted(extra))}")
+        raise TraceInputError(
+            f"{context}: unknown field(s): {', '.join(sorted(extra))}"
+        )
 
 
 def parse_corpus(path: Path) -> list[Trace]:
@@ -94,7 +100,9 @@ def parse_corpus(path: Path) -> list[Trace]:
     with path.open("r", encoding="utf-8") as source:
         for line_number, raw_line in enumerate(source, start=1):
             if not raw_line.strip():
-                raise TraceInputError(f"line {line_number}: blank JSONL records are forbidden")
+                raise TraceInputError(
+                    f"line {line_number}: blank JSONL records are forbidden"
+                )
             try:
                 record = require_object(json.loads(raw_line), line_number)
             except json.JSONDecodeError as error:
@@ -124,14 +132,23 @@ def parse_corpus(path: Path) -> list[Trace]:
                         f"{context}: queue_kind must be exactly 'v2_legacy_reliable_fifo'"
                     )
                 capacity = record["queue_capacity"]
-                if not isinstance(trace_id, str) or TRACE_ID_RE.fullmatch(trace_id) is None:
+                if (
+                    not isinstance(trace_id, str)
+                    or TRACE_ID_RE.fullmatch(trace_id) is None
+                ):
                     raise TraceInputError(
                         f"{context}: trace_id must match [A-Za-z0-9._-]{{1,128}}"
                     )
                 if trace_id in seen_trace_ids:
                     raise TraceInputError(f"{context}: duplicate trace_id {trace_id!r}")
-                if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
-                    raise TraceInputError(f"{context}: queue_capacity must be a positive integer")
+                if (
+                    not isinstance(capacity, int)
+                    or isinstance(capacity, bool)
+                    or capacity <= 0
+                ):
+                    raise TraceInputError(
+                        f"{context}: queue_capacity must be a positive integer"
+                    )
                 if capacity > 65536:
                     raise TraceInputError(f"{context}: queue_capacity exceeds 65536")
                 active_header = (trace_id, capacity)
@@ -149,11 +166,20 @@ def parse_corpus(path: Path) -> list[Trace]:
                 if active_header is None:
                     raise TraceInputError(f"{context}: event appears outside a trace")
                 trace_id, _ = active_header
-                if not isinstance(record["trace_id"], str) or record["trace_id"] != trace_id:
-                    raise TraceInputError(f"{context}: trace_id does not match active header")
+                if (
+                    not isinstance(record["trace_id"], str)
+                    or record["trace_id"] != trace_id
+                ):
+                    raise TraceInputError(
+                        f"{context}: trace_id does not match active header"
+                    )
                 expected_seq = len(active_events) + 1
                 seq = record["seq"]
-                if not isinstance(seq, int) or isinstance(seq, bool) or seq != expected_seq:
+                if (
+                    not isinstance(seq, int)
+                    or isinstance(seq, bool)
+                    or seq != expected_seq
+                ):
                     raise TraceInputError(
                         f"{context}: seq must be contiguous; expected {expected_seq}"
                     )
@@ -175,6 +201,7 @@ def parse_corpus(path: Path) -> list[Trace]:
                 if action not in ALLOWED_ACTIONS:
                     raise TraceInputError(f"{context}: unknown action {action!r}")
                 delivery_id = record.get("delivery_id")
+                correlated_delivery_id = 0
                 if action in CORRELATED_ACTIONS:
                     if (
                         not isinstance(delivery_id, int)
@@ -184,46 +211,61 @@ def parse_corpus(path: Path) -> list[Trace]:
                         raise TraceInputError(
                             f"{context}: {action} requires a positive delivery_id"
                         )
+                    assert isinstance(delivery_id, int)
+                    correlated_delivery_id = delivery_id
                 elif delivery_id is not None:
-                    raise TraceInputError(f"{context}: {action} must not carry delivery_id")
+                    raise TraceInputError(
+                        f"{context}: {action} must not carry delivery_id"
+                    )
 
                 if action in START_ACTIONS:
-                    if delivery_id in active_attempts:
+                    if correlated_delivery_id in active_attempts:
                         raise TraceInputError(
-                            f"{context}: delivery_id {delivery_id} starts more than once"
+                            f"{context}: delivery_id {correlated_delivery_id} starts more than once"
                         )
-                    active_attempts[delivery_id] = action
+                    active_attempts[correlated_delivery_id] = action
                 elif action in PARKED_ACTIONS:
-                    if active_attempts.get(delivery_id) != "SendFull":
+                    if active_attempts.get(correlated_delivery_id) != "SendFull":
                         raise TraceInputError(
                             f"{context}: {action} must resolve a preceding SendFull"
                         )
-                    active_attempts[delivery_id] = (
-                        "enqueued" if action == "ParkedEnqueue" else f"resolved:{action}"
+                    active_attempts[correlated_delivery_id] = (
+                        "enqueued"
+                        if action == "ParkedEnqueue"
+                        else f"resolved:{action}"
                     )
                 elif action in WRITE_START_ACTIONS:
-                    if active_attempts.get(delivery_id) not in {"SendFast", "enqueued"}:
+                    if active_attempts.get(correlated_delivery_id) not in {
+                        "SendFast",
+                        "enqueued",
+                    }:
                         raise TraceInputError(
                             f"{context}: {action} requires a queued delivery_id"
                         )
-                    active_attempts[delivery_id] = f"in_flight:{action}"
+                    active_attempts[correlated_delivery_id] = f"in_flight:{action}"
                 elif action in WRITE_FEED_ACTIONS:
-                    if active_attempts.get(delivery_id) not in {"SendFast", "enqueued"}:
+                    if active_attempts.get(correlated_delivery_id) not in {
+                        "SendFast",
+                        "enqueued",
+                    }:
                         raise TraceInputError(
                             f"{context}: {action} requires a queued delivery_id"
                         )
-                    active_attempts[delivery_id] = "in_flight:WriterStart"
+                    active_attempts[correlated_delivery_id] = "in_flight:WriterStart"
                 elif action in WRITE_FINISH_ACTIONS:
                     expected_start = {
                         "WriterDrain": "WriterStart",
                         "CloseFlushDrain": "CloseFlushStart",
                     }[action]
-                    if active_attempts.get(delivery_id) != f"in_flight:{expected_start}":
+                    if (
+                        active_attempts.get(correlated_delivery_id)
+                        != f"in_flight:{expected_start}"
+                    ):
                         raise TraceInputError(
                             f"{context}: {action} requires an in-flight delivery_id "
                             f"started by {expected_start}"
                         )
-                    active_attempts[delivery_id] = "resolved:written"
+                    active_attempts[correlated_delivery_id] = "resolved:written"
 
                 active_events.append(Event(action, delivery_id))
                 continue
@@ -238,8 +280,13 @@ def parse_corpus(path: Path) -> list[Trace]:
                 if active_header is None:
                     raise TraceInputError(f"{context}: footer appears outside a trace")
                 trace_id, capacity = active_header
-                if not isinstance(record["trace_id"], str) or record["trace_id"] != trace_id:
-                    raise TraceInputError(f"{context}: trace_id does not match active header")
+                if (
+                    not isinstance(record["trace_id"], str)
+                    or record["trace_id"] != trace_id
+                ):
+                    raise TraceInputError(
+                        f"{context}: trace_id does not match active header"
+                    )
                 event_count = record["event_count"]
                 if (
                     not isinstance(event_count, int)
@@ -253,7 +300,9 @@ def parse_corpus(path: Path) -> list[Trace]:
                     raise TraceInputError(f"{context}: an empty trace is not useful")
                 senders = tuple(sorted(active_attempts))
                 if not senders:
-                    raise TraceInputError(f"{context}: trace contains no delivery attempts")
+                    raise TraceInputError(
+                        f"{context}: trace contains no delivery attempts"
+                    )
                 traces.append(Trace(trace_id, capacity, tuple(active_events), senders))
                 if len(traces) > MAX_TRACES:
                     raise TraceInputError(f"corpus exceeds {MAX_TRACES} traces")
@@ -314,7 +363,14 @@ def generate_input(traces: list[Trace]) -> str:
         sequence = "<<" + ",\n            ".join(events) + ">>"
         prefix = "    " if index == 0 else " [] "
         lines.append(f"{prefix}id = {tla_string(trace.trace_id)} -> {sequence}")
-    lines.extend(["]", "", "=============================================================================", ""])
+    lines.extend(
+        [
+            "]",
+            "",
+            "=============================================================================",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -345,7 +401,9 @@ def write_bundle(output_dir: Path, traces: list[Trace], seeded_bug: bool) -> Non
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, type=Path, help="JSONL trace corpus")
-    parser.add_argument("--output-dir", required=True, type=Path, help="empty bundle directory")
+    parser.add_argument(
+        "--output-dir", required=True, type=Path, help="empty bundle directory"
+    )
     parser.add_argument(
         "--seeded-bug",
         action="store_true",

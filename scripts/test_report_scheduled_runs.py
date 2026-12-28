@@ -1,9 +1,10 @@
 """Controls for the scheduled-run issues, without network access."""
+
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import report_scheduled_runs as reporter
@@ -72,12 +73,16 @@ class FakeGitHub:
 
 class ScheduledRunTests(unittest.TestCase):
     def test_new_failure_repeated_failure_and_recovery_use_one_issue(self):
-        github = FakeGitHub({"ci.yml": [run(2, "failure"), run(1, "success")], "a.yml": []})
+        github = FakeGitHub(
+            {"ci.yml": [run(2, "failure"), run(1, "success")], "a.yml": []}
+        )
         self.assertEqual(github.report(), 0)
         self.assertEqual(github.states(), ["open"])
         issue = github.issues[0]
         self.assertIn("ci.yml", issue["title"])
-        self.assertIn("https://example.invalid/runs/2 (2026-12-02, `failure`)", issue["body"])
+        self.assertIn(
+            "https://example.invalid/runs/2 (2026-12-02, `failure`)", issue["body"]
+        )
         self.assertIn("in a row: 1, since 2026-12-02", issue["body"])
 
         writes = github.writes
@@ -125,7 +130,9 @@ class ScheduledRunTests(unittest.TestCase):
         self.assertIn("in a row: at least 2, since 2026-12-02", body)
 
     def test_each_workflow_has_its_own_issue(self):
-        github = FakeGitHub({"a.yml": [run(1, "failure")], "ci.yml": [run(1, "failure")]})
+        github = FakeGitHub(
+            {"a.yml": [run(1, "failure")], "ci.yml": [run(1, "failure")]}
+        )
         github.report()
         github.runs["ci.yml"].insert(0, run(2, "success"))
         github.report()
@@ -133,12 +140,14 @@ class ScheduledRunTests(unittest.TestCase):
 
     def test_an_issue_of_another_author_is_not_changed(self):
         github = FakeGitHub({"ci.yml": [run(1, "success")]})
-        github.issues.append({
-            "number": 1,
-            "state": "open",
-            "user": {"login": "someone"},
-            "body": reporter.marker("ci.yml"),
-        })
+        github.issues.append(
+            {
+                "number": 1,
+                "state": "open",
+                "user": {"login": "someone"},
+                "body": reporter.marker("ci.yml"),
+            }
+        )
         github.report()
         self.assertEqual(github.states(), ["open"])
         self.assertEqual(github.writes, 0)
@@ -165,7 +174,12 @@ class ScheduledRunTests(unittest.TestCase):
 
     def test_the_repository_workflows_are_found(self):
         found = reporter.scheduled_workflows(reporter.WORKFLOWS)
-        for workflow in ("ci.yml", "ci-safety.yml", "mutation.yml", "scheduled-run-report.yml"):
+        for workflow in (
+            "ci.yml",
+            "ci-safety.yml",
+            "mutation.yml",
+            "scheduled-run-report.yml",
+        ):
             self.assertIn(workflow, found)
         self.assertNotIn("actionlint.yml", found)
 

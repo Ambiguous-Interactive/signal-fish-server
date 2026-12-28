@@ -1,11 +1,9 @@
 """Behavior tests for disposable devcontainer storage (no Docker required)."""
 
 import importlib.util
-from contextlib import contextmanager, redirect_stdout
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -13,11 +11,15 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("dev-storage.py")
 spec = importlib.util.spec_from_file_location("dev_storage", SCRIPT)
+assert spec is not None
 storage = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
 spec.loader.exec_module(storage)
 
 
@@ -37,11 +39,16 @@ class StorageTests(unittest.TestCase):
         (run / "work" / "data").write_bytes(b"x" * size)
         (run / "lease").touch()
         timestamp = time.time() - age * 86400
-        storage.write_json(run / "run.json", {
-            "owner": storage.OWNER, "repository": str(self.repo),
-            "created": timestamp, "completed": timestamp if state != "running" else None,
-            "state": state,
-        })
+        storage.write_json(
+            run / "run.json",
+            {
+                "owner": storage.OWNER,
+                "repository": str(self.repo),
+                "created": timestamp,
+                "completed": timestamp if state != "running" else None,
+                "state": state,
+            },
+        )
         return run
 
     def clean(self, apply=False, budget=20 * 1024**3):
@@ -49,12 +56,18 @@ class StorageTests(unittest.TestCase):
 
     def test_dry_run_is_read_only(self):
         run = self.run_fixture()
-        before = {str(p): (p.read_bytes(), p.stat().st_mtime_ns)
-                  for p in self.repo.rglob("*") if p.is_file()}
+        before = {
+            str(p): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in self.repo.rglob("*")
+            if p.is_file()
+        }
         result = self.clean()
         self.assertEqual([x["path"] for x in result["candidates"]], [str(run)])
-        after = {str(p): (p.read_bytes(), p.stat().st_mtime_ns)
-                 for p in self.repo.rglob("*") if p.is_file()}
+        after = {
+            str(p): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in self.repo.rglob("*")
+            if p.is_file()
+        }
         self.assertEqual(before, after)
 
     def test_failed_metadata_write_preserves_original_and_cleans_own_temp(self):
@@ -77,7 +90,9 @@ class StorageTests(unittest.TestCase):
                         with patch.object(storage.json, "dump", side_effect=disk_full):
                             storage.write_json(target, {"new": True})
                     else:
-                        with patch.object(Path, "replace", side_effect=PermissionError("fixture")):
+                        with patch.object(
+                            Path, "replace", side_effect=PermissionError("fixture")
+                        ):
                             storage.write_json(target, {"new": True})
                 self.assertEqual(json.loads(target.read_text()), original)
                 self.assertEqual(other_writer.read_text(), "other writer")
@@ -152,7 +167,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(len(list(self.manager.base.glob("symlink-*"))), 2)
 
     def test_manager_rejects_foreign_root_marker(self):
-        (self.manager.base / ".owner.json").write_text('{}')
+        (self.manager.base / ".owner.json").write_text("{}")
         with self.assertRaises(ValueError):
             self.clean(apply=True)
 
@@ -176,14 +191,14 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(run.exists())
 
     def test_bind_mount_with_escaped_space_is_detected(self):
-        line = '10 9 0:3 / /scratch/run/work/with\\040space rw - ext4 /dev/example rw\n'
-        with patch.object(Path, 'read_text', return_value=line):
-            self.assertTrue(storage.mounted_below(Path('/scratch/run')))
-            self.assertFalse(storage.mounted_below(Path('/scratch/other')))
+        line = "10 9 0:3 / /scratch/run/work/with\\040space rw - ext4 /dev/example rw\n"
+        with patch.object(Path, "read_text", return_value=line):
+            self.assertTrue(storage.mounted_below(Path("/scratch/run")))
+            self.assertFalse(storage.mounted_below(Path("/scratch/other")))
 
     def test_mounted_run_is_preserved(self):
         run = self.run_fixture()
-        with patch.object(storage, 'mounted_below', return_value=True):
+        with patch.object(storage, "mounted_below", return_value=True):
             self.clean(apply=True, budget=0)
         self.assertTrue(run.exists())
 
@@ -207,7 +222,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(outside.read_text(), "keep")
 
     def test_replaced_run_path_cannot_delete_outside_work(self):
-        run = self.run_fixture()
+        self.run_fixture()
         outside = self.repo / "outside"
         (outside / "work").mkdir(parents=True)
         keep = outside / "work" / "source.rs"
@@ -242,7 +257,7 @@ class StorageTests(unittest.TestCase):
             return original(path, *args, **kwargs)
 
         # Keep the platform capability attribute while wrapping the real remover.
-        replace_during_removal.avoids_symlink_attacks = True
+        setattr(replace_during_removal, "avoids_symlink_attacks", True)
         with patch.object(storage.shutil, "rmtree", replace_during_removal):
             with self.assertRaises((OSError, ValueError)):
                 self.clean(apply=True)
@@ -265,27 +280,42 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(result["busy"])
 
     def invoke(self, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.repo),
-                               *args], capture_output=True, text=True, timeout=15)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", str(self.repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
 
     def test_successful_command_cleans_work_and_sets_environment(self):
-        result = self.invoke("run-scratch", "--", sys.executable, "-c",
-                             "import os,pathlib; p=pathlib.Path(os.environ['SIGNAL_FISH_SCRATCH_DIR']); "
-                             "assert os.environ['CARGO_TARGET_DIR']==str(p/'target'); "
-                             "assert os.environ['CARGO_BUILD_BUILD_DIR']==str(p/'target'); "
-                             "assert os.environ['TMPDIR']==str(p); (p/'proof').write_text('ok')")
+        result = self.invoke(
+            "run-scratch",
+            "--",
+            sys.executable,
+            "-c",
+            "import os,pathlib; p=pathlib.Path(os.environ['SIGNAL_FISH_SCRATCH_DIR']); "
+            "assert os.environ['CARGO_TARGET_DIR']==str(p/'target'); "
+            "assert os.environ['CARGO_BUILD_BUILD_DIR']==str(p/'target'); "
+            "assert os.environ['TMPDIR']==str(p); (p/'proof').write_text('ok')",
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(self.manager.base.glob("run-*")), [])
 
     def test_failed_command_is_retained_with_exit_status(self):
-        result = self.invoke("run-scratch", "--", sys.executable, "-c", "raise SystemExit(7)")
+        result = self.invoke(
+            "run-scratch", "--", sys.executable, "-c", "raise SystemExit(7)"
+        )
         self.assertEqual(result.returncode, 7, result.stderr)
         runs = list(self.manager.base.glob("run-*"))
         self.assertEqual(len(runs), 1)
-        self.assertEqual(json.loads((runs[0] / "run.json").read_text())["state"], "failed")
+        self.assertEqual(
+            json.loads((runs[0] / "run.json").read_text())["state"], "failed"
+        )
 
     def test_missing_command_is_retained(self):
-        result = self.invoke("run-scratch", "--", "signal-fish-command-that-does-not-exist")
+        result = self.invoke(
+            "run-scratch", "--", "signal-fish-command-that-does-not-exist"
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(list(self.manager.base.glob("run-*"))), 1)
 
@@ -307,7 +337,9 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(self.manager.run([sys.executable, "-c", "pass"]), 0)
 
     def test_initial_metadata_failure_removes_empty_run_without_starting_command(self):
-        with patch.object(storage, "write_json", side_effect=OSError("fixture: initial write failed")):
+        with patch.object(
+            storage, "write_json", side_effect=OSError("fixture: initial write failed")
+        ):
             with self.assertRaises(OSError):
                 self.manager.run([sys.executable, "-c", "open('started', 'w').close()"])
         self.assertEqual(list(self.manager.base.glob("run-*")), [])
@@ -325,8 +357,12 @@ class StorageTests(unittest.TestCase):
         self.assertEqual((run / "work" / "source.rs").read_text(), "keep")
 
     def test_failure_status_survives_post_run_cleanup_error(self):
-        with patch.object(self.manager, "clean", side_effect=ValueError("fixture: invalid marker")):
-            self.assertEqual(self.manager.run([sys.executable, "-c", "raise SystemExit(7)"]), 7)
+        with patch.object(
+            self.manager, "clean", side_effect=ValueError("fixture: invalid marker")
+        ):
+            self.assertEqual(
+                self.manager.run([sys.executable, "-c", "raise SystemExit(7)"]), 7
+            )
 
     def test_status_survives_completion_metadata_error(self):
         original = storage.write_json
@@ -340,30 +376,52 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(self.manager.run([sys.executable, "-c", "pass"]), 0)
 
     def test_workflow_stops_on_storage_test_failure(self):
-        workflow = (SCRIPT.parents[1] / ".github/workflows/devcontainer-build.yml").read_text()
+        workflow = (
+            SCRIPT.parents[1] / ".github/workflows/devcontainer-build.yml"
+        ).read_text()
         lines = workflow.split("runCmd: |\n", 1)[1].splitlines()
-        script = []
+        script_lines = []
         for line in lines:
             if line and not line.startswith("            "):
                 break
-            script.append(line[12:])
-        script = "\n".join(script)
+            script_lines.append(line[12:])
+        script = "\n".join(script_lines)
         script = script.replace("python3 scripts/test_dev_storage.py", "false")
         script = script.replace("bash .devcontainer/post-start.sh", "touch continued")
-        script = script.replace("bash .devcontainer/verify-agent-tooling-runtime.sh", "true")
-        script = script.replace("pwsh -NoLogo -NoProfile -NonInteractive -File scripts/test-dev-storage-host.ps1", "true")
-        result = subprocess.run(["bash", "-c", script], cwd=self.repo,
-                                capture_output=True, text=True, timeout=5)
+        script = script.replace(
+            "bash .devcontainer/verify-agent-tooling-runtime.sh", "true"
+        )
+        script = script.replace(
+            "pwsh -NoLogo -NoProfile -NonInteractive -File scripts/test-dev-storage-host.ps1",
+            "true",
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.repo / "continued").exists())
 
     def test_running_command_is_leased_and_termination_retains_failure(self):
         ready = self.repo / "ready"
-        child = subprocess.Popen([
-            sys.executable, str(SCRIPT), "--root", str(self.repo), "run-scratch", "--",
-            sys.executable, "-c",
-            "import pathlib,time; pathlib.Path('ready').touch(); time.sleep(30)",
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--root",
+                str(self.repo),
+                "run-scratch",
+                "--",
+                sys.executable,
+                "-c",
+                "import pathlib,time; pathlib.Path('ready').touch(); time.sleep(30)",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         try:
             deadline = time.monotonic() + 5
             while not ready.exists() and time.monotonic() < deadline:
@@ -374,7 +432,9 @@ class StorageTests(unittest.TestCase):
             child.send_signal(signal.SIGTERM)
             self.assertEqual(child.wait(timeout=5), 130)
             run = next(self.manager.base.glob("run-*"))
-            self.assertEqual(json.loads((run / "run.json").read_text())["state"], "failed")
+            self.assertEqual(
+                json.loads((run / "run.json").read_text())["state"], "failed"
+            )
             self.clean(apply=True, budget=0)
             self.assertFalse(run.exists())
         finally:
@@ -391,9 +451,13 @@ class StorageTests(unittest.TestCase):
         shutil.copy(SCRIPT, self.repo / "scripts/dev-storage.py")
         environment = dict(os.environ, SIGNAL_FISH_SKIP_AGENT_REFRESH="1")
         environment.pop("SIGNAL_FISH_SKIP_STORAGE_CLEANUP", None)
-        return subprocess.run(["bash", str(directory / "post-start.sh")],
-                              env=environment,
-                              capture_output=True, text=True, timeout=12)
+        return subprocess.run(
+            ["bash", str(directory / "post-start.sh")],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
 
     def test_lifecycle_cleans_even_when_agent_refresh_is_disabled(self):
         run = self.run_fixture()
@@ -402,15 +466,19 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(run.exists())
 
     def test_lifecycle_ownership_failure_does_not_block_attach(self):
-        (self.manager.base / ".owner.json").write_text('{}')
+        (self.manager.base / ".owner.json").write_text("{}")
         result = self.lifecycle()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Warning: scratch cleanup did not finish", result.stdout)
 
     def test_report_has_no_side_effects_in_fresh_checkout(self):
         with tempfile.TemporaryDirectory() as root:
-            result = subprocess.run([sys.executable, str(SCRIPT), "--root", root,
-                                     "report", "--json"], capture_output=True, text=True, timeout=15)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--root", root, "report", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
             self.assertIn("filesystems", report)
@@ -425,6 +493,7 @@ class StorageTests(unittest.TestCase):
             ("references", '{"mounts": [null]}'),
         ]:
             with self.subTest(stage=stage, malformed=malformed):
+
                 def fake_capture(command, timeout=15):
                     output = ""
                     kind = None
@@ -436,14 +505,21 @@ class StorageTests(unittest.TestCase):
                         kind, output = "references", '{"mounts": []}'
                     elif command[0] == "du":
                         output = "4096\tfixture\n"
-                    return {"status": 0, "stdout": malformed if kind == stage else output,
-                            "stderr": "", "command": command}
+                    return {
+                        "status": 0,
+                        "stdout": malformed if kind == stage else output,
+                        "stderr": "",
+                        "command": command,
+                    }
 
                 with patch.object(storage, "capture", side_effect=fake_capture):
                     result = storage.report(self.repo, docker=True)
                 self.assertTrue(result["measurements"])
-                affected = (result["docker"]["references"][0] if stage == "references"
-                            else result["docker"][stage])
+                affected = (
+                    result["docker"]["references"][0]
+                    if stage == "references"
+                    else result["docker"][stage]
+                )
                 self.assertIn("error", affected)
 
     def test_capture_keeps_decoding_failure_local(self):
@@ -464,8 +540,11 @@ class StorageTests(unittest.TestCase):
         with patch.object(storage.os, "statvfs", side_effect=disappear):
             result = storage.report(self.repo)
         self.assertTrue(result["measurements"])
-        target = next(row for row in result["filesystems"]
-                      if row["path"] == str(self.repo / "target"))
+        target = next(
+            row
+            for row in result["filesystems"]
+            if row["path"] == str(self.repo / "target")
+        )
         self.assertIn("error", target)
         self.assertTrue(any("available_bytes" in row for row in result["filesystems"]))
 
@@ -475,16 +554,24 @@ class StorageTests(unittest.TestCase):
             "filesystems": [{"path": "/fixture/target", "error": "path disappeared"}],
             "mounts": {"error": "fixture timeout"},
             "target_breakdown": {"status": 1, "stderr": "fixture access denied"},
-            "target_budget": {"state": "ok"}, "notes": [],
+            "target_budget": {"state": "ok"},
+            "notes": [],
         }
         output = io.StringIO()
-        with patch.object(storage, "report", return_value=result), \
-                patch.object(sys, "argv", [str(SCRIPT), "report"]), redirect_stdout(output):
+        with (
+            patch.object(storage, "report", return_value=result),
+            patch.object(sys, "argv", [str(SCRIPT), "report"]),
+            redirect_stdout(output),
+        ):
             self.assertEqual(storage.main(), 0)
         text = output.getvalue()
-        for expected in ["1.00 GiB\t/fixture/target", "ERROR\t/fixture/target: path disappeared",
-                         "ERROR\tmounts: fixture timeout", "ERROR\ttarget_breakdown: fixture access denied",
-                         "Target budget: ok"]:
+        for expected in [
+            "1.00 GiB\t/fixture/target",
+            "ERROR\t/fixture/target: path disappeared",
+            "ERROR\tmounts: fixture timeout",
+            "ERROR\ttarget_breakdown: fixture access denied",
+            "Target budget: ok",
+        ]:
             self.assertIn(expected, text)
 
 

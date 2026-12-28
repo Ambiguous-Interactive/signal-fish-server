@@ -265,7 +265,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if unaccepted > 0:
         print("")
         print(f"[FAIL] {graph}: {unaccepted} unaccepted npm audit advisory/advisories.")
-        print("Resolve by upgrading to a patched version, or - only when no fix exists -")
+        print(
+            "Resolve by upgrading to a patched version, or - only when no fix exists -"
+        )
         print("add a documented entry to that graph's ALLOWED_ADVISORIES list in")
         print("scripts/npm_audit_gate.py with a justification and a revisit date.")
         failed = True

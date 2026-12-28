@@ -11,7 +11,6 @@ Output format: line_number\tattributes\tcontent (NUL-separated records)
 import sys
 from typing import Iterator, Optional, Tuple
 
-
 POSIX_SPACE = " \t\r\n\v\f"
 
 
@@ -143,7 +142,7 @@ def main():
     markdown_file = sys.argv[1]
 
     try:
-        with open(markdown_file, 'r', encoding='utf-8') as f:
+        with open(markdown_file, "r", encoding="utf-8") as f:
             content = f.read()
     except FileNotFoundError:
         print(f"Error: File not found: {markdown_file}", file=sys.stderr)
@@ -159,5 +158,5 @@ def main():
         sys.stdout.write(f"{line_num}\t{attrs}\t{block_content}\0")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -18,8 +18,7 @@ BLOCK_SCALAR_HEADER = (
 BLOCK_SCALAR_PATTERN = re.compile(
     r"""^(?P<indent> *)(?P<dash>- +)?"""
     r"""(?:"[^"]+"|'[^']+'|[A-Za-z0-9_.-]+) *: *"""
-    r"""(?:[&!][^ \t#]+[ \t]+)*"""
-    + BLOCK_SCALAR_HEADER
+    r"""(?:[&!][^ \t#]+[ \t]+)*""" + BLOCK_SCALAR_HEADER
 )
 BLOCK_SCALAR_CONTINUATION_PATTERN = re.compile(
     r"""^(?P<indent> *)(?:[&!][^ \t#]+[ \t]+)*""" + BLOCK_SCALAR_HEADER
@@ -45,18 +44,12 @@ JOBS_FLOW_PATTERN = re.compile(
 JOBS_BLOCK_PATTERN = re.compile(
     r"""^(?P<indent> *)["']?jobs["']? *: *(?:[&!][^ \t#]+[ \t]*)*(?:#.*)?$"""
 )
-USES_PATTERN = re.compile(
-    r'^(?P<indent> *)(?:- +)?["\']?uses["\']? *: *(?P<value>.*)$'
-)
-WITH_PATTERN = re.compile(
-    r'^(?P<indent> *)(?:- +)?["\']?with["\']? *: *(?P<value>.*)$'
-)
+USES_PATTERN = re.compile(r'^(?P<indent> *)(?:- +)?["\']?uses["\']? *: *(?P<value>.*)$')
+WITH_PATTERN = re.compile(r'^(?P<indent> *)(?:- +)?["\']?with["\']? *: *(?P<value>.*)$')
 TOOLCHAIN_PATTERN = re.compile(
     r"""^(?P<indent> *)["']?toolchain["']? *: *(?P<value>.*)$"""
 )
-MERGE_PATTERN = re.compile(
-    r"""^(?P<indent> *)["']?<<["']? *: *(?P<value>.*)$"""
-)
+MERGE_PATTERN = re.compile(r"""^(?P<indent> *)["']?<<["']? *: *(?P<value>.*)$""")
 STEP_PATTERN = re.compile(r"^(?P<indent> *)-(?: +|$)")
 CHANNEL_PATTERN = re.compile(
     r"""^[ \t]*channel[ \t]*=[ \t]*(?:"(?P<double>[^"]+)"|'(?P<single>[^']+)'|(?P<bare>[^#\s]+))"""
@@ -103,11 +96,7 @@ def strip_yaml_comment(value: str) -> str:
             elif character == "\\" and quote == '"':
                 escaped = True
             elif character == quote:
-                if (
-                    quote == "'"
-                    and index + 1 < len(value)
-                    and value[index + 1] == "'"
-                ):
+                if quote == "'" and index + 1 < len(value) and value[index + 1] == "'":
                     index += 2
                     continue
                 quote = ""
@@ -123,11 +112,7 @@ def strip_yaml_comment(value: str) -> str:
             quote_allowed = True
         elif character == ":":
             following = value[index + 1] if index + 1 < len(value) else ""
-            quote_allowed = (
-                not following
-                or following.isspace()
-                or following in "\"'[{"
-            )
+            quote_allowed = not following or following.isspace() or following in "\"'[{"
         elif character == "#" and (index == 0 or value[index - 1].isspace()):
             return value[:index]
         elif not character.isspace():
@@ -207,12 +192,7 @@ def mapping_key(line: str) -> tuple[str, int] | None:
     match = MAPPING_KEY_PATTERN.match(line)
     if match is None:
         return None
-    key = (
-        match.group("double")
-        or match.group("single")
-        or match.group("bare")
-        or ""
-    )
+    key = match.group("double") or match.group("single") or match.group("bare") or ""
     return key, len(match.group("indent"))
 
 
@@ -290,11 +270,7 @@ def flow_balance(text: str) -> int:
             quote_allowed = True
         elif character == ":":
             following = value[position + 1] if position + 1 < len(value) else ""
-            quote_allowed = (
-                not following
-                or following.isspace()
-                or following in "\"'[{"
-            )
+            quote_allowed = not following or following.isspace() or following in "\"'[{"
         elif not character.isspace():
             quote_allowed = False
     return depth
@@ -335,16 +311,11 @@ def join_multiline_flow_steps(
                     mapping = text[brace:]
                     raw_action = flow_mapping_value(mapping, "uses")
                     action = (
-                        unquote_scalar(raw_action)
-                        if raw_action is not None
-                        else None
+                        unquote_scalar(raw_action) if raw_action is not None else None
                     )
                     if action is not None and action.startswith(ACTION_PREFIX):
                         key_offset = flow_mapping_key_offset(mapping, "uses")
-                        if (
-                            key_offset is not None
-                            and brace + key_offset < len(origins)
-                        ):
+                        if key_offset is not None and brace + key_offset < len(origins):
                             action_lines[index] = origins[brace + key_offset]
                 result[index] = indent + text
                 for blank_index in range(index + 1, end + 1):
@@ -440,9 +411,7 @@ def flow_mapping_value(value: str, key: str) -> str | None:
     return None
 
 
-def flow_mapping_value_with_offset(
-    value: str, key: str
-) -> tuple[str, int] | None:
+def flow_mapping_value_with_offset(value: str, key: str) -> tuple[str, int] | None:
     """Return a direct flow mapping value and its offset."""
     for entry, offset in flow_entries_with_offsets(value):
         entry_key, separator, entry_value = entry.partition(":")
@@ -538,9 +507,7 @@ def action_name(
                 break
             body.append(lines[body_index].strip())
         action = " ".join(part for part in body if part)
-        return resolve_action_alias(
-            action, lines, blocked, anchors, before=index
-        )
+        return resolve_action_alias(action, lines, blocked, anchors, before=index)
     if not value and lines is not None and blocked is not None and index is not None:
         key_indent = effective_key_indent(line)
         probe = index + 1
@@ -555,8 +522,7 @@ def action_name(
         if (
             probe < len(lines)
             and probe in blocked
-            and BLOCK_SCALAR_CONTINUATION_PATTERN.match(lines[probe])
-            is not None
+            and BLOCK_SCALAR_CONTINUATION_PATTERN.match(lines[probe]) is not None
         ):
             body = []
             for body_index in range(probe + 1, len(lines)):
@@ -564,9 +530,7 @@ def action_name(
                     break
                 body.append(lines[body_index].strip())
             action = " ".join(part for part in body if part)
-            return resolve_action_alias(
-                action, lines, blocked, anchors, before=index
-            )
+            return resolve_action_alias(action, lines, blocked, anchors, before=index)
         body = []
         for body_index in range(index + 1, len(lines)):
             if body_index in blocked:
@@ -583,9 +547,7 @@ def action_name(
     return resolve_action_alias(value, lines, blocked, anchors, before=index)
 
 
-def join_multiline_flow_with(
-    lines: list[str], blocked: set[int]
-) -> list[str]:
+def join_multiline_flow_with(lines: list[str], blocked: set[int]) -> list[str]:
     """Join multiline flow-style with mappings without changing line count."""
     result = list(lines)
     index = 0
@@ -598,9 +560,7 @@ def join_multiline_flow_with(
         if match is None:
             index += 1
             continue
-        value = strip_node_properties(
-            strip_yaml_comment(match.group("value")).strip()
-        )
+        value = strip_node_properties(strip_yaml_comment(match.group("value")).strip())
         start = index
         if value:
             if not value.startswith("{"):
@@ -620,9 +580,7 @@ def join_multiline_flow_with(
             if probe >= len(result) or probe in blocked:
                 index += 1
                 continue
-            candidate = strip_node_properties(
-                strip_yaml_comment(result[probe]).strip()
-            )
+            candidate = strip_node_properties(strip_yaml_comment(result[probe]).strip())
             if not candidate.startswith("{"):
                 index += 1
                 continue
@@ -696,10 +654,9 @@ def join_multiline_flow_step_sequences(
                 index += 1
                 continue
             candidate = result[probe]
-            if (
-                leading_spaces(candidate) <= key_indent
-                or not candidate.strip().startswith("[")
-            ):
+            if leading_spaces(
+                candidate
+            ) <= key_indent or not candidate.strip().startswith("["):
                 index += 1
                 continue
             start = probe
@@ -794,10 +751,9 @@ def join_multiline_flow_jobs(
                 index += 1
                 continue
             candidate = result[probe]
-            if (
-                leading_spaces(candidate) <= key_indent
-                or not candidate.strip().startswith("{")
-            ):
+            if leading_spaces(
+                candidate
+            ) <= key_indent or not candidate.strip().startswith("{"):
                 index += 1
                 continue
             start = probe
@@ -834,19 +790,13 @@ def join_multiline_flow_jobs(
             if steps_info is None:
                 continue
             raw_steps, steps_offset = steps_info
-            steps_value = strip_node_properties(
-                strip_yaml_comment(raw_steps).strip()
-            )
+            steps_value = strip_node_properties(strip_yaml_comment(raw_steps).strip())
             shift = raw_steps.find(steps_value)
             if shift > 0:
                 steps_offset += shift
-            for step, step_offset in flow_sequence_entries_with_offsets(
-                steps_value
-            ):
+            for step, step_offset in flow_sequence_entries_with_offsets(steps_value):
                 raw_action = flow_mapping_value(step, "uses")
-                action = (
-                    unquote_scalar(raw_action) if raw_action is not None else None
-                )
+                action = unquote_scalar(raw_action) if raw_action is not None else None
                 if action is None or not action.startswith(ACTION_PREFIX):
                     continue
                 absolute = job_value_offset + steps_offset + step_offset
@@ -958,11 +908,7 @@ def flow_entries_with_offsets(value: str) -> list[tuple[str, int]]:
         if character == ":":
             current.append(character)
             following = value[position + 1] if position + 1 < len(value) else ""
-            quote_allowed = (
-                not following
-                or following.isspace()
-                or following in "\"'[{"
-            )
+            quote_allowed = not following or following.isspace() or following in "\"'[{"
             continue
         if not character.isspace():
             quote_allowed = False
@@ -1037,9 +983,7 @@ def merged_toolchain(
         return False
     scalar = unquote_scalar(value)
     if scalar.startswith("*"):
-        return alias_toolchain(
-            lines, blocked, scalar[1:], anchors, set(), before
-        )
+        return alias_toolchain(lines, blocked, scalar[1:], anchors, set(), before)
     if scalar.startswith("["):
         for entry in flow_sequence_entries(scalar):
             entry = unquote_scalar(entry)
@@ -1134,11 +1078,7 @@ def flow_sequence_entries_with_offsets(value: str) -> list[tuple[str, int]]:
         if character == ":":
             current.append(character)
             following = value[position + 1] if position + 1 < len(value) else ""
-            quote_allowed = (
-                not following
-                or following.isspace()
-                or following in "\"'[{"
-            )
+            quote_allowed = not following or following.isspace() or following in "\"'[{"
             continue
         if not character.isspace():
             quote_allowed = False
@@ -1171,9 +1111,7 @@ def toolchain_value(
         return " ".join(part for part in body if part)
     if value:
         if value.startswith("*"):
-            value = resolve_node_alias(
-                value, lines, blocked, anchors, before=index
-            )
+            value = resolve_node_alias(value, lines, blocked, anchors, before=index)
         return "" if value in YAML_NULL_VALUES else value
     probe = index + 1
     while probe < len(lines):
@@ -1207,15 +1145,11 @@ def toolchain_value(
         body.append(body_line.strip())
     scalar = " ".join(body)
     if scalar.startswith("*"):
-        scalar = resolve_node_alias(
-            scalar, lines, blocked, anchors, before=index
-        )
+        scalar = resolve_node_alias(scalar, lines, blocked, anchors, before=index)
     return "" if scalar in YAML_NULL_VALUES else scalar
 
 
-def collect_anchors(
-    lines: list[str], blocked: set[int]
-) -> dict[str, list[int]]:
+def collect_anchors(lines: list[str], blocked: set[int]) -> dict[str, list[int]]:
     """Return every definition line for each YAML anchor name."""
     anchors: dict[str, list[int]] = {}
     for index, line in enumerate(lines):
@@ -1263,13 +1197,9 @@ def alias_toolchain(
         return False
     node = strip_node_properties(node)
     if node.startswith("{"):
-        return inline_toolchain(
-            node, lines, blocked, anchors, before=anchor_index
-        )
+        return inline_toolchain(node, lines, blocked, anchors, before=anchor_index)
     if node.startswith("*"):
-        return alias_toolchain(
-            lines, blocked, node[1:], anchors, seen, anchor_index
-        )
+        return alias_toolchain(lines, blocked, node[1:], anchors, seen, anchor_index)
     if node:
         return False
     parent_indent = effective_key_indent(line)
@@ -1346,9 +1276,7 @@ def step_has_toolchain(
             return alias_toolchain(
                 lines, blocked, with_value[1:], anchors, set(), step_start
             )
-        return inline_toolchain(
-            with_value, lines, blocked, anchors, before=step_start
-        )
+        return inline_toolchain(with_value, lines, blocked, anchors, before=step_start)
 
     key_indent = step_first_key_indent(lines, blocked, step_start, step_indent)
     with_indent: int | None = None
@@ -1450,9 +1378,7 @@ def validate_workflow(
     lines, jobs_action_lines = join_multiline_flow_jobs(lines, blocked)
     lines, mapping_action_lines = join_multiline_flow_steps(lines, blocked)
     lines = join_multiline_flow_with(lines, blocked)
-    lines, sequence_entry_lines = join_multiline_flow_step_sequences(
-        lines, blocked
-    )
+    lines, sequence_entry_lines = join_multiline_flow_step_sequences(lines, blocked)
     anchors = collect_anchors(lines, blocked)
     total_usages = 0
     valid_usages = 0
@@ -1468,11 +1394,7 @@ def validate_workflow(
         annotation_path = path.as_posix()
 
     for index, line in enumerate(lines):
-        if (
-            index in blocked
-            or not line.strip()
-            or line.lstrip().startswith("#")
-        ):
+        if index in blocked or not line.strip() or line.lstrip().startswith("#"):
             continue
 
         jobs_flow = JOBS_FLOW_PATTERN.match(line)
@@ -1487,9 +1409,7 @@ def validate_workflow(
                     _, separator, job_value = job.partition(":")
                     if not separator:
                         continue
-                    steps_value = flow_mapping_value(
-                        job_value.strip(), "steps"
-                    )
+                    steps_value = flow_mapping_value(job_value.strip(), "steps")
                     if steps_value is None:
                         continue
                     steps_value = strip_node_properties(
@@ -1559,9 +1479,7 @@ def validate_workflow(
             entry_lines = sequence_entry_lines.get(index, [])
             for entry_index, entry in enumerate(entries):
                 raw_action = flow_mapping_value(entry, "uses")
-                action = (
-                    unquote_scalar(raw_action) if raw_action is not None else None
-                )
+                action = unquote_scalar(raw_action) if raw_action is not None else None
                 if action is not None:
                     action = resolve_action_alias(
                         action, lines, blocked, anchors, before=index
@@ -1614,10 +1532,7 @@ def validate_workflow(
 
         line_indent = leading_spaces(line)
         steps_match = STEPS_PATTERN.match(line)
-        if (
-            steps_match is not None
-            and is_job_steps_key(lines, blocked, index)
-        ):
+        if steps_match is not None and is_job_steps_key(lines, blocked, index):
             steps_indent = len(steps_match.group("indent"))
             step_dash_indent = None
             step_start = None
@@ -1666,9 +1581,7 @@ def validate_workflow(
             owner_start = step_start
             owner_indent = min(step_indent, usage_indent)
 
-        if step_has_toolchain(
-            lines, blocked, owner_start, owner_indent, anchors
-        ):
+        if step_has_toolchain(lines, blocked, owner_start, owner_indent, anchors):
             valid_usages += 1
             continue
 
@@ -1771,9 +1684,7 @@ def main() -> int:
         return 1
 
     if total_usages == 0:
-        output.success(
-            "No dtolnay/rust-toolchain usages found — nothing to validate"
-        )
+        output.success("No dtolnay/rust-toolchain usages found — nothing to validate")
         return 0
 
     output.success(

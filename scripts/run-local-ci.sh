@@ -162,6 +162,21 @@ else
         cargo fmt --check
 fi
 
+# Check 1b: Python Formatting, Lint, and Types
+if command -v uv > /dev/null 2>&1; then
+    if [ "$FIX_MODE" = true ]; then
+        run_check "python-tooling" "Running Python format, lint, and type checks (auto-fix)" \
+            uv run --frozen python scripts/check-python.py --fix
+    else
+        run_check "python-tooling" "Checking Python format, lint, and type checks" \
+            uv run --frozen python scripts/check-python.py
+    fi
+else
+    echo -e "${RED}✗ FAIL${NC}: python-tooling (uv not found)"
+    echo ""
+    FAILED_CHECKS+=("python-tooling")
+fi
+
 # Check 2: Clippy (default features)
 if [ "$FIX_MODE" = true ]; then
     run_check "clippy-default" "Running clippy with auto-fix (default features)" \

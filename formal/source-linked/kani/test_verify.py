@@ -9,20 +9,33 @@ import verify
 def report():
     return {
         "metadata": {"kani_version": verify.VERSION},
-        "verification_results": {"results": [
-            {
-                "harness_id": name,
-                "status": "Success",
-                "checks": ([
-                    {"category": "cover", "description": cover, "status": "Satisfied"}
-                    for cover in sorted(verify.COVERS[name])
-                ] + [
-                    {"category": "assertion", "description": contract, "status": "Success"}
-                    for contract in sorted(verify.CONTRACTS[name])
-                ]),
-            }
-            for name in sorted(verify.HARNESSES)
-        ]},
+        "verification_results": {
+            "results": [
+                {
+                    "harness_id": name,
+                    "status": "Success",
+                    "checks": (
+                        [
+                            {
+                                "category": "cover",
+                                "description": cover,
+                                "status": "Satisfied",
+                            }
+                            for cover in sorted(verify.COVERS[name])
+                        ]
+                        + [
+                            {
+                                "category": "assertion",
+                                "description": contract,
+                                "status": "Success",
+                            }
+                            for contract in sorted(verify.CONTRACTS[name])
+                        ]
+                    ),
+                }
+                for name in sorted(verify.HARNESSES)
+            ]
+        },
     }
 
 
@@ -34,7 +47,9 @@ class ResultValidation(unittest.TestCase):
         for status in ("Unreachable", "Unsatisfiable", "Undetermined", "Failure"):
             with self.subTest(status=status):
                 candidate = report()
-                candidate["verification_results"]["results"][1]["checks"][0]["status"] = status
+                candidate["verification_results"]["results"][1]["checks"][0][
+                    "status"
+                ] = status
                 with self.assertRaises(RuntimeError):
                     verify.check_report(candidate, verify.HARNESSES)
         candidate = report()
@@ -59,7 +74,9 @@ class ResultValidation(unittest.TestCase):
 
     def test_named_contract_must_be_present_and_reachable(self):
         candidate = report()
-        candidate["verification_results"]["results"][1]["checks"][-1]["status"] = "Unreachable"
+        candidate["verification_results"]["results"][1]["checks"][-1]["status"] = (
+            "Unreachable"
+        )
         with self.assertRaises(RuntimeError):
             verify.check_report(candidate, verify.HARNESSES)
 
@@ -75,13 +92,26 @@ class ResultValidation(unittest.TestCase):
         for status in ("Undetermined", "SolverError", "FutureStatus"):
             candidate = {
                 "metadata": {"kani_version": verify.VERSION},
-                "verification_results": {"results": [{
-                    "harness_id": "mutant", "status": "Failure",
-                    "checks": [
-                        {"category": "assertion", "description": "client ceiling", "status": "Failure"},
-                        {"category": "assertion", "description": "other", "status": status},
-                    ],
-                }]},
+                "verification_results": {
+                    "results": [
+                        {
+                            "harness_id": "mutant",
+                            "status": "Failure",
+                            "checks": [
+                                {
+                                    "category": "assertion",
+                                    "description": "client ceiling",
+                                    "status": "Failure",
+                                },
+                                {
+                                    "category": "assertion",
+                                    "description": "other",
+                                    "status": status,
+                                },
+                            ],
+                        }
+                    ]
+                },
             }
             with self.subTest(status=status), self.assertRaises(RuntimeError):
                 verify.check_report(candidate, {"mutant"}, "client ceiling")
@@ -94,13 +124,26 @@ class ResultValidation(unittest.TestCase):
             ("assertion", "client ceiling", "Success", False),
             ("unsupported_construct", "client ceiling", "Failure", False),
         ]:
-            with self.subTest(category=category, description=description, status=status):
+            with self.subTest(
+                category=category, description=description, status=status
+            ):
                 candidate = {
                     "metadata": {"kani_version": verify.VERSION},
-                    "verification_results": {"results": [{
-                        "harness_id": "mutant", "status": "Failure",
-                        "checks": [{"category": category, "description": description, "status": status}],
-                    }]},
+                    "verification_results": {
+                        "results": [
+                            {
+                                "harness_id": "mutant",
+                                "status": "Failure",
+                                "checks": [
+                                    {
+                                        "category": category,
+                                        "description": description,
+                                        "status": status,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
                 }
                 if accepted:
                     verify.check_report(candidate, {"mutant"}, "client ceiling")
