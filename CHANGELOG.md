@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - The published crate no longer includes ten more inline test modules, which makes the crate download smaller (#2000).
-- The Ping schedule now runs in each connection's writer instead of a separate task, and the WebSocket read buffer starts at 512 B, which uses less memory for idle connections (#636).
+- The Ping schedule now runs in each connection's writer instead of a separate task, and the WebSocket read buffer starts at 512 B, which uses less memory for idle connections (#636). A stalled outbound write no longer delays the Pong timeout.
 
 ## [0.18.0] - 2026-12-27
 

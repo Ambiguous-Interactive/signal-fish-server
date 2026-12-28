@@ -1208,6 +1208,76 @@ fn ping_probe_deadline_is_inclusive_and_late_evidence_cannot_satisfy_it() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn stalled_write_cannot_delay_pong_timeout_close() {
+    let server = test_server().await;
+    let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
+    let mut ping = PingLoop::start(&probe_state, 10).expect("ping loop");
+    let started_at = Instant::now();
+    assert_eq!(begin_ping_probe(&probe_state, 0, 7, started_at), Ok(()));
+    ping.pong_sleep = Some(Box::pin(tokio::time::sleep_until(
+        started_at + Duration::from_secs(5),
+    )));
+    let (close_signal, _listener) = ConnectionCloseSignal::channel();
+    let player_id = Arc::new(RwLock::new(PlayerId::new_v4()));
+    let (result, ()) = tokio::join!(
+        write_with_pong_watch(
+            Box::pin(std::future::pending::<()>()),
+            &mut ping,
+            &probe_state,
+            &player_id,
+            &server,
+            &close_signal,
+        ),
+        async {
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+    );
+    assert!(result.is_none(), "the stalled write must be cancelled");
+    assert_eq!(
+        close_signal.requested_reason(),
+        Some(CloseReason::ActivityTimeout)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_activity_during_a_write_keeps_the_write_and_clears_the_probe() {
+    let server = test_server().await;
+    let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
+    let mut ping = PingLoop::start(&probe_state, 10).expect("ping loop");
+    let started_at = Instant::now();
+    assert_eq!(begin_ping_probe(&probe_state, 0, 8, started_at), Ok(()));
+    ping.pong_sleep = Some(Box::pin(tokio::time::sleep_until(
+        started_at + Duration::from_secs(5),
+    )));
+    let (close_signal, _listener) = ConnectionCloseSignal::channel();
+    let player_id = Arc::new(RwLock::new(PlayerId::new_v4()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let write_release = Arc::clone(&release);
+    let write = Box::pin(async move {
+        write_release.notified().await;
+        42usize
+    });
+    let (result, ()) = tokio::join!(
+        write_with_pong_watch(
+            write,
+            &mut ping,
+            &probe_state,
+            &player_id,
+            &server,
+            &close_signal,
+        ),
+        async {
+            tokio::task::yield_now().await;
+            record_outbound_probe_activity(&probe_state, Instant::now());
+            release.notify_one();
+        }
+    );
+    assert_eq!(result, Some(42));
+    assert_eq!(close_signal.requested_reason(), None);
+    assert!(ping.pong_deadline().is_none());
+}
+
 #[test]
 fn ping_probe_nonces_never_use_idle_sentinel() {
     for _ in 0..1_024 {

@@ -412,14 +412,22 @@ impl PingLoop {
     }
 
     async fn wait_event(&mut self) -> PingEvent {
+        if self.pong_sleep.is_some() {
+            return self.wait_pong_event().await;
+        }
+        if let Some(timer) = self.timer.as_mut() {
+            timer.as_mut().await;
+            return PingEvent::Tick;
+        }
+        std::future::pending().await
+    }
+
+    async fn wait_pong_event(&mut self) -> PingEvent {
         if let Some(pong_sleep) = self.pong_sleep.as_mut() {
             tokio::select! {
                 changed = self.probe_states.changed() => PingEvent::ProbeChanged(changed),
                 () = pong_sleep.as_mut() => PingEvent::PongDeadline,
             }
-        } else if let Some(timer) = self.timer.as_mut() {
-            timer.as_mut().await;
-            PingEvent::Tick
         } else {
             std::future::pending().await
         }
@@ -500,6 +508,164 @@ async fn apply_ping_resolution(
         }
     }
     true
+}
+
+/// Await one writer operation while a Ping probe is outstanding.
+///
+/// A Pong timeout must close the connection with `ActivityTimeout` even when
+/// a socket write is stalled. The operation is kept pinned across Ping events
+/// so activity that satisfies the probe does not cancel the write.
+async fn write_with_pong_watch<F>(
+    write: std::pin::Pin<Box<F>>,
+    ping: &mut PingLoop,
+    probe_state: &lite_watch::Sender<PingProbeState>,
+    player_id: &Arc<RwLock<PlayerId>>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+) -> Option<F::Output>
+where
+    F: Future,
+{
+    let mut write = write;
+    loop {
+        let Some(deadline_at) = ping.pong_deadline() else {
+            return Some(write.as_mut().await);
+        };
+        if let Some(resolution) = resolve_active_ping_probe(probe_state, deadline_at, false) {
+            if !Box::pin(apply_ping_resolution(
+                resolution,
+                ping,
+                player_id,
+                server,
+                close_signal,
+            ))
+            .await
+            {
+                return None;
+            }
+            continue;
+        }
+        let event = tokio::select! {
+            biased;
+            event = ping.wait_pong_event() => event,
+            result = write.as_mut() => return Some(result),
+        };
+        match event {
+            PingEvent::PongDeadline => {
+                let deadline_at = ping.pong_deadline().unwrap_or_else(Instant::now);
+                let resolution = resolve_active_ping_probe(probe_state, deadline_at, true)
+                    .unwrap_or(PingProbeResolution::TimedOut);
+                if !Box::pin(apply_ping_resolution(
+                    resolution,
+                    ping,
+                    player_id,
+                    server,
+                    close_signal,
+                ))
+                .await
+                {
+                    return None;
+                }
+            }
+            PingEvent::ProbeChanged(Ok(())) => {}
+            PingEvent::ProbeChanged(Err(_)) => return None,
+            PingEvent::Tick => {}
+        }
+    }
+}
+
+async fn write_live_with_pong(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    batcher: &mut MessageBatcher,
+    rx: &mut OutboundReceiver,
+    message: outbound_queue::QueuedOutbound,
+    effective_player_id: &Arc<RwLock<PlayerId>>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+    probe_state: &lite_watch::Sender<PingProbeState>,
+    max_sojourn: Duration,
+    ping: &mut Option<Box<PingLoop>>,
+) -> Option<Result<(), QueueWriteError>> {
+    if let Some(active_ping) = ping
+        .as_mut()
+        .filter(|loop_state| loop_state.pong_sleep.is_some())
+    {
+        write_with_pong_watch(
+            Box::pin(write_live_selection(
+                sender,
+                batcher,
+                rx,
+                message,
+                effective_player_id,
+                server,
+                close_signal,
+                probe_state,
+                max_sojourn,
+            )),
+            active_ping,
+            probe_state,
+            effective_player_id,
+            server,
+            close_signal,
+        )
+        .await
+    } else {
+        Some(
+            write_live_selection(
+                sender,
+                batcher,
+                rx,
+                message,
+                effective_player_id,
+                server,
+                close_signal,
+                probe_state,
+                max_sojourn,
+            )
+            .await,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+async fn write_idle_report_with_pong(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    rx: &OutboundReceiver,
+    player_id: &PlayerId,
+    effective_player_id: &Arc<RwLock<PlayerId>>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+    probe_state: &lite_watch::Sender<PingProbeState>,
+    max_sojourn: Duration,
+    ping: &mut Option<Box<PingLoop>>,
+) -> Option<Result<bool, QueueWriteError>> {
+    if let Some(active_ping) = ping
+        .as_mut()
+        .filter(|loop_state| loop_state.pong_sleep.is_some())
+    {
+        write_with_pong_watch(
+            Box::pin(write_idle_unsupported_report(
+                sender,
+                rx,
+                player_id,
+                server,
+                close_signal,
+                max_sojourn,
+            )),
+            active_ping,
+            probe_state,
+            effective_player_id,
+            server,
+            close_signal,
+        )
+        .await
+    } else {
+        Some(
+            write_idle_unsupported_report(sender, rx, player_id, server, close_signal, max_sojourn)
+                .await,
+        )
+    }
 }
 
 async fn run_ping_tick(
@@ -2395,24 +2561,27 @@ async fn handle_socket_supervised(
                                     *effective_player_id_for_send.read().await;
                                 // Boxed: an idle connection's task must not
                                 // reserve this write's state (#2019).
-                                match Box::pin(write_idle_unsupported_report(
+                                match Box::pin(write_idle_report_with_pong(
                                     &mut sender,
                                     &rx,
                                     &current_player_id,
+                                    &effective_player_id_for_send,
                                     &server_clone,
                                     &send_task_close_signal,
+                                    &ping_probe_state_for_send,
                                     max_sojourn,
+                                    &mut ping,
                                 ))
                                 .await
                                 {
-                                    Ok(true) => {
+                                    Some(Ok(true)) => {
                                         record_outbound_probe_activity(
                                             &ping_probe_state_for_send,
                                             Instant::now(),
                                         );
                                     }
-                                    Ok(false) => {}
-                                    Err(_) => break,
+                                    Some(Ok(false)) => {}
+                                    Some(Err(_)) | None => break,
                                 }
                                 continue;
                             }
@@ -2421,7 +2590,7 @@ async fn handle_socket_supervised(
                                     // Boxed: the write path's state is several
                                     // KiB, and an idle connection's task would
                                     // otherwise reserve it while it waits (#2019).
-                                    if Box::pin(write_live_selection(
+                                    match Box::pin(write_live_with_pong(
                                         &mut sender,
                                         &mut batcher,
                                         &mut rx,
@@ -2431,11 +2600,12 @@ async fn handle_socket_supervised(
                                         &send_task_close_signal,
                                         &ping_probe_state_for_send,
                                         max_sojourn,
+                                        &mut ping,
                                     ))
                                     .await
-                                    .is_err()
                                     {
-                                        break;
+                                        Some(Ok(())) => {}
+                                        Some(Err(_)) | None => break,
                                     }
                                 }
                                 Ok(None) => break,
