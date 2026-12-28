@@ -26,13 +26,14 @@ const WARMUP_CONNECTIONS: usize = 16;
 /// Measured connections. Client and server ends together stay
 /// below a 256-descriptor limit.
 const MEASURED_CONNECTIONS: usize = 64;
-/// The supervisor, the send task, the receive task and the Ping task.
-const TASKS_PER_CONNECTION: usize = 4;
-/// Heap bytes per idle connection over plain TCP. This test measures 10,954 to
-/// 11,966 bytes: the maps grow in steps, and their shards depend on the CPU
-/// count. One more 4 KiB buffer per connection exceeds the ceiling. v0.16.3
-/// held 77,059 bytes and five tasks.
-const HEAP_BYTES_PER_CONNECTION_CEILING: usize = 14 * 1024;
+/// The supervisor, the send task and the receive task.
+const TASKS_PER_CONNECTION: usize = 3;
+/// Heap bytes per idle connection over plain TCP. This test measures 10,567
+/// bytes locally: the maps grow in steps, and their shards depend on the CPU
+/// count. v0.16.3 held 77,059 bytes and five tasks; v0.18.0 held four tasks
+/// and about 11,683 bytes. The ceiling guards the 512-byte read buffer and the
+/// writer-owned Ping schedule.
+const HEAP_BYTES_PER_CONNECTION_CEILING: usize = 12 * 1024;
 
 /// Every wait of this test, so that a server that never answers fails it.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -215,8 +216,8 @@ fn server_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// An idle connection keeps four tasks and a bounded heap.
-fn idle_connection_keeps_four_tasks_and_a_bounded_heap() {
+/// An idle connection keeps three tasks and a bounded heap.
+fn idle_connection_keeps_three_tasks_and_a_bounded_heap() {
     let runtime = server_runtime();
     let running = runtime.block_on(async {
         let server = idle_server().await;
@@ -272,8 +273,8 @@ fn idle_connection_on_core_runtimes_keeps_the_same_footprint() {
 fn main() {
     allocation_harness::run_trials(vec![
         allocation_harness::trial(
-            "idle_connection_keeps_four_tasks_and_a_bounded_heap",
-            idle_connection_keeps_four_tasks_and_a_bounded_heap,
+            "idle_connection_keeps_three_tasks_and_a_bounded_heap",
+            idle_connection_keeps_three_tasks_and_a_bounded_heap,
         ),
         #[cfg(all(feature = "core-runtimes", unix))]
         allocation_harness::trial(

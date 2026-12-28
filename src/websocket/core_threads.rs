@@ -157,7 +157,7 @@ mod tests {
             for (index, core) in ids.iter().enumerate() {
                 let home = ConnectionHome::new(Arc::clone(cores.runtimes()), *core);
                 let (polled, on_poll) = oneshot::channel();
-                let task = home.spawn(Child::Ping, async move {
+                let task = home.spawn(Child::Send, async move {
                     let mut timer = Box::pin(tokio::time::sleep(Duration::from_secs(5)));
                     let mut polled = Some(polled);
                     while futures_util::poll!(&mut timer).is_pending() {

@@ -1061,9 +1061,11 @@ a 640 MB memory cgroup.
   difference in one cell now needs a second window.
 - Amazon Linux's `update-motd` timer ran `dnf` during one measured run on
   each t4g.micro. Later windows mask it.
-- `tests/idle_connection_footprint.rs` now guards this gain. Over plain
-  TCP, an idle connection keeps 4 tasks and about 11 to 12 KB of heap. In
-  v0.16.3 it kept 5 tasks and 77 KB.
+- `tests/idle_connection_footprint.rs` now guards this gain. At v0.17.0,
+  over plain TCP, an idle connection kept 4 tasks and about 11 to 12 KB of
+  heap. In v0.16.3 it kept 5 tasks and 77 KB. The #636 obligation below
+  later removed the separate Ping task and halved the read buffer to 3
+  tasks and about 10.6 KB.
 
 #### Not done: the ping schedule and the write buffer
 
@@ -1071,8 +1073,8 @@ A local heap profile of `main` at `92dee018` has about 15.4 KB per idle
 TLS connection.
 
 - **Ping schedule.** The Ping task and its timer hold about 0.5 KB of
-  that (3%). Moving the schedule into the writer cannot change a GP2 sweep
-  by one 5% step, so no code was written.
+  that (3%). Moving the schedule into the writer was deferred here and
+  later completed with the read-buffer reduction under #636 (below).
 - **Write buffer.** It holds about 0.8 KB (5%) per idle connection, and
   tungstenite has no call to shrink it.
 - Reopen when a profile puts one of them at 10% or more of the memory per
@@ -1446,3 +1448,28 @@ parked the slice on 2026-12-22.
   handoffs between threads to each read and write.
 - Reopen when tokio supports io_uring for TCP sockets in its own runtime,
   or when a t4g.micro profile puts the syscall share at 10% or more.
+
+### #636 near-idle connection memory
+
+The first finite #636 obligation measured and reduced the memory of a
+near-idle connection. Each connection now keeps its Ping schedule and probe
+state in one small box owned by the socket writer; the separate Ping task
+and its one-slot mailbox are gone. The WebSocket read buffer starts at 512 B
+instead of 1 KiB. In the captured browser play of #2014, 93% of client
+frames are under 400 B, so the smaller buffer still holds every small frame.
+
+Measurement: Linux aarch64, Rust 1.94.0, system allocator, server built with
+`--features tls` (lean TLS buffers). A heaptrack live-heap run compared the
+server with 64 authenticated TLS connections in 32 two-player rooms against
+the same server with zero connections. Three runs per arm:
+
+| Arm | Runs (bytes per connection) | Median |
+| --- | --- | --- |
+| Base `e4b05c56` | 16,507.9; 16,520.1; 16,717.7 | 16,520.1 |
+| Candidate | 15,543.1; 15,533.5; 15,575.4 | 15,543.1 |
+
+The median fell by 977.0 bytes per connection (5.91%). The plain-TCP
+`idle_connection_footprint` test measures 11,683 to 10,567 bytes per
+connection (-1,116, -9.55%) and 3 tasks instead of 4. The existing capacity,
+allocation, Callgrind, and exact-delivery gates are unchanged. This is a
+local heap result, not a new t4g.micro capacity sweep.

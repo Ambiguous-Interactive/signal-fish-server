@@ -12,7 +12,6 @@ use crate::server::{ClientLifecycle, EnhancedGameServer};
 pub(super) enum Child {
     Send,
     Receive,
-    Ping,
     Stats,
 }
 

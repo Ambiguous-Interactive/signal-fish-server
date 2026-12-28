@@ -32,6 +32,7 @@ impl Interval {
     /// Count the period from now: the next tick is one period after this
     /// call, not after the timer was made. A period beyond the clock range
     /// leaves the timer pending.
+    #[cfg(test)]
     pub(crate) fn restart(&mut self) {
         self.next = Instant::now().checked_add(self.period);
         if let Some(next) = self.next {
@@ -43,7 +44,7 @@ impl Interval {
     /// consume a tick.
     ///
     /// The future holds only `&mut self`, where an `async fn` would also keep
-    /// a copy of `self` and of the scheduled instant: a connection's Ping task
+    /// a copy of `self` and of the scheduled instant: a connection's Ping wait
     /// holds this future while it waits (#2019).
     pub(crate) fn tick(&mut self) -> impl Future<Output = Instant> + '_ {
         std::future::poll_fn(move |cx| self.poll_tick(cx))
@@ -76,18 +77,37 @@ impl Interval {
         match self.missed_tick_behavior {
             MissedTickBehavior::Burst => scheduled.checked_add(self.period),
             MissedTickBehavior::Delay => now.checked_add(self.period),
-            MissedTickBehavior::Skip => {
-                now.checked_add(self.skipped_delay(now.saturating_duration_since(scheduled))?)
-            }
+            MissedTickBehavior::Skip => next_skipping_deadline(scheduled, now, self.period),
         }
     }
+}
 
-    fn skipped_delay(&self, elapsed: Duration) -> Option<Duration> {
-        let remainder = elapsed.as_nanos().checked_rem(self.period.as_nanos())?;
-        let seconds = u64::try_from(remainder.checked_div(1_000_000_000)?).ok()?;
-        let nanos = u32::try_from(remainder.checked_rem(1_000_000_000)?).ok()?;
-        self.period.checked_sub(Duration::new(seconds, nanos))
+/// The next deadline for a timer that skips missed ticks, matching
+/// [`crate::deadline::Interval`]'s `MissedTickBehavior::Skip` arithmetic.
+///
+/// A tick that fires near its scheduled instant advances by one period. A late
+/// tick advances to the next whole-period boundary after `now`. A zero period
+/// or an unrepresentable deadline yields `None`.
+pub(crate) fn next_skipping_deadline(
+    scheduled: Instant,
+    now: Instant,
+    period: Duration,
+) -> Option<Instant> {
+    if period.is_zero() {
+        return None;
     }
+    if now.saturating_duration_since(scheduled) <= Duration::from_millis(5) {
+        return scheduled.checked_add(period);
+    }
+    let elapsed = now.saturating_duration_since(scheduled);
+    now.checked_add(skipped_delay(elapsed, period)?)
+}
+
+fn skipped_delay(elapsed: Duration, period: Duration) -> Option<Duration> {
+    let remainder = elapsed.as_nanos().checked_rem(period.as_nanos())?;
+    let seconds = u64::try_from(remainder.checked_div(1_000_000_000)?).ok()?;
+    let nanos = u32::try_from(remainder.checked_rem(1_000_000_000)?).ok()?;
+    period.checked_sub(Duration::new(seconds, nanos))
 }
 
 /// Convert a relative duration into an absolute deadline without changing an
@@ -237,10 +257,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// #2019: a connection's Ping task gets its timer from the supervisor and
-    /// can first run late, so it restarts the timer there. The first tick is
-    /// then a full period after the restart, not the rest of a period that
-    /// began when the timer was made.
+    /// Restarting a timer counts its first tick from the restart, not from when
+    /// the timer was made.
     #[tokio::test(start_paused = true)]
     async fn restart_counts_the_period_from_the_restart() {
         let mut timer = interval(Duration::from_secs(1));
@@ -279,7 +297,7 @@ pub(crate) mod tests {
         let elapsed = Duration::from_secs(20_000_000_000);
         assert!(elapsed.as_nanos() > u128::from(u64::MAX));
         assert_eq!(
-            timer.skipped_delay(elapsed),
+            skipped_delay(elapsed, timer.period),
             timer.period.checked_sub(elapsed)
         );
     }

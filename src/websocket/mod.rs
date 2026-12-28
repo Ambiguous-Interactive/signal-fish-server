@@ -7,7 +7,6 @@
 // - connection: Main WebSocket connection handling logic
 // - core_home: Moves a larger room's connections to one core (feature `core-runtimes`)
 // - core_threads: One thread and runtime for each CPU (feature `core-runtimes`)
-// - ping_mailbox: One-slot mailbox from a connection's Ping ticker to its writer
 // - batching: Message batching for performance optimization
 // - sending: Message serialization and sending functions
 // - token_binding: Token binding security features
@@ -30,7 +29,6 @@ mod core_rooms_tests;
 mod core_threads;
 mod handler;
 mod metrics;
-mod ping_mailbox;
 pub(crate) mod prometheus;
 mod routes;
 mod sending;
