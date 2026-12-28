@@ -20115,6 +20115,8 @@ fn test_workflows_and_scripts_avoid_exact_space_config_parsers() {
         "scripts/validate_lychee_config.py",
         "scripts/check-workflow-hygiene.sh",
         "scripts/check_workflow_hygiene.py",
+        "scripts/check-dependabot-config.sh",
+        "scripts/check_dependabot_config.py",
         "scripts/check-ci-config.sh",
         "scripts/check_ci_config.py",
         "scripts/check-release-preflight.sh",
@@ -36867,6 +36869,44 @@ fn test_tooling_parity_is_enforced_in_local_and_ci_paths() {
 }
 
 #[test]
+fn test_dependabot_config_checker_uses_typed_python_module() {
+    let root = repo_root();
+    let script = read_file(&root.join("scripts/check-dependabot-config.sh"));
+    let script_live = strip_comment_lines(&script);
+    assert!(
+        script_live.contains("check_dependabot_config.py"),
+        "scripts/check-dependabot-config.sh must delegate to scripts/check_dependabot_config.py."
+    );
+
+    let module = read_file(&root.join("scripts/check_dependabot_config.py"));
+    for required in ["def parse_update_entries", "def check_config", "def main"] {
+        assert!(
+            module.contains(required),
+            "scripts/check_dependabot_config.py must keep `{required}`."
+        );
+    }
+
+    let workflow = read_live_file(&root.join(".github/workflows/yaml-lint.yml"));
+    for required in [
+        "'scripts/check-dependabot-config.sh'",
+        "'scripts/check_dependabot_config.py'",
+        "bash scripts/check-dependabot-config.sh",
+    ] {
+        assert!(
+            workflow.contains(required),
+            "yaml-lint.yml must keep {required} for the Dependabot config gate."
+        );
+    }
+
+    let ci_workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
+    assert!(
+        ci_workflow
+            .contains("python3 -m unittest discover -s scripts -p test_check_dependabot_config.py"),
+        "ci.yml quick-check must run the Dependabot config checker controls."
+    );
+}
+
+#[test]
 fn test_python_tooling_foundation_is_pinned_and_gated() {
     let root = repo_root();
     let pyproject_text = read_live_file(&root.join("pyproject.toml"));
@@ -36959,6 +36999,7 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
         "check-callgrind-ceilings",
         "check-python",
         "check_ci_config",
+        "check_dependabot_config",
         "check_dockerfile_portability",
         "check_internal_links",
         "check_llm_example_files",
