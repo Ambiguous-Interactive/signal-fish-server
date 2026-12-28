@@ -263,18 +263,52 @@ class DependabotConfigCheckerTests(unittest.TestCase):
         self.assertIn("updates must be a sequence of mappings", result.stdout)
 
     def test_malformed_line_inside_updates_block_fails_closed(self) -> None:
-        config = fixture_config(
-            "  - package-ecosystem: cargo",
-            "    directory: /",
-            "    open-pull-requests-limit: 2",
-            "  unexpected: true",
+        for malformed_line in ("  unexpected: true", " unexpected: true"):
+            with self.subTest(malformed_line=malformed_line):
+                config = fixture_config(
+                    "  - package-ecosystem: cargo",
+                    "    directory: /",
+                    "    open-pull-requests-limit: 2",
+                    malformed_line,
+                )
+
+                result = self.run_fixture(config)
+
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(
+                    "[ERROR] Could not parse .github/dependabot.yml:", result.stdout
+                )
+                self.assertIn("updates must be a sequence of mappings", result.stdout)
+
+    def test_root_key_after_indented_updates_block_ends_the_sequence(self) -> None:
+        config = (
+            "version: 2\n"
+            "updates:\n"
+            "  - package-ecosystem: cargo\n"
+            "    directory: /\n"
+            "    open-pull-requests-limit: 2\n"
+            "registries: {}\n"
         )
 
         result = self.run_fixture(config)
 
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("[ERROR] Could not parse .github/dependabot.yml:", result.stdout)
-        self.assertIn("updates must be a sequence of mappings", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
+    def test_indentless_updates_sequence_ends_at_root_key(self) -> None:
+        config = (
+            "version: 2\n"
+            "updates:\n"
+            "- package-ecosystem: cargo\n"
+            "  directory: /\n"
+            "  open-pull-requests-limit: 2\n"
+            "registries: {}\n"
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
 
     def test_duplicate_top_level_updates_key_fails_closed(self) -> None:
         config = (
