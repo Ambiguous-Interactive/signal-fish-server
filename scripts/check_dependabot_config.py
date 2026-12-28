@@ -242,7 +242,7 @@ def _parse_key(raw_key: str) -> str:
     return key
 
 
-def split_mapping_key(content: str) -> tuple[str, str] | None:
+def _split_mapping_key(content: str, *, flow: bool = False) -> tuple[str, str] | None:
     """Split ``key: value`` outside quoted text; return None without a key."""
     quote: str | None = None
     index = 0
@@ -262,20 +262,32 @@ def split_mapping_key(content: str) -> tuple[str, str] | None:
                 quote = None
         elif char in ('"', "'"):
             quote = char
-        elif char == ":" and (index + 1 == len(content) or content[index + 1] in " \t"):
+        elif char == ":":
             raw_key = content[:index].strip()
-            if not raw_key:
-                return None
-            return _parse_key(raw_key), content[index + 1 :].strip()
+            adjacent_value_allowed = index + 1 == len(content) or (
+                content[index + 1] in " \t"
+            )
+            if flow and raw_key.startswith(('"', "'")):
+                adjacent_value_allowed = True
+            if adjacent_value_allowed:
+                if not raw_key:
+                    return None
+                return _parse_key(raw_key), content[index + 1 :].strip()
         index += 1
     return None
+
+
+def split_mapping_key(content: str) -> tuple[str, str] | None:
+    """Split a block mapping key/value pair."""
+    return _split_mapping_key(content)
 
 
 def _split_flow_items(text: str) -> list[str]:
     parts: list[str] = []
     stack: list[str] = []
-    closing = {"]": "[", "}": "{", ")": "("}
+    closing = {"]": "[", "}": "{"}
     quote: str | None = None
+    at_scalar_start = True
     start = 0
     index = 0
     while index < len(text):
@@ -286,24 +298,45 @@ def _split_flow_items(text: str) -> list[str]:
                 continue
             if char == '"':
                 quote = None
-        elif quote == "'":
+                at_scalar_start = False
+            index += 1
+            continue
+        if quote == "'":
             if char == "'":
                 if index + 1 < len(text) and text[index + 1] == "'":
                     index += 2
                     continue
                 quote = None
-        elif char in ('"', "'"):
-            quote = char
-        elif char in "[{(":
+                at_scalar_start = False
+            index += 1
+            continue
+        if char in " \t\r\n":
+            index += 1
+            continue
+        if char in ('"', "'"):
+            if at_scalar_start:
+                quote = char
+            else:
+                at_scalar_start = False
+        elif char in "[{":
             stack.append(char)
+            at_scalar_start = True
         elif char in "]}":
             if not stack or stack.pop() != closing[char]:
                 raise ConfigError("unbalanced flow collection")
-        elif char == "," and not stack:
-            part = text[start:index].strip()
-            if part:
+            at_scalar_start = False
+        elif char == ",":
+            if not stack:
+                part = text[start:index].strip()
+                if not part:
+                    raise ConfigError("empty flow collection item")
                 parts.append(part)
-            start = index + 1
+                start = index + 1
+            at_scalar_start = True
+        elif char == ":":
+            at_scalar_start = True
+        else:
+            at_scalar_start = False
         index += 1
     if quote is not None:
         raise ConfigError("unterminated quoted flow scalar")
@@ -324,7 +357,7 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
         return {}
     mapping: dict[str, str] = {}
     for part in _split_flow_items(inner):
-        pair = split_mapping_key(part)
+        pair = _split_mapping_key(part, flow=True)
         if pair is None:
             raise ConfigError(f"malformed flow mapping entry: {part}")
         key, raw_value = pair
@@ -459,10 +492,11 @@ def parse_update_entries(text: str) -> list[UpdateEntry]:
             continue
         pair = split_mapping_key(strip_yaml_comment(raw_line).strip())
         if pair is not None and pair[0] == "updates":
+            if updates_index is not None:
+                raise ConfigError("duplicate top-level updates key")
             updates_index = index
             updates_indent = indent
             updates_value = pair[1]
-            break
 
     if updates_index is None:
         return []
@@ -482,16 +516,20 @@ def parse_update_entries(text: str) -> list[UpdateEntry]:
         indent = leading_indent(raw_line)
         if item_indent is None:
             if indent < updates_indent:
-                break
+                raise ConfigError("updates must be a sequence of mappings")
             if indent == updates_indent and _sequence_item_content(raw_line) is None:
                 break
             if _sequence_item_content(raw_line) is None:
                 raise ConfigError("updates must be a sequence of mappings")
             item_indent = indent
         if indent < item_indent:
-            break
+            if indent == updates_indent:
+                break
+            raise ConfigError("updates must be a sequence of mappings")
         if indent == item_indent:
             if _sequence_item_content(raw_line) is None:
+                if item_indent > updates_indent:
+                    raise ConfigError("updates must be a sequence of mappings")
                 break
             if current_lines:
                 entries.append(_parse_block_item(item_indent, current_lines))
@@ -502,6 +540,8 @@ def parse_update_entries(text: str) -> list[UpdateEntry]:
         if item_indent is None:
             raise ConfigError("updates must be a sequence of mappings")
         entries.append(_parse_block_item(item_indent, current_lines))
+    if not entries:
+        raise ConfigError("updates must be a sequence of mappings")
     return entries
 
 

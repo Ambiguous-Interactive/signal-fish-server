@@ -83,7 +83,7 @@ class DependabotConfigCheckerTests(unittest.TestCase):
             "    directory: /clients/browser",
             "    open-pull-requests-limit: 1",
             "  # PR limit(4)",
-            "  - {package-ecosystem: pip, directory: /, open-pull-requests-limit: 4}",
+            "  - {package-ecosystem: pip, directory: /owner's-project/(legacy), open-pull-requests-limit: 4}",
         )
 
         result = self.run_fixture(config)
@@ -254,6 +254,60 @@ class DependabotConfigCheckerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("[ERROR] ", result.stdout)
         self.assertIn("updates", result.stdout)
+
+    def test_empty_block_updates_value_fails_closed(self) -> None:
+        result = self.run_fixture("version: 2\nupdates:\n")
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("[ERROR] Could not parse .github/dependabot.yml:", result.stdout)
+        self.assertIn("updates must be a sequence of mappings", result.stdout)
+
+    def test_malformed_line_inside_updates_block_fails_closed(self) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    open-pull-requests-limit: 2",
+            "  unexpected: true",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("[ERROR] Could not parse .github/dependabot.yml:", result.stdout)
+        self.assertIn("updates must be a sequence of mappings", result.stdout)
+
+    def test_duplicate_top_level_updates_key_fails_closed(self) -> None:
+        config = (
+            "version: 2\n"
+            "updates: []\n"
+            "updates:\n"
+            "  - package-ecosystem: cargo\n"
+            "    directory: /\n"
+            "    open-pull-requests-limit: 2\n"
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("duplicate top-level updates key", result.stdout)
+
+    def test_adjacent_quoted_flow_keys_and_trailing_comma_are_valid(self) -> None:
+        config = (
+            "version: 2\n"
+            'updates: [{"package-ecosystem":"cargo","directory":"/",'
+            '"open-pull-requests-limit":2},]\n'
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
+    def test_empty_flow_item_fails_closed(self) -> None:
+        result = self.run_fixture("version: 2\nupdates: [,]\n")
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("empty flow collection item", result.stdout)
 
 
 if __name__ == "__main__":
