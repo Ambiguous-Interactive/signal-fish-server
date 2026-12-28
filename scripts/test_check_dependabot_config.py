@@ -77,7 +77,7 @@ class DependabotConfigCheckerTests(unittest.TestCase):
             "    schedule:",
             "      interval: weekly",
             "    labels:",
-            "      - dependencies",
+            "    - dependencies",
             "    open-pull-requests-limit: 2 # keep this low",
             "  - package-ecosystem: npm",
             "    directory: /clients/browser",
@@ -332,6 +332,19 @@ class DependabotConfigCheckerTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
+    def test_duplicate_entry_keys_fail_closed(self) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /",
+            "    directory: /duplicate",
+            "    open-pull-requests-limit: 2",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("duplicate update entry key: directory", result.stdout)
 
     def test_empty_block_updates_value_fails_closed(self) -> None:
         result = self.run_fixture("version: 2\nupdates:\n")

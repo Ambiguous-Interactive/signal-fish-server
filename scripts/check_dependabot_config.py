@@ -495,6 +495,8 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
         if pair is None:
             raise ConfigError(f"malformed flow mapping entry: {part}")
         key, raw_value = pair
+        if key in mapping:
+            raise ConfigError(f"duplicate flow mapping key: {key}")
         mapping[key] = raw_value
     return mapping
 
@@ -602,6 +604,8 @@ def _parse_block_item(
         pair = split_mapping_key(raw_line[indent:])
         if pair is None:
             raise ConfigError(f"malformed update entry: {stripped}")
+        if pair[0] in values:
+            raise ConfigError(f"duplicate update entry key: {pair[0]}")
         values[pair[0]] = (pair[1], line_index)
         pending_child = strip_yaml_comment(pair[1]).strip() == ""
     return _entry_from_values(values, first_index)
