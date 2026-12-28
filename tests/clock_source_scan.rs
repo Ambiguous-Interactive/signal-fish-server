@@ -854,32 +854,29 @@ fn is_repository_test_cfg_attribute(trimmed: &str) -> bool {
 /// `#[cfg(signal_fish_repository_tests)]` (the repository-only `*_tests.rs`
 /// modules), so its whole content is test code.
 fn is_test_gated_module_file(path: &Path) -> bool {
-    let Some(declaring) = declaring_module_file(path) else {
-        return false;
-    };
-    let content = read_file(&declaring);
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-        return false;
-    };
-    let lines: Vec<&str> = content.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        let declares_module = trimmed.ends_with(&format!("mod {stem};"))
-            && (trimmed.starts_with("mod ")
-                || trimmed.starts_with("pub mod ")
-                || trimmed.starts_with("pub(crate) mod ")
-                || trimmed.starts_with("pub(super) mod "));
-        if !declares_module {
-            continue;
-        }
-        // Walk back over the contiguous attribute block.
-        for attribute in lines[..index].iter().rev() {
-            let attr = attribute.trim();
-            if !attr.starts_with("#[") {
-                break;
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    if let (Some(declaring), Some(stem)) = (declaring_module_file(path), stem) {
+        let content = read_file(&declaring);
+        let lines: Vec<&str> = content.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            let declares_module = trimmed.ends_with(&format!("mod {stem};"))
+                && (trimmed.starts_with("mod ")
+                    || trimmed.starts_with("pub mod ")
+                    || trimmed.starts_with("pub(crate) mod ")
+                    || trimmed.starts_with("pub(super) mod "));
+            if !declares_module {
+                continue;
             }
-            if is_repository_test_cfg_attribute(attr) {
-                return true;
+            // Walk back over the contiguous attribute block.
+            for attribute in lines[..index].iter().rev() {
+                let attr = attribute.trim();
+                if !attr.starts_with("#[") {
+                    break;
+                }
+                if is_repository_test_cfg_attribute(attr) {
+                    return true;
+                }
             }
         }
     }
@@ -1381,6 +1378,46 @@ fn region_lexer_returns_every_src_file_to_depth_zero() {
          classification after the drift point is untrustworthy):\n{}",
         drifted.join("\n")
     );
+}
+
+#[test]
+fn root_level_path_wired_repository_test_module_is_recognized() {
+    let fixture = tempfile::tempdir().expect("fixture directory must be created");
+    std::fs::write(
+        fixture.path().join("record.rs"),
+        "#[cfg(all(test, signal_fish_repository_tests))]\n\
+         #[path = \"record_tests.rs\"]\n\
+         mod tests;\n",
+    )
+    .expect("declaring module must be written");
+    let test_module = fixture.path().join("record_tests.rs");
+    std::fs::write(
+        &test_module,
+        "fn probe() { let _ = jiff::Timestamp::now(); }\n",
+    )
+    .expect("test module must be written");
+    assert!(
+        is_test_gated_module_file(&test_module),
+        "a root-level #[path] test module has no parent module file to inspect"
+    );
+
+    // A sibling declared without a test cfg gate is production code.
+    std::fs::write(
+        fixture.path().join("production.rs"),
+        "#[path = \"production_tests.rs\"]\nmod tests;\n",
+    )
+    .expect("production module must be written");
+    let production_module = fixture.path().join("production_tests.rs");
+    std::fs::write(&production_module, "fn probe() {}\n")
+        .expect("production sibling must be written");
+    assert!(
+        !is_test_gated_module_file(&production_module),
+        "a path-wired module without a test cfg gate is not test-only"
+    );
+
+    assert!(is_test_gated_module_file(
+        &repo_root().join("src/session_records_tests.rs")
+    ));
 }
 
 #[test]
