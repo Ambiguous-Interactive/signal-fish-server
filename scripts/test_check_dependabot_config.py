@@ -334,6 +334,24 @@ class DependabotConfigCheckerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
 
+    def test_flow_updates_comment_uses_each_entry_location(self) -> None:
+        config = (
+            "version: 2\n"
+            "updates: [\n"
+            "  # PR limit: 5\n"
+            "  {package-ecosystem: pip, directory: /, "
+            "open-pull-requests-limit: 2}\n"
+            "]\n"
+        )
+
+        result = self.run_fixture(config)
+
+        self.assert_fails_with(
+            result,
+            "ecosystem='pip' directory='/': comment says 5, "
+            "configured open-pull-requests-limit=2",
+        )
+
     def test_malformed_nested_values_fail_closed(self) -> None:
         for bad_line in (
             "    schedule: [weekly",

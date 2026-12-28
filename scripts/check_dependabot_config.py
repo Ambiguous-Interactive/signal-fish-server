@@ -342,8 +342,8 @@ def split_mapping_key(content: str) -> tuple[str, str] | None:
     return _split_mapping_key(content)
 
 
-def _split_flow_items(text: str) -> list[str]:
-    parts: list[str] = []
+def _split_flow_items_with_offsets(text: str) -> list[tuple[str, int]]:
+    parts: list[tuple[str, int]] = []
     stack: list[str] = []
     closing = {"]": "[", "}": "{"}
     quote: str | None = None
@@ -394,10 +394,11 @@ def _split_flow_items(text: str) -> list[str]:
             last_token_quoted = False
         elif char == ",":
             if not stack:
-                part = text[start:index].strip()
+                raw_part = text[start:index]
+                part = raw_part.strip()
                 if not part:
                     raise ConfigError("empty flow collection item")
-                parts.append(part)
+                parts.append((part, start + raw_part.find(part)))
                 start = index + 1
             at_scalar_start = True
             last_token_quoted = False
@@ -416,10 +417,15 @@ def _split_flow_items(text: str) -> list[str]:
         raise ConfigError("unterminated quoted flow scalar")
     if stack:
         raise ConfigError("unterminated flow collection")
-    tail = text[start:].strip()
+    raw_tail = text[start:]
+    tail = raw_tail.strip()
     if tail:
-        parts.append(tail)
+        parts.append((tail, start + raw_tail.find(tail)))
     return parts
+
+
+def _split_flow_items(text: str) -> list[str]:
+    return [part for part, _ in _split_flow_items_with_offsets(text)]
 
 
 def _flow_collection_complete(text: str) -> bool:
@@ -683,16 +689,17 @@ def _parse_flow_updates(raw_value: str, line_index: int) -> list[UpdateEntry]:
     value = strip_yaml_comment(raw_value).strip()
     if not (value.startswith("[") and value.endswith("]")):
         raise ConfigError("updates must be a sequence")
-    inner = value[1:-1].strip()
-    if not inner:
+    inner = value[1:-1]
+    if not inner.strip():
         return []
     entries: list[UpdateEntry] = []
-    for part in _split_flow_items(inner):
+    for part, offset in _split_flow_items_with_offsets(inner):
         flow = _parse_flow_mapping(part)
+        entry_line = line_index + inner[:offset].count("\n")
         entries.append(
             _entry_from_values(
-                {key: (item, line_index) for key, item in flow.items()},
-                line_index,
+                {key: (item, entry_line) for key, item in flow.items()},
+                entry_line,
             )
         )
     return entries
