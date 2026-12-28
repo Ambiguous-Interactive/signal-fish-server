@@ -195,12 +195,20 @@ def _parse_double_quoted(value: str) -> tuple[str, str]:
         '"': '"',
         "\\": "\\",
         "/": "/",
+        "0": "\x00",
+        "a": "\x07",
         "b": "\b",
         "f": "\f",
         "n": "\n",
         "r": "\r",
         "t": "\t",
+        "v": "\x0b",
+        "e": "\x1b",
         " ": " ",
+        "N": "\x85",
+        "_": "\xa0",
+        "L": "\u2028",
+        "P": "\u2029",
     }
     index = 1
     while index < len(value):
@@ -215,12 +223,17 @@ def _parse_double_quoted(value: str) -> tuple[str, str]:
         if index >= len(value):
             raise ConfigError("unterminated escape in quoted scalar")
         escape = value[index]
-        if escape == "u":
-            digits = value[index + 1 : index + 5]
-            if len(digits) != 4 or any(digit not in HEX_DIGITS for digit in digits):
-                raise ConfigError("invalid unicode escape in quoted scalar")
-            result.append(chr(int(digits, 16)))
-            index += 5
+        if escape in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[escape]
+            digits = value[index + 1 : index + 1 + width]
+            if len(digits) != width or any(digit not in HEX_DIGITS for digit in digits):
+                raise ConfigError(f"invalid \\{escape} escape in quoted scalar")
+            codepoint = int(digits, 16)
+            try:
+                result.append(chr(codepoint))
+            except ValueError as error:
+                raise ConfigError(f"invalid codepoint in \\{escape} escape") from error
+            index += 1 + width
             continue
         if escape not in escapes:
             raise ConfigError(f"unsupported escape \\{escape} in quoted scalar")

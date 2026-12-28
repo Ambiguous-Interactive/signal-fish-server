@@ -315,8 +315,31 @@ class DependabotConfigCheckerTests(unittest.TestCase):
                 )
                 self.assertIn("malformed update entry", result.stdout)
 
+    def test_yaml_double_quoted_escapes_are_accepted(self) -> None:
+        for escaped_value in (
+            r'    target-branch: "release\x2Fstable"',
+            r'    target-branch: "release\U0001F680"',
+            r'    target-branch: "line\tbreak\Nnext"',
+        ):
+            with self.subTest(escaped_value=escaped_value):
+                config = fixture_config(
+                    "  - package-ecosystem: cargo",
+                    "    directory: /",
+                    "    open-pull-requests-limit: 2",
+                    escaped_value,
+                )
+
+                result = self.run_fixture(config)
+
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("[PASS] .github/dependabot.yml looks good", result.stdout)
+
     def test_malformed_nested_values_fail_closed(self) -> None:
-        for bad_line in ("    schedule: [weekly", '    description: "unterminated'):
+        for bad_line in (
+            "    schedule: [weekly",
+            '    description: "unterminated',
+            r'    target-branch: "bad\xZZ"',
+        ):
             with self.subTest(bad_line=bad_line):
                 config = fixture_config(
                     "  - package-ecosystem: cargo",
