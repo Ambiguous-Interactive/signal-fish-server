@@ -200,7 +200,7 @@ Complete reference of all configuration options with environment variable overri
 | `SIGNAL_FISH__METRICS__DASHBOARD_CACHE_REFRESH_INTERVAL_SECS` | `metrics.dashboard_cache_refresh_interval_secs` | `5` | Dashboard metrics refresh interval (TTL must be >= this; zero is normalized to 1) |
 | `SIGNAL_FISH__METRICS__DASHBOARD_CACHE_TTL_SECS` | `metrics.dashboard_cache_ttl_secs` | `30` | Dashboard metrics cache TTL (must be >= refresh interval; startup rejects a tighter TTL instead of silently raising it) |
 | `SIGNAL_FISH__METRICS__DASHBOARD_CACHE_HISTORY_WINDOW_SECS` | `metrics.dashboard_cache_history_window_secs` | `300` | Dashboard history window (windows wider than the bounded 720-sample capacity keep only the most recent samples; startup warns) |
-| `SIGNAL_FISH__METRICS__DASHBOARD_CACHE_HISTORY_FIELDS` | `metrics.dashboard_cache_history_fields` | `["active_rooms","rooms_by_game","player_percentiles","game_percentiles"]` | Dashboard history fields |
+| `SIGNAL_FISH__METRICS__DASHBOARD_CACHE_HISTORY_FIELDS` | `metrics.dashboard_cache_history_fields` | `["active_rooms","rooms_by_game","player_percentiles","game_percentiles"]` | Dashboard history fields; supported values are `active_rooms`, `rooms_by_game`, `player_percentiles`, `game_percentiles`, `active_connections`, and `rooms_created` |
 | `SIGNAL_FISH__RELAY_TYPES__DEFAULT_RELAY_TYPE` | `relay_types.default_relay_type` | `matchbox` | Default relay integration label |
 | `SIGNAL_FISH__RELAY_TYPES__GAME_RELAY_MAPPINGS` | `relay_types.game_relay_mappings` | `{}` | JSON object mapping game names to relay labels |
 | `SIGNAL_FISH__SESSION__DEFAULT_TOPOLOGY` | `session.default_topology` | `mesh` | Preferred topology for unmapped games (`relay`, `host`, `mesh`) |
