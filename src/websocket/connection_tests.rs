@@ -2059,10 +2059,39 @@ impl UpgradedSocketPair {
     }
 
     async fn connect_with_small_client_recv_buffer(clamped_recv_buffer: Option<u32>) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind upgraded-pair listener");
-        let addr = listener.local_addr().expect("read upgraded-pair address");
+        Self::connect_with_clamped_buffers(clamped_recv_buffer, None).await
+    }
+
+    async fn connect_with_clamped_buffers(
+        clamped_recv_buffer: Option<u32>,
+        clamped_listener_send_buffer: Option<u32>,
+    ) -> Self {
+        let (listener, addr) = match clamped_listener_send_buffer {
+            Some(send_buffer_bytes) => {
+                let socket = tokio::net::TcpSocket::new_v4()
+                    .expect("create IPv4 TCP socket for upgraded-pair listener");
+                socket
+                    .set_send_buffer_size(send_buffer_bytes)
+                    .expect("clamp listener SO_SNDBUF before upgraded-pair bind");
+                socket
+                    .bind(
+                        "127.0.0.1:0"
+                            .parse()
+                            .expect("upgraded-pair listener address"),
+                    )
+                    .expect("bind upgraded-pair listener");
+                let listener = socket.listen(1024).expect("listen upgraded-pair listener");
+                let addr = listener.local_addr().expect("read upgraded-pair address");
+                (listener, addr)
+            }
+            None => {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind upgraded-pair listener");
+                let addr = listener.local_addr().expect("read upgraded-pair address");
+                (listener, addr)
+            }
+        };
         let (socket_tx, socket_rx) = tokio::sync::oneshot::channel::<WebSocket>();
         let socket_tx = Arc::new(std::sync::Mutex::new(Some(socket_tx)));
         let app = axum::Router::new().route(
@@ -3751,7 +3780,9 @@ async fn shutdown_close_preserves_semantic_frame_with_unread_peer_data() {
         _server_stream: server_stream,
         mut client,
         serve_task,
-    } = UpgradedSocketPair::connect_with_small_client_recv_buffer(Some(8192)).await;
+    } = UpgradedSocketPair::connect_with_clamped_buffers(Some(8192), Some(32 * 1024)).await;
+    // The clamped server send buffer keeps the queued 128 KiB tail from
+    // fitting on any platform, so the writer blocks before the close.
     let mut handler = tokio::spawn(handle_socket(
         server_sink.reunite(server_stream).expect("reunite socket"),
         server.track_socket_task(),
@@ -3787,6 +3818,25 @@ async fn shutdown_close_preserves_semantic_frame_with_unread_peer_data() {
     }
     server.begin_shutdown_drain();
     assert_eq!(server.close_connections_for_shutdown(), 1);
+    // The client cannot read before shutdown without draining the tail. Start
+    // its read concurrently with teardown so the writer can finish its bounded
+    // flush and close, then withhold the close acknowledgment until after the
+    // handler is observed still active.
+    let client_reader = tokio::spawn(async move {
+        let close = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client.next().await {
+                    Some(Ok(TungsteniteMessage::Close(close))) => break Ok(close),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => break Err(error.to_string()),
+                    None => break Err("stream ended before semantic close".to_string()),
+                }
+            }
+        })
+        .await
+        .expect("close reaches reader within existing close budget");
+        (client, close)
+    });
     tokio::time::timeout(Duration::from_secs(5), async {
         while server.client_lifecycle(&joined.player_id).is_some() {
             tokio::task::yield_now().await;
@@ -3794,23 +3844,12 @@ async fn shutdown_close_preserves_semantic_frame_with_unread_peer_data() {
     })
     .await
     .expect("writer completes and unregisters before reader release");
+    let (mut client, close) = client_reader.await.expect("client close reader");
     let activity = server.metrics().heartbeat_updates.load(Ordering::Relaxed);
     pause.release.notify_one();
     let completed_before_ack = tokio::time::timeout(Duration::from_millis(100), &mut handler)
         .await
         .is_ok();
-    let close = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match client.next().await {
-                Some(Ok(TungsteniteMessage::Close(close))) => break Ok(close),
-                Some(Ok(_)) => {}
-                Some(Err(error)) => break Err(error.to_string()),
-                None => break Err("stream ended before semantic close".to_string()),
-            }
-        }
-    })
-    .await
-    .expect("close reaches reader within existing close budget");
     let _ = client.flush().await;
     if !completed_before_ack {
         tokio::time::timeout(Duration::from_secs(5), &mut handler)
