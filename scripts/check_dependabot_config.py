@@ -106,6 +106,8 @@ def color_enabled() -> bool:
 def strip_yaml_comment(text: str) -> str:
     """Remove a YAML comment that starts outside quoted text."""
     quote: str | None = None
+    at_scalar_start = True
+    last_token_quoted = False
     index = 0
     while index < len(text):
         char = text[index]
@@ -115,16 +117,46 @@ def strip_yaml_comment(text: str) -> str:
                 continue
             if char == '"':
                 quote = None
+                at_scalar_start = False
+                last_token_quoted = True
         elif quote == "'":
             if char == "'":
                 if index + 1 < len(text) and text[index + 1] == "'":
                     index += 2
                     continue
                 quote = None
-        elif char in ('"', "'"):
-            quote = char
+                at_scalar_start = False
+                last_token_quoted = True
         elif char == "#" and (index == 0 or text[index - 1] in " \t"):
             return text[:index]
+        elif char in ('"', "'"):
+            if at_scalar_start:
+                quote = char
+                last_token_quoted = False
+            else:
+                at_scalar_start = False
+                last_token_quoted = False
+        elif char in " \t\r":
+            pass
+        elif char in "[{":
+            at_scalar_start = True
+            last_token_quoted = False
+        elif char == ":":
+            following = text[index + 1] if index + 1 < len(text) else ""
+            is_mapping_colon = last_token_quoted or (
+                following == "" or following in " \t\r\n,]}"
+            )
+            at_scalar_start = is_mapping_colon
+            last_token_quoted = False
+        elif char == ",":
+            at_scalar_start = True
+            last_token_quoted = False
+        elif char == "-":
+            at_scalar_start = index == 0 or text[index - 1] in " \t"
+            last_token_quoted = False
+        else:
+            at_scalar_start = False
+            last_token_quoted = False
         index += 1
     return text
 

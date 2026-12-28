@@ -197,6 +197,21 @@ class DependabotConfigCheckerTests(unittest.TestCase):
             "configured open-pull-requests-limit=2",
         )
 
+    def test_plain_scalar_apostrophe_keeps_comment_out_of_value(self) -> None:
+        config = fixture_config(
+            "  - package-ecosystem: cargo",
+            "    directory: /owner's-project # keep this note",
+        )
+
+        result = self.run_fixture(config)
+
+        self.assert_fails_with(
+            result,
+            "[ERROR] The following update entries are missing open-pull-requests-limit:",
+        )
+        self.assertIn("/owner's-project", result.stdout)
+        self.assertNotIn("# keep this note", result.stdout)
+
     def test_missing_config_exits_two(self) -> None:
         result = self.run_checker()
 
