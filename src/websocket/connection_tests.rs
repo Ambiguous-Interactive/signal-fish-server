@@ -1135,11 +1135,11 @@ fn ping_probe_state_distinguishes_skip_pong_activity_and_timeout() {
     );
 }
 
-/// #1941: only the ping task waits on probe-state changes, and only while
-/// a probe is active. Activity without an active probe updates the state
+/// #1941: only the writer waits on probe-state changes, and only while a
+/// probe is active. Activity without an active probe updates the state
 /// silently; activity during a probe still wakes the waiter.
 #[test]
-fn probe_activity_wakes_the_ping_task_only_during_a_probe() {
+fn probe_activity_wakes_the_writer_only_during_a_probe() {
     let (state, mut updates) = lite_watch::channel(PingProbeState::default());
     let at = Instant::now();
 
@@ -1206,6 +1206,76 @@ fn ping_probe_deadline_is_inclusive_and_late_evidence_cannot_satisfy_it() {
         Some(PingProbeResolution::TimedOut),
         "late-only outbound progress cannot satisfy the expired probe"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_write_cannot_delay_pong_timeout_close() {
+    let server = test_server().await;
+    let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
+    let mut ping = PingLoop::start(&probe_state, 10).expect("ping loop");
+    let started_at = Instant::now();
+    assert_eq!(begin_ping_probe(&probe_state, 0, 7, started_at), Ok(()));
+    ping.pong_sleep = Some(Box::pin(tokio::time::sleep_until(
+        started_at + Duration::from_secs(5),
+    )));
+    let (close_signal, _listener) = ConnectionCloseSignal::channel();
+    let player_id = Arc::new(RwLock::new(PlayerId::new_v4()));
+    let (result, ()) = tokio::join!(
+        write_with_pong_watch(
+            Box::pin(std::future::pending::<()>()),
+            &mut ping,
+            &probe_state,
+            &player_id,
+            &server,
+            &close_signal,
+        ),
+        async {
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+    );
+    assert!(result.is_none(), "the stalled write must be cancelled");
+    assert_eq!(
+        close_signal.requested_reason(),
+        Some(CloseReason::ActivityTimeout)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_activity_during_a_write_keeps_the_write_and_clears_the_probe() {
+    let server = test_server().await;
+    let (probe_state, _updates) = lite_watch::channel(PingProbeState::default());
+    let mut ping = PingLoop::start(&probe_state, 10).expect("ping loop");
+    let started_at = Instant::now();
+    assert_eq!(begin_ping_probe(&probe_state, 0, 8, started_at), Ok(()));
+    ping.pong_sleep = Some(Box::pin(tokio::time::sleep_until(
+        started_at + Duration::from_secs(5),
+    )));
+    let (close_signal, _listener) = ConnectionCloseSignal::channel();
+    let player_id = Arc::new(RwLock::new(PlayerId::new_v4()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let write_release = Arc::clone(&release);
+    let write = Box::pin(async move {
+        write_release.notified().await;
+        42usize
+    });
+    let (result, ()) = tokio::join!(
+        write_with_pong_watch(
+            write,
+            &mut ping,
+            &probe_state,
+            &player_id,
+            &server,
+            &close_signal,
+        ),
+        async {
+            tokio::task::yield_now().await;
+            record_outbound_probe_activity(&probe_state, Instant::now());
+            release.notify_one();
+        }
+    );
+    assert_eq!(result, Some(42));
+    assert_eq!(close_signal.requested_reason(), None);
+    assert!(ping.pong_deadline().is_none());
 }
 
 #[test]
@@ -1615,47 +1685,42 @@ async fn test_websocket_connection() {
     }
 }
 
-/// A connection's supervisor, send, receive and Ping tasks live as long as
-/// the connection, and most of that time they wait. A future reserves room
-/// for everything it awaits inline, and an `async fn` for its arguments, so
-/// these tasks box their large, brief awaits (the write path, the Ping
-/// write, the handling of each received frame, the Authenticate step, the
-/// close sequence, the setup and teardown steps, each Ping probe, and the
-/// batch receive and report flush timer that most connections never use),
-/// the supervisor takes its arguments in a box, the token-binding
-/// handshake is boxed, and the writer's sojourn guard takes its timer
-/// pinned (#2019). The receive task boxes a whole frame, not each handler:
-/// a frame's own locals live across its handler's awaits, and a box per
-/// handler would leave them in the task's state. The close wait, the
-/// watch wait and the Ping tick keep `self` once, and the tasks read
-/// settings that only a rare step uses where that step runs. A queued
-/// row boxes its rare delivery report, so the writer's select holds 112
-/// bytes for its received row instead of 208.
+/// A connection's supervisor, send and receive tasks live as long as the
+/// connection, and most of that time they wait. A future reserves room for
+/// everything it awaits inline, and an `async fn` for its arguments, so these
+/// tasks box their large, brief awaits (the write path, the handling of each
+/// received frame, the Authenticate step, the close sequence, the setup and
+/// teardown steps, and the batch receive and report flush timer that most
+/// connections never use), the supervisor takes its arguments in a box, the
+/// token-binding handshake is boxed, and the writer's sojourn guard takes its
+/// timer pinned (#2019). The Ping schedule and probe state live in one small
+/// box owned by the writer (#636). The receive task boxes a whole frame, not
+/// each handler: a frame's own locals live across its handler's awaits, and a
+/// box per handler would leave them in the task's state. The close wait and
+/// the watch wait keep `self` once, and the tasks read settings that only a
+/// rare step uses where that step runs. A queued row boxes its rare delivery
+/// report, so the writer's select holds 112 bytes for its received row
+/// instead of 208.
 ///
-/// Tokio keeps each task in a cell that it rounds up to 128 bytes, so a
-/// few bytes can decide a whole step. In a release build with the pinned
-/// toolchain the supervisor, send, receive and Ping cells are 1,024,
-/// 1,280, 768 and 384 bytes, and their futures can grow by 16, 32, 80 and
-/// 8 bytes before a cell grows (check with `RUSTC_BOOTSTRAP=1 cargo rustc
-/// --release -- -Zprint-type-sizes`; nightly lays futures out
-/// differently).
+/// Tokio keeps each task in a cell that it rounds up to 128 bytes, so a few
+/// bytes can decide a whole step. In a release build with the pinned toolchain
+/// the supervisor, send and receive cells are 896, 1,408 and 768 bytes
+/// (check with `RUSTC_BOOTSTRAP=1 cargo rustc --release -- -Zprint-type-sizes`;
+/// nightly lays futures out differently).
 ///
 /// The ceilings are for test builds, which make larger futures than release
 /// builds. With every await inline, a test build made the supervisor, send
 /// and receive futures 14,200, 6,648 and 4,736 bytes, with the first boxes
 /// 7,216, 2,128 and 2,800 bytes, and with a box per handler 4,832, 1,928
-/// and 1,648 bytes. Now they are 2,872, 1,240 and 704 bytes, and the Ping
-/// task's is 280 bytes. A release build with the pinned toolchain makes
-/// them 904, 1,144, 584 and 272 bytes.
+/// and 1,648 bytes. The ceilings below keep them bounded.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg(signal_fish_repository_tests)]
 #[cfg_attr(miri, ignore)]
 async fn long_lived_connection_task_futures_stay_small() {
-    const CEILINGS: [(LongLivedTask, usize); 4] = [
+    const CEILINGS: [(LongLivedTask, usize); 3] = [
         (LongLivedTask::Supervisor, 3_300),
         (LongLivedTask::Send, 1_400),
         (LongLivedTask::Receive, 800),
-        (LongLivedTask::Ping, 320),
     ];
     let request_id =
         tokio::time::timeout(Duration::from_secs(30), test_websocket_connection_impl())
@@ -3881,13 +3946,6 @@ async fn socket_failure_writer_abort_closes_registration_and_retains_tracking() 
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn socket_failure_ping_abort_closes_registration_and_retains_tracking() {
-    assert_socket_failure_closes_registration_and_retains_tracking(SocketFailureKind::PingAbort)
-        .await;
-}
-
-#[tokio::test]
-#[cfg_attr(miri, ignore)]
 async fn socket_failure_stats_abort_closes_registration_and_retains_tracking() {
     assert_socket_failure_closes_registration_and_retains_tracking(SocketFailureKind::StatsAbort)
         .await;
@@ -3905,7 +3963,6 @@ async fn socket_failures_on_a_core_close_registration_and_retain_tracking() {
         SocketFailureKind::SupervisorReconnected,
         SocketFailureKind::ReaderAbort,
         SocketFailureKind::WriterAbort,
-        SocketFailureKind::PingAbort,
         SocketFailureKind::StatsAbort,
     ];
     let count = kinds.len().try_into().unwrap();
@@ -3922,9 +3979,9 @@ async fn socket_failures_on_a_core_close_registration_and_retain_tracking() {
                 // The room is too small for a core.
                 lifecycle.home().expect("a home").move_to(core);
                 let children = if matches!(kind, SocketFailureKind::StatsAbort) {
-                    4
-                } else {
                     3
+                } else {
+                    2
                 };
                 let moved = async {
                     while tasks.num_alive_tasks() < children {
@@ -3962,9 +4019,6 @@ async fn check_socket_failure(
     });
     SOCKET_FAILURE_INJECTIONS.insert(request_id.clone(), Arc::clone(&injection));
     let mut config = ServerConfig::default();
-    if matches!(kind, SocketFailureKind::PingAbort) {
-        config.websocket_config.server_ping_interval_secs = 1;
-    }
     if matches!(kind, SocketFailureKind::StatsAbort) {
         config.websocket_config.delivery_stats_interval_secs = 1;
     }

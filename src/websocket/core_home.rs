@@ -340,7 +340,6 @@ impl ChildSignal {
 struct ChildSignals {
     send: ChildSignal,
     receive: ChildSignal,
-    ping: ChildSignal,
     stats: ChildSignal,
 }
 
@@ -418,7 +417,7 @@ impl ConnectionHome {
         }
         MOVES.0.fetch_add(1, Ordering::AcqRel);
         // Every child, also an idle one: see the module's note on wakeups.
-        for child in [Child::Send, Child::Receive, Child::Ping, Child::Stats] {
+        for child in [Child::Send, Child::Receive, Child::Stats] {
             self.signal(child).wake_runner();
         }
     }
@@ -447,7 +446,6 @@ impl ConnectionHome {
         match child {
             Child::Send => &self.children.send,
             Child::Receive => &self.children.receive,
-            Child::Ping => &self.children.ping,
             Child::Stats => &self.children.stats,
         }
     }
@@ -794,7 +792,7 @@ mod tests {
         let cores = TestCores::start(3);
         let home = cores.home(0);
         let (seen, polls) = std_mpsc::channel();
-        let children = [Child::Send, Child::Receive, Child::Ping, Child::Stats]
+        let children = [Child::Send, Child::Receive, Child::Stats]
             .map(|child| home.spawn(child, report_core(seen.clone())));
         let [first, second, third] = [0, 1, 2].map(|index| cores.core(index));
         for target in [first, third, CoreId::SHARED, second, CoreId::SHARED, first] {
@@ -902,7 +900,7 @@ mod tests {
         let cores = TestCores::start(1);
         let child = cores
             .home(0)
-            .spawn(Child::Ping, std::future::pending::<()>());
+            .spawn(Child::Stats, std::future::pending::<()>());
         drop(cores);
         assert_eq!(wait_off_the_cores(child), Err(ChildError::Cancelled));
     }

@@ -29,18 +29,16 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use rand::RngExt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::RwLock;
 use tokio::time::Instant;
 
 use super::batching::{
     classify_send_error, complete_selected_write, guard_reliable_sojourn, send_batch, send_queued,
     write_live_selection, MessageBatcher, QueueWriteError, WritePhase,
 };
-use super::ping_mailbox::ping_mailbox;
 use super::sending::{
     send_immediate_server_message, write_pending_unsupported_report, ImmediateSendError,
 };
@@ -63,7 +61,6 @@ enum SocketFailureKind {
     SupervisorBeforeTasks,
     ReaderAbort,
     WriterAbort,
-    PingAbort,
     StatsAbort,
 }
 
@@ -127,7 +124,6 @@ enum LongLivedTask {
     Supervisor,
     Send,
     Receive,
-    Ping,
 }
 
 /// The size of each long-lived task's future, recorded where it is spawned,
@@ -135,7 +131,7 @@ enum LongLivedTask {
 /// connections at once, and two of them can have the same peer address, so a
 /// test reads only the sizes of its own connection's request id.
 #[cfg(all(test, signal_fish_repository_tests))]
-static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<dashmap::DashMap<String, [usize; 4]>> =
+static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<dashmap::DashMap<String, [usize; 3]>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 
 /// Takes the request id by value: a borrowed copy in the supervisor would
@@ -335,26 +331,10 @@ enum RegisteredConnectionCloseStep {
 pub(super) const REGISTERED_SHUTDOWN_CLOSE_WRITE_STEPS: u32 =
     RegisteredConnectionCloseStep::Count as u32;
 
-struct ServerPingCommand {
-    nonce: u64,
-    baseline_generation: u64,
-    baseline_outbound_generation: u64,
-    write_outcome: oneshot::Sender<PingWriteOutcome>,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct PingWriteTiming {
     completed_at: Instant,
     outbound_generation: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum PingWriteOutcome {
-    Written(PingWriteTiming),
-    SkippedActivity {
-        inbound_generation: u64,
-        outbound_generation: u64,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,6 +365,394 @@ enum PingProbeResolution {
     InboundActivity { generation: u64 },
     OutboundActivity { generation: u64 },
     TimedOut,
+}
+
+/// The writer-owned state of a connection's WebSocket Ping schedule and probe.
+///
+/// The writer is the only task that starts and resolves a probe; the reader
+/// publishes activity through the shared probe channel. Keeping this state in
+/// one small box keeps the writer's task cell small and removes the separate
+/// Ping task and its mailbox from every connection (#636).
+struct PingLoop {
+    probe_states: lite_watch::Receiver<PingProbeState>,
+    timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    pong_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    consumed_inbound: u64,
+    consumed_outbound: u64,
+}
+
+enum PingEvent {
+    Tick,
+    ProbeChanged(Result<(), lite_watch::RecvError>),
+    PongDeadline,
+}
+
+enum WriteLoopEvent {
+    Ping(PingEvent),
+    PendingReportDeadline,
+    Received(Result<Option<outbound_queue::QueuedOutbound>, TryReceiveError>),
+}
+
+impl PingLoop {
+    fn start(state: &lite_watch::Sender<PingProbeState>, interval_secs: u64) -> Option<Box<Self>> {
+        if interval_secs == 0 {
+            return None;
+        }
+        let probe_states = state.subscribe();
+        let initial = *probe_states.borrow();
+        let timer = crate::deadline::after(Instant::now(), Duration::from_secs(interval_secs))
+            .map(|deadline| Box::pin(tokio::time::sleep_until(deadline)));
+        Some(Box::new(Self {
+            probe_states,
+            timer,
+            pong_sleep: None,
+            consumed_inbound: initial.inbound_generation,
+            consumed_outbound: initial.outbound_generation,
+        }))
+    }
+
+    async fn wait_event(&mut self) -> PingEvent {
+        if self.pong_sleep.is_some() {
+            return self.wait_pong_event().await;
+        }
+        if let Some(timer) = self.timer.as_mut() {
+            timer.as_mut().await;
+            return PingEvent::Tick;
+        }
+        std::future::pending().await
+    }
+
+    async fn wait_pong_event(&mut self) -> PingEvent {
+        if let Some(pong_sleep) = self.pong_sleep.as_mut() {
+            tokio::select! {
+                changed = self.probe_states.changed() => PingEvent::ProbeChanged(changed),
+                () = pong_sleep.as_mut() => PingEvent::PongDeadline,
+            }
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    fn advance_tick(&mut self, interval_secs: u64) {
+        let Some(timer) = self.timer.as_mut() else {
+            return;
+        };
+        let scheduled = timer.as_ref().get_ref().deadline();
+        let next = crate::deadline::next_skipping_deadline(
+            scheduled,
+            Instant::now(),
+            Duration::from_secs(interval_secs),
+        );
+        match next {
+            Some(deadline) => timer.as_mut().reset(deadline),
+            None => self.timer = None,
+        }
+    }
+
+    fn pong_deadline(&self) -> Option<Instant> {
+        self.pong_sleep
+            .as_ref()
+            .map(|sleep| sleep.as_ref().get_ref().deadline())
+    }
+}
+
+fn active_ping_probe_nonce(state: &lite_watch::Sender<PingProbeState>) -> Option<u64> {
+    state.borrow().active.map(|probe| probe.nonce)
+}
+
+fn resolve_active_ping_probe(
+    state: &lite_watch::Sender<PingProbeState>,
+    deadline_at: Instant,
+    deadline_reached: bool,
+) -> Option<PingProbeResolution> {
+    let nonce = active_ping_probe_nonce(state)?;
+    resolve_ping_probe(state, nonce, deadline_at, deadline_reached)
+}
+
+async fn apply_ping_resolution(
+    resolution: PingProbeResolution,
+    ping: &mut PingLoop,
+    player_id: &Arc<RwLock<PlayerId>>,
+    server: &EnhancedGameServer,
+    close_signal: &ConnectionCloseSignal,
+) -> bool {
+    ping.pong_sleep = None;
+    match resolution {
+        PingProbeResolution::MatchingPong(rtt) => {
+            server.metrics().record_websocket_ping_rtt(rtt).await;
+        }
+        PingProbeResolution::InboundActivity { generation } => {
+            ping.consumed_inbound = generation;
+            server
+                .metrics()
+                .increment_websocket_ping_probes_cancelled_activity();
+        }
+        PingProbeResolution::OutboundActivity { generation } => {
+            ping.consumed_outbound = generation;
+            server
+                .metrics()
+                .increment_websocket_ping_probes_cancelled_activity();
+        }
+        PingProbeResolution::TimedOut => {
+            if close_signal.request_close(CloseReason::ActivityTimeout) {
+                let current_player_id = *player_id.read().await;
+                let timeout_secs = server.config().websocket_config.pong_timeout_secs;
+                tracing::info!(
+                    %current_player_id,
+                    timeout_secs,
+                    "WebSocket Pong timeout - closing connection"
+                );
+                server.metrics().increment_websocket_ping_timeouts();
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Await one writer operation while a Ping probe is outstanding.
+///
+/// A Pong timeout must close the connection with `ActivityTimeout` even when
+/// a socket write is stalled. The operation is kept pinned across Ping events
+/// so activity that satisfies the probe does not cancel the write.
+async fn write_with_pong_watch<F>(
+    write: std::pin::Pin<Box<F>>,
+    ping: &mut PingLoop,
+    probe_state: &lite_watch::Sender<PingProbeState>,
+    player_id: &Arc<RwLock<PlayerId>>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+) -> Option<F::Output>
+where
+    F: Future,
+{
+    let mut write = write;
+    loop {
+        let Some(deadline_at) = ping.pong_deadline() else {
+            return Some(write.as_mut().await);
+        };
+        if let Some(resolution) = resolve_active_ping_probe(probe_state, deadline_at, false) {
+            if !Box::pin(apply_ping_resolution(
+                resolution,
+                ping,
+                player_id,
+                server,
+                close_signal,
+            ))
+            .await
+            {
+                return None;
+            }
+            continue;
+        }
+        let event = tokio::select! {
+            biased;
+            event = ping.wait_pong_event() => event,
+            result = write.as_mut() => return Some(result),
+        };
+        match event {
+            PingEvent::PongDeadline => {
+                let deadline_at = ping.pong_deadline().unwrap_or_else(Instant::now);
+                let resolution = resolve_active_ping_probe(probe_state, deadline_at, true)
+                    .unwrap_or(PingProbeResolution::TimedOut);
+                if !Box::pin(apply_ping_resolution(
+                    resolution,
+                    ping,
+                    player_id,
+                    server,
+                    close_signal,
+                ))
+                .await
+                {
+                    return None;
+                }
+            }
+            PingEvent::ProbeChanged(Ok(())) => {}
+            PingEvent::ProbeChanged(Err(_)) => return None,
+            PingEvent::Tick => {}
+        }
+    }
+}
+
+async fn write_live_with_pong(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    batcher: &mut MessageBatcher,
+    rx: &mut OutboundReceiver,
+    message: outbound_queue::QueuedOutbound,
+    effective_player_id: &Arc<RwLock<PlayerId>>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+    probe_state: &lite_watch::Sender<PingProbeState>,
+    max_sojourn: Duration,
+    ping: &mut Option<Box<PingLoop>>,
+) -> Option<Result<(), QueueWriteError>> {
+    if let Some(active_ping) = ping
+        .as_mut()
+        .filter(|loop_state| loop_state.pong_sleep.is_some())
+    {
+        write_with_pong_watch(
+            Box::pin(write_live_selection(
+                sender,
+                batcher,
+                rx,
+                message,
+                effective_player_id,
+                server,
+                close_signal,
+                probe_state,
+                max_sojourn,
+            )),
+            active_ping,
+            probe_state,
+            effective_player_id,
+            server,
+            close_signal,
+        )
+        .await
+    } else {
+        Some(
+            write_live_selection(
+                sender,
+                batcher,
+                rx,
+                message,
+                effective_player_id,
+                server,
+                close_signal,
+                probe_state,
+                max_sojourn,
+            )
+            .await,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_idle_report_with_pong(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    rx: &OutboundReceiver,
+    player_id: &PlayerId,
+    effective_player_id: &Arc<RwLock<PlayerId>>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+    probe_state: &lite_watch::Sender<PingProbeState>,
+    max_sojourn: Duration,
+    ping: &mut Option<Box<PingLoop>>,
+) -> Option<Result<bool, QueueWriteError>> {
+    if let Some(active_ping) = ping
+        .as_mut()
+        .filter(|loop_state| loop_state.pong_sleep.is_some())
+    {
+        write_with_pong_watch(
+            Box::pin(write_idle_unsupported_report(
+                sender,
+                rx,
+                player_id,
+                server,
+                close_signal,
+                max_sojourn,
+            )),
+            active_ping,
+            probe_state,
+            effective_player_id,
+            server,
+            close_signal,
+        )
+        .await
+    } else {
+        Some(
+            write_idle_unsupported_report(sender, rx, player_id, server, close_signal, max_sojourn)
+                .await,
+        )
+    }
+}
+
+async fn run_ping_tick(
+    sender: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, Message>,
+    ping: &mut PingLoop,
+    probe_state: &lite_watch::Sender<PingProbeState>,
+    server: &Arc<EnhancedGameServer>,
+    close_signal: &ConnectionCloseSignal,
+) -> bool {
+    let interval_secs = server.config().websocket_config.server_ping_interval_secs;
+    ping.advance_tick(interval_secs);
+    let current_state = *ping.probe_states.borrow_and_update();
+    if current_state.inbound_processing || current_state.inbound_generation != ping.consumed_inbound
+    {
+        ping.consumed_inbound = current_state.inbound_generation;
+        ping.consumed_outbound = current_state.outbound_generation;
+        server
+            .metrics()
+            .increment_websocket_ping_probes_skipped_activity();
+        return true;
+    }
+
+    let write_started_at = Instant::now();
+    let nonce = random_ping_nonce();
+    if let Err(inbound_generation) =
+        begin_ping_probe(probe_state, ping.consumed_inbound, nonce, write_started_at)
+    {
+        clear_ping_probe(probe_state, nonce);
+        ping.consumed_inbound = inbound_generation;
+        ping.consumed_outbound = probe_state.borrow().outbound_generation;
+        ping.probe_states.borrow_and_update();
+        server
+            .metrics()
+            .increment_websocket_ping_probes_skipped_activity();
+        return true;
+    }
+
+    let outbound_advanced = probe_state.borrow().outbound_generation != ping.consumed_outbound;
+    let max_sojourn = Duration::from_millis(server.config().websocket_config.max_sojourn_ms);
+    let (ping_write_timeout, ping_write_timeout_reason) = ping_write_timeout_policy(
+        outbound_advanced,
+        max_sojourn,
+        Duration::from_millis(server.config().websocket_config.slow_consumer_timeout_ms),
+    );
+    let payload = nonce.to_be_bytes().to_vec().into();
+    match complete_ping_write(
+        write_started_at,
+        ping_write_timeout,
+        ping_write_timeout_reason,
+        sender.send(Message::Ping(payload)),
+        probe_state,
+        nonce,
+        close_signal,
+        server,
+    )
+    .await
+    {
+        Ok(timing) => {
+            if timing.outbound_generation != ping.consumed_outbound {
+                clear_ping_probe(probe_state, nonce);
+                ping.consumed_outbound = timing.outbound_generation;
+                ping.probe_states.borrow_and_update();
+                server
+                    .metrics()
+                    .increment_websocket_ping_probes_cancelled_activity();
+                return true;
+            }
+            let pong_timeout =
+                Duration::from_secs(server.config().websocket_config.pong_timeout_secs);
+            ping.pong_sleep = Some(Box::pin(tokio::time::sleep_until(checked_deadline(
+                timing.completed_at,
+                pong_timeout,
+            ))));
+            true
+        }
+        Err(PingWriteFailure::Socket(err)) => {
+            tracing::debug!(error = %err, "Failed to write WebSocket Ping");
+            false
+        }
+        Err(PingWriteFailure::DeadlineElapsed) => {
+            tracing::info!(
+                timeout_secs = ping_write_timeout.as_secs(),
+                ?ping_write_timeout_reason,
+                "WebSocket Ping write timed out - closing connection"
+            );
+            false
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -677,9 +1045,9 @@ fn begin_ping_probe(
     result
 }
 
-/// Whether a probe-state update must wake the ping task (#1941).
+/// Whether a probe-state update must wake the writer's Ping wait (#1941).
 ///
-/// The ping task reads the state on each tick, and waits for a change only
+/// The writer reads the state on each tick, and waits for a change only
 /// while a probe is active. Without an active probe, `resolve_ping_probe`
 /// gives `None` whatever else changed, so the update is silent: `borrow`
 /// still sees it, but the channel skips its wakeup, which locks the wait list
@@ -1519,7 +1887,7 @@ struct SocketSupervisorState {
     lifecycle: Option<Arc<ClientLifecycle>>,
     close_signal: Option<ConnectionCloseSignal>,
     socket_tasks: [Option<ChildHandle>; 2],
-    background_tasks: [Option<ChildHandle>; 2],
+    stats_task: Option<ChildHandle>,
 }
 
 async fn wait_socket_child(task: &mut Option<ChildHandle>) -> Result<(), ChildError> {
@@ -1604,7 +1972,7 @@ async fn handle_socket_owned(args: Box<SocketArgs>, socket_task: SocketTaskGuard
     for task in supervision
         .socket_tasks
         .into_iter()
-        .chain(supervision.background_tasks)
+        .chain(std::iter::once(supervision.stats_task))
         .flatten()
     {
         if let Err(error) = task.await {
@@ -1695,19 +2063,12 @@ async fn handle_socket_supervised(
     supervision.close_signal = Some(close_signal.clone());
     let mut send_task_close = close_listener.clone();
     let stats_task_close = close_listener.clone();
-    let ping_task_close = close_listener.clone();
     let mut receive_task_close = close_listener;
 
-    // Socket-internal ping commands are deliberately separate from both
-    // application delivery lanes. At most one probe is outstanding, so one
-    // slot is sufficient and cannot accumulate stale probes. A one-slot
-    // mailbox holds about 1.8 KB less per connection than a tokio channel in
-    // a local heap profile (#2019).
-    let (ping_command_tx, mut ping_command_rx) = ping_mailbox::<ServerPingCommand>();
-    // One coalescing O(1) state connects ticker, writer, and reader. It records
-    // inbound activity before application handling can block, and retains only
-    // the first evidence for the single active probe.
-    let (ping_probe_state_tx, ping_probe_state_rx) = lite_watch::channel(PingProbeState::default());
+    // One coalescing O(1) state connects the writer's Ping schedule and the
+    // reader. It records inbound activity before application handling can
+    // block, and retains only the first evidence for the single active probe.
+    let (ping_probe_state_tx, _) = lite_watch::channel(PingProbeState::default());
     let ping_probe_state_for_send = ping_probe_state_tx.clone();
     let server_ping_interval_secs = server.config().websocket_config.server_ping_interval_secs;
     let ping_probe_state_for_receive =
@@ -1926,197 +2287,6 @@ async fn handle_socket_supervised(
 
     let effective_player_id = Arc::new(RwLock::new(player_id));
 
-    if server_ping_interval_secs > 0 {
-        let ping_commands = ping_command_tx.clone();
-        let ping_close_signal = close_signal.clone();
-        let mut ping_task_close = ping_task_close;
-        let mut probe_states = ping_probe_state_rx;
-        let probe_state_updates = ping_probe_state_tx.clone();
-        let server_for_ping = server.clone();
-        let effective_player_id_for_ping = Arc::clone(&effective_player_id);
-        // Made before the task starts, so the task does not also keep the
-        // interval's setting for the connection's life (#2019).
-        let mut ticker = crate::deadline::interval(Duration::from_secs(server_ping_interval_secs));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let ping_future = async move {
-            let initial_state = *probe_states.borrow();
-            let mut consumed_generation = initial_state.inbound_generation;
-            let mut consumed_outbound_generation = initial_state.outbound_generation;
-            // Start probing one full interval after this task first runs. The
-            // supervisor made the ticker, and this task can first run late.
-            ticker.restart();
-            loop {
-                tokio::select! {
-                    reason = ping_task_close.closed() => {
-                        tracing::debug!(?reason, "Connection closing; ending WebSocket ping probes");
-                        break;
-                    }
-                    _ = ticker.tick() => {}
-                }
-
-                let current_state = *probe_states.borrow_and_update();
-                let observed_generation = current_state.inbound_generation;
-                let observed_outbound_generation = current_state.outbound_generation;
-                if current_state.inbound_processing || observed_generation != consumed_generation {
-                    consumed_generation = observed_generation;
-                    consumed_outbound_generation = observed_outbound_generation;
-                    server_for_ping
-                        .metrics()
-                        .increment_websocket_ping_probes_skipped_activity();
-                    continue;
-                }
-
-                // Boxed: a probe runs about once per interval, so the task does
-                // not reserve the probe's state while it waits for the next tick
-                // (#2019).
-                let step = Box::pin(async {
-                    let nonce = random_ping_nonce();
-                    let (write_outcome_tx, write_outcome_rx) = oneshot::channel();
-                    let command = ServerPingCommand {
-                        nonce,
-                        baseline_generation: consumed_generation,
-                        baseline_outbound_generation: consumed_outbound_generation,
-                        write_outcome: write_outcome_tx,
-                    };
-                    tokio::select! {
-                        reason = ping_task_close.closed() => {
-                            tracing::debug!(?reason, "Connection closing before WebSocket Ping write");
-                            return ControlFlow::Break(());
-                        }
-                        result = ping_commands.send(command) => {
-                            if result.is_err() {
-                                return ControlFlow::Break(());
-                            }
-                        }
-                    }
-                    let write_outcome = tokio::select! {
-                        reason = ping_task_close.closed() => {
-                            tracing::debug!(?reason, "Connection closing during WebSocket Ping write");
-                            return ControlFlow::Break(());
-                        }
-                        result = write_outcome_rx => {
-                            let Ok(write_outcome) = result else {
-                                return ControlFlow::Break(());
-                            };
-                            write_outcome
-                        }
-                    };
-                    let write_timing = match write_outcome {
-                        PingWriteOutcome::Written(timing) => timing,
-                        PingWriteOutcome::SkippedActivity {
-                            inbound_generation,
-                            outbound_generation,
-                        } => {
-                            consumed_generation = inbound_generation;
-                            consumed_outbound_generation = outbound_generation;
-                            probe_states.borrow_and_update();
-                            server_for_ping
-                                .metrics()
-                                .increment_websocket_ping_probes_skipped_activity();
-                            return ControlFlow::Continue(());
-                        }
-                    };
-                    if write_timing.outbound_generation != consumed_outbound_generation {
-                        // The Ping was still written so a read-only client can
-                        // return an automatic Pong and refresh the independent
-                        // inbound-activity reaper. Do not enforce this particular
-                        // Pong deadline: application output completed since the
-                        // previous probe boundary and may still be ahead of the
-                        // Ping on a constrained connection.
-                        clear_ping_probe(&probe_state_updates, nonce);
-                        consumed_outbound_generation = write_timing.outbound_generation;
-                        probe_states.borrow_and_update();
-                        server_for_ping
-                            .metrics()
-                            .increment_websocket_ping_probes_cancelled_activity();
-                        return ControlFlow::Continue(());
-                    }
-
-                    // Read here, not kept in the task's state: only a probe
-                    // uses it (#2019).
-                    let pong_timeout = Duration::from_secs(
-                        server_for_ping.config().websocket_config.pong_timeout_secs,
-                    );
-                    let deadline_at = checked_deadline(write_timing.completed_at, pong_timeout);
-                    let deadline = tokio::time::sleep_until(deadline_at);
-                    tokio::pin!(deadline);
-                    let resolution = loop {
-                        if let Some(resolution) =
-                            resolve_ping_probe(&probe_state_updates, nonce, deadline_at, false)
-                        {
-                            break resolution;
-                        }
-                        tokio::select! {
-                            reason = ping_task_close.closed() => {
-                                tracing::debug!(?reason, "Connection closing while awaiting WebSocket Pong");
-                                return ControlFlow::Break(());
-                            }
-                            changed = probe_states.changed() => {
-                                if changed.is_err() {
-                                    return ControlFlow::Break(());
-                                }
-                            }
-                            () = &mut deadline => {
-                                break resolve_ping_probe(
-                                    &probe_state_updates,
-                                    nonce,
-                                    deadline_at,
-                                    true,
-                                )
-                                .unwrap_or(PingProbeResolution::TimedOut);
-                            }
-                        }
-                    };
-                    match resolution {
-                        PingProbeResolution::MatchingPong(rtt) => {
-                            server_for_ping
-                                .metrics()
-                                .record_websocket_ping_rtt(rtt)
-                                .await;
-                        }
-                        PingProbeResolution::InboundActivity { generation } => {
-                            consumed_generation = generation;
-                            server_for_ping
-                                .metrics()
-                                .increment_websocket_ping_probes_cancelled_activity();
-                        }
-                        PingProbeResolution::OutboundActivity { generation } => {
-                            consumed_outbound_generation = generation;
-                            server_for_ping
-                                .metrics()
-                                .increment_websocket_ping_probes_cancelled_activity();
-                        }
-                        PingProbeResolution::TimedOut => {
-                            if ping_close_signal.request_close(CloseReason::ActivityTimeout) {
-                                let current_player_id = *effective_player_id_for_ping.read().await;
-                                tracing::info!(
-                                    %current_player_id,
-                                    timeout_secs = pong_timeout.as_secs(),
-                                    "WebSocket Pong timeout - closing connection"
-                                );
-                                server_for_ping
-                                    .metrics()
-                                    .increment_websocket_ping_timeouts();
-                            }
-                            return ControlFlow::Break(());
-                        }
-                    }
-                    ControlFlow::Continue(())
-                })
-                .await;
-                if step.is_break() {
-                    break;
-                }
-            }
-        };
-        #[cfg(all(test, signal_fish_repository_tests))]
-        record_long_lived_task_future(request_id.clone(), LongLivedTask::Ping, &ping_future);
-        supervision.background_tasks[0] = Some(children.spawn(Child::Ping, ping_future));
-    } else {
-        drop(ping_task_close);
-        drop(ping_probe_state_rx);
-    }
-
     // Periodic per-connection RelayStats emission (protocol v3, opt-in via
     // `websocket.delivery_stats_interval_secs`; default 0 = disabled, so no
     // task is spawned at all). The v3 gate is enforced at EMISSION on every
@@ -2133,7 +2303,7 @@ async fn handle_socket_supervised(
         let effective_player_id_for_stats = Arc::clone(&effective_player_id);
         let protocol_handshake_complete_for_stats = Arc::clone(&protocol_handshake_complete);
         let mut stats_task_close = stats_task_close;
-        supervision.background_tasks[1] = Some(children.spawn(Child::Stats, async move {
+        supervision.stats_task = Some(children.spawn(Child::Stats, async move {
             let mut ticker =
                 crate::deadline::interval(Duration::from_secs(delivery_stats_interval_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2225,6 +2395,10 @@ async fn handle_socket_supervised(
             config.websocket_config.batch_size,
             config.websocket_config.batch_interval_ms,
         );
+        let mut ping = PingLoop::start(
+            &ping_probe_state_for_send,
+            config.websocket_config.server_ping_interval_secs,
+        );
 
         // The write loop runs INSIDE this select so a close request interrupts
         // it at ANY await point — including a socket write wedged against a
@@ -2259,91 +2433,41 @@ async fn handle_socket_supervised(
                             pause.reached.notify_one();
                             pause.release.notified().await;
                         }
-                        // Read outside the `select!`: the arm below only needs the
-                        // deadline value, and borrowing `rx` inside the select would
+                        // Resolve a probe that activity already satisfied before
+                        // this iteration waits for the next writer event.
+                        if let Some(active_ping) = ping.as_mut() {
+                            if let Some(deadline_at) = active_ping.pong_deadline() {
+                                if let Some(resolution) = resolve_active_ping_probe(
+                                    &ping_probe_state_for_send,
+                                    deadline_at,
+                                    false,
+                                ) {
+                                    if !Box::pin(apply_ping_resolution(
+                                        resolution,
+                                        active_ping,
+                                        &effective_player_id_for_send,
+                                        &server_clone,
+                                        &send_task_close_signal,
+                                    ))
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // Read outside the `select!`: the deadline arm only needs
+                        // the value, and borrowing `rx` inside the select would
                         // conflict with the `&mut` receive arm.
                         let pending_flush_deadline = rx.pending_unsupported_flush_deadline();
-                        let received = tokio::select! {
+                        let event = tokio::select! {
                             biased;
-                            command = ping_command_rx.recv() => {
-                                let Some(command) = command else {
-                                    break;
-                                };
-                                let write_started_at = Instant::now();
-                                let probe = begin_ping_probe(
-                                    &ping_probe_state_for_send,
-                                    command.baseline_generation,
-                                    command.nonce,
-                                    write_started_at,
-                                );
-                                if let Err(inbound_generation) = probe {
-                                    clear_ping_probe(&ping_probe_state_for_send, command.nonce);
-                                    let _ = command.write_outcome.send(
-                                        PingWriteOutcome::SkippedActivity {
-                                            inbound_generation,
-                                            outbound_generation: ping_probe_state_for_send
-                                                .borrow()
-                                                .outbound_generation,
-                                        }
-                                    );
-                                    continue;
+                            event = async {
+                                match ping.as_mut() {
+                                    Some(active_ping) => active_ping.wait_event().await,
+                                    None => std::future::pending().await,
                                 }
-                                let outbound_advanced = ping_probe_state_for_send
-                                    .borrow()
-                                    .outbound_generation
-                                    != command.baseline_outbound_generation;
-                                let (ping_write_timeout, ping_write_timeout_reason) =
-                                    ping_write_timeout_policy(
-                                        outbound_advanced,
-                                        max_sojourn,
-                                        // Read here, not kept in the task's
-                                        // state: only a Ping write uses it
-                                        // (#2019).
-                                        Duration::from_millis(
-                                            server_clone
-                                                .config()
-                                                .websocket_config
-                                                .slow_consumer_timeout_ms,
-                                        ),
-                                    );
-                                let payload = command.nonce.to_be_bytes().to_vec().into();
-                                // Boxed: a Ping write runs about once per interval, so
-                                // the writer does not reserve its state while it waits
-                                // (#2019).
-                                match Box::pin(complete_ping_write(
-                                    write_started_at,
-                                    ping_write_timeout,
-                                    ping_write_timeout_reason,
-                                    sender.send(Message::Ping(payload)),
-                                    &ping_probe_state_for_send,
-                                    command.nonce,
-                                    &send_task_close_signal,
-                                    &server_clone,
-                                ))
-                                .await
-                                {
-                                    Ok(timing) => {
-                                        let _ = command.write_outcome.send(
-                                            PingWriteOutcome::Written(timing)
-                                        );
-                                        continue;
-                                    }
-                                    Err(PingWriteFailure::Socket(err)) => {
-                                        tracing::debug!(
-                                            error = %err,
-                                            "Failed to write WebSocket Ping"
-                                        );
-                                    }
-                                    Err(PingWriteFailure::DeadlineElapsed) => {
-                                        tracing::info!(
-                                            timeout_secs = ping_write_timeout.as_secs(),
-                                            ?ping_write_timeout_reason,
-                                            "WebSocket Ping write timed out - closing connection"
-                                        );
-                                    }
-                                }
-                                break;
-                            }
+                            } => WriteLoopEvent::Ping(event),
                             // An idle recipient must still learn about coalesced
                             // omissions within a bounded time: without this the last
                             // range of a burst would wait for the next omission or
@@ -2359,32 +2483,7 @@ async fn handle_socket_supervised(
                                     }
                                     None => std::future::pending().await,
                                 }
-                            } => {
-                                let current_player_id =
-                                    *effective_player_id_for_send.read().await;
-                                // Boxed: an idle connection's task must not
-                                // reserve this write's state (#2019).
-                                match Box::pin(write_idle_unsupported_report(
-                                    &mut sender,
-                                    &rx,
-                                    &current_player_id,
-                                    &server_clone,
-                                    &send_task_close_signal,
-                                    max_sojourn,
-                                ))
-                                .await
-                                {
-                                    Ok(true) => {
-                                        record_outbound_probe_activity(
-                                            &ping_probe_state_for_send,
-                                            Instant::now(),
-                                        );
-                                    }
-                                    Ok(false) => {}
-                                    Err(_) => break,
-                                }
-                                continue;
-                            }
+                            } => WriteLoopEvent::PendingReportDeadline,
                             received = async {
                                 if batching_enabled {
                                     // Boxed: batching is off by default, and its
@@ -2403,40 +2502,126 @@ async fn handle_socket_supervised(
                                 } else {
                                     rx.recv().await
                                 }
-                            } => received,
+                            } => WriteLoopEvent::Received(received),
                         };
-                        match received {
-                            Ok(Some(message)) => {
-                                // Boxed: the write path's state is several
-                                // KiB, and an idle connection's task would
-                                // otherwise reserve it while it waits (#2019).
-                                if Box::pin(write_live_selection(
+                        match event {
+                            WriteLoopEvent::Ping(event) => {
+                                match event {
+                                    PingEvent::Tick => {
+                                        let Some(active_ping) = ping.as_mut() else {
+                                            continue;
+                                        };
+                                        // Boxed: a Ping write runs about once per
+                                        // interval, so the writer does not reserve its
+                                        // state while it waits (#2019).
+                                        if !Box::pin(run_ping_tick(
+                                            &mut sender,
+                                            active_ping,
+                                            &ping_probe_state_for_send,
+                                            &server_clone,
+                                            &send_task_close_signal,
+                                        ))
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    PingEvent::ProbeChanged(Ok(())) => {}
+                                    PingEvent::ProbeChanged(Err(_)) => break,
+                                    PingEvent::PongDeadline => {
+                                        let Some(active_ping) = ping.as_mut() else {
+                                            continue;
+                                        };
+                                        let now = Instant::now();
+                                        let deadline_at = active_ping.pong_deadline().unwrap_or(now);
+                                        let resolution = resolve_active_ping_probe(
+                                            &ping_probe_state_for_send,
+                                            deadline_at,
+                                            true,
+                                        )
+                                        .unwrap_or(PingProbeResolution::TimedOut);
+                                        if !Box::pin(apply_ping_resolution(
+                                            resolution,
+                                            active_ping,
+                                            &effective_player_id_for_send,
+                                            &server_clone,
+                                            &send_task_close_signal,
+                                        ))
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            WriteLoopEvent::PendingReportDeadline => {
+                                let current_player_id =
+                                    *effective_player_id_for_send.read().await;
+                                // Boxed: an idle connection's task must not
+                                // reserve this write's state (#2019).
+                                match Box::pin(write_idle_report_with_pong(
                                     &mut sender,
-                                    &mut batcher,
-                                    &mut rx,
-                                    message,
+                                    &rx,
+                                    &current_player_id,
                                     &effective_player_id_for_send,
                                     &server_clone,
                                     &send_task_close_signal,
                                     &ping_probe_state_for_send,
                                     max_sojourn,
+                                    &mut ping,
                                 ))
                                 .await
-                                .is_err()
                                 {
+                                    Some(Ok(true)) => {
+                                        record_outbound_probe_activity(
+                                            &ping_probe_state_for_send,
+                                            Instant::now(),
+                                        );
+                                    }
+                                    Some(Ok(false)) => {}
+                                    Some(Err(_)) | None => break,
+                                }
+                                continue;
+                            }
+                            WriteLoopEvent::Received(received) => match received {
+                                Ok(Some(message)) => {
+                                    // Boxed: the write path's state is several
+                                    // KiB, and an idle connection's task would
+                                    // otherwise reserve it while it waits (#2019).
+                                    match Box::pin(write_live_with_pong(
+                                        &mut sender,
+                                        &mut batcher,
+                                        &mut rx,
+                                        message,
+                                        &effective_player_id_for_send,
+                                        &server_clone,
+                                        &send_task_close_signal,
+                                        &ping_probe_state_for_send,
+                                        max_sojourn,
+                                        &mut ping,
+                                    ))
+                                    .await
+                                    {
+                                        Some(Ok(())) => {}
+                                        Some(Err(_)) | None => break,
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(TryReceiveError::AccountabilityFailed) => {
+                                    if send_task_close_signal
+                                        .request_close(CloseReason::SlowConsumer)
+                                    {
+                                        server_clone
+                                            .metrics()
+                                            .increment_websocket_slow_consumer_disconnects();
+                                    }
                                     break;
                                 }
-                            }
-                            Ok(None) => break,
-                            Err(TryReceiveError::AccountabilityFailed) => {
-                                if send_task_close_signal.request_close(CloseReason::SlowConsumer) {
-                                    server_clone
-                                        .metrics()
-                                        .increment_websocket_slow_consumer_disconnects();
+                                Err(TryReceiveError::Empty | TryReceiveError::Disconnected) => {
+                                    break;
                                 }
-                                break;
-                            }
-                            Err(TryReceiveError::Empty | TryReceiveError::Disconnected) => break,
+                            },
                         }
                     }
                 }),
@@ -3604,24 +3789,22 @@ async fn handle_socket_supervised(
             SocketFailureKind::SupervisorBeforeTasks => unreachable!("early injection already ran"),
             SocketFailureKind::ReaderAbort => &supervision.socket_tasks[1],
             SocketFailureKind::WriterAbort => &supervision.socket_tasks[0],
-            SocketFailureKind::PingAbort => &supervision.background_tasks[0],
-            SocketFailureKind::StatsAbort => &supervision.background_tasks[1],
+            SocketFailureKind::StatsAbort => &supervision.stats_task,
         };
         task.as_ref().expect("injected child is enabled").abort();
     }
 
     enum CompletedSocketTask {
         Socket(usize),
-        Background(usize),
+        Background,
     }
 
     let [send_task, receive_task] = &mut supervision.socket_tasks;
-    let [ping_task, stats_task] = &mut supervision.background_tasks;
+    let stats_task = &mut supervision.stats_task;
     let (completed_socket_task, task_result) = tokio::select! {
         result = wait_socket_child(send_task) => (CompletedSocketTask::Socket(0), result),
         result = wait_socket_child(receive_task) => (CompletedSocketTask::Socket(1), result),
-        result = wait_socket_child(ping_task) => (CompletedSocketTask::Background(0), result),
-        result = wait_socket_child(stats_task) => (CompletedSocketTask::Background(1), result),
+        result = wait_socket_child(stats_task) => (CompletedSocketTask::Background, result),
     };
     // Remove the completed handle before diagnostics or cleanup can unwind.
     // A completed JoinHandle cannot be polled a second time.
@@ -3632,19 +3815,12 @@ async fn handle_socket_supervised(
                 .get_mut(index)
                 .and_then(Option::take),
         ),
-        CompletedSocketTask::Background(index) => {
-            drop(
-                supervision
-                    .background_tasks
-                    .get_mut(index)
-                    .and_then(Option::take),
-            );
-        }
+        CompletedSocketTask::Background => drop(supervision.stats_task.take()),
     }
     // A failed socket half cannot signal its own close. An exited watcher
     // also ends the connection. Wake the surviving tasks before ordered room
     // cleanup can wait on the lifecycle gate.
-    if task_result.is_err() || matches!(completed_socket_task, CompletedSocketTask::Background(_)) {
+    if task_result.is_err() || matches!(completed_socket_task, CompletedSocketTask::Background) {
         close_signal.request_close(CloseReason::Unregistered);
     }
     let current_player_id = *effective_player_id.read().await;
