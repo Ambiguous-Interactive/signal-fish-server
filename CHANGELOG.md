@@ -54,63 +54,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The experimental `tls-aws-lc-rs` Cargo feature compiles in the rustls aws-lc-rs crypto provider, and the new
-  `security.transport.tls.crypto_provider` setting (`ring` by default, or `aws-lc-rs`) selects the provider at startup. With `aws-lc-rs`, the
-  server offers the same cipher suites and key exchange groups as with ring. A binary without the feature refuses `aws-lc-rs` at startup.
-  Release artifacts do not enable the feature (#2041).
+- Add the `tls-aws-lc-rs` feature and `security.transport.tls.crypto_provider` setting to choose `ring` or `aws-lc-rs`; release binaries omit it and refuse `aws-lc-rs` (#2041).
 
 ### Changed
 
-- **Breaking:** `protocol.enable_compact_game_data` now defaults to `true`: the #2049 window 15 measurement accepted compact frames by the #2014 rule. A client that does
-  not request `compact_game_data` sees no change, `protocol.enable_game_data_codecs` alone now passes startup, and the v3 startup check of `protocol.room_code_length`
-  against `security.max_outbound_message_size` reserves 26 more bytes (#2049).
-- **Breaking:** `protocol.enable_game_data_codecs` now defaults to `true`: #2051 windows 17 and 18 accepted `zstd_stream` by the #2014 rule (2.3x the sustained G2 games on
-  a t4g.micro). A client that does not request `game_data_codecs` never gets a codec frame, and the SDKs send without a codec to a room that has such a member. A codec
-  frame sent before its sender sees such a member join does not reach that member (see "Game-data codecs" in `docs/protocol.md`). When no source sets the switch, it takes
-  the value of `protocol.enable_compact_game_data`, so a config that turns compact off turns codecs off too and still starts. The v3 startup check of
-  `protocol.room_code_length` against `security.max_outbound_message_size` reserves 59 more bytes for the codec profile. Library code that builds a `ProtocolConfig` with
-  `enable_compact_game_data: false` must also set `enable_game_data_codecs: false`, or startup refuses it (#2051).
-- Docs recommend SDK per-tick game-data batching for games that can let a message wait until the end of the tick: in #2050, a benchmark that replayed captured browser play,
-  it cut the bytes that the server sends per room by 41% to 53% and doubled the sustained G32 games on a t4g.micro. `docs/development/games-per-server.md` has the results.
-  Batching stays a client setting, off by default (#2050).
-- A new docs page, `docs/concepts/choosing-a-topology.md`, recommends mesh sessions for rooms of 2 to 8 players and host sessions for larger
-  rooms. It gives the client upload of a mesh, the server saving of a direct room (a model from #2052), and the trade-offs: each player learns
-  the other players' IP addresses, and direct traffic passes no server rate limits or size caps (#2098).
-- `docs/deployment.md` now gives the measured memory per connection and connection ceiling on a t4g.micro (cap `security.max_connections` at about
-  12,000 there with this release, and about 7,000 with v0.16.3 and earlier), and an ENA interrupt moderation setting that gave a t4g.micro 33%
-  more 2-player rooms in a replay of captured browser play with `zstd_stream` (#2040, #2084). It also says that reconnection records, about 5.5 KB
-  for each disconnect within `server.reconnection_window`, add to the server's memory beyond the connection cap (#2019).
-- Each connection holds less memory (#2019). On a t4g.micro, the first change below and a 4 KiB read buffer cut the RSS of each added open
-  connection from about 84 KB to about 36 KB, and the host held 6,640 near-idle 2-player rooms instead of 3,750 (#2014 window 22). In a local
-  heap profile of 2,000 open connections, the later changes cut an idle connection from 39.8 KB (the code after the first change, with a 4 KiB
-  read buffer) to 19.5 KB.
-  - The send task no longer holds nested copies of the write it bounds. The writes, their deadlines and their close reasons are unchanged.
-  - The WebSocket read buffer starts at 1 KiB instead of 16 KiB, and the server zero-fills at most 1 KiB before each read. A larger frame
-    still arrives whole: the buffer grows to fit it.
-  - axum's upgrade task ends when it starts the connection's supervisor. The connection's tasks box their large but brief or rare steps,
-    so a waiting connection does not reserve their state, and each task fits in a smaller tokio cell.
-  - The Ping ticker hands each probe to the writer through a one-slot mailbox, and the close signal and probe state use a watch channel
-    with one wait list. The probes, their deadlines and the close reasons are unchanged, and the first probe still waits one full interval
-    after the Ping task starts.
-  - A queued row is 112 bytes instead of 208, and a queue lane of control replies or generation barriers gives back its capacity when it
-    drains.
-  - A closing connection frees its TLS and WebSocket buffers, its queue and its staging batch when the socket's own close steps end, not
-    after its room cleanup. Reconnection records are boxed, so a mass disconnect does not allocate one large new table for them. In a
-    local run where 6,000 connections closed at once, the server's highest RSS fell from 25.3 KiB to 21.6 KiB per connection.
-  - In a local replay of captured browser play, server CPU fell about 3.6% with the watch channel, about 1.5% with the smaller rows and
-    about 2% with the smaller players (next entry). A boxed step, each Ping probe, each delivery report and a lane's first burst of two
-    rows make one more short-lived allocation.
-- **Breaking:** `PlayerInfo::connection_info` (self-declared peer metadata, used only by peer-to-peer games) is boxed, so each stored player
-  is 136 bytes instead of 208, and a copy of a player with peer metadata makes one more allocation. The JSON wire format is unchanged. Rust
-  code that builds a `PlayerInfo` now wraps the value in a `Box` (#2019).
-- The built-in TLS listener holds no TLS buffer while a connection waits: it drives rustls's unbuffered API and frees each buffer when a read
-  or a write drains it, where tokio-rustls kept a 4 KiB read buffer for each connection's whole life. Measured alone against the same 39.8 KB
-  baseline, it cut a connection to 35.5 KB in that heap profile, and server CPU in a local replay of captured browser play was the same. The
-  output buffer for a slow client stays under 256 KiB, and the bytes on the wire do not change. Set the new
-  `security.transport.tls.lean_buffers` setting (`true` by default) to `false` to use tokio-rustls's buffered stream. `TlsServerConfig` has
-  the new `lean_buffers` field, and `BuiltInTlsAcceptor` is the listener's acceptor (#2019).
-- **Breaking:** `TlsServerConfig` has two new public fields, `crypto_provider` (#2041) and `lean_buffers` (#2019). Rust code that builds it
-  with a struct literal must set them or end with `..Default::default()`.
+- **Breaking:** Default `protocol.enable_compact_game_data` to `true` and reserve 26 more bytes for the v3 room-code check; clients that do not request it see no change (#2049).
+- **Breaking:** Enable game-data codecs by default; unrequested codecs send no frames, unset codecs follow compact data, and configs with compact off need codecs off (#2051).
+- Recommend per-tick game-data batching in `docs/development/games-per-server.md`; it is off by default and cut server bytes per room by 41% to 53% and doubled G32 games (#2050).
+- Add `docs/concepts/choosing-a-topology.md` for mesh at 2 to 8 players and host at larger rooms, with upload, saving, IP exposure, and direct-traffic trade-offs (#2098).
+- Update `docs/deployment.md` with the t4g.micro cap (~12,000, from 7,000), 33% more 2-player rooms with ENA interrupt moderation, and reconnection memory (#2040, #2084, #2019).
+- Reduce connection memory to hold 6,640 near-idle 2-player rooms on a t4g.micro instead of 3,750, and cut an idle connection from 39.8 KB to 19.5 KB in a local profile (#2019).
+- **Breaking:** Box `PlayerInfo::connection_info`, cutting stored players to 136 bytes and leaving JSON unchanged; Rust code must wrap a `PlayerInfo` value in `Box` (#2019).
+- Free idle TLS buffers with the default `security.transport.tls.lean_buffers` setting, cutting a local idle connection from 39.8 KB to 35.5 KB with unchanged wire bytes (#2019).
+- **Breaking:** Add `crypto_provider` (#2041) and `lean_buffers` (#2019) fields to `TlsServerConfig`; Rust struct literals must set them or use `..Default::default()`.
 
 ## [0.16.3] - 2026-12-17
 
