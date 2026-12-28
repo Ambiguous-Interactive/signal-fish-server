@@ -380,6 +380,7 @@ def split_mapping_key(content: str) -> tuple[str, str] | None:
 
 
 def _split_flow_items_with_offsets(text: str) -> list[tuple[str, int]]:
+    text = strip_yaml_comment(text)
     parts: list[tuple[str, int]] = []
     stack: list[str] = []
     closing = {"]": "[", "}": "{"}
