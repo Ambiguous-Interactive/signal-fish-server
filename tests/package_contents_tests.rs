@@ -6,12 +6,16 @@ mod common;
 
 use common::repo_root;
 
-const PUBLISHED_CRATE_MAX_BYTES: u64 = 850_000;
+const PUBLISHED_CRATE_MAX_BYTES: u64 = 810_000;
 
-const REPOSITORY_ONLY_TEST_MODULES: [&str; 51] = [
+const REPOSITORY_ONLY_TEST_MODULES: [&str; 61] = [
     "src/auth/middleware_tests.rs",
+    "src/auth/rate_limiter_tests.rs",
     "src/config/loader_tests.rs",
+    "src/config/session_tests.rs",
+    "src/config/turn_tests.rs",
     "src/config/validation_tests.rs",
+    "src/config/websocket_tests.rs",
     "src/coordination/coordination_tests.rs",
     "src/coordination/outbound_queue_tests.rs",
     "src/coordination/room_authority_transfer_tests.rs",
@@ -23,9 +27,11 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 51] = [
     "src/database/room_code_tests.rs",
     "src/metrics_tests.rs",
     "src/protocol/binary_tests.rs",
+    "src/protocol/compact_tests.rs",
     "src/protocol/protocol_tests.rs",
     "src/protocol/raw_relay_tests.rs",
     "src/protocol/room_state_tests.rs",
+    "src/protocol/validation_tests.rs",
     "src/rate_limit_tests.rs",
     "src/reconnection_tests.rs",
     "src/security/connect_token_tests.rs",
@@ -44,6 +50,7 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 51] = [
     "src/server/reconnection_replay_tests.rs",
     "src/server/room_service_tests.rs",
     "src/server/session_policy_tests.rs",
+    "src/server/shutdown_tests.rs",
     "src/server/signaling_tests.rs",
     "src/server/spectator_service_tests.rs",
     "src/session_admission_tests.rs",
@@ -52,7 +59,9 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 51] = [
     "src/trace_validation_tests.rs",
     "src/websocket/batching_tests.rs",
     "src/websocket/connection_tests.rs",
+    "src/websocket/core_home_tests.rs",
     "src/websocket/core_rooms_tests.rs",
+    "src/websocket/handler_tests.rs",
     "src/websocket/metrics_tests.rs",
     "src/websocket/prometheus_tests.rs",
     "src/websocket/reconnect_partial_write_tests.rs",
@@ -60,6 +69,7 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 51] = [
     "src/websocket/routes_tests.rs",
     "src/websocket/sending_tests.rs",
     "src/websocket/token_binding_tests.rs",
+    "src/websocket/upgrade_rejection_log_tests.rs",
 ];
 
 #[test]
