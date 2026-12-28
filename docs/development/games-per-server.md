@@ -1469,7 +1469,7 @@ the same server with zero connections. Three runs per arm:
 | Candidate | 15,543.1; 15,533.5; 15,575.4 | 15,543.1 |
 
 The median fell by 977.0 bytes per connection (5.91%). The plain-TCP
-`idle_connection_footprint` test measures 11,683 to 10,567 bytes per
-connection (-1,116, -9.55%) and 3 tasks instead of 4. The existing capacity,
+`idle_connection_footprint` test measures 11,683 to 10,628 bytes per
+connection (-1,055, -9.03%) and 3 tasks instead of 4. The existing capacity,
 allocation, Callgrind, and exact-delivery gates are unchanged. This is a
 local heap result, not a new t4g.micro capacity sweep.

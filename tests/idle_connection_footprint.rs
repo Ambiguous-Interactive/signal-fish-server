@@ -28,7 +28,7 @@ const WARMUP_CONNECTIONS: usize = 16;
 const MEASURED_CONNECTIONS: usize = 64;
 /// The supervisor, the send task and the receive task.
 const TASKS_PER_CONNECTION: usize = 3;
-/// Heap bytes per idle connection over plain TCP. This test measures 10,567
+/// Heap bytes per idle connection over plain TCP. This test measures 10,628
 /// bytes locally: the maps grow in steps, and their shards depend on the CPU
 /// count. v0.16.3 held 77,059 bytes and five tasks; v0.18.0 held four tasks
 /// and about 11,683 bytes. The ceiling guards the 512-byte read buffer and the
