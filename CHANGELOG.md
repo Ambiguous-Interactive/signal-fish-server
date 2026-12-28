@@ -8,63 +8,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- The published crate no longer includes ten more inline test modules, which makes the crate download smaller (#2000).
-- The published crate no longer includes the next ten large inline test modules, which makes the crate download smaller (#2000).
-- The Ping schedule now shares the writer and the WebSocket read buffer starts at 512 B, which uses less idle memory (#636). Stalled writes still close at the Pong timeout.
+- The published crate no longer includes twenty more inline test modules, which makes the crate download smaller (#2000).
+- The Ping schedule now shares the writer and the WebSocket read buffer starts at 512 B, which uses less idle memory; stalled writes still close at the Pong timeout (#636).
 
 ### Fixed
 
-- Dashboard history now records configured `active_connections` and `rooms_created` fields in `/metrics`; before, it ignored them and could fall back to `active_rooms` (#2220).
+- Dashboard history now records configured `active_connections` and `rooms_created` fields instead of falling back to `active_rooms` (#2220).
 
 ## [0.18.0] - 2026-12-27
 
 ### Added
 
-- The new `server.core_runtimes` setting (`false` by default) starts one more thread for each CPU, and runs each room with at least `server.core_runtimes_min_connections`
-  connections (`3` by default) in one of them. In tests it gave 20% to 54% more 8-player rooms; it needs a Unix system and the new `core-runtimes` Cargo feature, which release
-  builds have (#2021).
+- The new `server.core_runtimes` setting (off by default) runs rooms on CPU threads and gave 20% to 54% more 8-player rooms; it needs Unix and the `core-runtimes` feature (#2021).
 
 ### Changed
 
-- **Breaking:** Three default limits now come from measured capacity: `security.max_connections` is 20,000 (was 10,000), `server.max_rooms_per_game` is 5,000 (was 1,000), and
-  `protocol.max_players_limit` is 128 (was 100). A config that keeps the default player limit now fails startup when 128 times `security.max_connection_info_bytes` is more
-  than `security.max_outbound_message_size` (#2024).
-- The deployment guide has measured room counts for v0.17.0 on two AWS hosts, and its memory figures now match v0.17.0: about 18 KiB per near-idle connection, and a
-  `security.max_connections` of about 20,000 on a t4g.micro instead of 12,000. It also tells operators to set the open-file limit above `security.max_connections` (#2024).
-- The published crate no longer includes standalone test source files, which makes the crate download smaller (#2194).
-- The published crate no longer includes six of the largest inline test modules, which makes the crate download smaller (#2000).
+- **Breaking:** Default connection, room-per-game, and player limits are now 20,000, 5,000, and 128; the default player limit may need a larger outbound message limit (#2024).
+- The deployment guide now has measured v0.17.0 room counts for two AWS hosts, updated memory figures, and open-file limit guidance (#2024).
+- The published crate no longer includes standalone test source files or six of the largest inline test modules, which makes the download smaller (#2000, #2194).
 
 ### Fixed
 
-- MessagePack game data with extra bytes after its first value is no longer converted to JSON. The server refuses the conversion with an `unsupported_format`
-  report, so JSON and MessagePack recipients in one room see the same data. Token-bound binary frames with trailing bytes are also refused (#2204).
-- JSON fallback from a binary MessagePack or JSON payload now refuses payloads deeper than 125 containers, including items hidden by duplicate JSON object members,
-  with an `unsupported_format` report. Before, the server could send a converted `GameData` frame that a JSON client rejects at its recursion limit (#2202).
-- The server now refuses a `GameData`, `Signal`, or custom `connection_info` payload that has an object key starting with `$serde_json::private::`, with an `INVALID_INPUT`
-  error. Before, a Rust client that turns on serde_json's `raw_value` feature could read the text of such a key as embedded JSON, and get a value that the sender did not send.
-  A MessagePack payload with such a key still reaches MessagePack recipients unchanged, and a JSON recipient gets an `unsupported_format` gap (#1960).
-- An application that embeds the server can now end the server's Tokio runtime while a room change is in progress, and the server's memory is freed. Before, a queued room event
-  could keep the whole server in memory until the process ended (#2149).
-- The built-in TLS listener now offers only X25519 and P-256 key exchange. With rustls 0.23.49 and later, a server that also offers P-384 makes each browser or OpenSSL client
-  use one more round trip and about 10 times the CPU to connect. A client that supports only P-384 needs a reverse proxy (#2155).
-- A client that joins, spectates, or reconnects while another player's connection is failing now sees that player in its room snapshot. Before, it could get a `PlayerLeft` for
-  a player that it never saw (#2163).
-- `StartGame`, `PromoteToMesh`, and the endpoint update of a running Direct host now also succeed when another player's connection ends at the same moment. Before, they could
-  fail with an error, although all players that stayed in the room were ready (#2165).
-- A room snapshot no longer has `game_data_codecs` and `game_data_format` for a client that did not negotiate codecs. Before, protocol v2 and v3 clients could get these
-  fields for a player that reconnected after its connection failed during a join (#2167).
-- Token-bound JSON and binary frames now verify their signature over the exact payload bytes. Before, a proof fingerprint could absorb a suffix of the payload in
-  non-fingerprint mode, so the server accepted a modified payload (#2169).
-- Compact JSON frames over the effective JSON payload cap, configured or `security.max_message_size`, are refused with `MESSAGE_TOO_LARGE` without relay or budget charge (#2170).
-- Refused oversized or invalid-class JSON game-data frames no longer refresh client or room activity, so a stream of refused frames cannot keep an idle connection or room alive (#2176).
-- Refused text client frames no longer refresh client or room activity, so invalid joins, signals, operations, or reconnects cannot keep an idle connection or room alive (#2177).
-- A failed reconnect now keeps the socket's earlier game-data epoch, so a later join cannot reuse an epoch and sequence number that peers already saw (#2172).
-- A repaired panicked join now includes both `epoch` and `seq` in the v3 `PlayerJoined` snapshot, so recipients can follow the joiner's relay tail (#2173).
-- A spectator join that races the shutdown drain now either finishes before the drain starts or returns `SERVER_DRAINING` with no baseline, route, or spectator row left behind (#2174).
-- A refused codec frame from a replaced socket no longer ends the reconnected player's codec stream, so the next valid stream frame still relays (#826).
-- Legacy `LeaveRoom` now answers `Error` with `NOT_IN_ROOM` when the connection is not in a room, and `STORAGE_ERROR` when the stored leave fails,
-  instead of sending no reply. The correlated form keeps its `OperationFailed` result (#2198).
-- `BanPlayer` on a disconnected seat keeps its reconnect token claimable: reconnect answers `BANNED` while banned, and `UnbanPlayer` inside the window restores the seat (#2199).
+- MessagePack game data and token-bound binary frames with trailing bytes are now refused with `unsupported_format` (#2204).
+- JSON fallback now refuses payloads deeper than 125 containers, including items hidden by duplicate JSON keys, with an `unsupported_format` report (#2202).
+- Reject `GameData`, `Signal`, and `connection_info` keys starting with `$serde_json::private::` (`INVALID_INPUT`) to prevent forged values in raw-value clients (#1960).
+- An embedded server can now stop its Tokio runtime during a room change and free its memory instead of keeping queued room events until exit (#2149).
+- The TLS listener now offers only X25519 and P-256 key exchange to avoid an extra round trip and 10 times more client CPU; P-384-only clients need a reverse proxy (#2155).
+- A client that joins, spectates, or reconnects while another player's connection fails now sees that player in its snapshot instead of a later `PlayerLeft` (#2163).
+- `StartGame`, `PromoteToMesh`, and a running Direct host's endpoint update now succeed when another player disconnects at the same moment (#2165).
+- A room snapshot no longer includes `game_data_codecs` and `game_data_format` for clients that did not negotiate codecs (#2167).
+- Token-bound JSON and binary frames now verify their signature over the exact payload bytes, so appended bytes no longer pass in non-fingerprint mode (#2169).
+- Compact JSON frames over the effective payload cap are refused with `MESSAGE_TOO_LARGE` without relay or budget charge (#2170).
+- Refused oversized or invalid-class JSON game-data frames no longer refresh client or room activity (#2176).
+- Refused text client frames no longer refresh client or room activity, so invalid frames cannot keep an idle connection or room alive (#2177).
+- A failed reconnect now keeps the socket's earlier game-data epoch so a later join cannot reuse an epoch and sequence number that peers saw (#2172).
+- A repaired panicked join now includes both `epoch` and `seq` in the v3 `PlayerJoined` snapshot (#2173).
+- A spectator join that races the shutdown drain now finishes before the drain or returns `SERVER_DRAINING` with no partial state left behind (#2174).
+- A refused codec frame from a replaced socket no longer ends the reconnected player's codec stream, so later valid frames still relay (#826).
+- Legacy `LeaveRoom` now answers `NOT_IN_ROOM` or `STORAGE_ERROR` instead of sending no reply; the correlated form keeps `OperationFailed` (#2198).
+- `BanPlayer` on a disconnected seat keeps its reconnect token claimable: reconnect returns `BANNED` while banned, and `UnbanPlayer` inside the window restores the seat (#2199).
 - Error descriptions for `SPECTATOR_NOT_ALLOWED`, `SPECTATOR_JOIN_FAILED`, and `AUTHORITY_NOT_SUPPORTED` now match the actual refusal causes (#2203).
 
 ## [0.17.0] - 2026-12-20

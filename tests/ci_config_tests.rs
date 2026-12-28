@@ -27877,6 +27877,49 @@ fn test_pre_commit_changelog_gate_blocks_src_changes_without_changelog_when_pwsh
         "the content pass verdict must be reported.\nstdout: {stdout}"
     );
 
+    // TRAP: a wrapped [Unreleased] entry fails the one-line layout rule
+    // (issue #2059).
+    write_file(
+        &dir.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n### Fixed\n\n- Fix the exhaustion close signal after a\n  reconnect identity swap (#697).\n",
+    );
+    assert!(git(&["add", "CHANGELOG.md"]).unwrap().status.success());
+
+    let output = run_hook().expect("pwsh run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "a wrapped [Unreleased] entry must fail the changelog content check.\nstdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("FAIL: Changelog content"),
+        "the failure must name the changelog content check.\nstdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("must stay on one line"),
+        "the failure must name the one-line layout rule.\nstdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("reconnect identity swap"),
+        "the failure must show the wrapped line.\nstdout: {stdout}"
+    );
+
+    // GREEN: the same entry joined onto one physical line passes.
+    write_file(
+        &dir.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n### Fixed\n\n- Fix the exhaustion close signal after a reconnect identity swap (#697).\n",
+    );
+    assert!(git(&["add", "CHANGELOG.md"]).unwrap().status.success());
+
+    let output = run_hook().expect("pwsh run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "a one-line [Unreleased] entry must pass the changelog content check.\n\
+         stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     // TRAP: a second `### Fixed` heading under [Unreleased] duplicates a
     // sibling and breaks MD024 (siblings_only) in hosted Markdown Lint (the
     // PR #737 failure class). The hook must catch it at commit time.
@@ -27935,6 +27978,66 @@ fn test_pre_commit_changelog_gate_blocks_src_changes_without_changelog_when_pwsh
         let verdict = if passes { "PASS" } else { "FAIL" };
         assert!(stdout.contains(&format!("{verdict}: Changelog content")), "stdout: {stdout}");
     }
+
+    // The one-line layout rule applies only when CHANGELOG.md changes, so an
+    // unchanged legacy commit fixture still passes the content check.
+    write_file(
+        &dir.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n### Fixed\n\n- Fix a close signal.\n",
+    );
+    assert!(git(&["add", "-A"]).unwrap().status.success());
+    assert!(git(&["commit", "-q", "-m", "layout base", "--no-verify"])
+        .unwrap()
+        .status
+        .success());
+    write_file(
+        &dir.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n### Fixed\n\n- Fix a close signal that\n  wraps.\n",
+    );
+    assert!(git(&["add", "-A"]).unwrap().status.success());
+    assert!(git(&[
+        "commit",
+        "-q",
+        "-m",
+        "legacy wrapped fixture",
+        "--no-verify"
+    ])
+    .unwrap()
+    .status
+    .success());
+    let output = run_worktree_hook().expect("pwsh run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "an unchanged legacy wrapped fixture must pass the content check.\n\
+         stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("PASS: Changelog content"),
+        "the unchanged fixture must report the content pass.\nstdout: {stdout}"
+    );
+
+    // A staged CHANGELOG.md change is in scope for the layout rule.
+    write_file(
+        &dir.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n### Fixed\n\n- Fix a close signal that\n  still wraps.\n",
+    );
+    assert!(git(&["add", "CHANGELOG.md"]).unwrap().status.success());
+    let output = run_worktree_hook().expect("pwsh run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success(),
+        "a wrapped [Unreleased] change must fail the worktree changelog content check.\nstdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("FAIL: Changelog content"),
+        "the failure must name the changelog content check.\nstdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("must stay on one line"),
+        "the failure must name the one-line layout rule.\nstdout: {stdout}"
+    );
 }
 
 #[test]
