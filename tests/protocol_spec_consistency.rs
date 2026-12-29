@@ -3331,6 +3331,132 @@ fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
         Some(bytes.len())
     }
 
+    fn is_test_only_cfg(content: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(content) else {
+            return false;
+        };
+        let text = text.trim();
+        if text == "test" || text == "signal_fish_repository_tests" {
+            return true;
+        }
+        let Some(inner) = text
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            return false;
+        };
+        let first = inner.split(',').next().unwrap_or("").trim();
+        first == "test" || first == "signal_fish_repository_tests"
+    }
+
+    fn strip_test_only_items(bytes: &mut [u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"#[cfg(") {
+                if let Some(close_offset) = bytes[i + 6..].iter().position(|byte| *byte == b']') {
+                    let close = i + 6 + close_offset;
+                    let content_end = if close > i + 6 && bytes[close - 1] == b')' {
+                        close - 1
+                    } else {
+                        close
+                    };
+                    if is_test_only_cfg(&bytes[i + 6..content_end]) {
+                        let mut cursor = close + 1;
+                        let mut parens = 0i32;
+                        let mut brackets = 0i32;
+                        let mut saw_item_keyword = false;
+                        while cursor < bytes.len() {
+                            let byte = bytes[cursor];
+                            match byte {
+                                b'(' => parens += 1,
+                                b')' => parens -= 1,
+                                b'[' => brackets += 1,
+                                b']' => brackets -= 1,
+                                _ => {}
+                            }
+                            if parens == 0 && brackets == 0 {
+                                if matches!(byte, b'{' | b';' | b',') {
+                                    break;
+                                }
+                                if byte.is_ascii_alphabetic() {
+                                    let start = cursor;
+                                    let mut end = cursor;
+                                    while end < bytes.len()
+                                        && (bytes[end].is_ascii_alphanumeric()
+                                            || bytes[end] == b'_')
+                                    {
+                                        end += 1;
+                                    }
+                                    if matches!(
+                                        &bytes[start..end],
+                                        b"mod"
+                                            | b"fn"
+                                            | b"impl"
+                                            | b"struct"
+                                            | b"enum"
+                                            | b"trait"
+                                            | b"union"
+                                            | b"use"
+                                            | b"const"
+                                            | b"static"
+                                            | b"type"
+                                    ) {
+                                        saw_item_keyword = true;
+                                    }
+                                    cursor = end;
+                                    continue;
+                                }
+                            }
+                            cursor += 1;
+                        }
+                        if saw_item_keyword {
+                            let mut parens = 0i32;
+                            let mut brackets = 0i32;
+                            let mut end = None;
+                            while cursor < bytes.len() {
+                                match bytes[cursor] {
+                                    b'(' => parens += 1,
+                                    b')' => parens -= 1,
+                                    b'[' => brackets += 1,
+                                    b']' => brackets -= 1,
+                                    b';' if parens == 0 && brackets == 0 => {
+                                        end = Some(cursor + 1);
+                                        break;
+                                    }
+                                    b'{' if parens == 0 && brackets == 0 => {
+                                        let mut depth = 0usize;
+                                        let mut cursor = cursor;
+                                        while cursor < bytes.len() {
+                                            if bytes[cursor] == b'{' {
+                                                depth += 1;
+                                            } else if bytes[cursor] == b'}' {
+                                                depth -= 1;
+                                                if depth == 0 {
+                                                    end = Some(cursor + 1);
+                                                    break;
+                                                }
+                                            }
+                                            cursor += 1;
+                                        }
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                                cursor += 1;
+                            }
+                            if let Some(end) = end {
+                                blank(bytes, i, end);
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
     let mut sanitized = source.as_bytes().to_vec();
     let mut i = 0;
     while i < sanitized.len() {
@@ -3378,6 +3504,7 @@ fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
             i += 1;
         }
     }
+    strip_test_only_items(&mut sanitized);
     sanitized
 }
 
@@ -3394,6 +3521,22 @@ let a = "ErrorCode::InString";
 let b = r#"ErrorCode::InRawString"#;
 let c = b"ErrorCode::InBytes";
 /* ErrorCode::InBlockComment */
+#[cfg(test)]
+mod tests {
+    fn helper() {
+        let _ = ErrorCode::InTestModule;
+    }
+}
+#[cfg(all(test, signal_fish_repository_tests))]
+mod repo_tests {
+    fn helper() {
+        let _ = ErrorCode::InRepositoryTestModule;
+    }
+}
+#[cfg(test)]
+fn test_helper() {
+    let _ = ErrorCode::InTestFunction;
+}
 let real = ErrorCode::Real;
 "##;
     let code = rust_code_without_comments_or_literals(source);
@@ -3403,10 +3546,13 @@ let real = ErrorCode::Real;
         "InRawString",
         "InBytes",
         "InBlockComment",
+        "InTestModule",
+        "InRepositoryTestModule",
+        "InTestFunction",
     ] {
         assert!(
             !contains_error_code_reference(&code, ignored),
-            "literal or comment {ignored} must not count as a production reference"
+            "literal, comment, or test-only item {ignored} must not count as a production reference"
         );
     }
     assert!(contains_error_code_reference(&code, "Real"));
