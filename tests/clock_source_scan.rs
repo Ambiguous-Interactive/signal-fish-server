@@ -49,10 +49,12 @@ use std::path::{Path, PathBuf};
 
 /// Why an allowlisted file may name a `std` time type. Entries with
 /// `test_module_only` are pinned to the file's `#[cfg(test)]` region: a
-/// production-code match above the first marker fails the scan.
+/// production-code match above the first marker fails the scan. Entries with
+/// `allowed_functions` are pinned to those function bodies and test regions.
 struct Exemption {
     reason: &'static str,
     test_module_only: bool,
+    allowed_functions: &'static [&'static str],
 }
 
 /// Files allowed to name `std::time::Instant` / `std::time::SystemTime`,
@@ -67,6 +69,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
                          wrappers over the check_rate_limit_at/cleanup_at injection \
                          seams",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -75,6 +78,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
                 reason: "clock read confined to the thin resolve_app_id wrapper over \
                          the resolve_app_id_at injection seam",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -82,6 +86,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
             Exemption {
                 reason: "clock read confined to the thin record() wrapper over record_at",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -89,6 +94,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
             Exemption {
                 reason: "clock read confined to the thin record() wrapper over record_at",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -100,6 +106,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
                          is the point of those deadlines (clients see absolute ms); \
                          monotonic shutdown logic uses tokio time",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -108,6 +115,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
                 reason: "clock read confined to the thin verify_connect_token wrapper over \
                          the verify_connect_token_at injection seam",
                 test_module_only: false,
+                allowed_functions: &["verify_connect_token"],
             },
         ),
     ])
@@ -281,6 +289,75 @@ fn references_std_time_type(line: &str) -> bool {
     names.contains("Instant") || names.contains("SystemTime")
 }
 
+fn line_declares_named_function(line: &str, name: &str) -> bool {
+    let code = strip_line_comment(line);
+    let bytes = code.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'_' {
+            let start = cursor;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+            {
+                cursor += 1;
+            }
+            if &code[start..cursor] == "fn" {
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                let name_start = cursor;
+                while cursor < bytes.len()
+                    && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+                {
+                    cursor += 1;
+                }
+                if &code[name_start..cursor] == name {
+                    return true;
+                }
+            }
+        } else {
+            cursor += 1;
+        }
+    }
+    false
+}
+
+/// Line ranges of functions named in `names`, using the region lexer to find
+/// matching bodies so braces in literals and comments cannot shift the end.
+fn named_function_line_ranges(lines: &[&str], names: &[&str]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for &name in names {
+        let mut search = 0;
+        while search < lines.len() {
+            let Some(start) = (search..lines.len())
+                .find(|&index| line_declares_named_function(lines[index], name))
+            else {
+                break;
+            };
+            let mut probe: Vec<String> = Vec::with_capacity(lines.len() + 1);
+            for (index, line) in lines.iter().enumerate() {
+                if index == start {
+                    probe.push("#[cfg(test)]".to_owned());
+                }
+                probe.push((*line).to_owned());
+            }
+            let probe_refs: Vec<&str> = probe.iter().map(String::as_str).collect();
+            let (regions, _) = cfg_test_gated_regions(&probe_refs);
+            if regions[start + 1] {
+                let mut end = start;
+                while end + 1 < lines.len() && regions[end + 2] {
+                    end += 1;
+                }
+                ranges.push((start, end));
+                search = end + 1;
+            } else {
+                search = start + 1;
+            }
+        }
+    }
+    ranges
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -344,6 +421,12 @@ fn server_src_reads_time_only_through_injectable_or_tokio_seams() {
                 }
             }
         }
+        let allowed_function_ranges = exemption
+            .map(|entry| named_function_line_ranges(&lines, entry.allowed_functions))
+            .unwrap_or_default();
+        let gated_regions = exemption
+            .filter(|entry| !entry.allowed_functions.is_empty())
+            .map(|_| cfg_test_gated_regions(&lines).0);
         for (line_number, line) in lines.iter().enumerate() {
             if !references_std_time_type(line) {
                 continue;
@@ -355,6 +438,22 @@ fn server_src_reads_time_only_through_injectable_or_tokio_seams() {
                      tests/clock_source_scan.rs only with a sound reason",
                     line_number + 1
                 )),
+                Some(entry) if !entry.allowed_functions.is_empty() => {
+                    let in_allowed_function = allowed_function_ranges
+                        .iter()
+                        .any(|&(start, end)| line_number >= start && line_number <= end);
+                    let in_test_region = gated_regions
+                        .as_ref()
+                        .is_some_and(|regions| regions[line_number]);
+                    if !in_allowed_function && !in_test_region {
+                        violations.push(format!(
+                            "{relative}:{}: {line}\n  allowlisted only inside {}, but this \
+                             std time reference is outside it",
+                            line_number + 1,
+                            entry.allowed_functions.join(", ")
+                        ));
+                    }
+                }
                 Some(entry) if entry.test_module_only => {
                     let after_test_marker =
                         test_module_start.is_some_and(|marker| line_number > marker);
@@ -1343,6 +1442,37 @@ fn cfg_test_region_tracker_handles_items_modules_and_literals() {
 /// a nonzero final depth means a literal or comment was modeled incorrectly
 /// and every region classification after that point in the file is
 /// untrustworthy.
+#[test]
+fn named_function_ranges_scope_allowlisted_reads() {
+    let lines = [
+        "impl Server {",
+        "    pub fn verify_connect_token(",
+        "        &self,",
+        "    ) -> i64 {",
+        "        let text = \"}\";",
+        "        std::time::SystemTime::now().elapsed().map_or(0, |d| d.as_secs() as i64)",
+        "    }",
+        "    pub fn other(&self) -> i64 {",
+        "        std::time::Instant::now().elapsed().as_secs() as i64",
+        "    }",
+        "}",
+    ];
+    let ranges = named_function_line_ranges(&lines, &["verify_connect_token"]);
+    assert_eq!(ranges, vec![(1, 6)]);
+    assert!(
+        ranges.iter().any(|&(start, end)| 5 >= start && 5 <= end),
+        "the wrapper read must be inside the allowed range"
+    );
+    assert!(
+        !ranges.iter().any(|&(start, end)| 8 >= start && 8 <= end),
+        "a read in another function must not be inside the allowed range"
+    );
+
+    // A commented-out declaration does not open a range.
+    let commented = ["// pub fn verify_connect_token(&self) {}", "fn other() {}"];
+    assert!(named_function_line_ranges(&commented, &["verify_connect_token"]).is_empty());
+}
+
 #[test]
 fn region_lexer_returns_every_src_file_to_depth_zero() {
     let mut files = Vec::new();
