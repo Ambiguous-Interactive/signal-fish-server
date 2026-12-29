@@ -59,12 +59,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Breaking:** Default `protocol.enable_compact_game_data` to `true` and reserve 26 more bytes for the v3 room-code check; clients that do not request it see no change (#2049).
-- **Breaking:** Enable game-data codecs by default; unrequested codecs send no frames, unset codecs follow compact data, and configs with compact off need codecs off (#2051).
+- **Breaking:** Enable game-data codecs by default; unrequested codecs send no frames, unset codecs match compact data, and a compact-off `ProtocolConfig` needs codecs off (#2051).
 - Recommend per-tick game-data batching in `docs/development/games-per-server.md`; it is off by default and cut server bytes per room by 41% to 53% and doubled G32 games (#2050).
 - Add `docs/concepts/choosing-a-topology.md` for mesh at 2 to 8 players and host at larger rooms, with upload, saving, IP exposure, and direct-traffic trade-offs (#2098).
 - Update `docs/deployment.md` with the t4g.micro cap (~12,000, from 7,000), 33% more 2-player rooms with ENA interrupt moderation, and reconnection memory (#2040, #2084, #2019).
 - Reduce connection memory to hold 6,640 near-idle 2-player rooms on a t4g.micro instead of 3,750, and cut an idle connection from 39.8 KB to 19.5 KB in a local profile (#2019).
-- **Breaking:** Box `PlayerInfo::connection_info`, cutting stored players to 136 bytes and leaving JSON unchanged; Rust code must wrap a `PlayerInfo` value in `Box` (#2019).
+- **Breaking:** Box `PlayerInfo::connection_info`, cutting stored players to 136 bytes and leaving JSON unchanged; Rust callers must box that `connection_info` value (#2019).
 - Free idle TLS buffers with the default `security.transport.tls.lean_buffers` setting, cutting a local idle connection from 39.8 KB to 35.5 KB with unchanged wire bytes (#2019).
 - **Breaking:** Add `crypto_provider` (#2041) and `lean_buffers` (#2019) fields to `TlsServerConfig`; Rust struct literals must set them or use `..Default::default()`.
 
