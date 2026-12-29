@@ -33443,9 +33443,8 @@ fn test_check_advisories_script_exists() {
     );
 
     assert!(
-        module.contains(
-            "FULL_CHECK_COMMAND = (\"cargo\", \"deny\", \"--all-features\", \"check\")"
-        ),
+        module
+            .contains("FULL_CHECK_COMMAND = (\"cargo\", \"deny\", \"--all-features\", \"check\")"),
         "scripts/check_advisories.py --full must pass --all-features before the \
          cargo-deny subcommand."
     );
@@ -33458,8 +33457,7 @@ fn test_check_advisories_script_exists() {
 
     let ci_workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
     assert!(
-        ci_workflow
-            .contains("python3 -m unittest discover -s scripts -p test_check_advisories.py"),
+        ci_workflow.contains("python3 -m unittest discover -s scripts -p test_check_advisories.py"),
         "ci.yml quick-check must run the advisory checker controls."
     );
 }

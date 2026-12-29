@@ -384,20 +384,38 @@ class AdvisoryCheckerTests(unittest.TestCase):
         if dirname is None:
             self.fail("dirname is required for the shell entrypoint")
         os.symlink(dirname, tool_bin / "dirname")
+        environment = {"PATH": str(tool_bin), "HOME": str(self.root)}
 
-        result = subprocess.run(
-            [BASH, str(CHECKER), "--help"],
+        for arguments in (("--help",), ("-h",), ("--full", "--help")):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(
+                    [BASH, str(CHECKER), *arguments],
+                    cwd=self.root,
+                    env=environment,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"Usage: {CHECKER} [--full]", result.stdout)
+                self.assertIn("--full    Run all cargo-deny checks", result.stdout)
+
+        unknown = subprocess.run(
+            [BASH, str(CHECKER), "--bogus"],
             cwd=self.root,
-            env={"PATH": str(tool_bin), "HOME": str(self.root)},
+            env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
         )
-
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"Usage: {CHECKER} [--full]", result.stdout)
-        self.assertIn("--full    Run all cargo-deny checks", result.stdout)
+        self.assertEqual(unknown.returncode, 2, unknown.stdout + unknown.stderr)
+        self.assertEqual(
+            unknown.stdout,
+            "Unknown option: --bogus\nUse --help for usage information\n",
+        )
 
     @unittest.skipIf(os.name == "nt", "PTY behavior requires a POSIX terminal")
     def test_ansi_color_is_emitted_only_for_a_tty(self) -> None:

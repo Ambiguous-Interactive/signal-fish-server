@@ -39,16 +39,6 @@ usage() {
     printf '  --help    Show this help message\n'
 }
 
-# Keep standalone help available when no Python interpreter is installed.
-if [ "$#" -eq 1 ]; then
-    case "$1" in
-        --help | -h)
-            usage
-            exit 0
-            ;;
-    esac
-fi
-
 export SIGNAL_FISH_ADVISORIES_PROGRAM="$CHECKER_NAME"
 
 for python in python3 python; do
@@ -56,6 +46,22 @@ for python in python3 python; do
         "$python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
         exec "$python" "$SCRIPT_DIR/check_advisories.py" "$@"
     fi
+done
+
+# Keep help and usage handling available when no Python interpreter is installed.
+for argument in "$@"; do
+    case "$argument" in
+        --full) ;;
+        --help | -h)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$argument"
+            printf 'Use --help for usage information\n'
+            exit 2
+            ;;
+    esac
 done
 
 echo "ERROR: Python 3.11 or newer is required for the advisory check." >&2
