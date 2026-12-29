@@ -33409,6 +33409,7 @@ fn test_tls_feature_uses_rustls_pki_types() {
 fn test_check_advisories_script_exists() {
     let root = repo_root();
     let script_path = root.join("scripts/check-advisories.sh");
+    let module_path = root.join("scripts/check_advisories.py");
 
     assert!(
         script_path.exists(),
@@ -33416,29 +33417,48 @@ fn test_check_advisories_script_exists() {
          This script runs cargo deny check advisories to catch RUSTSEC issues\n\
          before pushing to CI."
     );
+    assert!(
+        module_path.exists(),
+        "scripts/check_advisories.py must exist for local advisory checking."
+    );
 
     let content = read_live_file(&script_path);
 
     assert!(
-        content.contains("cargo deny check advisories"),
-        "scripts/check-advisories.sh must run 'cargo deny check advisories'."
-    );
-
-    assert!(
-        content.contains("cargo deny --all-features check"),
-        "scripts/check-advisories.sh --full must pass --all-features before the \
-         cargo-deny subcommand."
-    );
-
-    assert!(
-        !content.contains("cargo deny check --all-features"),
-        "scripts/check-advisories.sh must not pass the cargo-deny global \
-         --all-features option after the check subcommand."
+        content.contains("check_advisories.py"),
+        "scripts/check-advisories.sh must delegate to scripts/check_advisories.py."
     );
 
     assert!(
         content.contains("set -euo pipefail") || content.contains("set -eu"),
         "scripts/check-advisories.sh must use strict error handling (set -euo pipefail)."
+    );
+
+    let module = read_live_file(&module_path);
+
+    assert!(
+        module
+            .contains("ADVISORY_CHECK_COMMAND = (\"cargo\", \"deny\", \"check\", \"advisories\")"),
+        "scripts/check_advisories.py must run 'cargo deny check advisories'."
+    );
+
+    assert!(
+        module
+            .contains("FULL_CHECK_COMMAND = (\"cargo\", \"deny\", \"--all-features\", \"check\")"),
+        "scripts/check_advisories.py --full must pass --all-features before the \
+         cargo-deny subcommand."
+    );
+
+    assert!(
+        !module.contains("\"deny\", \"check\", \"--all-features\""),
+        "scripts/check_advisories.py must not pass the cargo-deny global \
+         --all-features option after the check subcommand."
+    );
+
+    let ci_workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
+    assert!(
+        ci_workflow.contains("python3 -m unittest discover -s scripts -p test_check_advisories.py"),
+        "ci.yml quick-check must run the advisory checker controls."
     );
 }
 
@@ -37101,6 +37121,7 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
     for required in [
         "check-callgrind-ceilings",
         "check-python",
+        "check_advisories",
         "check_ci_config",
         "check_dependabot_config",
         "check_dockerfile_portability",

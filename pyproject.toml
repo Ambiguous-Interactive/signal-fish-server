@@ -53,6 +53,7 @@ warn_unused_ignores = true
 module = [
     "check-callgrind-ceilings",
     "check-python",
+    "check_advisories",
     "check_ci_config",
     "check_dependabot_config",
     "check_dockerfile_portability",
