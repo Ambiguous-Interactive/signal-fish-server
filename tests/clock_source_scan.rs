@@ -289,8 +289,106 @@ fn references_std_time_type(line: &str) -> bool {
     names.contains("Instant") || names.contains("SystemTime")
 }
 
-fn line_declares_named_function(line: &str, name: &str) -> bool {
-    let code = strip_line_comment(line);
+fn masked_code_lines(lines: &[&str]) -> Vec<String> {
+    let mut lexer = Lexer::Normal;
+    let mut masked = Vec::with_capacity(lines.len());
+    for line in lines {
+        let bytes = line.as_bytes();
+        let mut out = vec![b' '; bytes.len()];
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            let byte = bytes[cursor];
+            match lexer {
+                Lexer::Normal => match byte {
+                    b'/' if bytes.get(cursor + 1) == Some(&b'/') => break,
+                    b'/' if bytes.get(cursor + 1) == Some(&b'*') => {
+                        lexer = Lexer::BlockComment(1);
+                        cursor += 2;
+                        continue;
+                    }
+                    b'"' => {
+                        lexer = Lexer::String;
+                        cursor += 1;
+                        continue;
+                    }
+                    b'r' if bytes.get(cursor + 1) == Some(&b'#')
+                        || bytes.get(cursor + 1) == Some(&b'"') =>
+                    {
+                        let continues_ident = (cursor > 0
+                            && bytes[cursor - 1].is_ascii_alphanumeric()
+                            && bytes[cursor - 1] != b'b')
+                            || (cursor > 0 && bytes[cursor - 1] == b'_');
+                        if !continues_ident {
+                            let mut hashes = 0usize;
+                            while bytes.get(cursor + 1 + hashes) == Some(&b'#') {
+                                hashes += 1;
+                            }
+                            if bytes.get(cursor + 1 + hashes) == Some(&b'"') {
+                                lexer = Lexer::RawString(hashes);
+                                cursor += hashes + 2;
+                                continue;
+                            }
+                        }
+                        out[cursor] = byte;
+                    }
+                    b'\'' => {
+                        let closes = bytes.get(cursor + 1).is_some_and(|&next| next != b'\'')
+                            && (bytes.get(cursor + 2) == Some(&b'\'')
+                                || (bytes.get(cursor + 1) == Some(&b'\\')
+                                    && bytes.get(cursor + 3) == Some(&b'\'')));
+                        if closes {
+                            lexer = Lexer::Char;
+                            cursor += 1;
+                            continue;
+                        }
+                        out[cursor] = byte;
+                    }
+                    _ => out[cursor] = byte,
+                },
+                Lexer::String => {
+                    if byte == b'\\' {
+                        cursor += 1;
+                    } else if byte == b'"' {
+                        lexer = Lexer::Normal;
+                    }
+                }
+                Lexer::RawString(hashes) => {
+                    if byte == b'"'
+                        && (1..=hashes).all(|offset| bytes.get(cursor + offset) == Some(&b'#'))
+                    {
+                        lexer = Lexer::Normal;
+                        cursor += hashes;
+                    }
+                }
+                Lexer::Char => {
+                    if byte == b'\\' {
+                        cursor += 1;
+                    } else if byte == b'\'' {
+                        lexer = Lexer::Normal;
+                    }
+                }
+                Lexer::BlockComment(nesting) => {
+                    if byte == b'*' && bytes.get(cursor + 1) == Some(&b'/') {
+                        if nesting == 1 {
+                            lexer = Lexer::Normal;
+                        } else {
+                            lexer = Lexer::BlockComment(nesting - 1);
+                        }
+                        cursor += 1;
+                    } else if byte == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+                        lexer = Lexer::BlockComment(nesting + 1);
+                        cursor += 1;
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        masked.push(String::from_utf8(out).expect("masked code line must be UTF-8"));
+    }
+    masked
+}
+
+fn masked_line_declares_named_function(code: &str, name: &str) -> bool {
     let bytes = code.as_bytes();
     let mut cursor = 0;
     while cursor < bytes.len() {
@@ -325,12 +423,13 @@ fn line_declares_named_function(line: &str, name: &str) -> bool {
 /// Line ranges of functions named in `names`, using the region lexer to find
 /// matching bodies so braces in literals and comments cannot shift the end.
 fn named_function_line_ranges(lines: &[&str], names: &[&str]) -> Vec<(usize, usize)> {
+    let masked = masked_code_lines(lines);
     let mut ranges = Vec::new();
     for &name in names {
         let mut search = 0;
         while search < lines.len() {
             let Some(start) = (search..lines.len())
-                .find(|&index| line_declares_named_function(lines[index], name))
+                .find(|&index| masked_line_declares_named_function(&masked[index], name))
             else {
                 break;
             };
@@ -1468,9 +1567,24 @@ fn named_function_ranges_scope_allowlisted_reads() {
         "a read in another function must not be inside the allowed range"
     );
 
-    // A commented-out declaration does not open a range.
+    // Commented-out declarations do not open a range.
     let commented = ["// pub fn verify_connect_token(&self) {}", "fn other() {}"];
     assert!(named_function_line_ranges(&commented, &["verify_connect_token"]).is_empty());
+    let block_commented = [
+        "/*",
+        "fn verify_connect_token() {}",
+        "*/",
+        "fn other() {",
+        "    let _ = std::time::Instant::now();",
+        "}",
+        "fn verify_connect_token() {}",
+    ];
+    assert_eq!(
+        named_function_line_ranges(&block_commented, &["verify_connect_token"]),
+        vec![(6, 6)]
+    );
+    let only_block_commented = &block_commented[..6];
+    assert!(named_function_line_ranges(only_block_commented, &["verify_connect_token"]).is_empty());
 }
 
 #[test]
