@@ -1,7 +1,8 @@
 # Error Codes Reference
 
 Signal Fish Server uses structured error codes to communicate failures to clients. Every error response includes a human-readable `message` field and an `error_code` string that
-clients can match on programmatically.
+clients can match on programmatically. Each table row matches `ErrorCode::description()` in the server crate, while the emission-site `message` or `reason` names the concrete
+trigger and must agree with that description. `ErrorCode::ALL` lists every variant for exhaustive checks and code generators.
 
 ## How Errors Are Delivered
 
@@ -62,18 +63,18 @@ client credentials.
 
 | Error Code | Description |
 |---|---|
-| `UNAUTHORIZED` | Access denied by a policy that uses this legacy wire code. |
+| `UNAUTHORIZED` | The connection failed token-binding verification: the required proof, signature, client fingerprint, handshake metadata, version, sequence, or scheme was missing or invalid. |
 | `INVALID_APP_ID` | The provided application ID is not recognized, or it is not acceptable (control characters such as newlines or ANSI escapes, or more than 256 bytes). |
 | `MISSING_APP_ID` | The required app-ID handshake was not completed before an application message. |
-| `AUTHENTICATION_TIMEOUT` | Authentication input was not observed strictly before the exclusive authentication deadline. |
+| `AUTHENTICATION_TIMEOUT` | Authentication did not complete strictly before the exclusive authentication deadline; the connection closed. |
 | `CONNECTION_IDLE_TIMEOUT` | The connection was closed because no inbound WebSocket frame was observed strictly before the exclusive idle deadline (`websocket.idle_timeout_secs`). Send periodic `Ping` messages to keep the connection alive. |
 | `SLOW_CONSUMER` | The delivery contract failed closed: reliable queue/sojourn timed out, a selected socket write did not complete strictly before its class-aware maximum-sojourn deadline, or the server could not preserve exact report/control ordering. The best-effort error is followed by authoritative close code `4002 slow_consumer`. |
 | `ACTIVITY_TIMEOUT` | The server could not complete an otherwise-idle WebSocket Ping write strictly before its bounded write deadline, the connection missed the matching Pong deadline without superseding application progress, or the activity reaper (`server.ping_timeout`) observed no successfully processed inbound application or transport-liveness traffic within its window (frames rejected for size or content do not refresh the window). A Ping queued after outbound progress uses the earlier capacity-wait/maximum-sojourn delivery boundary and closes `4002 slow_consumer` if it stalls instead. Distinct from `CONNECTION_IDLE_TIMEOUT` (the socket-level `websocket.idle_timeout_secs` close). Compliant WebSocket stacks answer protocol Pings automatically; clients should still send application `Ping` messages when server probes are disabled. |
 | `SDK_VERSION_UNSUPPORTED` | The SDK version is no longer supported. Upgrade to the latest version. |
-| `UNSUPPORTED_GAME_DATA_FORMAT` | A payload could not be represented in the recipient's negotiated format. For v3, an exact `DeliveryReport` gap with reason `unsupported_format` covers the omission and is written before this supplemental error; consecutive omissions from one sender coalesce into one range, so the report count does not scale with the relayed message count. This supplemental error is best effort, and a failed error write disconnects without exposing a successor. |
+| `UNSUPPORTED_GAME_DATA_FORMAT` | The requested game-data format is not supported, so the server falls back to JSON; or a payload could not be represented in the recipient's negotiated format. For v3, an exact `DeliveryReport` gap with reason `unsupported_format` covers the omission and is written before this supplemental error; consecutive omissions from one sender coalesce into one range, so the report count does not scale with the relayed message count. This supplemental error is best effort, and a failed error write disconnects without exposing a successor. |
 | `UNSUPPORTED_PROTOCOL_VERSION` | The client's highest supported protocol version is below the deployment minimum, or a pre-v3 connection sent a frame class that requires a newer protocol surface (such as the v3 `RoomOperation` envelope). Upgrade the client or use a compatible deployment; the server will not silently raise the client's declared maximum. |
-| `CONNECT_TOKEN_INVALID` | The optional `connect_token` in `Authenticate` failed verification: malformed encoding, wrong signature, expired, a validity window past the server maximum, or the token was minted for a different app id. The `error` text names the reason. The refusal is retryable with a fresh token on the same connection. See [Application identification](../authentication.md#optional-tenant-connect-tokens). |
-| `CONNECT_TOKEN_REQUIRED` | `Authenticate` carried no `connect_token`, but the deployment (or this application's registration) requires one. Obtain a token from the game's backend and retry on the same connection. Distinct from `CONNECT_TOKEN_INVALID` so clients can tell "obtain a token first" from "your token is bad". See [Application identification](../authentication.md#optional-tenant-connect-tokens). |
+| `CONNECT_TOKEN_INVALID` | The optional `connect_token` in `Authenticate` failed verification: malformed encoding, wrong signature, expired, a validity window past the server maximum, or the token was minted for a different app id. The `error` text names the reason. The refusal is retryable with a fresh token on the same connection. |
+| `CONNECT_TOKEN_REQUIRED` | `Authenticate` carried no `connect_token`, but the deployment (or this application's registration) requires one. Obtain a token from the game's backend and retry on the same connection. Distinct from `CONNECT_TOKEN_INVALID` so clients can tell "obtain a token first" from "your token is bad". |
 
 ### Validation Errors (2xxx)
 
@@ -85,7 +86,7 @@ Errors caused by invalid input, malformed messages, or constraint violations.
 | `INVALID_GAME_NAME` | The game name is invalid. Must be non-empty and follow naming requirements. |
 | `INVALID_ROOM_CODE` | The room code is invalid or malformed. |
 | `INVALID_PLAYER_NAME` | The player name is invalid. Must be non-empty and meet length requirements. |
-| `INVALID_MAX_PLAYERS` | The maximum player count is invalid. Must be a positive number within limits. |
+| `INVALID_MAX_PLAYERS` | The maximum player count is invalid. Must be a positive number within server limits and any configured application limit. |
 | `MESSAGE_TOO_LARGE` | The message size exceeds the maximum allowed limit. Producers: an inbound frame over `security.max_message_size`, an oversized JSON or binary game-data payload over its effective cap (`security.max_game_data_bytes.<encoding>`, else `security.max_message_size`), or a `ProvideConnectionInfo` entry whose canonical JSON exceeds `security.max_connection_info_bytes` (rejected and not stored; the connection stays open). |
 | `INVALID_DELIVERY_CLASS` | A well-typed delivery class/key pairing is illegal: `latest` requires a `u32` key; reliable/default and volatile forbid a key; connections below v3 must omit both fields. Malformed metadata is `INVALID_INPUT` instead. |
 
@@ -96,18 +97,18 @@ Errors related to room lifecycle, capacity, and membership.
 | Error Code | Description |
 |---|---|
 | `ROOM_NOT_FOUND` | The requested room could not be found. It may have been closed. Inactive-room maintenance sends this as a best-effort farewell before authoritative close `4005 room_inactive`. |
-| `ROOM_FULL` | The room has reached its maximum player capacity. |
-| `ALREADY_IN_ROOM` | You are already in a room. Leave the current room first. |
-| `NOT_IN_ROOM` | You are not currently in any room. Join a room first. |
-| `ROOM_CREATION_FAILED` | Failed to create the room. Try again later. |
-| `MAX_ROOMS_PER_GAME_EXCEEDED` | The maximum number of rooms for this game has been reached. |
+| `ROOM_FULL` | The room cannot admit another player: it reached its maximum player capacity or exhausted its sender-index space. Try joining a different room. |
+| `ALREADY_IN_ROOM` | You already hold a room role as a player or spectator. Leave the current room before joining another. |
+| `NOT_IN_ROOM` | You are not currently in a room, or your connection is not routed in it. Join or rejoin a room first. |
+| `ROOM_CREATION_FAILED` | Failed to create the room, for example because no unique room code could be allocated or the creation transaction failed. Try again later. |
+| `MAX_ROOMS_PER_GAME_EXCEEDED` | A room limit was reached: the maximum number of rooms for this game, this application, or the server has been reached. |
 | `INVALID_ROOM_STATE` | The room is in an invalid state for this operation. |
 | `GAME_START_NOT_READY` | `StartGame` was sent before every current player was ready. |
 | `GAME_START_FORBIDDEN` | The `StartGame` sender is absent from the current roster, or another member holds authority. |
 | `ROOM_SESSION_INCOMPATIBLE` | The room already finalized a peer-to-peer session whose sticky topology/transport pair this connection did not negotiate, so it cannot be joined mid-session (a seat-fill would silently split the room's data path). A `PromoteToMesh` request returns this code when any routed seat did not negotiate mesh + WebRTC. Reconnect advertising the session's capabilities or join another room; rooms that finalized to the relay floor remain open to everyone. |
 | `NOT_ROOM_AUTHORITY` | Only the room's authority player may perform this moderation operation (`KickPlayer` / `RegenerateRoomCode` / `SetRoomAccess` / `BanPlayer` / `UnbanPlayer` / `TransferAuthority`). |
 | `KICK_TARGET_NOT_FOUND` | The player named by the moderation operation (`KickPlayer` / `BanPlayer`) is not a seated member of this room. |
-| `KICKED` | This connection was removed from its room by the room's authority player. The WebSocket closed with close code `4007` (`kicked`); reconnection is not offered. Join again with a valid room code. |
+| `KICKED` | This player was removed from the room by its authority player. A kicked WebSocket closes with code `4007` (`kicked`); reconnection is not offered. Join again with a valid room code. |
 | `PASSWORD_REQUIRED` | The room requires a join password and the request presented none, the wrong one, or a password for an open room (the server does not distinguish the three). Send the join password chosen by its authority player, or join an open room without a password (`JoinRoom.password` / `JoinAsSpectator.password`, or `SetRoomAccess` to change it). |
 | `BANNED` | This player id is banned from the room by its authority player (`BanPlayer`) and cannot join it, as a player or spectator, or restore its seat through reconnection, while the ban lives. The ban is room-scoped and expires with the room; the authority can lift it with `UnbanPlayer` (a pending reconnection record is kept, so a mid-window unban lets the token work again). |
 | `TRANSFER_TARGET_NOT_FOUND` | The player named by `TransferAuthority` is not a seated member of the room. |
@@ -129,7 +130,7 @@ Errors triggered by exceeding request or connection limits.
 | Error Code | Description |
 |---|---|
 | `RATE_LIMIT_EXCEEDED` | Too many requests in a short time. Slow down and retry later. |
-| `TOO_MANY_CONNECTIONS` | Too many active connections. Close some before opening new ones. |
+| `TOO_MANY_CONNECTIONS` | The connection limit was reached: too many active connections from this address or on the server. Close some connections or retry later. |
 
 ### Reconnection Errors (6xxx)
 
@@ -137,7 +138,7 @@ Errors that occur when a client attempts to rejoin a room after a disconnection 
 
 | Error Code | Description |
 |---|---|
-| `RECONNECTION_FAILED` | Failed to reconnect. The session may have expired or the room closed. A reconnect attempt delivered on a socket already scheduled to close (activity timeout, slow consumer, teardown) is also refused with this code and does not consume the token. |
+| `RECONNECTION_FAILED` | Failed to reconnect. The session may have expired, reconnection may be disabled, the room may have closed, or the server could not restore the session. A reconnect attempt delivered on a socket already scheduled to close (activity timeout, slow consumer, teardown) is also refused with this code and does not consume the token. |
 | `RECONNECTION_TOKEN_INVALID` | The reconnection token is invalid or malformed. |
 | `RECONNECTION_EXPIRED` | The reconnection window has expired. Join as a new player. |
 | `PLAYER_ALREADY_CONNECTED` | This player is already connected from another session. |
@@ -160,8 +161,8 @@ Errors related to targeted WebRTC signal relay (protocol v3 `Signal` messages). 
 | Error Code | Description |
 |---|---|
 | `CROSS_ROOM_SIGNAL` | Cannot signal a peer in a different room. Signaling is restricted to same-room peers. |
-| `UNSUPPORTED_TRANSPORT` | Signaling requires the WebRTC transport, which was not negotiated for this connection. |
-| `SIGNAL_TARGET_NOT_FOUND` | The target peer was not found in your room, or does not support WebRTC signaling. |
+| `UNSUPPORTED_TRANSPORT` | WebRTC is required but unavailable: signaling requires the WebRTC transport negotiated for this connection, and mesh promotion requires WebRTC enabled on the server. |
+| `SIGNAL_TARGET_NOT_FOUND` | The signal target is invalid or unavailable: you cannot signal yourself, or the target is not in your room, is not routed, or does not support WebRTC signaling. |
 | `SIGNAL_RATE_LIMITED` | Too many signaling messages in a short time. Slow down trickle-ICE and retry shortly. |
 | `SIGNAL_TOO_LARGE` | The serialized signal payload exceeds the server's `security.max_signal_bytes` cap (default 16 KiB). |
 
@@ -174,6 +175,8 @@ Internal server failures. These typically indicate transient issues that may res
 | `INTERNAL_ERROR` | An internal server error occurred. Try again or contact support. |
 | `STORAGE_ERROR` | A storage error occurred while processing the request. |
 | `SERVER_DRAINING` | The server is draining for shutdown. New room creation, reconnection admission, and spectator joins are rejected; existing sockets will close with `4000 server_shutdown` at the drain deadline. |
+
+See [Application identification](../authentication.md#optional-tenant-connect-tokens) for connect-token details.
 
 The public Rust `ErrorCode` enum retains `INVALID_TOKEN`, `AUTHENTICATION_REQUIRED`, `APP_ID_EXPIRED`, `APP_ID_REVOKED`, `APP_ID_SUSPENDED`, and `SERVICE_UNAVAILABLE` as
 non-emitted compatibility tokens. Signal Fish Server does not emit any of them; specifically, the shipped in-memory allowlist cannot produce the three app-status outcomes. Invalid
@@ -215,8 +218,11 @@ fn handle_server_error(error: &ServerError) {
         "ROOM_NOT_FOUND" => {
             println!("Room not found. It may have been closed.");
         }
-        "MISSING_APP_ID" | "UNAUTHORIZED" => {
+        "MISSING_APP_ID" | "INVALID_APP_ID" => {
             println!("App-ID handshake rejected. Check the connection setup.");
+        }
+        "UNAUTHORIZED" => {
+            println!("Token binding was rejected. Reconnect with a valid proof.");
         }
         "INTERNAL_ERROR" | "STORAGE_ERROR" => {
             println!("Server issue. Retrying after a delay.");
@@ -297,11 +303,16 @@ Delivery metadata is valid only on negotiated-v3 JSON `GameData`. Use no key wit
 binary frames and pre-v3 messages cannot carry delivery metadata. A recognized, well-typed but illegal pairing reaches `INVALID_DELIVERY_CLASS`; an unknown class token, wrong type,
 out-of-range key, or explicit `null` fails decoding as `INVALID_INPUT`. The invalid message is not relayed.
 
-### App-ID admission failures (`UNAUTHORIZED`, `INVALID_APP_ID`)
+### App-ID admission failures (`MISSING_APP_ID`, `INVALID_APP_ID`)
 
 Verify that your `app_id` is present in the configured allowlist and is itself acceptable: control characters (newlines, ANSI escapes) or a length over 256 bytes are rejected with
 `INVALID_APP_ID` in every mode. Send an `Authenticate` message before attempting room operations when app-ID allowlist enforcement is enabled. A recognized ID is still public and
 replayable; see [Application identification](../authentication.md).
+
+### Token-binding failures (`UNAUTHORIZED`, `INVALID_INPUT`)
+
+When token binding is enabled, a missing or invalid proof, signature, client fingerprint, handshake metadata, version, sequence, scheme, or signature encoding fails with
+`UNAUTHORIZED`. Malformed JSON envelopes and canonicalization failures use `INVALID_INPUT`. Reconnect with a valid proof; never reuse a rejected sequence.
 
 ### Spectator join failed
 

@@ -330,6 +330,56 @@ fn token_binding_rejects_invalid_signature() {
 }
 
 #[test]
+fn token_binding_violation_error_codes_match_their_causes() {
+    let secret: Arc<[u8]> = Arc::from([13_u8; 32]);
+    let handshake = handshake_with_secret(secret, false, None);
+
+    let invalid_json =
+        parse_client_message("{", Some(&handshake)).expect_err("malformed JSON must be refused");
+    assert!(matches!(
+        invalid_json,
+        TokenBindingViolation::InvalidJson(_)
+    ));
+    assert_eq!(invalid_json.error_code(), ErrorCode::InvalidInput);
+
+    let malformed_envelope = parse_client_message("[]", Some(&handshake))
+        .expect_err("a non-object envelope must be refused");
+    assert!(matches!(
+        malformed_envelope,
+        TokenBindingViolation::MalformedEnvelope
+    ));
+    assert_eq!(malformed_envelope.error_code(), ErrorCode::InvalidInput);
+
+    let missing_proof = parse_client_message(r#"{"type":"Ping"}"#, Some(&handshake))
+        .expect_err("a missing proof must be refused");
+    assert!(matches!(missing_proof, TokenBindingViolation::MissingProof));
+    assert_eq!(missing_proof.error_code(), ErrorCode::Unauthorized);
+
+    let mut invalid_signature = serde_json::to_value(&ClientMessage::Ping).unwrap();
+    if let Value::Object(ref mut map) = invalid_signature {
+        map.insert(
+            "token_binding".to_string(),
+            json!({"version":2,"scheme":"server_nonce_hkdf_sha256","sequence":1,"signature":"AAAA"}),
+        );
+    }
+    let invalid_signature = parse_client_message(&invalid_signature.to_string(), Some(&handshake))
+        .expect_err("an invalid signature must be refused");
+    assert!(matches!(
+        invalid_signature,
+        TokenBindingViolation::Verification(TokenBindingError::InvalidSignature)
+    ));
+    assert_eq!(invalid_signature.error_code(), ErrorCode::Unauthorized);
+
+    let invalid_binary = parse_binary_message(&[0xc1], &handshake)
+        .expect_err("malformed MessagePack must be refused");
+    assert!(matches!(
+        invalid_binary,
+        TokenBindingViolation::InvalidBinaryEnvelope(_)
+    ));
+    assert_eq!(invalid_binary.error_code(), ErrorCode::Unauthorized);
+}
+
+#[test]
 fn token_binding_rejects_duplicate_json_members_before_verification() {
     let secret: Arc<[u8]> = Arc::from([4_u8; 32]);
     let handshake = handshake_with_secret(Arc::clone(&secret), false, None);

@@ -3286,6 +3286,48 @@ fn spec_documents_exactly_the_emitted_error_codes() {
 }
 
 #[test]
+fn every_emitted_error_code_has_a_production_reference() {
+    use signal_fish_server::protocol::ErrorCode;
+
+    fn visit(dir: &Path, variants: &BTreeSet<String>, used: &mut BTreeSet<String>) {
+        for entry in fs::read_dir(dir).expect("production source directory must be readable") {
+            let path = entry.expect("source entry must be readable").path();
+            if path.is_dir() {
+                visit(&path, variants, used);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                && !path.ends_with("protocol/error_codes.rs")
+            {
+                let source = strip_comment_lines(&read_file(&path));
+                for variant in variants {
+                    if source.contains(&format!("ErrorCode::{variant}")) {
+                        used.insert(variant.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let source = read_file(&repo_root().join("src/protocol/error_codes.rs"));
+    let variants = enum_variants(&source, "ErrorCode");
+    let non_emitted: BTreeSet<String> = ErrorCode::NON_EMITTED
+        .iter()
+        .map(|code| format!("{code:?}"))
+        .collect();
+    let emitted: BTreeSet<String> = variants
+        .into_iter()
+        .filter(|variant| !non_emitted.contains(variant))
+        .collect();
+    let mut used = BTreeSet::new();
+    visit(&repo_root().join("src"), &emitted, &mut used);
+    let unused: Vec<_> = emitted.difference(&used).cloned().collect();
+    assert!(
+        unused.is_empty(),
+        "emitted ErrorCode variants must have a production ErrorCode::<Variant> reference: \
+         unused={unused:?}"
+    );
+}
+
+#[test]
 fn non_emitted_error_codes_have_only_pinned_production_references() {
     use signal_fish_server::protocol::ErrorCode;
 

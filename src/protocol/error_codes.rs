@@ -194,6 +194,75 @@ impl ErrorCode {
         Self::ServiceUnavailable,
     ];
 
+    /// Every error-code variant, in declaration order.
+    ///
+    /// Exhaustive consumers and tests iterate this list so a new variant
+    /// cannot skip description or documentation checks.
+    pub const ALL: &'static [Self] = &[
+        Self::Unauthorized,
+        Self::InvalidToken,
+        Self::AuthenticationRequired,
+        Self::InvalidAppId,
+        Self::AppIdExpired,
+        Self::AppIdRevoked,
+        Self::AppIdSuspended,
+        Self::MissingAppId,
+        Self::AuthenticationTimeout,
+        Self::SdkVersionUnsupported,
+        Self::UnsupportedGameDataFormat,
+        Self::InvalidInput,
+        Self::InvalidGameName,
+        Self::InvalidRoomCode,
+        Self::InvalidPlayerName,
+        Self::InvalidMaxPlayers,
+        Self::MessageTooLarge,
+        Self::RoomNotFound,
+        Self::RoomFull,
+        Self::AlreadyInRoom,
+        Self::NotInRoom,
+        Self::RoomCreationFailed,
+        Self::MaxRoomsPerGameExceeded,
+        Self::InvalidRoomState,
+        Self::AuthorityNotSupported,
+        Self::AuthorityConflict,
+        Self::AuthorityDenied,
+        Self::RateLimitExceeded,
+        Self::TooManyConnections,
+        Self::ReconnectionFailed,
+        Self::ReconnectionTokenInvalid,
+        Self::ReconnectionExpired,
+        Self::PlayerAlreadyConnected,
+        Self::SpectatorNotAllowed,
+        Self::TooManySpectators,
+        Self::NotASpectator,
+        Self::SpectatorJoinFailed,
+        Self::InternalError,
+        Self::StorageError,
+        Self::ServiceUnavailable,
+        Self::CrossRoomSignal,
+        Self::UnsupportedTransport,
+        Self::SignalTargetNotFound,
+        Self::SignalRateLimited,
+        Self::SignalTooLarge,
+        Self::ConnectionIdleTimeout,
+        Self::GameStartNotReady,
+        Self::GameStartForbidden,
+        Self::RoomSessionIncompatible,
+        Self::SlowConsumer,
+        Self::ActivityTimeout,
+        Self::ServerDraining,
+        Self::InvalidDeliveryClass,
+        Self::UnsupportedProtocolVersion,
+        Self::NotRoomAuthority,
+        Self::KickTargetNotFound,
+        Self::Kicked,
+        Self::PasswordRequired,
+        Self::Banned,
+        Self::TransferTargetNotFound,
+        Self::ConnectTokenInvalid,
+        Self::ConnectTokenRequired,
+    ];
+
     /// Returns a human-readable description of this error code.
     ///
     /// This method provides actionable error messages that SDK developers
@@ -202,7 +271,7 @@ impl ErrorCode {
         match self {
             // Authentication errors (1xxx)
             Self::Unauthorized => {
-                "Access denied by the app-ID handshake policy."
+                "The connection failed token-binding verification: the required proof, signature, client fingerprint, handshake metadata, version, sequence, or scheme was missing or invalid."
             }
             Self::InvalidToken => {
                 "The authentication token is invalid, malformed, or has expired. Please obtain a new token."
@@ -211,7 +280,7 @@ impl ErrorCode {
                 "Complete the legacy Authenticate handshake before this operation."
             }
             Self::InvalidAppId => {
-                "The provided application ID is not recognized. Verify your app ID is correct."
+                "The provided application ID is not recognized, or it is not acceptable (control characters such as newlines or ANSI escapes, or more than 256 bytes)."
             }
             Self::AppIdExpired => {
                 "The application ID has expired. Please renew your application registration."
@@ -223,59 +292,59 @@ impl ErrorCode {
                 "The application ID has been suspended. Contact the administrator for assistance."
             }
             Self::MissingAppId => {
-                "The required app-ID handshake was not completed. Send Authenticate before application messages."
+                "The required app-ID handshake was not completed before an application message."
             }
             Self::AuthenticationTimeout => {
-                "The app-ID and protocol handshake took too long to complete. Please try again."
+                "Authentication did not complete strictly before the exclusive authentication deadline; the connection closed."
             }
             Self::SdkVersionUnsupported => {
-                "The SDK version you are using is no longer supported. Please upgrade to the latest version."
+                "The SDK version is no longer supported. Upgrade to the latest version."
             }
             Self::UnsupportedGameDataFormat => {
-                "The requested game data format is not supported by this server. Falling back to JSON encoding."
+                "The requested game-data format is not supported, so the server falls back to JSON; or a payload could not be represented in the recipient's negotiated format. For v3, an exact DeliveryReport gap with reason unsupported_format covers the omission and is written before this supplemental error; consecutive omissions from one sender coalesce into one range, so the report count does not scale with the relayed message count. This supplemental error is best effort, and a failed error write disconnects without exposing a successor."
             }
 
             // Validation errors (2xxx)
             Self::InvalidInput => {
-                "The provided input is invalid or malformed. Check your request parameters."
+                "The provided input is invalid or malformed."
             }
             Self::InvalidGameName => {
-                "The game name is invalid. Game names must be non-empty and follow naming requirements."
+                "The game name is invalid. Must be non-empty and follow naming requirements."
             }
             Self::InvalidRoomCode => {
-                "The room code is invalid or malformed. Room codes must follow the required format."
+                "The room code is invalid or malformed."
             }
             Self::InvalidPlayerName => {
-                "The player name is invalid. Player names must be non-empty and meet length requirements."
+                "The player name is invalid. Must be non-empty and meet length requirements."
             }
             Self::InvalidMaxPlayers => {
-                "The maximum player count is invalid. It must be a positive number within allowed limits."
+                "The maximum player count is invalid. Must be a positive number within server limits and any configured application limit."
             }
             Self::MessageTooLarge => {
-                "The message size exceeds the maximum allowed limit. Please send a smaller message."
+                "The message size exceeds the maximum allowed limit. Producers: an inbound frame over security.max_message_size, an oversized JSON or binary game-data payload over its effective cap (security.max_game_data_bytes.<encoding>, else security.max_message_size), or a ProvideConnectionInfo entry whose canonical JSON exceeds security.max_connection_info_bytes (rejected and not stored; the connection stays open)."
             }
 
             // Room errors (3xxx)
             Self::RoomNotFound => {
-                "The requested room could not be found. It may have been closed or the code is incorrect."
+                "The requested room could not be found. It may have been closed. Inactive-room maintenance sends this as a best-effort farewell before authoritative close 4005 room_inactive."
             }
             Self::RoomFull => {
-                "The room has reached its maximum player capacity. Try joining a different room."
+                "The room cannot admit another player: it reached its maximum player capacity or exhausted its sender-index space. Try joining a different room."
             }
             Self::AlreadyInRoom => {
-                "You are already in a room. Leave the current room before joining another."
+                "You already hold a room role as a player or spectator. Leave the current room before joining another."
             }
             Self::NotInRoom => {
-                "You are not currently in any room. Join a room before performing this action."
+                "You are not currently in a room, or your connection is not routed in it. Join or rejoin a room first."
             }
             Self::RoomCreationFailed => {
-                "Failed to create the room. Please try again or contact support if the issue persists."
+                "Failed to create the room, for example because no unique room code could be allocated or the creation transaction failed. Try again later."
             }
             Self::MaxRoomsPerGameExceeded => {
-                "The maximum number of rooms for this game has been reached. Please try again later."
+                "A room limit was reached: the maximum number of rooms for this game, this application, or the server has been reached."
             }
             Self::InvalidRoomState => {
-                "The room is in an invalid state for this operation. Try refreshing or rejoining the room."
+                "The room is in an invalid state for this operation."
             }
 
             // Authority errors (4xxx)
@@ -283,32 +352,32 @@ impl ErrorCode {
                 "The room was created with supports_authority: false, so no member can ever hold authority."
             }
             Self::AuthorityConflict => {
-                "Another client has already claimed authority. Only one client can have authority at a time."
+                "Another client currently holds authority in this room. Retry after an AuthorityChanged clears it."
             }
             Self::AuthorityDenied => {
-                "You do not have permission to claim authority in this room."
+                "You are not a member of this room, or you released a role you do not hold."
             }
 
             // Rate limiting (5xxx)
             Self::RateLimitExceeded => {
-                "Too many requests in a short time. Please slow down and try again later."
+                "Too many requests in a short time. Slow down and retry later."
             }
             Self::TooManyConnections => {
-                "You have too many active connections. Close some connections before opening new ones."
+                "The connection limit was reached: too many active connections from this address or on the server. Close some connections or retry later."
             }
 
             // Reconnection errors (6xxx)
             Self::ReconnectionFailed => {
-                "Failed to reconnect to the room. The session may have expired or the room may be closed."
+                "Failed to reconnect. The session may have expired, reconnection may be disabled, the room may have closed, or the server could not restore the session. A reconnect attempt delivered on a socket already scheduled to close (activity timeout, slow consumer, teardown) is also refused with this code and does not consume the token."
             }
             Self::ReconnectionTokenInvalid => {
-                "The reconnection token is invalid or malformed. You may need to join the room again."
+                "The reconnection token is invalid or malformed."
             }
             Self::ReconnectionExpired => {
-                "The reconnection window has expired. You must join the room again as a new player."
+                "The reconnection window has expired. Join as a new player."
             }
             Self::PlayerAlreadyConnected => {
-                "This player is already connected to the room from another session."
+                "This player is already connected from another session."
             }
 
             // Spectator errors (7xxx)
@@ -316,10 +385,10 @@ impl ErrorCode {
                 "You are seated in a player room. Leave the current player room before joining as a spectator."
             }
             Self::TooManySpectators => {
-                "The room has reached its maximum spectator capacity. Try again later."
+                "The room has reached its maximum spectator capacity."
             }
             Self::NotASpectator => {
-                "You are not a spectator in this room. This action is only available to spectators."
+                "You are not a spectator in this room."
             }
             Self::SpectatorJoinFailed => {
                 "Failed to join as a spectator. The client is already spectating, the connection closed or was replaced, the join response could not be delivered, or admission failed unexpectedly."
@@ -327,32 +396,32 @@ impl ErrorCode {
 
             // Signaling errors (8xxx)
             Self::CrossRoomSignal => {
-                "Cannot signal a peer in a different room. WebRTC signaling is restricted to peers within the same room."
+                "Cannot signal a peer in a different room. Signaling is restricted to same-room peers."
             }
             Self::UnsupportedTransport => {
-                "Signaling requires the WebRTC transport, which was not negotiated for this connection. Re-authenticate advertising WebRTC support."
+                "WebRTC is required but unavailable: signaling requires the WebRTC transport negotiated for this connection, and mesh promotion requires WebRTC enabled on the server."
             }
             Self::SignalTargetNotFound => {
-                "The signal target peer could not be found in your room, or does not support WebRTC. Verify the peer id and that the peer is connected."
+                "The signal target is invalid or unavailable: you cannot signal yourself, or the target is not in your room, is not routed, or does not support WebRTC signaling."
             }
             Self::SignalRateLimited => {
-                "Too many signaling messages in a short time. Please slow down trickle-ICE and try again shortly."
+                "Too many signaling messages in a short time. Slow down trickle-ICE and retry shortly."
             }
             Self::SignalTooLarge => {
-                "The signal payload exceeds the maximum allowed size. Send smaller SDP/ICE payloads, e.g. individual trickle-ICE candidates."
+                "The serialized signal payload exceeds the server's security.max_signal_bytes cap (default 16 KiB)."
             }
 
             // Connection lifecycle errors (1xxx)
             Self::ConnectionIdleTimeout => {
-                "The connection was closed because no messages were received within the idle timeout. Send periodic Ping messages to keep the connection alive."
+                "The connection was closed because no inbound WebSocket frame was observed strictly before the exclusive idle deadline (websocket.idle_timeout_secs). Send periodic Ping messages to keep the connection alive."
             }
 
             // Server errors (9xxx)
             Self::InternalError => {
-                "An internal server error occurred. Please try again or contact support if the issue persists."
+                "An internal server error occurred. Try again or contact support."
             }
             Self::StorageError => {
-                "A storage error occurred while processing your request. Please try again later."
+                "A storage error occurred while processing the request."
             }
             Self::ServiceUnavailable => {
                 "The service is temporarily unavailable. Please try again in a few moments."
@@ -360,56 +429,56 @@ impl ErrorCode {
 
             // Game-start errors (3xxx)
             Self::GameStartNotReady => {
-                "The game cannot start yet. Every current player must be ready before StartGame is accepted."
+                "StartGame was sent before every current player was ready."
             }
             Self::GameStartForbidden => {
-                "You are not permitted to start the game. Only the room's authority player may start it."
+                "The StartGame sender is absent from the current roster, or another member holds authority."
             }
             Self::RoomSessionIncompatible => {
-                "The room is already running a peer-to-peer session on a topology/transport this connection did not negotiate, so it cannot be joined mid-session. Reconnect advertising the session's capabilities or join another room."
+                "The room already finalized a peer-to-peer session whose sticky topology/transport pair this connection did not negotiate, so it cannot be joined mid-session (a seat-fill would silently split the room's data path). A PromoteToMesh request returns this code when any routed seat did not negotiate mesh + WebRTC. Reconnect advertising the session's capabilities or join another room; rooms that finalized to the relay floor remain open to everyone."
             }
 
             // Connection lifecycle errors (1xxx), continued
             Self::SlowConsumer => {
-                "This connection could not keep up with the messages sent to it, so the server closed it instead of silently dropping data. Drain messages faster (or reconnect) and consider pacing senders."
+                "The delivery contract failed closed: reliable queue/sojourn timed out, a selected socket write did not complete strictly before its class-aware maximum-sojourn deadline, or the server could not preserve exact report/control ordering. The best-effort error is followed by authoritative close code 4002 slow_consumer."
             }
             Self::ActivityTimeout => {
-                "The server received no messages from this connection within its activity window and evicted it. Send periodic Ping messages (or any traffic) to stay connected."
+                "The server could not complete an otherwise-idle WebSocket Ping write strictly before its bounded write deadline, the connection missed the matching Pong deadline without superseding application progress, or the activity reaper (server.ping_timeout) observed no successfully processed inbound application or transport-liveness traffic within its window (frames rejected for size or content do not refresh the window). A Ping queued after outbound progress uses the earlier capacity-wait/maximum-sojourn delivery boundary and closes 4002 slow_consumer if it stalls instead. Distinct from CONNECTION_IDLE_TIMEOUT (the socket-level websocket.idle_timeout_secs close). Compliant WebSocket stacks answer protocol Pings automatically; clients should still send application Ping messages when server probes are disabled."
             }
             Self::ServerDraining => {
-                "The server is draining for shutdown and is not accepting new rooms, reconnections, or spectator joins. Retry on another instance or after the drain deadline."
+                "The server is draining for shutdown. New room creation, reconnection admission, and spectator joins are rejected; existing sockets will close with 4000 server_shutdown at the drain deadline."
             }
             Self::InvalidDeliveryClass => {
-                "The game-data delivery class is invalid: latest requires a key, while reliable and volatile must not include one."
+                "A well-typed delivery class/key pairing is illegal: latest requires a u32 key; reliable/default and volatile forbid a key; connections below v3 must omit both fields. Malformed metadata is INVALID_INPUT instead."
             }
             Self::UnsupportedProtocolVersion => {
-                "The client's highest supported protocol version is below this server's configured minimum. Upgrade the client or connect to a compatible deployment."
+                "The client's highest supported protocol version is below the deployment minimum, or a pre-v3 connection sent a frame class that requires a newer protocol surface (such as the v3 RoomOperation envelope). Upgrade the client or use a compatible deployment; the server will not silently raise the client's declared maximum."
             }
 
             // Moderation errors (4xxx)
             Self::NotRoomAuthority => {
-                "Only the room's authority player may perform this moderation operation."
+                "Only the room's authority player may perform this moderation operation (KickPlayer / RegenerateRoomCode / SetRoomAccess / BanPlayer / UnbanPlayer / TransferAuthority)."
             }
             Self::KickTargetNotFound => {
-                "The player to kick is not a current member of this room."
+                "The player named by the moderation operation (KickPlayer / BanPlayer) is not a seated member of this room."
             }
             Self::Kicked => {
-                "You were removed from the room by its authority player. Reconnection is not offered; join again with a valid room code."
+                "This player was removed from the room by its authority player. A kicked WebSocket closes with code 4007 (kicked); reconnection is not offered. Join again with a valid room code."
             }
             Self::PasswordRequired => {
-                "This room is password-protected. Send the join password chosen by its authority player."
+                "The room requires a join password and the request presented none, the wrong one, or a password for an open room (the server does not distinguish the three). Send the join password chosen by its authority player, or join an open room without a password (JoinRoom.password / JoinAsSpectator.password, or SetRoomAccess to change it)."
             }
             Self::Banned => {
-                "This player id is banned from the room by its authority player and cannot join it while the room lives."
+                "This player id is banned from the room by its authority player (BanPlayer) and cannot join it, as a player or spectator, or restore its seat through reconnection, while the ban lives. The ban is room-scoped and expires with the room; the authority can lift it with UnbanPlayer (a pending reconnection record is kept, so a mid-window unban lets the token work again)."
             }
             Self::TransferTargetNotFound => {
-                "The player to transfer authority to is not a current member of this room."
+                "The player named by TransferAuthority is not a seated member of the room."
             }
             Self::ConnectTokenInvalid => {
-                "The optional connect token was rejected (malformed, wrong signature, expired, or minted for a different app id). Obtain a fresh token from your game's backend."
+                "The optional connect_token in Authenticate failed verification: malformed encoding, wrong signature, expired, a validity window past the server maximum, or the token was minted for a different app id. The error text names the reason. The refusal is retryable with a fresh token on the same connection."
             }
             Self::ConnectTokenRequired => {
-                "This deployment requires a connect token for this application, but Authenticate carried none. Obtain a token from your game's backend and send it in the connect_token field."
+                "Authenticate carried no connect_token, but the deployment (or this application's registration) requires one. Obtain a token from the game's backend and retry on the same connection. Distinct from CONNECT_TOKEN_INVALID so clients can tell \"obtain a token first\" from \"your token is bad\"."
             }
         }
     }
@@ -427,73 +496,12 @@ mod tests {
 
     #[test]
     fn test_all_error_codes_have_descriptions() {
-        // Ensure all error codes have non-empty descriptions
-        let error_codes = [
-            ErrorCode::Unauthorized,
-            ErrorCode::InvalidToken,
-            ErrorCode::AuthenticationRequired,
-            ErrorCode::InvalidAppId,
-            ErrorCode::AppIdExpired,
-            ErrorCode::AppIdRevoked,
-            ErrorCode::AppIdSuspended,
-            ErrorCode::MissingAppId,
-            ErrorCode::AuthenticationTimeout,
-            ErrorCode::SdkVersionUnsupported,
-            ErrorCode::UnsupportedGameDataFormat,
-            ErrorCode::InvalidInput,
-            ErrorCode::InvalidGameName,
-            ErrorCode::InvalidRoomCode,
-            ErrorCode::InvalidPlayerName,
-            ErrorCode::InvalidMaxPlayers,
-            ErrorCode::MessageTooLarge,
-            ErrorCode::RoomNotFound,
-            ErrorCode::RoomFull,
-            ErrorCode::AlreadyInRoom,
-            ErrorCode::NotInRoom,
-            ErrorCode::RoomCreationFailed,
-            ErrorCode::MaxRoomsPerGameExceeded,
-            ErrorCode::InvalidRoomState,
-            ErrorCode::AuthorityNotSupported,
-            ErrorCode::AuthorityConflict,
-            ErrorCode::AuthorityDenied,
-            ErrorCode::RateLimitExceeded,
-            ErrorCode::TooManyConnections,
-            ErrorCode::ReconnectionFailed,
-            ErrorCode::ReconnectionTokenInvalid,
-            ErrorCode::ReconnectionExpired,
-            ErrorCode::PlayerAlreadyConnected,
-            ErrorCode::SpectatorNotAllowed,
-            ErrorCode::TooManySpectators,
-            ErrorCode::NotASpectator,
-            ErrorCode::SpectatorJoinFailed,
-            ErrorCode::InternalError,
-            ErrorCode::StorageError,
-            ErrorCode::ServiceUnavailable,
-            ErrorCode::CrossRoomSignal,
-            ErrorCode::UnsupportedTransport,
-            ErrorCode::SignalTargetNotFound,
-            ErrorCode::SignalRateLimited,
-            ErrorCode::SignalTooLarge,
-            ErrorCode::ConnectionIdleTimeout,
-            ErrorCode::GameStartNotReady,
-            ErrorCode::GameStartForbidden,
-            ErrorCode::SlowConsumer,
-            ErrorCode::ActivityTimeout,
-            ErrorCode::ServerDraining,
-            ErrorCode::InvalidDeliveryClass,
-            ErrorCode::UnsupportedProtocolVersion,
-            ErrorCode::RoomSessionIncompatible,
-            ErrorCode::NotRoomAuthority,
-            ErrorCode::KickTargetNotFound,
-            ErrorCode::Kicked,
-            ErrorCode::PasswordRequired,
-            ErrorCode::Banned,
-            ErrorCode::TransferTargetNotFound,
-            ErrorCode::ConnectTokenInvalid,
-            ErrorCode::ConnectTokenRequired,
-        ];
-
-        for error_code in &error_codes {
+        let mut seen = std::collections::BTreeSet::new();
+        for error_code in ErrorCode::ALL {
+            assert!(
+                seen.insert(format!("{error_code:?}")),
+                "ErrorCode::ALL repeats ErrorCode::{error_code:?}"
+            );
             let description = error_code.description();
             assert!(
                 !description.is_empty(),
@@ -502,6 +510,13 @@ mod tests {
             assert!(
                 description.len() > 10,
                 "ErrorCode::{error_code:?} has suspiciously short description: '{description}'"
+            );
+        }
+        assert_eq!(seen.len(), ErrorCode::ALL.len());
+        for code in ErrorCode::NON_EMITTED {
+            assert!(
+                seen.contains(&format!("{code:?}")),
+                "ErrorCode::NON_EMITTED entry ErrorCode::{code:?} is missing from ErrorCode::ALL"
             );
         }
     }
@@ -535,7 +550,60 @@ mod tests {
             .contains("Too many requests"));
         assert!(ErrorCode::AuthorityConflict
             .description()
-            .contains("already claimed"));
+            .contains("currently holds authority"));
+    }
+
+    #[test]
+    fn descriptions_name_every_audited_emission_cause() {
+        for (code, fragments) in [
+            (ErrorCode::Unauthorized, &["token-binding"][..]),
+            (
+                ErrorCode::UnsupportedGameDataFormat,
+                &["falls back to JSON", "recipient's negotiated format"][..],
+            ),
+            (
+                ErrorCode::UnsupportedTransport,
+                &["signaling", "mesh promotion"][..],
+            ),
+            (
+                ErrorCode::SignalTargetNotFound,
+                &[
+                    "cannot signal yourself",
+                    "not in your room",
+                    "does not support WebRTC",
+                ][..],
+            ),
+            (ErrorCode::AlreadyInRoom, &["player", "spectator"][..]),
+            (
+                ErrorCode::RoomFull,
+                &["maximum player capacity", "sender-index"][..],
+            ),
+            (
+                ErrorCode::MaxRoomsPerGameExceeded,
+                &["game", "application", "server"][..],
+            ),
+            (
+                ErrorCode::InvalidMaxPlayers,
+                &["server limits", "application limit"][..],
+            ),
+            (ErrorCode::TooManyConnections, &["address", "server"][..]),
+            (
+                ErrorCode::ReconnectionFailed,
+                &["reconnection may be disabled", "could not restore"][..],
+            ),
+            (
+                ErrorCode::Kicked,
+                &["4007", "reconnection is not offered"][..],
+            ),
+        ] {
+            let description = code.description();
+            for fragment in fragments {
+                assert!(
+                    description.contains(fragment),
+                    "ErrorCode::{code:?} description must name `{fragment}`: {description}"
+                );
+            }
+        }
     }
 
     #[test]
