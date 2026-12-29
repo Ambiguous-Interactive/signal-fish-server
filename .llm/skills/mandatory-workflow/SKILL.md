@@ -80,12 +80,18 @@ Fix the failure class, not only the reproduction.
 - If the root cannot close in this change, file or update a tracking issue with
   concrete acceptance criteria and link it with `Refs #N`. Do not hide the root
   in a comment.
+- A green default PR lane does not cover an opt-in feature mode, embedded
+  runtime drop, or scheduled-only platform/sanitizer job. Run the matching
+  bounded control or link a tracking issue.
 - Check recurring classes: accepted-but-unused config values; hand-copied state
   snapshots or fuzz mirrors; player-state mutation without source lifecycle
   fencing; validation or liveness refresh outside a post-validation choke point;
   duplicated error text across code, docs, and emission sites; binary depth or
   trailing-byte checks at only one call site; request paths without one terminal
-  reply; and scripts that accept malformed or empty tool output.
+  reply; scripts that accept malformed or empty tool output; duplicate effective
+  cap or snapshot roster logic; integrity checks fed by unverified client echoes;
+  custom parsers without fuzz or differential coverage; and long-lived tasks that
+  leak when an embedded runtime drops.
 
 ### Affected configuration validation
 
