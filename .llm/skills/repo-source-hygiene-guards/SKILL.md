@@ -133,6 +133,9 @@ recur in source, tests, docs, or tooling.
 - If the structural guard cannot land in the current change, file a tracking
   issue with the invariant, negative control, and acceptance check. A
   regression test for one input is not class closure.
+- A guard must run in a required or scheduled lane, and a feature-gated mode
+  needs that mode enabled in its test. A guard that never executes is not
+  protection.
 
 ## Adding a guard (red → green)
 

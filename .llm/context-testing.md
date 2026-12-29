@@ -48,6 +48,14 @@ See [storage maintenance](../docs/development/devcontainer-storage.md).
   measured allocation regions; and retry documented transient client responses
   (for example `PLAYER_ALREADY_CONNECTED`) only through a bounded helper with a
   deterministic paused-time control.
+- Opt-in runtime or feature modes need a retained test matrix with the mode
+  enabled; compiling a feature is not coverage. Scheduled-only lanes (macOS,
+  Windows, Miri, AddressSanitizer) need path-filtered PR smoke or a tracked
+  exposure when a change touches their risk area.
+- Custom parsers and record-layer state machines need fuzz or randomized
+  differential coverage over truncation, fragmentation, and boundary inputs.
+  Mutation and sanitizer gates only cover the modules and oracles they actually
+  run.
 - For ordered protocol flows, read and assert the exact next message at each step.
   Avoid matchers that skip nonmatching `ServerMessage`s when stale or unexpected
   frames would indicate a broken test setup; assert no pending messages at phase

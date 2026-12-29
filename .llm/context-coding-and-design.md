@@ -88,3 +88,13 @@ Key rules:
   duplicated error text across code/docs/emission sites, missing binary depth
   or trailing-byte checks, request paths without one terminal reply, and gate
   scripts that accept malformed or empty tool output.
+- Keep derived limits and projections in one owning helper. Effective caps,
+  fallback defaults, snapshot rosters, and field-clearing resets must not be
+  reimplemented per lane or per snapshot path. Integrity and authentication
+  decisions must use server-verified values, never unchecked client echoes.
+- A custom protocol, TLS, or buffer state machine needs randomized or fuzz
+  coverage with bounded-resource assertions. An opt-in runtime or feature mode,
+  a scheduled-only platform/sanitizer lane, or a one-time measurement is not a
+  regression gate; retain a deterministic guard or file a linked issue. Long-lived
+  tasks must also release their server and lane references when an embedded
+  runtime drops without an explicit shutdown.
