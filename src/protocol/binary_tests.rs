@@ -1,4 +1,6 @@
 use super::*;
+use crate::protocol::raw_relay::PAYLOAD_MAX_DEPTH;
+use proptest::prelude::*;
 use rmp::encode::{
     write_bin, write_bin_len, write_map_len, write_sint, write_str, write_u32, write_uint,
 };
@@ -451,4 +453,102 @@ fn accepts_an_empty_payload() {
     let frame = decode_v3_binary_game_data(&wire).expect("empty payload decodes");
     assert!(frame.payload.is_empty());
     assert_eq!(frame.encoding, GameDataEncoding::Json);
+}
+
+#[test]
+fn bounded_message_pack_decode_enforces_depth_trailing_and_truncation() {
+    let limit = usize::from(PAYLOAD_MAX_DEPTH);
+    let chain = |levels: usize| {
+        let mut wire = vec![0x91u8; levels];
+        wire.push(0xc0);
+        wire
+    };
+
+    let at_limit = decode_message_pack_relay_value(&chain(limit), limit)
+        .expect("depth boundary payload decodes");
+    let expected = (0..limit).fold(serde_json::Value::Null, |value, _| {
+        serde_json::Value::Array(vec![value])
+    });
+    assert_eq!(at_limit, expected);
+
+    assert!(matches!(
+        decode_message_pack_relay_value(&chain(limit + 1), limit),
+        Err(MessagePackPayloadError::NestingTooDeep { max_depth }) if max_depth == limit
+    ));
+
+    let mut trailing =
+        rmp_serde::to_vec_named(&serde_json::json!({"x": 1})).expect("encode MessagePack fixture");
+    trailing.push(0x79);
+    assert!(matches!(
+        decode_message_pack_relay_value(&trailing, limit),
+        Err(MessagePackPayloadError::TrailingBytes)
+    ));
+
+    assert!(matches!(
+        decode_message_pack_relay_value(&[0x91], limit),
+        Err(MessagePackPayloadError::Decode(_))
+    ));
+    assert!(matches!(
+        decode_message_pack_relay_value(&[], limit),
+        Err(MessagePackPayloadError::Decode(_))
+    ));
+}
+
+#[test]
+fn bounded_json_relay_decode_enforces_depth_trailing_and_private_keys() {
+    let limit = usize::from(PAYLOAD_MAX_DEPTH);
+    let chain =
+        |levels: usize| format!("{}null{}", "[".repeat(levels), "]".repeat(levels)).into_bytes();
+
+    let at_limit = decode_json_relay_value(&chain(limit), limit).expect("boundary JSON decodes");
+    assert!(at_limit.is_array());
+    assert!(matches!(
+        decode_json_relay_value(&chain(limit + 1), limit),
+        Err(JsonPayloadError::NestingTooDeep { max_depth }) if max_depth == limit
+    ));
+    assert!(matches!(
+        decode_json_relay_value(br#"{"x":1} null"#, limit),
+        Err(JsonPayloadError::Decode(_))
+    ));
+    assert!(matches!(
+        decode_json_relay_value(br#"{"x":"#, limit),
+        Err(JsonPayloadError::Decode(_))
+    ));
+    let private_key = br#"{"$serde_json::private::RawValue":"[1]"}"#;
+    let error = decode_json_relay_value(private_key, limit)
+        .expect_err("serde_json private key must refuse");
+    assert!(
+        error.to_string().contains("serde_json private key"),
+        "{error}"
+    );
+    assert_eq!(
+        decode_json_relay_value(br#"{"x":1}"#, limit).expect("ordinary object decodes"),
+        serde_json::json!({"x": 1})
+    );
+}
+
+proptest! {
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn bounded_message_pack_decode_never_breaks_the_depth_or_trailing_boundary(
+        payload in proptest::collection::vec(any::<u8>(), 0..256)
+    ) {
+        let limit = usize::from(PAYLOAD_MAX_DEPTH);
+        let scan = msgpack_scan(&payload, limit);
+        let result = decode_message_pack_relay_value(&payload, limit);
+        if result.is_ok() {
+            prop_assert!(scan.within_depth);
+            prop_assert!(!scan.has_trailing_bytes(payload.len()));
+        }
+        if !scan.within_depth {
+            let over_depth = matches!(
+                result,
+                Err(MessagePackPayloadError::NestingTooDeep { max_depth }) if max_depth == limit
+            );
+            prop_assert!(over_depth);
+        } else if scan.has_trailing_bytes(payload.len()) {
+            let trailing = matches!(result, Err(MessagePackPayloadError::TrailingBytes));
+            prop_assert!(trailing);
+        }
+    }
 }

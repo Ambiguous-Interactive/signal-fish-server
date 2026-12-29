@@ -20,7 +20,6 @@ pub mod validation;
 // This allows external code to use `use crate::protocol::*`
 
 // From binary
-pub(crate) use binary::msgpack_scan;
 pub use binary::{
     decode_v3_binary_game_data, msgpack_depth_within, V3BinaryGameDataFrame,
     MSGPACK_MAX_NESTING_DEPTH,

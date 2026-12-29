@@ -1,5 +1,6 @@
+use crate::protocol::binary::{decode_message_pack_payload, MessagePackPayloadError};
 use crate::protocol::raw_relay::{parse_raw_game_data, RawRelayMessage};
-use crate::protocol::{msgpack_scan, ClientMessage, ErrorCode, MSGPACK_MAX_NESTING_DEPTH};
+use crate::protocol::{ClientMessage, ErrorCode, MSGPACK_MAX_NESTING_DEPTH};
 use crate::security::{
     derive_server_nonce_secret, ActiveTokenBinding, ClientCertificateFingerprint,
     TokenBindingChallenge, TokenBindingError, TokenBindingProof, TokenBoundBinaryFrame,
@@ -244,23 +245,20 @@ pub(super) fn parse_binary_message(
     raw: &[u8],
     binding: &TokenBindingHandshake,
 ) -> Result<Vec<u8>, TokenBindingViolation> {
-    // The token-bound envelope is flat, but its decoder still walks nested
-    // values while skipping unknown members. Enforce the 128-level wire
-    // contract before decode rather than leaning on the decoder's internal
-    // recursion guard.
-    let scan = msgpack_scan(raw, MSGPACK_MAX_NESTING_DEPTH);
-    if !scan.within_depth {
-        return Err(TokenBindingViolation::MalformedEnvelope);
-    }
-    if scan.has_trailing_bytes(raw.len()) {
-        return Err(TokenBindingViolation::InvalidBinaryEnvelope(
-            rmp_serde::decode::Error::Syntax(
-                "trailing bytes after MessagePack envelope".to_string(),
-            ),
-        ));
-    }
-    let frame: TokenBoundBinaryFrame =
-        rmp_serde::from_slice(raw).map_err(TokenBindingViolation::InvalidBinaryEnvelope)?;
+    let frame: TokenBoundBinaryFrame = decode_message_pack_payload(raw, MSGPACK_MAX_NESTING_DEPTH)
+        .map_err(|error| match error {
+            MessagePackPayloadError::NestingTooDeep { .. } => {
+                TokenBindingViolation::MalformedEnvelope
+            }
+            MessagePackPayloadError::TrailingBytes => {
+                TokenBindingViolation::InvalidBinaryEnvelope(rmp_serde::decode::Error::Syntax(
+                    "trailing bytes after MessagePack envelope".to_string(),
+                ))
+            }
+            MessagePackPayloadError::Decode(error) => {
+                TokenBindingViolation::InvalidBinaryEnvelope(error)
+            }
+        })?;
     binding
         .verifier
         .verify(

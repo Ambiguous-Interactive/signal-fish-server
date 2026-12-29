@@ -39,6 +39,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use common::{read_file, repo_root};
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::visit::Visit;
+use syn::{Attribute, Expr, ExprCall, Item, ItemUse, Meta, Token, UseTree};
 
 // ---------------------------------------------------------------------------
 // Guard 1 — integration tests must not hardcode a ws:// endpoint
@@ -627,6 +632,319 @@ fn scripts_install_python_packages_via_python_m_pip() {
 }
 
 // ---------------------------------------------------------------------------
+// Guard 5 — production payload decoders use the shared boundary (#2239)
+// ---------------------------------------------------------------------------
+
+const ALLOWED_DIRECT_DECODERS: &[(&str, &str)] = &[
+    (
+        "src/protocol/binary.rs",
+        "shared payload boundary helpers; the single production owner for \
+         MessagePack depth/trailing checks and relayed JSON payload decoding",
+    ),
+    (
+        "src/security/connect_token.rs",
+        "signed connect-token JSON payload, not a relayed binary GameData \
+         payload; serde_json enforces one complete JSON value and its depth limit",
+    ),
+];
+
+const FORBIDDEN_DIRECT_CALLS: &[&str] = &[
+    "rmp_serde::from_slice",
+    "rmp_serde::from_reader",
+    "serde_json::from_slice",
+];
+
+const FORBIDDEN_GLOB_PREFIXES: &[&str] = &["rmp_serde", "serde_json"];
+
+#[test]
+fn production_binary_payload_decoders_use_the_shared_boundary() {
+    let root = repo_root();
+    let allowed: BTreeSet<&str> = ALLOWED_DIRECT_DECODERS
+        .iter()
+        .map(|(path, _)| *path)
+        .collect();
+    let mut files = Vec::new();
+    collect_files(&root.join("src"), "rs", &mut files);
+    let mut violations = Vec::new();
+    let mut observed = BTreeSet::new();
+
+    for file in &files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_repository_test_module(&relative) {
+            continue;
+        }
+        let content = read_file(file);
+        let hits = direct_decoder_hits(&relative, &content);
+        if hits.is_empty() {
+            continue;
+        }
+        observed.insert(relative.clone());
+        if !allowed.contains(relative.as_str()) {
+            violations.extend(hits);
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Production direct payload decoders must use the shared boundary in \
+         src/protocol/binary.rs or carry an explicit allowlist reason:\n{}",
+        violations.join("\n")
+    );
+
+    for (path, reason) in ALLOWED_DIRECT_DECODERS {
+        assert!(
+            !reason.trim().is_empty(),
+            "{path} allowlist entry needs a reason"
+        );
+        assert!(
+            root.join(path).is_file(),
+            "allowlisted production decoder file is missing: {path}"
+        );
+        assert!(
+            observed.contains(*path),
+            "allowlist entry is stale; no direct decoder call remains in {path}"
+        );
+    }
+}
+
+fn is_repository_test_module(path: &str) -> bool {
+    path.ends_with("_tests.rs") || path.ends_with("_test.rs") || path.ends_with("/tests.rs")
+}
+
+fn direct_decoder_hits(file: &str, content: &str) -> Vec<String> {
+    let parsed = syn::parse_file(content)
+        .unwrap_or_else(|error| panic!("failed to parse Rust source {file}: {error}"));
+    let mut visitor = DirectDecoderVisitor {
+        file,
+        violations: Vec::new(),
+    };
+    visitor.visit_file(&parsed);
+    visitor.violations
+}
+
+struct DirectDecoderVisitor<'file> {
+    file: &'file str,
+    violations: Vec<String>,
+}
+
+impl Visit<'_> for DirectDecoderVisitor<'_> {
+    fn visit_item(&mut self, item: &Item) {
+        if attrs_are_test_only(item_attrs(item)) {
+            return;
+        }
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if attrs_are_test_only(expr_attrs(expr)) {
+            return;
+        }
+        syn::visit::visit_expr(self, expr);
+    }
+
+    fn visit_item_use(&mut self, node: &ItemUse) {
+        if attrs_are_test_only(&node.attrs) {
+            return;
+        }
+        let mut imported = Vec::new();
+        collect_use_paths(&node.tree, &mut Vec::new(), &mut imported);
+        for path in imported {
+            if let Some(reason) = forbidden_import_reason(&path) {
+                self.violations.push(format!(
+                    "{}:{}: production import `{path}` ({reason})",
+                    self.file,
+                    line_for_span(node.span())
+                ));
+            }
+        }
+        syn::visit::visit_item_use(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &ExprCall) {
+        if attrs_are_test_only(&node.attrs) {
+            return;
+        }
+        if let Expr::Path(path) = node.func.as_ref() {
+            let path = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            if FORBIDDEN_DIRECT_CALLS.contains(&path.as_str()) {
+                self.violations.push(format!(
+                    "{}:{}: production direct decoder call `{path}`",
+                    self.file,
+                    line_for_span(node.span())
+                ));
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+}
+
+fn forbidden_import_reason(path: &str) -> Option<&'static str> {
+    if FORBIDDEN_DIRECT_CALLS.contains(&path) {
+        return Some("imports a direct payload decoder");
+    }
+    for prefix in FORBIDDEN_GLOB_PREFIXES {
+        if path == format!("{prefix}::*") {
+            return Some("wildcard import exposes direct payload decoders");
+        }
+    }
+    None
+}
+
+fn collect_use_paths(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<String>) {
+    match tree {
+        UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            collect_use_paths(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        UseTree::Name(name) => {
+            let mut full = prefix.clone();
+            full.push(name.ident.to_string());
+            out.push(full.join("::"));
+        }
+        UseTree::Rename(rename) => {
+            let mut full = prefix.clone();
+            full.push(rename.ident.to_string());
+            out.push(full.join("::"));
+        }
+        UseTree::Glob(_) => out.push(format!("{}::*", prefix.join("::"))),
+        UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_paths(item, prefix, out);
+            }
+        }
+    }
+}
+
+fn attrs_are_test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(attr_is_test_only)
+}
+
+fn attr_is_test_only(attr: &Attribute) -> bool {
+    if attr.path().is_ident("test") {
+        return true;
+    }
+    if attr
+        .path()
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "test")
+        && attr.path().segments.len() > 1
+    {
+        return true;
+    }
+    match &attr.meta {
+        Meta::List(list) if list.path.is_ident("cfg") => cfg_list_items(list)
+            .is_some_and(|items| matches!(items.as_slice(), [item] if cfg_meta_is_test_only(item))),
+        _ => false,
+    }
+}
+
+fn cfg_meta_is_test_only(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("test") || path.is_ident("signal_fish_repository_tests"),
+        Meta::List(list) if list.path.is_ident("all") => {
+            cfg_list_items(list).is_some_and(|items| items.iter().any(cfg_meta_is_test_only))
+        }
+        Meta::List(list) if list.path.is_ident("any") => cfg_list_items(list)
+            .is_some_and(|items| !items.is_empty() && items.iter().all(cfg_meta_is_test_only)),
+        _ => false,
+    }
+}
+
+fn cfg_list_items(list: &syn::MetaList) -> Option<Vec<Meta>> {
+    Punctuated::<Meta, Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())
+        .ok()
+        .map(|items| items.into_iter().collect())
+}
+
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(item) => &item.attrs,
+        Item::Enum(item) => &item.attrs,
+        Item::ExternCrate(item) => &item.attrs,
+        Item::Fn(item) => &item.attrs,
+        Item::ForeignMod(item) => &item.attrs,
+        Item::Impl(item) => &item.attrs,
+        Item::Macro(item) => &item.attrs,
+        Item::Mod(item) => &item.attrs,
+        Item::Static(item) => &item.attrs,
+        Item::Struct(item) => &item.attrs,
+        Item::Trait(item) => &item.attrs,
+        Item::TraitAlias(item) => &item.attrs,
+        Item::Type(item) => &item.attrs,
+        Item::Union(item) => &item.attrs,
+        Item::Use(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+fn expr_attrs(expr: &Expr) -> &[Attribute] {
+    match expr {
+        Expr::Array(expr) => &expr.attrs,
+        Expr::Assign(expr) => &expr.attrs,
+        Expr::Async(expr) => &expr.attrs,
+        Expr::Await(expr) => &expr.attrs,
+        Expr::Binary(expr) => &expr.attrs,
+        Expr::Block(expr) => &expr.attrs,
+        Expr::Break(expr) => &expr.attrs,
+        Expr::Call(expr) => &expr.attrs,
+        Expr::Cast(expr) => &expr.attrs,
+        Expr::Closure(expr) => &expr.attrs,
+        Expr::Const(expr) => &expr.attrs,
+        Expr::Continue(expr) => &expr.attrs,
+        Expr::Field(expr) => &expr.attrs,
+        Expr::ForLoop(expr) => &expr.attrs,
+        Expr::Group(expr) => &expr.attrs,
+        Expr::If(expr) => &expr.attrs,
+        Expr::Index(expr) => &expr.attrs,
+        Expr::Infer(expr) => &expr.attrs,
+        Expr::Let(expr) => &expr.attrs,
+        Expr::Lit(expr) => &expr.attrs,
+        Expr::Loop(expr) => &expr.attrs,
+        Expr::Macro(expr) => &expr.attrs,
+        Expr::Match(expr) => &expr.attrs,
+        Expr::MethodCall(expr) => &expr.attrs,
+        Expr::Paren(expr) => &expr.attrs,
+        Expr::Path(expr) => &expr.attrs,
+        Expr::Range(expr) => &expr.attrs,
+        Expr::RawAddr(expr) => &expr.attrs,
+        Expr::Reference(expr) => &expr.attrs,
+        Expr::Repeat(expr) => &expr.attrs,
+        Expr::Return(expr) => &expr.attrs,
+        Expr::Struct(expr) => &expr.attrs,
+        Expr::Try(expr) => &expr.attrs,
+        Expr::TryBlock(expr) => &expr.attrs,
+        Expr::Tuple(expr) => &expr.attrs,
+        Expr::Unary(expr) => &expr.attrs,
+        Expr::Unsafe(expr) => &expr.attrs,
+        Expr::While(expr) => &expr.attrs,
+        Expr::Yield(expr) => &expr.attrs,
+        _ => &[],
+    }
+}
+
+fn line_for_span(span: proc_macro2::Span) -> usize {
+    let start = span.start();
+    if start.line == 0 {
+        1
+    } else {
+        start.line
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared file collection
 // ---------------------------------------------------------------------------
 
@@ -751,5 +1069,86 @@ if ! gen; then warn; fi
         // `NAME || warn` in bash and must be detected too.
         let src = "f() {\n  exit 1\n}\nf||warn\n";
         assert!(recoverable_functions_that_can_exit(src).contains("f"));
+    }
+
+    #[test]
+    fn direct_decoder_scan_detects_qualified_grouped_and_aliased_paths() {
+        let qualified = r#"
+fn decode(bytes: &[u8]) {
+    let _ = rmp_serde::from_slice::<serde_json::Value>(bytes);
+    let _ = serde_json::from_slice::<serde_json::Value>(bytes);
+}
+"#;
+        let qualified_hits = direct_decoder_hits("src/example.rs", qualified);
+        assert_eq!(
+            qualified_hits.len(),
+            2,
+            "qualified direct calls must be flagged: {qualified_hits:?}"
+        );
+        assert!(qualified_hits
+            .iter()
+            .any(|hit| hit.contains("rmp_serde::from_slice")));
+        assert!(qualified_hits
+            .iter()
+            .any(|hit| hit.contains("serde_json::from_slice")));
+
+        let grouped = r#"
+use rmp_serde::{encode::write_named, from_slice};
+fn decode(bytes: &[u8]) {
+    let _ = from_slice::<serde_json::Value>(bytes);
+    let _ = write_named;
+}
+"#;
+        let grouped_hits = direct_decoder_hits("src/example.rs", grouped);
+        assert!(
+            grouped_hits
+                .iter()
+                .any(|hit| hit.contains("rmp_serde::from_slice")),
+            "grouped rmp_serde import must be flagged: {grouped_hits:?}"
+        );
+
+        let aliased = r#"
+use serde_json::from_slice as decode_json;
+use rmp_serde::*;
+"#;
+        let aliased_hits = direct_decoder_hits("src/example.rs", aliased);
+        assert!(
+            aliased_hits
+                .iter()
+                .any(|hit| hit.contains("serde_json::from_slice")),
+            "aliased serde_json import must be flagged: {aliased_hits:?}"
+        );
+        assert!(
+            aliased_hits.iter().any(|hit| hit.contains("rmp_serde::*")),
+            "wildcard rmp_serde import must be flagged: {aliased_hits:?}"
+        );
+    }
+
+    #[test]
+    fn direct_decoder_scan_ignores_test_only_modules_and_comments() {
+        let fixture = r#"
+// rmp_serde::from_slice is named in a comment.
+const EXAMPLE: &str = "serde_json::from_slice";
+
+#[cfg(test)]
+mod tests {
+    use rmp_serde::from_slice;
+
+    fn decode(bytes: &[u8]) {
+        let _ = from_slice::<serde_json::Value>(bytes);
+    }
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+mod repository_tests {
+    fn decode(bytes: &[u8]) {
+        let _ = rmp_serde::from_slice::<serde_json::Value>(bytes);
+    }
+}
+"#;
+        assert!(
+            direct_decoder_hits("src/example.rs", fixture).is_empty(),
+            "test-only modules and comments must not be flagged"
+        );
     }
 }
