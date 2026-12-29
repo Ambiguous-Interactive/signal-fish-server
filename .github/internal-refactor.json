@@ -5,17 +5,17 @@
     {
       "path": "src/config/security.rs",
       "before": "79133f233b748bda534fab10afa1867836473904",
-      "after": "6992752eafe315e8e9af079cb908c18f034daaf1"
+      "after": "d16338a62fe86c5db4cd8bff0a850f8459b9b520"
     },
     {
       "path": "src/protocol/types.rs",
       "before": "4064eff2ceb121fd6b88d6981e01007cff7588e1",
-      "after": "62dfed602ca34becabaa4c11dad5157708fc1d2d"
+      "after": "7131f057d056bec5cadb00cd8e2647708c9177b3"
     },
     {
       "path": "src/server/game_data.rs",
       "before": "8de3676a214b7625709e9c2729a51093d40bd385",
-      "after": "4b297834462b19b13f94bf5f5f33cf6a31068ca9"
+      "after": "3b11f13c66efc7f253d5635e756158c92e84d444"
     }
   ]
 }

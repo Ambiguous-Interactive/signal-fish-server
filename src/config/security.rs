@@ -357,20 +357,6 @@ pub struct GameDataBytesLimits {
     pub protobuf: Option<usize>,
 }
 
-/// The effective game-data payload cap for one encoding, resolved once for
-/// every ingress route and disclosure.
-///
-/// `configured` distinguishes a deployment's explicit per-encoding cap from
-/// the `max_message_size` fallback so rejection text can keep its exact
-/// legacy shape when no per-encoding knob is set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EffectiveGameDataCap {
-    /// Maximum admitted payload bytes in the encoding's own measure.
-    pub(crate) max_bytes: usize,
-    /// Whether an explicit `max_game_data_bytes` cap supplied `max_bytes`.
-    pub(crate) configured: bool,
-}
-
 impl GameDataBytesLimits {
     /// The configured cap for `encoding`, in the encoding's own measure
     /// (canonical JSON bytes on the text lane, raw bytes on the binary lane).
@@ -388,23 +374,20 @@ impl GameDataBytesLimits {
     /// configured per-encoding cap, else `max_message_size`, clamped to
     /// `max_message_size`.
     ///
-    /// Every ingress route and `ProtocolInfo` disclosure uses this helper so
-    /// a configured cap, the fallback, and the clamp cannot drift apart.
+    /// Returns the maximum admitted payload bytes and whether an explicit
+    /// per-encoding cap supplied them, so rejection text can keep its exact
+    /// legacy shape when no per-encoding knob is set. Every ingress route and
+    /// `ProtocolInfo` disclosure uses this helper so a configured cap, the
+    /// fallback, and the clamp cannot drift apart.
     #[must_use]
     pub(crate) fn effective_cap(
         limits: Option<&Self>,
         encoding: GameDataEncoding,
         max_message_size: usize,
-    ) -> EffectiveGameDataCap {
+    ) -> (usize, bool) {
         match limits.and_then(|limits| limits.cap_for(encoding)) {
-            Some(cap) => EffectiveGameDataCap {
-                max_bytes: cap.min(max_message_size),
-                configured: true,
-            },
-            None => EffectiveGameDataCap {
-                max_bytes: max_message_size,
-                configured: false,
-            },
+            Some(cap) => (cap.min(max_message_size), true),
+            None => (max_message_size, false),
         }
     }
 

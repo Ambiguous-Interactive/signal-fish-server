@@ -3192,16 +3192,12 @@ mod admission_and_budget {
         for (encoding, expected_max, expected_configured) in cases {
             let resolved = GameDataBytesLimits::effective_cap(Some(&limits), encoding, frame_cap);
             assert_eq!(
-                (resolved.max_bytes, resolved.configured),
+                resolved,
                 (expected_max, expected_configured),
                 "{encoding:?}"
             );
             let absent = GameDataBytesLimits::effective_cap(None, encoding, frame_cap);
-            assert_eq!(
-                (absent.max_bytes, absent.configured),
-                (frame_cap, false),
-                "{encoding:?} absent"
-            );
+            assert_eq!(absent, (frame_cap, false), "{encoding:?} absent");
         }
     }
 
