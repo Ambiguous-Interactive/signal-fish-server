@@ -118,6 +118,22 @@ that builds such a config must carry `#[cfg(feature = "tls")]` (precedent:
 
 ---
 
+## Root-cause guards and ratchets
+
+A static guard is the default response when one defect shows a class that can
+recur in source, tests, docs, or tooling.
+
+- Derive the checked set from source or tracked files. Do not add a second
+  hand-maintained list that can drift.
+- For existing debt (legacy wrapped CHANGELOG entries, inline test modules,
+  untyped scripts), add a ratchet baseline. Fail on new growth and lower the
+  baseline when debt is removed.
+- A guard must fail on the real current offender or on a negative fixture, then
+  pass after the fix. Do not add a vacuous guard.
+- If the structural guard cannot land in the current change, file a tracking
+  issue with the invariant, negative control, and acceptance check. A
+  regression test for one input is not class closure.
+
 ## Adding a guard (red → green)
 
 1. Write the guard FIRST and run it — confirm it FAILS (red) on the current drift, naming

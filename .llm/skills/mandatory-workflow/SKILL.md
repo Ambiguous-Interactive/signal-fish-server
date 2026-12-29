@@ -65,6 +65,28 @@ Expensive verification belongs to hosted CI, not the local agent loop:
   and let hosted CI run them; a red hosted check is the RCA signal, and any
   local replication must be the narrowest reproduction that shows it.
 
+### Root-cause closure (Required)
+
+Fix the failure class, not only the reproduction.
+
+- State the invariant or failure class, then search every sibling path that
+  shares it. Fix in-scope siblings in the same change and file linked issues for
+  out-of-scope instances.
+- Prefer structural prevention: an exhaustive type or match, one shared
+  validator or commit choke point, a source-policy test, a ratchet, or a
+  model/property check.
+- A regression test alone proves one example. Add a structural guard when
+  recurrence is plausible.
+- If the root cannot close in this change, file or update a tracking issue with
+  concrete acceptance criteria and link it with `Refs #N`. Do not hide the root
+  in a comment.
+- Check recurring classes: accepted-but-unused config values; hand-copied state
+  snapshots or fuzz mirrors; player-state mutation without source lifecycle
+  fencing; validation or liveness refresh outside a post-validation choke point;
+  duplicated error text across code, docs, and emission sites; binary depth or
+  trailing-byte checks at only one call site; request paths without one terminal
+  reply; and scripts that accept malformed or empty tool output.
+
 ### Affected configuration validation
 
 ```bash
