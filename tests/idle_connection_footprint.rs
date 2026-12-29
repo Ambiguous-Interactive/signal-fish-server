@@ -17,6 +17,19 @@ use std::time::{Duration, Instant};
 use test_helpers::{create_test_server_with_config, RunningTestServer};
 use tokio::runtime::Handle;
 
+#[cfg(feature = "tls")]
+use signal_fish_server::config::{
+    ClientAuthMode, TlsCryptoProvider, TlsServerConfig, TransportSecurityConfig,
+};
+#[cfg(feature = "tls")]
+use std::io::{BufRead, BufReader};
+#[cfg(feature = "tls")]
+use std::path::PathBuf;
+#[cfg(feature = "tls")]
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[cfg(feature = "tls")]
+use test_helpers::create_test_server_with_transport_security;
+
 #[global_allocator]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
@@ -34,39 +47,54 @@ const TASKS_PER_CONNECTION: usize = 3;
 /// and about 11,683 bytes. The ceiling guards the 512-byte read buffer, the
 /// writer-owned Ping schedule, and the boxed client and session map values.
 const HEAP_BYTES_PER_CONNECTION_CEILING: usize = 11 * 1024;
+/// Heap bytes per idle connection over TLS with lean buffers. This test
+/// measures about 13.5 KiB with `tls` and 13.9 KiB with all features: the maps
+/// grow in steps, and their shards depend on the CPU count. The ceiling guards
+/// the lean TLS record state and the 3-task connection footprint. Pre-#2219
+/// held about 16.5 KiB and four tasks.
+#[cfg(feature = "tls")]
+const HEAP_BYTES_PER_TLS_CONNECTION_CEILING: usize = 15 * 1024;
 
 /// Every wait of this test, so that a server that never answers fails it.
 const DEADLINE: Duration = Duration::from_secs(30);
 
-/// A client without tasks and without heap state of its own: a blocking socket.
-struct IdleClient(TcpStream);
+/// A blocking client. The plain path keeps it in process with no server tasks;
+/// the TLS helper keeps its TLS state in another process.
+struct IdleClient<S>(S);
 
-impl IdleClient {
+fn upgrade_stream<S: Read + Write>(stream: &mut S, addr: SocketAddr) {
+    write!(
+        stream,
+        "GET /v3/ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+    .unwrap();
+    stream.flush().unwrap();
+    // One byte at a time: the first frame can follow the response at once.
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        response.push(byte[0]);
+    }
+    assert!(
+        response.starts_with(b"HTTP/1.1 101"),
+        "upgrade refused: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+impl IdleClient<TcpStream> {
     fn connect(addr: SocketAddr) -> Self {
         let mut stream = TcpStream::connect_timeout(&addr, DEADLINE).unwrap();
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         stream.set_write_timeout(Some(DEADLINE)).unwrap();
-        write!(
-            stream,
-            "GET /v3/ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-        )
-        .unwrap();
-        // One byte at a time: the first frame can follow the response at once.
-        let mut response = Vec::new();
-        while !response.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            response.push(byte[0]);
-        }
-        assert!(
-            response.starts_with(b"HTTP/1.1 101"),
-            "upgrade refused: {}",
-            String::from_utf8_lossy(&response)
-        );
+        upgrade_stream(&mut stream, addr);
         Self(stream)
     }
+}
 
+impl<S: Read + Write> IdleClient<S> {
     /// Send one text frame, masked with a zero key.
     fn send(&mut self, text: &str) {
         // RFC 6455 requires the shortest length encoding.
@@ -81,6 +109,7 @@ impl IdleClient {
         frame.extend_from_slice(&[0; 4]);
         frame.extend_from_slice(text.as_bytes());
         self.0.write_all(&frame).unwrap();
+        self.0.flush().unwrap();
     }
 
     /// Read text frames until one is a message of this type.
@@ -112,20 +141,47 @@ impl IdleClient {
             }
         }
     }
-}
 
-/// Open `count` authenticated connections, with `players` in each room.
-fn open_rooms(addr: SocketAddr, clients: &mut Vec<IdleClient>, count: usize, players: usize) {
-    for index in clients.len()..clients.len() + count {
-        let mut client = IdleClient::connect(addr);
-        client.send(r#"{"type":"Authenticate","data":{"app_id":"idle-footprint"}}"#);
-        client.wait_for("Authenticated");
+    fn authenticate_and_join(&mut self, index: usize, players: usize) {
+        self.send(r#"{"type":"Authenticate","data":{"app_id":"idle-footprint"}}"#);
+        self.wait_for("Authenticated");
         let room = index / players;
-        client.send(&format!(
+        self.send(&format!(
             r#"{{"type":"JoinRoom","data":{{"game_name":"idle","room_code":"IDL{room:03}","player_name":"P{index}","max_players":{players},"supports_authority":false}}}}"#
         ));
-        client.wait_for("RoomJoined");
-        clients.push(client);
+        self.wait_for("RoomJoined");
+    }
+}
+
+/// Connection sets that can add authenticated clients to the measurement.
+trait FootprintClients {
+    fn connection_count(&self) -> usize;
+    fn open(&mut self, addr: SocketAddr, count: usize, players: usize);
+}
+
+struct IdleClients(Vec<IdleClient<TcpStream>>);
+
+impl IdleClients {
+    fn new() -> Self {
+        Self(Vec::with_capacity(
+            WARMUP_CONNECTIONS + MEASURED_CONNECTIONS,
+        ))
+    }
+}
+
+impl FootprintClients for IdleClients {
+    fn connection_count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Open `count` authenticated connections, with `players` in each room.
+    fn open(&mut self, addr: SocketAddr, count: usize, players: usize) {
+        let start = self.0.len();
+        for index in start..start + count {
+            let mut client = IdleClient::connect(addr);
+            client.authenticate_and_join(index, players);
+            self.0.push(client);
+        }
     }
 }
 
@@ -159,8 +215,8 @@ fn settled_footprint(runtimes: &[Handle]) -> (usize, usize) {
     }
 }
 
-async fn idle_server() -> Arc<EnhancedGameServer> {
-    let config = ServerConfig {
+fn idle_server_config() -> ServerConfig {
+    ServerConfig {
         app_id_allowlist_enabled: false,
         max_connections_per_ip: WARMUP_CONNECTIONS + MEASURED_CONNECTIONS,
         ping_timeout: Duration::from_secs(3_600),
@@ -170,22 +226,36 @@ async fn idle_server() -> Arc<EnhancedGameServer> {
             ..WebSocketConfig::default()
         },
         ..ServerConfig::default()
-    };
-    create_test_server_with_config(config, ProtocolConfig::default()).await
+    }
+}
+
+async fn idle_server() -> Arc<EnhancedGameServer> {
+    create_test_server_with_config(idle_server_config(), ProtocolConfig::default()).await
 }
 
 /// Check the footprint of idle rooms with `players` each on a server whose tasks
 /// run on `runtimes`.
-fn check_footprint(
+fn check_footprint<C: FootprintClients>(
     name: &str,
     addr: SocketAddr,
     runtimes: &[Handle],
     players: usize,
-) -> Vec<IdleClient> {
-    let mut clients = Vec::with_capacity(WARMUP_CONNECTIONS + MEASURED_CONNECTIONS);
-    open_rooms(addr, &mut clients, WARMUP_CONNECTIONS, players);
+    ceiling: usize,
+    mut clients: C,
+) -> C {
+    clients.open(addr, WARMUP_CONNECTIONS, players);
+    assert_eq!(
+        clients.connection_count(),
+        WARMUP_CONNECTIONS,
+        "warmup connection count"
+    );
     let (heap_before, tasks_before) = settled_footprint(runtimes);
-    open_rooms(addr, &mut clients, MEASURED_CONNECTIONS, players);
+    clients.open(addr, MEASURED_CONNECTIONS, players);
+    assert_eq!(
+        clients.connection_count(),
+        WARMUP_CONNECTIONS + MEASURED_CONNECTIONS,
+        "measured connection count"
+    );
     let (heap_after, tasks_after) = settled_footprint(runtimes);
 
     let heap_per_connection = (heap_after - heap_before) / MEASURED_CONNECTIONS;
@@ -200,9 +270,8 @@ fn check_footprint(
         "{MEASURED_CONNECTIONS} idle connections must keep {TASKS_PER_CONNECTION} tasks each"
     );
     assert!(
-        heap_per_connection <= HEAP_BYTES_PER_CONNECTION_CEILING,
-        "an idle connection holds {heap_per_connection} heap bytes, over its \
-         {HEAP_BYTES_PER_CONNECTION_CEILING}-byte ceiling"
+        heap_per_connection <= ceiling,
+        "an idle connection holds {heap_per_connection} heap bytes, over its {ceiling}-byte ceiling"
     );
     clients
 }
@@ -229,6 +298,8 @@ fn idle_connection_keeps_three_tasks_and_a_bounded_heap() {
         running.addr(),
         &[runtime.handle().clone()],
         2,
+        HEAP_BYTES_PER_CONNECTION_CEILING,
+        IdleClients::new(),
     ));
     runtime.block_on(running.shutdown());
 }
@@ -255,12 +326,14 @@ fn idle_connection_on_core_runtimes_keeps_the_same_footprint() {
         running.addr(),
         &runtimes,
         4,
+        HEAP_BYTES_PER_CONNECTION_CEILING,
+        IdleClients::new(),
     );
     let on_cores = cores.handles().iter();
     let on_cores = on_cores.map(|core| core.metrics().num_alive_tasks());
     assert_eq!(
         on_cores.sum::<usize>(),
-        (TASKS_PER_CONNECTION - 1) * clients.len(),
+        (TASKS_PER_CONNECTION - 1) * clients.connection_count(),
         "every task but the supervisor moved to its room's core"
     );
     drop(clients);
@@ -270,7 +343,338 @@ fn idle_connection_on_core_runtimes_keeps_the_same_footprint() {
     });
 }
 
+#[cfg(feature = "tls")]
+const TLS_IDLE_CLIENT_ENV: &str = "SIGNAL_FISH_TLS_IDLE_CLIENT";
+
+#[cfg(feature = "tls")]
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tls")
+        .join(name)
+}
+
+#[cfg(feature = "tls")]
+fn tls_test_config() -> TlsServerConfig {
+    TlsServerConfig {
+        enabled: true,
+        certificate_path: Some(fixture("server-cert.pem").to_string_lossy().into_owned()),
+        private_key_path: Some(fixture("server-key.pem").to_string_lossy().into_owned()),
+        client_ca_cert_path: None,
+        client_auth: ClientAuthMode::None,
+        crypto_provider: TlsCryptoProvider::Ring,
+        lean_buffers: true,
+    }
+}
+
+#[cfg(feature = "tls")]
+fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    use rustls_pki_types::{pem::PemObject, CertificateDer};
+
+    let certificate =
+        CertificateDer::from_pem_file(fixture("cert.pem")).expect("parse test CA certificate");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate).expect("trust test CA");
+    #[allow(deprecated)] // ring is the provider that the test server uses.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("configure TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+#[cfg(feature = "tls")]
+type TlsIdleClient = IdleClient<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
+
+#[cfg(feature = "tls")]
+fn connect_tls_client(addr: SocketAddr, config: &Arc<rustls::ClientConfig>) -> TlsIdleClient {
+    use rustls_pki_types::ServerName;
+
+    let mut stream = TcpStream::connect_timeout(&addr, DEADLINE).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    stream.set_write_timeout(Some(DEADLINE)).unwrap();
+    let mut connection = rustls::ClientConnection::new(
+        Arc::clone(config),
+        ServerName::try_from("localhost").expect("test server name"),
+    )
+    .unwrap();
+    loop {
+        let (read, written) = connection
+            .complete_io(&mut stream)
+            .expect("complete TLS handshake");
+        if !connection.is_handshaking() {
+            break;
+        }
+        assert!(read > 0 || written > 0, "TLS handshake made no progress");
+    }
+    let mut tls = rustls::StreamOwned::new(connection, stream);
+    upgrade_stream(&mut tls, addr);
+    IdleClient(tls)
+}
+
+/// Runs blocking TLS clients in another process, so their TLS state stays out
+/// of the server process heap.
+#[cfg(feature = "tls")]
+struct TlsClientProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    reply: String,
+}
+
+#[cfg(feature = "tls")]
+impl TlsClientProcess {
+    fn spawn() -> Self {
+        let executable = std::env::current_exe().expect("locate TLS idle client executable");
+        let mut child = Command::new(executable)
+            .env(TLS_IDLE_CLIENT_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn TLS idle client");
+        let stdin = child.stdin.take().expect("TLS idle client stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("TLS idle client stdout"));
+        Self {
+            child,
+            stdin,
+            stdout,
+            reply: String::with_capacity(32),
+        }
+    }
+
+    fn open(&mut self, addr: SocketAddr, start: usize, count: usize, players: usize) {
+        writeln!(self.stdin, "OPEN {addr} {start} {count} {players}")
+            .expect("send TLS idle client command");
+        self.stdin.flush().expect("flush TLS idle client command");
+        self.reply.clear();
+        let read = self
+            .stdout
+            .read_line(&mut self.reply)
+            .expect("read TLS idle client reply");
+        assert!(
+            read > 0,
+            "TLS idle client exited before opening {count} connections: {:?}",
+            self.child.try_wait().expect("poll TLS idle client")
+        );
+        assert_eq!(
+            self.reply.trim(),
+            "READY",
+            "TLS idle client failed: {}",
+            self.reply.trim()
+        );
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Drop for TlsClientProcess {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "QUIT");
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(feature = "tls")]
+struct TlsIdleClients {
+    helper: TlsClientProcess,
+    opened: usize,
+}
+
+#[cfg(feature = "tls")]
+impl TlsIdleClients {
+    fn new() -> Self {
+        Self {
+            helper: TlsClientProcess::spawn(),
+            opened: 0,
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl FootprintClients for TlsIdleClients {
+    fn connection_count(&self) -> usize {
+        self.opened
+    }
+
+    fn open(&mut self, addr: SocketAddr, count: usize, players: usize) {
+        self.helper.open(addr, self.opened, count, players);
+        self.opened += count;
+    }
+}
+
+#[cfg(feature = "tls")]
+fn tls_idle_helper_main() {
+    let config = tls_client_config();
+    let stdin = std::io::stdin();
+    let mut opened: Vec<TlsIdleClient> = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdin.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            ["OPEN", addr, start, count, players] => {
+                let addr: SocketAddr = addr.parse().unwrap();
+                let start: usize = start.parse().unwrap();
+                let count: usize = count.parse().unwrap();
+                let players: usize = players.parse().unwrap();
+                for index in start..start + count {
+                    let mut client = connect_tls_client(addr, &config);
+                    client.authenticate_and_join(index, players);
+                    opened.push(client);
+                }
+                println!("READY");
+                std::io::stdout().flush().unwrap();
+            }
+            ["QUIT"] => break,
+            [] => {}
+            other => panic!("unknown TLS idle client command: {other:?}"),
+        }
+    }
+    drop(opened);
+}
+
+#[cfg(feature = "tls")]
+struct RunningTlsTestServer {
+    addr: SocketAddr,
+    server: Arc<EnhancedGameServer>,
+    handle: axum_server::Handle<SocketAddr>,
+    serve_task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    shutdown_complete: bool,
+}
+
+#[cfg(feature = "tls")]
+impl RunningTlsTestServer {
+    async fn spawn(
+        server: Arc<EnhancedGameServer>,
+        router: axum::Router,
+        tls: TlsServerConfig,
+    ) -> Self {
+        let tls_config =
+            signal_fish_server::security::build_rustls_config(&tls).expect("build TLS test config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TLS test listener");
+        let addr = listener
+            .local_addr()
+            .expect("read TLS test listener address");
+        let handle = axum_server::Handle::new();
+        let acceptor = signal_fish_server::security::BuiltInTlsAcceptor::new(
+            signal_fish_server::websocket::ConfiguredAcceptor,
+            tls_config,
+            tls.lean_buffers,
+        );
+        let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
+        let serve_task = tokio::spawn(
+            axum_server::from_tcp(listener)
+                .expect("create TLS test server")
+                .handle(handle.clone())
+                .acceptor(acceptor)
+                .serve(make_service),
+        );
+        Self {
+            addr,
+            server,
+            handle,
+            serve_task: Some(serve_task),
+            shutdown_complete: false,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    async fn shutdown(mut self) {
+        self.server.begin_shutdown_drain();
+        self.server.close_connections_for_shutdown();
+
+        let settle_timeout =
+            signal_fish_server::websocket::registered_connection_shutdown_settle_timeout();
+        let remaining = self
+            .server
+            .wait_for_shutdown_connections(settle_timeout)
+            .await;
+        assert_eq!(
+            remaining, 0,
+            "TLS test server retained {remaining} WebSocket handler(s) after shutdown"
+        );
+
+        self.handle.graceful_shutdown(Some(settle_timeout));
+        let mut serve_task = self
+            .serve_task
+            .take()
+            .expect("TLS test server serve task missing");
+        match tokio::time::timeout(settle_timeout, &mut serve_task).await {
+            Ok(result) => result
+                .expect("TLS test server task panicked")
+                .expect("TLS test server task failed"),
+            Err(_) => {
+                self.handle.shutdown();
+                serve_task.abort();
+                let _ = serve_task.await;
+                panic!("TLS test server task did not stop after connection drain");
+            }
+        }
+        self.shutdown_complete = true;
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Drop for RunningTlsTestServer {
+    fn drop(&mut self) {
+        self.server.begin_shutdown_drain();
+        self.server.close_connections_for_shutdown();
+        self.handle.shutdown();
+        if let Some(serve_task) = self.serve_task.take() {
+            serve_task.abort();
+        }
+        assert!(
+            self.shutdown_complete || std::thread::panicking(),
+            "RunningTlsTestServer dropped without awaiting shutdown()"
+        );
+    }
+}
+
+/// An idle TLS connection keeps three tasks and a bounded heap.
+#[cfg(feature = "tls")]
+fn idle_tls_connection_keeps_three_tasks_and_a_bounded_heap() {
+    let runtime = server_runtime();
+    let tls = tls_test_config();
+    let running = runtime.block_on(async move {
+        let transport = TransportSecurityConfig {
+            tls: tls.clone(),
+            ..TransportSecurityConfig::default()
+        };
+        let server = create_test_server_with_transport_security(
+            idle_server_config(),
+            ProtocolConfig::default(),
+            transport,
+        )
+        .await;
+        let router = create_standalone_router("http://localhost:3000").with_state(server.clone());
+        RunningTlsTestServer::spawn(server, router, tls).await
+    });
+    let clients = check_footprint(
+        "IDLE_TLS_CONNECTION_FOOTPRINT",
+        running.addr(),
+        &[runtime.handle().clone()],
+        2,
+        HEAP_BYTES_PER_TLS_CONNECTION_CEILING,
+        TlsIdleClients::new(),
+    );
+    drop(clients);
+    runtime.block_on(running.shutdown());
+}
+
 fn main() {
+    #[cfg(feature = "tls")]
+    if std::env::var_os(TLS_IDLE_CLIENT_ENV).is_some() {
+        tls_idle_helper_main();
+        return;
+    }
     allocation_harness::run_trials(vec![
         allocation_harness::trial(
             "idle_connection_keeps_three_tasks_and_a_bounded_heap",
@@ -280,6 +684,11 @@ fn main() {
         allocation_harness::trial(
             "idle_connection_on_core_runtimes_keeps_the_same_footprint",
             idle_connection_on_core_runtimes_keeps_the_same_footprint,
+        ),
+        #[cfg(feature = "tls")]
+        allocation_harness::trial(
+            "idle_tls_connection_keeps_three_tasks_and_a_bounded_heap",
+            idle_tls_connection_keeps_three_tasks_and_a_bounded_heap,
         ),
     ]);
 }
