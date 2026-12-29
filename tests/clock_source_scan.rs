@@ -49,10 +49,12 @@ use std::path::{Path, PathBuf};
 
 /// Why an allowlisted file may name a `std` time type. Entries with
 /// `test_module_only` are pinned to the file's `#[cfg(test)]` region: a
-/// production-code match above the first marker fails the scan.
+/// production-code match above the first marker fails the scan. Entries with
+/// `allowed_functions` are pinned to those function bodies and test regions.
 struct Exemption {
     reason: &'static str,
     test_module_only: bool,
+    allowed_functions: &'static [&'static str],
 }
 
 /// Files allowed to name `std::time::Instant` / `std::time::SystemTime`,
@@ -67,6 +69,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
                          wrappers over the check_rate_limit_at/cleanup_at injection \
                          seams",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -75,6 +78,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
                 reason: "clock read confined to the thin resolve_app_id wrapper over \
                          the resolve_app_id_at injection seam",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -82,6 +86,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
             Exemption {
                 reason: "clock read confined to the thin record() wrapper over record_at",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -89,6 +94,7 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
             Exemption {
                 reason: "clock read confined to the thin record() wrapper over record_at",
                 test_module_only: false,
+                allowed_functions: &[],
             },
         ),
         (
@@ -100,23 +106,16 @@ fn std_time_allowlist() -> BTreeMap<&'static str, Exemption> {
                          is the point of those deadlines (clients see absolute ms); \
                          monotonic shutdown logic uses tokio time",
                 test_module_only: false,
-            },
-        ),
-        (
-            "src/main.rs",
-            Exemption {
-                reason: "startup-timing assertion",
-                test_module_only: true,
+                allowed_functions: &[],
             },
         ),
         (
             "src/server.rs",
             Exemption {
-                reason: "test-only unix_now() helper in connect_token_tests mints tokens \
-                         against the real wall clock; production verification reads the \
-                         clock only in the thin verify_connect_token wrapper over the \
-                         verify_connect_token_at injection seam",
-                test_module_only: true,
+                reason: "clock read confined to the thin verify_connect_token wrapper over \
+                         the verify_connect_token_at injection seam",
+                test_module_only: false,
+                allowed_functions: &["verify_connect_token"],
             },
         ),
     ])
@@ -290,6 +289,174 @@ fn references_std_time_type(line: &str) -> bool {
     names.contains("Instant") || names.contains("SystemTime")
 }
 
+fn masked_code_lines(lines: &[&str]) -> Vec<String> {
+    let mut lexer = Lexer::Normal;
+    let mut masked = Vec::with_capacity(lines.len());
+    for line in lines {
+        let bytes = line.as_bytes();
+        let mut out = vec![b' '; bytes.len()];
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            let byte = bytes[cursor];
+            match lexer {
+                Lexer::Normal => match byte {
+                    b'/' if bytes.get(cursor + 1) == Some(&b'/') => break,
+                    b'/' if bytes.get(cursor + 1) == Some(&b'*') => {
+                        lexer = Lexer::BlockComment(1);
+                        cursor += 2;
+                        continue;
+                    }
+                    b'"' => {
+                        lexer = Lexer::String;
+                        cursor += 1;
+                        continue;
+                    }
+                    b'r' if bytes.get(cursor + 1) == Some(&b'#')
+                        || bytes.get(cursor + 1) == Some(&b'"') =>
+                    {
+                        let continues_ident = (cursor > 0
+                            && bytes[cursor - 1].is_ascii_alphanumeric()
+                            && bytes[cursor - 1] != b'b')
+                            || (cursor > 0 && bytes[cursor - 1] == b'_');
+                        if !continues_ident {
+                            let mut hashes = 0usize;
+                            while bytes.get(cursor + 1 + hashes) == Some(&b'#') {
+                                hashes += 1;
+                            }
+                            if bytes.get(cursor + 1 + hashes) == Some(&b'"') {
+                                lexer = Lexer::RawString(hashes);
+                                cursor += hashes + 2;
+                                continue;
+                            }
+                        }
+                        out[cursor] = byte;
+                    }
+                    b'\'' => {
+                        let closes = bytes.get(cursor + 1).is_some_and(|&next| next != b'\'')
+                            && (bytes.get(cursor + 2) == Some(&b'\'')
+                                || (bytes.get(cursor + 1) == Some(&b'\\')
+                                    && bytes.get(cursor + 3) == Some(&b'\'')));
+                        if closes {
+                            lexer = Lexer::Char;
+                            cursor += 1;
+                            continue;
+                        }
+                        out[cursor] = byte;
+                    }
+                    _ => out[cursor] = byte,
+                },
+                Lexer::String => {
+                    if byte == b'\\' {
+                        cursor += 1;
+                    } else if byte == b'"' {
+                        lexer = Lexer::Normal;
+                    }
+                }
+                Lexer::RawString(hashes) => {
+                    if byte == b'"'
+                        && (1..=hashes).all(|offset| bytes.get(cursor + offset) == Some(&b'#'))
+                    {
+                        lexer = Lexer::Normal;
+                        cursor += hashes;
+                    }
+                }
+                Lexer::Char => {
+                    if byte == b'\\' {
+                        cursor += 1;
+                    } else if byte == b'\'' {
+                        lexer = Lexer::Normal;
+                    }
+                }
+                Lexer::BlockComment(nesting) => {
+                    if byte == b'*' && bytes.get(cursor + 1) == Some(&b'/') {
+                        if nesting == 1 {
+                            lexer = Lexer::Normal;
+                        } else {
+                            lexer = Lexer::BlockComment(nesting - 1);
+                        }
+                        cursor += 1;
+                    } else if byte == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+                        lexer = Lexer::BlockComment(nesting + 1);
+                        cursor += 1;
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        masked.push(String::from_utf8(out).expect("masked code line must be UTF-8"));
+    }
+    masked
+}
+
+fn masked_line_declares_named_function(code: &str, name: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'_' {
+            let start = cursor;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+            {
+                cursor += 1;
+            }
+            if &code[start..cursor] == "fn" {
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                let name_start = cursor;
+                while cursor < bytes.len()
+                    && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+                {
+                    cursor += 1;
+                }
+                if &code[name_start..cursor] == name {
+                    return true;
+                }
+            }
+        } else {
+            cursor += 1;
+        }
+    }
+    false
+}
+
+/// Line ranges of functions named in `names`, using the region lexer to find
+/// matching bodies so braces in literals and comments cannot shift the end.
+fn named_function_line_ranges(lines: &[&str], names: &[&str]) -> Vec<(usize, usize)> {
+    let masked = masked_code_lines(lines);
+    let mut ranges = Vec::new();
+    for &name in names {
+        let mut search = 0;
+        while search < lines.len() {
+            let Some(start) = (search..lines.len())
+                .find(|&index| masked_line_declares_named_function(&masked[index], name))
+            else {
+                break;
+            };
+            let mut probe: Vec<String> = Vec::with_capacity(lines.len() + 1);
+            for (index, line) in lines.iter().enumerate() {
+                if index == start {
+                    probe.push("#[cfg(test)]".to_owned());
+                }
+                probe.push((*line).to_owned());
+            }
+            let probe_refs: Vec<&str> = probe.iter().map(String::as_str).collect();
+            let (regions, _) = cfg_test_gated_regions(&probe_refs);
+            if regions[start + 1] {
+                let mut end = start;
+                while end + 1 < lines.len() && regions[end + 2] {
+                    end += 1;
+                }
+                ranges.push((start, end));
+                search = end + 1;
+            } else {
+                search = start + 1;
+            }
+        }
+    }
+    ranges
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -353,6 +520,12 @@ fn server_src_reads_time_only_through_injectable_or_tokio_seams() {
                 }
             }
         }
+        let allowed_function_ranges = exemption
+            .map(|entry| named_function_line_ranges(&lines, entry.allowed_functions))
+            .unwrap_or_default();
+        let gated_regions = exemption
+            .filter(|entry| !entry.allowed_functions.is_empty())
+            .map(|_| cfg_test_gated_regions(&lines).0);
         for (line_number, line) in lines.iter().enumerate() {
             if !references_std_time_type(line) {
                 continue;
@@ -364,6 +537,22 @@ fn server_src_reads_time_only_through_injectable_or_tokio_seams() {
                      tests/clock_source_scan.rs only with a sound reason",
                     line_number + 1
                 )),
+                Some(entry) if !entry.allowed_functions.is_empty() => {
+                    let in_allowed_function = allowed_function_ranges
+                        .iter()
+                        .any(|&(start, end)| line_number >= start && line_number <= end);
+                    let in_test_region = gated_regions
+                        .as_ref()
+                        .is_some_and(|regions| regions[line_number]);
+                    if !in_allowed_function && !in_test_region {
+                        violations.push(format!(
+                            "{relative}:{}: {line}\n  allowlisted only inside {}, but this \
+                             std time reference is outside it",
+                            line_number + 1,
+                            entry.allowed_functions.join(", ")
+                        ));
+                    }
+                }
                 Some(entry) if entry.test_module_only => {
                     let after_test_marker =
                         test_module_start.is_some_and(|marker| line_number > marker);
@@ -1352,6 +1541,52 @@ fn cfg_test_region_tracker_handles_items_modules_and_literals() {
 /// a nonzero final depth means a literal or comment was modeled incorrectly
 /// and every region classification after that point in the file is
 /// untrustworthy.
+#[test]
+fn named_function_ranges_scope_allowlisted_reads() {
+    let lines = [
+        "impl Server {",
+        "    pub fn verify_connect_token(",
+        "        &self,",
+        "    ) -> i64 {",
+        "        let text = \"}\";",
+        "        std::time::SystemTime::now().elapsed().map_or(0, |d| d.as_secs() as i64)",
+        "    }",
+        "    pub fn other(&self) -> i64 {",
+        "        std::time::Instant::now().elapsed().as_secs() as i64",
+        "    }",
+        "}",
+    ];
+    let ranges = named_function_line_ranges(&lines, &["verify_connect_token"]);
+    assert_eq!(ranges, vec![(1, 6)]);
+    assert!(
+        ranges.iter().any(|&(start, end)| 5 >= start && 5 <= end),
+        "the wrapper read must be inside the allowed range"
+    );
+    assert!(
+        !ranges.iter().any(|&(start, end)| 8 >= start && 8 <= end),
+        "a read in another function must not be inside the allowed range"
+    );
+
+    // Commented-out declarations do not open a range.
+    let commented = ["// pub fn verify_connect_token(&self) {}", "fn other() {}"];
+    assert!(named_function_line_ranges(&commented, &["verify_connect_token"]).is_empty());
+    let block_commented = [
+        "/*",
+        "fn verify_connect_token() {}",
+        "*/",
+        "fn other() {",
+        "    let _ = std::time::Instant::now();",
+        "}",
+        "fn verify_connect_token() {}",
+    ];
+    assert_eq!(
+        named_function_line_ranges(&block_commented, &["verify_connect_token"]),
+        vec![(6, 6)]
+    );
+    let only_block_commented = &block_commented[..6];
+    assert!(named_function_line_ranges(only_block_commented, &["verify_connect_token"]).is_empty());
+}
+
 #[test]
 fn region_lexer_returns_every_src_file_to_depth_zero() {
     let mut files = Vec::new();
