@@ -3285,6 +3285,133 @@ fn spec_documents_exactly_the_emitted_error_codes() {
     }
 }
 
+fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
+    fn blank(bytes: &mut [u8], start: usize, end: usize) {
+        for byte in &mut bytes[start..end] {
+            *byte = b' ';
+        }
+    }
+
+    fn raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let raw_prefix = if bytes.get(start) == Some(&b'r') {
+            start
+        } else if bytes.get(start) == Some(&b'b') && bytes.get(start + 1) == Some(&b'r') {
+            start + 1
+        } else {
+            return None;
+        };
+        if raw_prefix > 0 {
+            let previous = bytes[raw_prefix - 1];
+            if previous.is_ascii_alphanumeric() || previous == b'_' {
+                return None;
+            }
+        }
+        let mut quote = raw_prefix + 1;
+        while bytes.get(quote) == Some(&b'#') {
+            quote += 1;
+        }
+        if bytes.get(quote) != Some(&b'"') {
+            return None;
+        }
+        let hashes = quote - raw_prefix - 1;
+        let mut cursor = quote + 1;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'"' {
+                let closing = cursor + 1;
+                let mut matched = 0;
+                while matched < hashes && bytes.get(closing + matched) == Some(&b'#') {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    return Some(closing + hashes);
+                }
+            }
+            cursor += 1;
+        }
+        Some(bytes.len())
+    }
+
+    let mut sanitized = source.as_bytes().to_vec();
+    let mut i = 0;
+    while i < sanitized.len() {
+        if sanitized[i..].starts_with(b"//") {
+            let end = sanitized[i..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(sanitized.len(), |offset| i + offset);
+            blank(&mut sanitized, i, end);
+            i = end;
+        } else if sanitized[i..].starts_with(b"/*") {
+            let mut depth = 1usize;
+            let mut cursor = i + 2;
+            while cursor < sanitized.len() && depth > 0 {
+                if sanitized[cursor..].starts_with(b"/*") {
+                    depth += 1;
+                    cursor += 2;
+                } else if sanitized[cursor..].starts_with(b"*/") {
+                    depth -= 1;
+                    cursor += 2;
+                } else {
+                    cursor += 1;
+                }
+            }
+            blank(&mut sanitized, i, cursor);
+            i = cursor;
+        } else if let Some(end) = raw_string_end(&sanitized, i) {
+            blank(&mut sanitized, i, end);
+            i = end;
+        } else if sanitized[i] == b'"' {
+            let mut cursor = i + 1;
+            while cursor < sanitized.len() {
+                match sanitized[cursor] {
+                    b'\\' => cursor = (cursor + 2).min(sanitized.len()),
+                    b'"' => {
+                        cursor += 1;
+                        break;
+                    }
+                    _ => cursor += 1,
+                }
+            }
+            blank(&mut sanitized, i, cursor);
+            i = cursor;
+        } else {
+            i += 1;
+        }
+    }
+    sanitized
+}
+
+fn contains_error_code_reference(code: &[u8], variant: &str) -> bool {
+    let needle = format!("ErrorCode::{variant}");
+    code.windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+#[test]
+fn production_reference_scan_ignores_comments_and_literals() {
+    let source = r##"// ErrorCode::Commented
+let a = "ErrorCode::InString";
+let b = r#"ErrorCode::InRawString"#;
+let c = b"ErrorCode::InBytes";
+/* ErrorCode::InBlockComment */
+let real = ErrorCode::Real;
+"##;
+    let code = rust_code_without_comments_or_literals(source);
+    for ignored in [
+        "Commented",
+        "InString",
+        "InRawString",
+        "InBytes",
+        "InBlockComment",
+    ] {
+        assert!(
+            !contains_error_code_reference(&code, ignored),
+            "literal or comment {ignored} must not count as a production reference"
+        );
+    }
+    assert!(contains_error_code_reference(&code, "Real"));
+}
+
 #[test]
 fn every_emitted_error_code_has_a_production_reference() {
     use signal_fish_server::protocol::ErrorCode;
@@ -3297,11 +3424,21 @@ fn every_emitted_error_code_has_a_production_reference() {
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
                 && !path.ends_with("protocol/error_codes.rs")
             {
-                let source = strip_comment_lines(&read_file(&path));
-                for variant in variants {
-                    if source.contains(&format!("ErrorCode::{variant}")) {
-                        used.insert(variant.clone());
+                let code =
+                    String::from_utf8(rust_code_without_comments_or_literals(&read_file(&path)))
+                        .expect("sanitized Rust source must remain UTF-8");
+                let marker = "ErrorCode::";
+                let mut rest = code.as_str();
+                while let Some(position) = rest.find(marker) {
+                    let after = &rest[position + marker.len()..];
+                    let ident: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if variants.contains(&ident) {
+                        used.insert(ident);
                     }
+                    rest = after;
                 }
             }
         }
