@@ -312,7 +312,8 @@ replayable; see [Application identification](../authentication.md).
 ### Token-binding failures (`UNAUTHORIZED`, `INVALID_INPUT`)
 
 When token binding is enabled, a missing or invalid proof, signature, client fingerprint, handshake metadata, version, sequence, scheme, or signature encoding fails with
-`UNAUTHORIZED`, as does a malformed token-bound binary envelope. Malformed JSON envelopes and canonicalization failures use `INVALID_INPUT`. Reconnect with a valid proof; never reuse a rejected sequence.
+`UNAUTHORIZED`, as does a malformed token-bound binary envelope. Malformed JSON envelopes and canonicalization failures use `INVALID_INPUT`. Reconnect with a valid proof;
+never reuse a rejected sequence.
 
 ### Spectator join failed
 
