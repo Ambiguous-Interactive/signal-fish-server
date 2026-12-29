@@ -160,10 +160,12 @@ async fn post_drain_settle_bound_ignores_the_process_watch_and_waits_for_choreog
     let settle = std::time::Duration::from_secs(5);
 
     let bound = tokio::spawn(post_drain_settle_bound(drain_done_rx, settle));
+    tokio::task::yield_now().await;
 
     shutdown_tx
         .send(true)
         .expect("process watch receiver is held");
+    tokio::task::yield_now().await;
     tokio::time::advance(std::time::Duration::from_secs(60)).await;
     assert!(
         !bound.is_finished(),
@@ -174,6 +176,7 @@ async fn post_drain_settle_bound_ignores_the_process_watch_and_waits_for_choreog
     drain_done_tx
         .send(true)
         .expect("bound task still holds the receiver");
+    tokio::task::yield_now().await;
     tokio::time::advance(settle).await;
     bound
         .await
@@ -189,7 +192,9 @@ async fn post_drain_settle_bound_fires_when_the_drain_task_dies_without_signalin
     let settle = std::time::Duration::from_secs(5);
 
     let bound = tokio::spawn(post_drain_settle_bound(drain_done_rx, settle));
+    tokio::task::yield_now().await;
     drop(drain_done_tx);
+    tokio::task::yield_now().await;
 
     tokio::time::advance(settle).await;
     bound
@@ -231,10 +236,12 @@ async fn bounded_serve_forces_exit_when_the_listener_never_settles() {
         drain_done_rx,
         settle,
     ));
+    tokio::task::yield_now().await;
 
     drain_done_tx
         .send(true)
         .expect("bounded serve still holds the receiver");
+    tokio::task::yield_now().await;
     tokio::time::advance(settle).await;
 
     let result = bounded

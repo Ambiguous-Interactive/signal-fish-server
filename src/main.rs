@@ -1308,5 +1308,6 @@ mod serve_stack_parity_tests {
 mod shutdown_drain_tests;
 
 #[cfg(all(test, signal_fish_repository_tests))]
+#[cfg(unix)]
 #[path = "connect_token_reload_tests.rs"]
 mod connect_token_reload_tests;
