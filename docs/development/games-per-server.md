@@ -1474,3 +1474,22 @@ tasks on the base build; after this change it measures about 10.6 KiB and 3
 tasks. The existing capacity,
 allocation, Callgrind, and exact-delivery gates are unchanged. This is a
 local heap result, not a new t4g.micro capacity sweep.
+
+The second finite #636 obligation removed the inline map-slot cost of the
+client and session records. `ConnectionManager::clients` and
+`SessionRecords.active` now store `Box` values, so each shard table holds
+one pointer per entry instead of the full inline record. The tracked
+plain-TCP `idle_connection_footprint` test runs 16 warmup and 64 measured
+authenticated connections in 32 two-player rooms on Linux aarch64, Rust
+1.94.0, with the system allocator. Five runs per arm:
+
+| Arm | Runs (bytes per connection) | Median |
+| --- | --- | ---: |
+| Base `453aa8d6` | 10,920; 10,668; 10,633; 10,794; 10,760 | 10,760 |
+| Candidate | 9,944; 9,968; 9,949; 9,954; 9,947 | 9,949 |
+
+The median fell by 811 bytes per connection (7.54%), and every candidate run
+is below every base run. The same test with `--features core-runtimes`
+measures 9,674 bytes per connection on the candidate. No wire, API, or
+observable behavior changed. This is a local heap result, not a new
+t4g.micro capacity sweep.

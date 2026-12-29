@@ -50,7 +50,7 @@ fn active_record(records: &SessionRecords, room_id: RoomId) -> SessionRecord {
     records
         .active
         .get(&room_id)
-        .map(|entry| entry.value().clone())
+        .map(|entry| entry.value().as_ref().clone())
         .expect("active record")
 }
 

@@ -158,7 +158,9 @@ impl SessionRecord {
 
 /// Bounded registry of active and completed session records.
 pub struct SessionRecords {
-    active: DashMap<RoomId, SessionRecord>,
+    /// Boxed so each shard table holds pointers, not the full inline record
+    /// fields; the records are looked up by pointer on the relay path (#636).
+    active: DashMap<RoomId, Box<SessionRecord>>,
     completed: Mutex<VecDeque<SessionRecord>>,
     completed_dropped_total: AtomicU64,
     /// Rooms removed before their first publication. No directory ever saw
@@ -226,7 +228,7 @@ impl SessionRecords {
     /// creations that become visible through [`Self::record_published`].
     pub(crate) fn record_created(&self, room: &Room, published: bool) {
         self.active
-            .insert(room.id, SessionRecord::from_room(room, published));
+            .insert(room.id, Box::new(SessionRecord::from_room(room, published)));
     }
 
     /// Mark a pending room visible.
@@ -349,7 +351,8 @@ impl SessionRecords {
             .completed
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((_, mut record)) = self.active.remove(room_id) {
+        if let Some((_, record)) = self.active.remove(room_id) {
+            let mut record = *record;
             if !record.published {
                 self.unpublished_dropped_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -425,7 +428,7 @@ impl SessionRecords {
         let mut active_scanned = 0_usize;
         for entry in self.active.iter() {
             active_scanned = active_scanned.saturating_add(1);
-            let record = entry.value();
+            let record = entry.value().as_ref();
             if !matches_application(record) {
                 continue;
             }

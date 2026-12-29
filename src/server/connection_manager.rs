@@ -618,7 +618,10 @@ impl OutboundQueueSample {
 }
 
 pub(crate) struct ConnectionManager {
-    clients: DashMap<PlayerId, ClientConnection>,
+    /// Boxed so each shard table holds pointers, not the full inline client
+    /// state; the entries are looked up by pointer on the connection path
+    /// (#636).
+    clients: DashMap<PlayerId, Box<ClientConnection>>,
     connections_per_ip: DashMap<IpAddr, usize>,
     metrics: Arc<ServerMetrics>,
     message_coordinator: Arc<dyn MessageCoordinator>,
@@ -1067,7 +1070,7 @@ impl ConnectionManager {
             error_reply_gate: std::sync::Mutex::new(self.new_error_reply_gate()),
         };
 
-        self.clients.insert(player_id, connection);
+        self.clients.insert(player_id, Box::new(connection));
         admission.player_id = Some(player_id);
         self.metrics.increment_connections();
         admission.active_counted = true;
@@ -1231,7 +1234,7 @@ impl ConnectionManager {
         // displaced entry leaves the map here without its own unregistration,
         // so its per-IP and global slots are released to keep the counters
         // exactly paired with live entries.
-        if let Some(displaced) = self.clients.insert(player_id, connection) {
+        if let Some(displaced) = self.clients.insert(player_id, Box::new(connection)) {
             self.release_ip_slot(displaced.client_addr.ip());
             self.release_global_slot();
         }
@@ -2654,7 +2657,8 @@ impl ConnectionManager {
 
         // IP slot is already reserved from the old entry -- no need to
         // release and re-reserve for the same IP address.
-        self.clients.insert(*reconnect_player_id, new_client);
+        self.clients
+            .insert(*reconnect_player_id, Box::new(new_client));
         old_connection.lifecycle.set_player_id(*reconnect_player_id);
         // The RelayStats ledger follows the surviving connection so its
         // cumulative counters stay meaningful across the reassignment.
@@ -2722,7 +2726,8 @@ impl ConnectionManager {
         };
         self.follow_room_core(&restored_client);
 
-        self.clients.insert(*current_player_id, restored_client);
+        self.clients
+            .insert(*current_player_id, Box::new(restored_client));
         // The undone reconnect never published: retire its index.
         if let Some((room_id, index)) = abandoned_index {
             self.retire_sender_index(room_id, index, *reconnect_player_id);
@@ -2885,6 +2890,7 @@ impl ConnectionManager {
             return None;
         }
         self.clients.remove(player_id).map(|(_, connection)| {
+            let connection = *connection;
             self.release_ip_slot(connection.client_addr.ip());
             self.release_global_slot();
             self.metrics.unregister_connection_delivery_stats(player_id);
