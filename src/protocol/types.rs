@@ -621,11 +621,16 @@ impl GameDataLimitPayload {
         ]
         .into_iter()
         .filter(|encoding| supported_formats.contains(encoding))
-        .map(|encoding| Self {
-            encoding,
-            max_bytes: limits
-                .and_then(|limits| limits.cap_for(encoding))
-                .map_or(max_message_size, |cap| cap.min(max_message_size)),
+        .map(|encoding| {
+            let (max_bytes, _) = crate::config::GameDataBytesLimits::effective_cap(
+                limits,
+                encoding,
+                max_message_size,
+            );
+            Self {
+                encoding,
+                max_bytes,
+            }
         })
         .collect()
     }

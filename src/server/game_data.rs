@@ -444,23 +444,23 @@ impl EnhancedGameServer {
         // charge), at most once per frame.
         let mut payload_bytes_cache: Option<usize> = None;
         let mut payload_bytes = || *payload_bytes_cache.get_or_insert_with(|| data.charged_len());
-        let configured_cap = self
-            .config
-            .max_game_data_bytes
-            .as_ref()
-            .and_then(|limits| limits.cap_for(GameDataEncoding::Json));
-        let cap = configured_cap.unwrap_or(self.config.max_message_size);
+        let (cap, configured) = crate::config::GameDataBytesLimits::effective_cap(
+            self.config.max_game_data_bytes.as_ref(),
+            GameDataEncoding::Json,
+            self.config.max_message_size,
+        );
         if payload_bytes() > cap {
-            let message = match configured_cap {
-                Some(_) => format!(
+            let message = if configured {
+                format!(
                     "JSON game data is {} bytes; the maximum allowed for \
                      the json encoding is {cap} bytes",
                     payload_bytes()
-                ),
-                None => format!(
+                )
+            } else {
+                format!(
                     "JSON game data is {} bytes; the maximum allowed is {cap} bytes",
                     payload_bytes()
-                ),
+                )
             };
             let _ = self
                 .send_error_to_player_for_source(
@@ -860,32 +860,29 @@ impl EnhancedGameServer {
         // cap for that encoding's raw payload bytes; absent knobs keep the
         // frame cap, byte-identical to the pre-#634 behavior (same cap value
         // AND the legacy rejection text below).
-        let configured_cap = self
-            .config
-            .max_game_data_bytes
-            .as_ref()
-            .and_then(|limits| limits.cap_for(encoding));
-        let cap = configured_cap.unwrap_or(self.config.max_message_size);
+        let (cap, configured) = crate::config::GameDataBytesLimits::effective_cap(
+            self.config.max_game_data_bytes.as_ref(),
+            encoding,
+            self.config.max_message_size,
+        );
         if payload.len() > cap {
             // A rejection under the frame-cap fallback must stay
             // indistinguishable from the pre-#634 wire text; only a
             // per-encoding cap names the encoding.
-            let (log_message, client_message) = match configured_cap {
-                Some(_) => (
+            let (log_message, client_message) = if configured {
+                (
                     "Binary game data payload exceeds the maximum message size for its encoding",
                     format!(
                         "Binary payload exceeded maximum size for encoding {} ({} bytes)",
                         encoding.as_wire_str(),
                         cap
                     ),
-                ),
-                None => (
+                )
+            } else {
+                (
                     "Binary game data payload exceeds maximum message size",
-                    format!(
-                        "Binary payload exceeded maximum size ({} bytes)",
-                        self.config.max_message_size
-                    ),
-                ),
+                    format!("Binary payload exceeded maximum size ({cap} bytes)"),
+                )
             };
             tracing::warn!(
                 %player_id,

@@ -35,7 +35,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use common::{read_file, repo_root};
@@ -123,6 +123,89 @@ fn websocket_upgrade_chains_the_failed_handover_callback() {
         ".on_upgrade must not execute before the .on_failed_upgrade builder is chained in \
          handler.rs: the callback only survives if on_failed_upgrade is applied first and \
          on_upgrade consumes the upgrade last"
+    );
+}
+
+/// The effective game-data payload cap must come from one resolver.
+///
+/// `GameDataBytesLimits::effective_cap` owns the configured-cap-else-frame-cap
+/// fallback and the `max_message_size` clamp. A direct `.cap_for(` lookup or a
+/// fallback computation outside `src/config/security.rs` can drift from
+/// `ProtocolInfo` disclosure and from sibling ingress lanes.
+#[test]
+fn game_data_effective_cap_uses_one_resolver() {
+    let root = repo_root();
+    let src = root.join("src");
+    let mut files = Vec::new();
+    collect_files(&src, "rs", &mut files);
+
+    const HELPER_FILE: &str = "src/config/security.rs";
+    const HELPER_CALL: &str = "GameDataBytesLimits::effective_cap";
+    let mut violations = Vec::new();
+    let mut call_sites = BTreeMap::new();
+
+    for file in &files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.ends_with("_tests.rs") {
+            continue;
+        }
+        let source = read_file(file);
+        let production: String = source
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact: String = production
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+
+        if relative != HELPER_FILE {
+            if compact.contains(".cap_for(") {
+                violations.push(format!(
+                    "  {relative}: direct `.cap_for(` lookup outside the shared resolver"
+                ));
+            }
+            let mut search = compact.as_str();
+            while let Some(index) = search.find("max_game_data_bytes") {
+                let window = &search[index..search.len().min(index + 100)];
+                if window.contains(".and_then(")
+                    || window.contains(".map_or(")
+                    || window.contains(".unwrap_or(")
+                {
+                    violations.push(format!(
+                        "  {relative}: fallback computation on `max_game_data_bytes` outside \
+                         the shared resolver"
+                    ));
+                    break;
+                }
+                search = &search[index + "max_game_data_bytes".len()..];
+            }
+            let count = production.matches(HELPER_CALL).count();
+            if count > 0 {
+                call_sites.insert(relative.clone(), count);
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Every game-data payload cap decision must use \
+         `GameDataBytesLimits::effective_cap` in `src/config/security.rs`:\n{}",
+        violations.join("\n")
+    );
+    assert_eq!(
+        call_sites,
+        BTreeMap::from([
+            ("src/protocol/types.rs".to_string(), 1),
+            ("src/server/game_data.rs".to_string(), 2),
+        ]),
+        "the resolver must drive `ProtocolInfo` disclosure and both server game-data lanes; \
+         update this pinned call-site list only with a new tested route"
     );
 }
 

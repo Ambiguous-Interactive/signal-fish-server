@@ -370,6 +370,27 @@ impl GameDataBytesLimits {
         }
     }
 
+    /// Resolve the effective game-data payload cap for `encoding`: the
+    /// configured per-encoding cap, else `max_message_size`, clamped to
+    /// `max_message_size`.
+    ///
+    /// Returns the maximum admitted payload bytes and whether an explicit
+    /// per-encoding cap supplied them, so rejection text can keep its exact
+    /// legacy shape when no per-encoding knob is set. Every ingress route and
+    /// `ProtocolInfo` disclosure uses this helper so a configured cap, the
+    /// fallback, and the clamp cannot drift apart.
+    #[must_use]
+    pub(crate) fn effective_cap(
+        limits: Option<&Self>,
+        encoding: GameDataEncoding,
+        max_message_size: usize,
+    ) -> (usize, bool) {
+        match limits.and_then(|limits| limits.cap_for(encoding)) {
+            Some(cap) => (cap.min(max_message_size), true),
+            None => (max_message_size, false),
+        }
+    }
+
     /// Iterate the configured caps in the canonical `ProtocolInfo`
     /// advertisement order (encoding declaration order).
     pub fn configured_in_canonical_order(
