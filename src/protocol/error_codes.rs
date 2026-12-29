@@ -271,7 +271,7 @@ impl ErrorCode {
         match self {
             // Authentication errors (1xxx)
             Self::Unauthorized => {
-                "The connection failed token-binding verification: the required proof, signature, client fingerprint, handshake metadata, version, sequence, or scheme was missing or invalid."
+                "The connection failed token-binding verification: the required proof, signature, client fingerprint, handshake metadata, version, sequence, or scheme was missing or invalid, or the token-bound binary envelope was malformed."
             }
             Self::InvalidToken => {
                 "The authentication token is invalid, malformed, or has expired. Please obtain a new token."
@@ -556,7 +556,10 @@ mod tests {
     #[test]
     fn descriptions_name_every_audited_emission_cause() {
         for (code, fragments) in [
-            (ErrorCode::Unauthorized, &["token-binding"][..]),
+            (
+                ErrorCode::Unauthorized,
+                &["token-binding", "binary envelope"][..],
+            ),
             (
                 ErrorCode::UnsupportedGameDataFormat,
                 &["falls back to JSON", "recipient's negotiated format"][..],

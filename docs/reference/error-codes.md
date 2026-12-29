@@ -63,7 +63,7 @@ client credentials.
 
 | Error Code | Description |
 |---|---|
-| `UNAUTHORIZED` | The connection failed token-binding verification: the required proof, signature, client fingerprint, handshake metadata, version, sequence, or scheme was missing or invalid. |
+| `UNAUTHORIZED` | The connection failed token-binding verification: the required proof, signature, client fingerprint, handshake metadata, version, sequence, or scheme was missing or invalid, or the token-bound binary envelope was malformed. |
 | `INVALID_APP_ID` | The provided application ID is not recognized, or it is not acceptable (control characters such as newlines or ANSI escapes, or more than 256 bytes). |
 | `MISSING_APP_ID` | The required app-ID handshake was not completed before an application message. |
 | `AUTHENTICATION_TIMEOUT` | Authentication did not complete strictly before the exclusive authentication deadline; the connection closed. |
@@ -312,7 +312,7 @@ replayable; see [Application identification](../authentication.md).
 ### Token-binding failures (`UNAUTHORIZED`, `INVALID_INPUT`)
 
 When token binding is enabled, a missing or invalid proof, signature, client fingerprint, handshake metadata, version, sequence, scheme, or signature encoding fails with
-`UNAUTHORIZED`. Malformed JSON envelopes and canonicalization failures use `INVALID_INPUT`. Reconnect with a valid proof; never reuse a rejected sequence.
+`UNAUTHORIZED`, as does a malformed token-bound binary envelope. Malformed JSON envelopes and canonicalization failures use `INVALID_INPUT`. Reconnect with a valid proof; never reuse a rejected sequence.
 
 ### Spectator join failed
 

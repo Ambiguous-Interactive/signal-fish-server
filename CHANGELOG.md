@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Dashboard history now records configured `active_connections` and `rooms_created` fields instead of falling back to `active_rooms` (#2220).
-- Error descriptions and the error-code reference now match the server emission causes, and reconnect storage faults report `STORAGE_ERROR` instead of `INTERNAL_ERROR` (#2237).
+- Error descriptions and the error-code reference now match all server emission causes, including token-binding verification, and reconnect storage faults report `STORAGE_ERROR` instead of `INTERNAL_ERROR` (#2237).
 
 ## [0.18.0] - 2026-12-27
 
