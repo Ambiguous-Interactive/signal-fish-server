@@ -3048,6 +3048,343 @@ mod admission_and_budget {
                 .expect("refused compact JSON leaves the room budget intact");
         }
     }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EffectiveCapRoute {
+        Text,
+        Binary,
+        Compact,
+        Codec,
+        AddressedCompact,
+        AddressedBinary,
+    }
+
+    impl EffectiveCapRoute {
+        const fn name(self) -> &'static str {
+            match self {
+                Self::Text => "text",
+                Self::Binary => "binary",
+                Self::Compact => "compact",
+                Self::Codec => "codec",
+                Self::AddressedCompact => "addressed-compact",
+                Self::AddressedBinary => "addressed-binary",
+            }
+        }
+    }
+
+    async fn send_effective_cap_route(
+        server: &Arc<EnhancedGameServer>,
+        route: EffectiveCapRoute,
+        sender: &PlayerId,
+        peer: &PlayerId,
+        lifecycle: &Arc<crate::server::ClientLifecycle>,
+        peer_index: u32,
+        encoding: GameDataEncoding,
+        payload: &[u8],
+    ) {
+        use crate::protocol::compact::{
+            encode_compact_client_frame, CompactClientFrame, CompactCodecSection, CompactDelivery,
+            GameDataCodec,
+        };
+
+        match route {
+            EffectiveCapRoute::Text => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(payload).expect("text payload is JSON");
+                server.handle_game_data(sender, value, None, None).await;
+            }
+            EffectiveCapRoute::Binary => {
+                server
+                    .handle_game_data_binary(sender, encoding, Bytes::copy_from_slice(payload))
+                    .await;
+            }
+            EffectiveCapRoute::Compact => {
+                let mut wire = Vec::new();
+                encode_compact_client_frame(
+                    &CompactClientFrame::Broadcast {
+                        encoding,
+                        delivery: CompactDelivery::Reliable,
+                        codec: None,
+                        payload,
+                    },
+                    &mut wire,
+                )
+                .expect("compact frame encodes");
+                server
+                    .handle_compact_game_data_frame_from_lifecycle(
+                        sender,
+                        Bytes::from(wire),
+                        Arc::clone(lifecycle),
+                    )
+                    .await;
+            }
+            EffectiveCapRoute::Codec => {
+                let mut wire = Vec::new();
+                encode_compact_client_frame(
+                    &CompactClientFrame::Broadcast {
+                        encoding,
+                        delivery: CompactDelivery::Reliable,
+                        codec: Some(CompactCodecSection::new(GameDataCodec::Zstd)),
+                        payload,
+                    },
+                    &mut wire,
+                )
+                .expect("compact codec frame encodes");
+                server
+                    .handle_compact_game_data_frame_from_lifecycle(
+                        sender,
+                        Bytes::from(wire),
+                        Arc::clone(lifecycle),
+                    )
+                    .await;
+            }
+            EffectiveCapRoute::AddressedCompact => {
+                let mut wire = Vec::new();
+                encode_compact_client_frame(
+                    &CompactClientFrame::Addressed {
+                        encoding,
+                        target_index: peer_index,
+                        codec: None,
+                        payload,
+                    },
+                    &mut wire,
+                )
+                .expect("compact addressed frame encodes");
+                server
+                    .handle_compact_game_data_frame_from_lifecycle(
+                        sender,
+                        Bytes::from(wire),
+                        Arc::clone(lifecycle),
+                    )
+                    .await;
+            }
+            EffectiveCapRoute::AddressedBinary => {
+                server
+                    .handle_addressed_game_data_binary_from_lifecycle(
+                        sender,
+                        encoding,
+                        Bytes::copy_from_slice(payload),
+                        Arc::clone(lifecycle),
+                        crate::server::AddressedTarget::Player(*peer),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    #[test]
+    fn effective_game_data_cap_resolver_clamps_and_keeps_configured_source() {
+        use crate::config::GameDataBytesLimits;
+
+        let limits = GameDataBytesLimits {
+            json: Some(10),
+            message_pack: Some(200),
+            rkyv: None,
+            protobuf: Some(50),
+        };
+        let frame_cap = 100;
+        let cases = [
+            (GameDataEncoding::Json, 10, true),
+            (GameDataEncoding::MessagePack, frame_cap, true),
+            (GameDataEncoding::Rkyv, frame_cap, false),
+            (GameDataEncoding::Protobuf, 50, true),
+        ];
+        for (encoding, expected_max, expected_configured) in cases {
+            let resolved = GameDataBytesLimits::effective_cap(Some(&limits), encoding, frame_cap);
+            assert_eq!(
+                (resolved.max_bytes, resolved.configured),
+                (expected_max, expected_configured),
+                "{encoding:?}"
+            );
+            let absent = GameDataBytesLimits::effective_cap(None, encoding, frame_cap);
+            assert_eq!(
+                (absent.max_bytes, absent.configured),
+                (frame_cap, false),
+                "{encoding:?} absent"
+            );
+        }
+    }
+
+    /// #2248: one effective-cap resolver drives every game-data route.
+    /// Every encoding is checked with a configured per-encoding cap and with
+    /// the absent-cap fallback, at exact cap (relay) and cap+1
+    /// (`MESSAGE_TOO_LARGE`, no relay). `protocol_types` pins the disclosure
+    /// projection; this matrix pins the text, binary, compact, codec, and
+    /// both addressed routes.
+    #[tokio::test(start_paused = true)]
+    async fn effective_game_data_cap_routes_matrix() {
+        use crate::config::GameDataBytesLimits;
+        use crate::protocol::compact::GameDataCodecSet;
+
+        const FRAME_CAP: usize = 512;
+        let configured_limits = GameDataBytesLimits {
+            json: Some(64),
+            message_pack: Some(48),
+            rkyv: Some(80),
+            protobuf: Some(96),
+        };
+        let configs = [("configured", Some(configured_limits)), ("absent", None)];
+        let encodings = [
+            GameDataEncoding::Json,
+            GameDataEncoding::MessagePack,
+            GameDataEncoding::Rkyv,
+            GameDataEncoding::Protobuf,
+        ];
+
+        for (config_name, limits) in configs {
+            let server = server_with_config(|config| {
+                config.max_message_size = FRAME_CAP;
+                config.max_signal_bytes = FRAME_CAP;
+                config.max_connection_info_bytes = FRAME_CAP;
+                config.max_game_data_bytes = limits.clone();
+            })
+            .await;
+            let (sender, mut sender_rx) = register_client(&server).await;
+            let (peer, mut peer_rx) = register_client(&server).await;
+            let room_id = join_shared_room(
+                &server,
+                vec![(&sender, &mut sender_rx), (&peer, &mut peer_rx)],
+            )
+            .await;
+            for player in [&sender, &peer] {
+                server.set_client_protocol(
+                    player,
+                    crate::server::NegotiatedProtocol {
+                        version: 3,
+                        ..crate::server::NegotiatedProtocol::default()
+                    },
+                );
+                server.set_client_compact_game_data(player, true);
+                server.set_client_addressed_binary(player, true);
+                server.set_client_game_data_codecs(player, GameDataCodecSet::all());
+            }
+            let lifecycle = server
+                .connection_manager
+                .client_lifecycle(&sender)
+                .expect("sender lifecycle");
+            let peer_index = server
+                .connection_manager
+                .current_relay_stamp_in_room(&peer, &room_id)
+                .expect("seated peer")
+                .sender_index;
+
+            for encoding in encodings {
+                let cap = limits
+                    .as_ref()
+                    .and_then(|limits| limits.cap_for(encoding))
+                    .unwrap_or(FRAME_CAP);
+                for player in [&sender, &peer] {
+                    server.set_client_game_data_format(player, encoding);
+                }
+                let routes: &[EffectiveCapRoute] = if encoding == GameDataEncoding::Json {
+                    &[
+                        EffectiveCapRoute::Text,
+                        EffectiveCapRoute::Binary,
+                        EffectiveCapRoute::Compact,
+                        EffectiveCapRoute::Codec,
+                        EffectiveCapRoute::AddressedCompact,
+                        EffectiveCapRoute::AddressedBinary,
+                    ]
+                } else {
+                    &[
+                        EffectiveCapRoute::Binary,
+                        EffectiveCapRoute::Compact,
+                        EffectiveCapRoute::Codec,
+                        EffectiveCapRoute::AddressedCompact,
+                        EffectiveCapRoute::AddressedBinary,
+                    ]
+                };
+
+                for &route in routes {
+                    let context = format!("{config_name} {encoding:?} {} cap {cap}", route.name());
+                    let payload_of_len = |len: usize| {
+                        if encoding == GameDataEncoding::Json {
+                            json_payload_of_len(len)
+                        } else {
+                            "x".repeat(len)
+                        }
+                    };
+                    let at_cap = payload_of_len(cap);
+                    send_effective_cap_route(
+                        &server,
+                        route,
+                        &sender,
+                        &peer,
+                        &lifecycle,
+                        peer_index,
+                        encoding,
+                        at_cap.as_bytes(),
+                    )
+                    .await;
+                    match recv(&mut peer_rx).await.as_ref() {
+                        ServerMessage::GameData { data, .. } => {
+                            let expected: serde_json::Value =
+                                serde_json::from_str(&at_cap).expect("expected JSON payload");
+                            assert_eq!(*data, expected, "{context}: exact-cap text relay");
+                        }
+                        ServerMessage::GameDataRaw { data, .. }
+                            if encoding == GameDataEncoding::Json
+                                && matches!(
+                                    route,
+                                    EffectiveCapRoute::Compact | EffectiveCapRoute::Codec
+                                ) =>
+                        {
+                            assert_eq!(
+                                data.get().as_bytes(),
+                                at_cap.as_bytes(),
+                                "{context}: exact-cap game data relay"
+                            );
+                        }
+                        ServerMessage::AddressedGameDataBinary {
+                            encoding: actual_encoding,
+                            payload,
+                            ..
+                        } => {
+                            assert_eq!(*actual_encoding, encoding, "{context}");
+                            assert_eq!(
+                                payload.as_ref(),
+                                at_cap.as_bytes(),
+                                "{context}: exact-cap addressed relay"
+                            );
+                        }
+                        ServerMessage::GameDataBinary {
+                            encoding: actual_encoding,
+                            payload,
+                            ..
+                        } => {
+                            assert_eq!(*actual_encoding, encoding, "{context}");
+                            assert_eq!(
+                                payload.as_ref(),
+                                at_cap.as_bytes(),
+                                "{context}: exact-cap binary relay"
+                            );
+                        }
+                        other => panic!("{context}: expected relayed game data, got {other:?}"),
+                    }
+                    assert_silent(&mut peer_rx, &format!("{context}: one exact relay"));
+                    assert_silent(
+                        &mut sender_rx,
+                        &format!("{context}: accepted send is silent"),
+                    );
+
+                    let cap_plus_one = payload_of_len(cap + 1);
+                    send_effective_cap_route(
+                        &server,
+                        route,
+                        &sender,
+                        &peer,
+                        &lifecycle,
+                        peer_index,
+                        encoding,
+                        cap_plus_one.as_bytes(),
+                    )
+                    .await;
+                    expect_error(recv(&mut sender_rx).await, ErrorCode::MessageTooLarge);
+                    assert_silent(&mut peer_rx, &format!("{context}: cap+1 must not relay"));
+                }
+            }
+        }
+    }
 }
 
 mod json_size_tests {
