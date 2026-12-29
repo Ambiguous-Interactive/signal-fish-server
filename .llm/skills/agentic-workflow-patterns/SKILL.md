@@ -134,7 +134,7 @@ If you've attempted to fix an issue twice and it's still broken:
 | Mistake | Fix |
 |---------|-----|
 | **Publishing without authorization** | **Publish only within the authorized workflow** |
-| Fixing symptoms, not root cause | Read the full error trace, find the origin |
+| Fixing symptoms, not root cause | Read the full trace, find the origin; name the class, check siblings, add a guard or tracking issue |
 | Over-reading files (context overflow) | Use targeted grep, read specific line ranges |
 | Making multiple changes without verifying | One change → verify → next change |
 | Changing test expectations instead of fixing code | Tests are the spec; fix the code |
@@ -181,6 +181,7 @@ Fix: Suggested improvement
 ## Agent Checklist
 
 - [ ] One logical change at a time
+- [ ] Root cause and sibling paths are closed, or a linked tracking issue states the remaining class
 - [ ] Verify each change with owning-target tests and lint
 - [ ] Use subagents for isolated review and research
 - [ ] Subagent prompts are specific, constrained, self-contained

@@ -42,6 +42,12 @@ See [storage maintenance](../docs/development/devcontainer-storage.md).
   self-tested with flags/allows fixtures, mirroring `tests/async_timeout_policy_scan.rs`
   (covers bare and `if`/`match`-guarded silent returns; `eprintln!` skip-notices are
   intentionally exempt).
+- Cross-platform fixtures must not rely on OS defaults or immediate state
+  transitions. Clamp socket send/receive buffers explicitly for backpressure
+  tests; warm first-use runtime, mutex, static, and scheduler state before
+  measured allocation regions; and retry documented transient client responses
+  (for example `PLAYER_ALREADY_CONNECTED`) only through a bounded helper with a
+  deterministic paused-time control.
 - For ordered protocol flows, read and assert the exact next message at each step.
   Avoid matchers that skip nonmatching `ServerMessage`s when stale or unexpected
   frames would indicate a broken test setup; assert no pending messages at phase

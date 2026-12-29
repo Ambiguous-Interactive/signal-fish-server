@@ -74,3 +74,17 @@ Key rules:
   have reopened a delivered token -- caught in PR #743 review and red-proven
   by `supervisor_panic_after_terminal_consumes_the_delivered_token` (see the
   ARM-C037 ledger record).
+- Fix the failure class, not only the reported example. Before changing code,
+  name the invariant that failed and search sibling paths that share it. Prefer
+  a structural guard that makes the class fail closed: an exhaustive type or
+  match, one shared validator or choke point, a source-policy test, a ratchet,
+  or a model/property check. A regression test proves one example; pair it with
+  a structural guard when recurrence is plausible. If the full class cannot
+  close in the same change, file a linked tracking issue with concrete
+  acceptance criteria and state the remaining boundary. Check recurring
+  classes: accepted-but-unused config values, hand-copied state snapshots or
+  fuzz oracles, player-state mutation without source lifecycle fencing,
+  validation or liveness refresh outside a post-validation choke point,
+  duplicated error text across code/docs/emission sites, missing binary depth
+  or trailing-byte checks, request paths without one terminal reply, and gate
+  scripts that accept malformed or empty tool output.
