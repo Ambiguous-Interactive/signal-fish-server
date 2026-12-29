@@ -46,7 +46,7 @@ impl RecipientWireProfile {
     }
 
     /// A compact profile with no codec.
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) const fn compact(format: GameDataEncoding) -> Self {
         Self {
             v3: true,
