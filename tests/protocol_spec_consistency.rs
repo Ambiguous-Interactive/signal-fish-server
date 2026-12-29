@@ -3300,8 +3300,8 @@ fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
         } else {
             return None;
         };
-        if raw_prefix > 0 {
-            let previous = bytes[raw_prefix - 1];
+        if start > 0 {
+            let previous = bytes[start - 1];
             if previous.is_ascii_alphanumeric() || previous == b'_' {
                 return None;
             }
@@ -3331,6 +3331,38 @@ fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
         Some(bytes.len())
     }
 
+    fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+        match bytes.get(start + 1) {
+            Some(b'\\') => {
+                let mut cursor = start + 3;
+                while cursor < bytes.len() && cursor <= start + 16 {
+                    match bytes[cursor] {
+                        b'\'' => return Some(cursor + 1),
+                        b'\n' => return None,
+                        _ => cursor += 1,
+                    }
+                }
+                None
+            }
+            Some(first_byte) => {
+                let width = if *first_byte < 0x80 {
+                    1
+                } else if first_byte & 0xe0 == 0xc0 {
+                    2
+                } else if first_byte & 0xf0 == 0xe0 {
+                    3
+                } else if first_byte & 0xf8 == 0xf0 {
+                    4
+                } else {
+                    return None;
+                };
+                let closing = start + 1 + width;
+                (bytes.get(closing) == Some(&b'\'')).then_some(closing + 1)
+            }
+            None => None,
+        }
+    }
+
     fn is_test_only_cfg(content: &[u8]) -> bool {
         let Ok(text) = std::str::from_utf8(content) else {
             return false;
@@ -3345,8 +3377,24 @@ fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
         else {
             return false;
         };
-        let first = inner.split(',').next().unwrap_or("").trim();
-        first == "test" || first == "signal_fish_repository_tests"
+        let mut depth = 0i32;
+        let mut predicate_start = 0usize;
+        let mut predicates = Vec::new();
+        for (index, ch) in inner.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    predicates.push(inner[predicate_start..index].trim());
+                    predicate_start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        predicates.push(inner[predicate_start..].trim());
+        predicates
+            .iter()
+            .any(|predicate| *predicate == "test" || *predicate == "signal_fish_repository_tests")
     }
 
     fn strip_test_only_items(bytes: &mut [u8]) {
@@ -3486,6 +3534,13 @@ fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
         } else if let Some(end) = raw_string_end(&sanitized, i) {
             blank(&mut sanitized, i, end);
             i = end;
+        } else if sanitized[i] == b'\'' {
+            if let Some(end) = char_literal_end(&sanitized, i) {
+                blank(&mut sanitized, i, end);
+                i = end;
+            } else {
+                i += 1;
+            }
         } else if sanitized[i] == b'"' {
             let mut cursor = i + 1;
             while cursor < sanitized.len() {
@@ -3520,6 +3575,9 @@ fn production_reference_scan_ignores_comments_and_literals() {
 let a = "ErrorCode::InString";
 let b = r#"ErrorCode::InRawString"#;
 let c = b"ErrorCode::InBytes";
+let d = br#"embedded " ErrorCode::InRawByteString "#;
+let quote = '"';
+fn lifetime<'a>(value: &'a str) -> &'a str { value }
 /* ErrorCode::InBlockComment */
 #[cfg(test)]
 mod tests {
@@ -3531,6 +3589,12 @@ mod tests {
 mod repo_tests {
     fn helper() {
         let _ = ErrorCode::InRepositoryTestModule;
+    }
+}
+#[cfg(all(feature = "example", test))]
+mod reordered_tests {
+    fn helper() {
+        let _ = ErrorCode::InReorderedTestModule;
     }
 }
 #[cfg(test)]
@@ -3545,9 +3609,11 @@ let real = ErrorCode::Real;
         "InString",
         "InRawString",
         "InBytes",
+        "InRawByteString",
         "InBlockComment",
         "InTestModule",
         "InRepositoryTestModule",
+        "InReorderedTestModule",
         "InTestFunction",
     ] {
         assert!(
