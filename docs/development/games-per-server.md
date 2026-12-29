@@ -1496,18 +1496,20 @@ observable behavior changed. This is a local heap result, not a new
 t4g.micro capacity sweep.
 
 The same test also guards idle TLS connections when the `tls` feature is
-enabled. The TLS trial opens 16 warmup and 64 measured authenticated
-connections in 32 two-player rooms through the production TLS acceptor. A
-helper copy of the test binary drives blocking rustls clients in another
-process, so client TLS state stays outside the measured server heap. The trial
-asserts 3 tasks per connection and a 15 KiB per-connection heap ceiling.
+enabled. The TLS trial opens 16 warmup connections (8 two-player rooms) and 64
+measured connections (32 two-player rooms) through the production TLS
+acceptor. A helper copy of the test binary drives blocking rustls clients in
+another process, so client TLS state stays outside the measured server heap.
+The trial asserts 3 tasks per connection and a 15 KiB per-connection heap
+ceiling. The trial makes three fresh server measurements in one process and
+requires every run to stay under the ceiling.
 
 Command: `cargo nextest run --profile ci --cargo-profile ci --locked
 --all-features --test idle_connection_footprint --no-capture`. On Linux
 aarch64, Rust 1.94.0, system allocator, three runs measured 13,868; 13,864;
 13,862 bytes per connection (median 13,864) with 192 tasks. With
 `--features tls`, three runs measured 13,521; 13,503; 13,549 bytes (median
-13,503). Affinity runs on 1 to 12 CPUs measured 13,386 to 13,552 bytes with
+13,521). Affinity runs on 1 to 12 CPUs measured 13,386 to 13,552 bytes with
 `--features tls` and 13,710 to 13,868 bytes with all features.
 
 Negative controls: the pre-#2219 source fails the TLS trial's task assertion

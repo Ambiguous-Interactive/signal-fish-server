@@ -51,9 +51,12 @@ const HEAP_BYTES_PER_CONNECTION_CEILING: usize = 11 * 1024;
 /// measures about 13.5 KiB with `tls` and 13.9 KiB with all features: the maps
 /// grow in steps, and their shards depend on the CPU count. The ceiling guards
 /// the lean TLS record state and the 3-task connection footprint. Pre-#2219
-/// held about 16.5 KiB and four tasks.
+/// held about 16.5 KiB and four tasks. Every run must stay under the ceiling.
 #[cfg(feature = "tls")]
 const HEAP_BYTES_PER_TLS_CONNECTION_CEILING: usize = 15 * 1024;
+/// Fresh server measurements in the TLS trial. Every run must pass.
+#[cfg(feature = "tls")]
+const TLS_TRIAL_RUNS: usize = 3;
 
 /// Every wait of this test, so that a server that never answers fails it.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -638,35 +641,40 @@ impl Drop for RunningTlsTestServer {
     }
 }
 
-/// An idle TLS connection keeps three tasks and a bounded heap.
+/// An idle TLS connection keeps three tasks and a bounded heap. Every one of
+/// three fresh server runs must stay under the ceiling.
 #[cfg(feature = "tls")]
 fn idle_tls_connection_keeps_three_tasks_and_a_bounded_heap() {
-    let runtime = server_runtime();
-    let tls = tls_test_config();
-    let running = runtime.block_on(async move {
-        let transport = TransportSecurityConfig {
-            tls: tls.clone(),
-            ..TransportSecurityConfig::default()
-        };
-        let server = create_test_server_with_transport_security(
-            idle_server_config(),
-            ProtocolConfig::default(),
-            transport,
-        )
-        .await;
-        let router = create_standalone_router("http://localhost:3000").with_state(server.clone());
-        RunningTlsTestServer::spawn(server, router, tls).await
-    });
-    let clients = check_footprint(
-        "IDLE_TLS_CONNECTION_FOOTPRINT",
-        running.addr(),
-        &[runtime.handle().clone()],
-        2,
-        HEAP_BYTES_PER_TLS_CONNECTION_CEILING,
-        TlsIdleClients::new(),
-    );
-    drop(clients);
-    runtime.block_on(running.shutdown());
+    for run in 1..=TLS_TRIAL_RUNS {
+        let label = format!("IDLE_TLS_CONNECTION_FOOTPRINT_RUN_{run}");
+        let runtime = server_runtime();
+        let tls = tls_test_config();
+        let running = runtime.block_on(async move {
+            let transport = TransportSecurityConfig {
+                tls: tls.clone(),
+                ..TransportSecurityConfig::default()
+            };
+            let server = create_test_server_with_transport_security(
+                idle_server_config(),
+                ProtocolConfig::default(),
+                transport,
+            )
+            .await;
+            let router =
+                create_standalone_router("http://localhost:3000").with_state(server.clone());
+            RunningTlsTestServer::spawn(server, router, tls).await
+        });
+        let clients = check_footprint(
+            &label,
+            running.addr(),
+            &[runtime.handle().clone()],
+            2,
+            HEAP_BYTES_PER_TLS_CONNECTION_CEILING,
+            TlsIdleClients::new(),
+        );
+        drop(clients);
+        runtime.block_on(running.shutdown());
+    }
 }
 
 fn main() {
