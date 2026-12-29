@@ -80,48 +80,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The library has a codec for compact game-data frames (`protocol::compact`) and their token-binding tag (`security::token_binding`), and
-  `docs/protocol.md` gives the frame layout and its hex goldens (#2049).
-- The new `protocol.enable_compact_game_data` switch (off by default) lets a v3 client request `compact_game_data` and then send and receive
-  game data as compact binary frames, as `docs/protocol.md` and the AsyncAPI spec describe; other clients in the room see no change (#2049).
-- The new `protocol.enable_game_data_codecs` switch (off by default, needs `protocol.enable_compact_game_data`) lets a compact client request
-  `game_data_codecs` and send `zstd` and `zstd_stream` codec frames. The server reads only the codec byte and the reset basis, and relays the
-  codec body unchanged. The codec byte's batch bit marks a body that holds several messages; the server relays it unchanged. A codec frame goes
-  only to recipients that negotiated its codec and read its format, and a `zstd_stream` frame goes only to members that joined before the
-  sender's last reset; the server reports each withheld frame as an `unsupported_format` gap. `GameDataCodecResync` asks a sender for a new
-  reset, at most once a second for each requester and sender. `PlayerInfo` and `SpectatorInfo` carry each member's codec ids and format to codec
-  recipients, and a codec spectator takes a room index (a room that used every index refuses it with `ROOM_FULL`). New Prometheus counters count
-  relayed, withheld and resync traffic. With the switch off, no wire byte changes (#2057). `docs/protocol.md` gives the SDK limits that the
-  server does not read: a codec body decodes to at most `ProtocolInfo.max_outbound_message_size` (8 MiB when absent), a batch holds at most
-  4,096 messages, and a sender never codec-encodes a larger payload (it can send one without a codec only within the server's own size limits).
-  A failed `zstd_stream` body starts a stream recovery, and of the gap reasons only `unsupported_format` does: the others cover only `latest`
-  and `volatile` frames, which never use `zstd_stream` (#2057). A connection that negotiated `game_data_codecs` always gets
-  `ProtocolInfo.game_data_limits` for every encoding it can negotiate: the configured cap (clamped to `security.max_message_size`), else
-  `security.max_message_size`. On a compact
-  frame, the entry bounds the payload or the codec body; the compact header does not count against it. A sender uses
-  `zstd_stream` or a batch only when the decoded size leaves room for compression overhead under that limit, because a stream body cannot be
-  dropped once encoded (#2057).
+- Add the `protocol::compact` library codec for compact game-data frames, its `security::token_binding` tag, and the frame layout and hex goldens in `docs/protocol.md` (#2049).
+- Add `protocol.enable_compact_game_data` (off by default) so a v3 client can request `compact_game_data` and send compact binary frames; other clients see no change (#2049).
+- Add `protocol.enable_game_data_codecs` (off by default, needs compact data) for `zstd`/`zstd_stream` frames; `docs/protocol.md` lists gaps, resyncs, limits, and counters (#2057).
 
 ### Changed
 
-- Relayed game data takes no server-wide lock. The relay rate limiter keeps its per-player and per-room windows in sharded maps, and a check locks
-  only its own shard for a short synchronous step. The routing gate directory is a sharded map. Each room's routing gate keeps a snapshot of the
-  room's recipients, which the first relay after a route change builds and every route change clears. Limits, windows and delivery order do not
-  change (#2017).
-- Each relayed message takes fewer atomic operations and locks. The writer's queue wakes through one waker instead of a notification list, a
-  freed slot notifies only a producer that waits, and the reliable-age watcher stays on its deadline timer instead of waking for each admission.
-  Each connection keeps one idle-deadline timer instead of arming a new timer for each received frame. A delivery skips the per-connection
-  statistics lookup while no connection tracks statistics, and the relay checks the sender's epoch in the same map access that advances its
-  sequence. Delivery order, deadlines and counters do not change (#2018).
-- The configuration recipes recommend `message_pack` game data to clients that can send binary frames: on a network-bound t4g.micro it gives
-  6-9% more rooms than v3 JSON (#2042).
-- Library code that builds `PlayerInfo`, `ServerMessage::PlayerReconnected` or a game-data `ServerMessage` with a struct literal must set the
-  new `sender_index` field (and `class` and `key` on `GameDataBinary`); this is a 0.x minor-version break (#2049).
-- Library code that builds `PlayerInfo`, `SpectatorInfo`, `ProtocolInfoPayload`, `ClientMessage::Authenticate`, a game-data `ServerMessage` or a
-  compact frame with a struct literal must set the new codec fields (`game_data_codecs`, `game_data_format`, `sender_index` on `SpectatorInfo`,
-  `codec`). `CompactFrameError::ReservedBit` is gone: the decoders read header bit 7 as a codec section and refuse a bad one with the new codec
-  errors. The server still refuses bit 7 from a connection without `game_data_codecs`, with the same text. This is a 0.x minor-version break
-  (#2057).
+- Shard relay rate limits and routing gates so relayed game data takes no server-wide lock; limits, windows, and delivery order stay unchanged (#2017).
+- Cut relay atomics and locks by one writer waker, one idle timer per connection, and shared epoch/sequence checks; delivery order, deadlines, and counters stay unchanged (#2018).
+- Recommend `message_pack` game data for binary-capable clients in configuration recipes; it gives 6-9% more rooms than v3 JSON on a network-bound t4g.micro (#2042).
+- **Breaking:** `PlayerInfo`, `ServerMessage::PlayerReconnected`, and game-data `ServerMessage` literals must set `sender_index` (plus `class`/`key` on `GameDataBinary`) (#2049).
+- **Breaking:** `PlayerInfo`, `SpectatorInfo`, `ProtocolInfoPayload`, `ClientMessage::Authenticate`, game data, and compact frames need codec fields; `ReservedBit` is gone (#2057).
 
 ## [0.16.2] - 2026-12-13
 
