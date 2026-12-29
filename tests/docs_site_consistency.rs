@@ -105,6 +105,34 @@ fn enum_variants(src: &str, enum_name: &str) -> Vec<String> {
     variants
 }
 
+fn error_code_table_rows(doc: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in doc.lines() {
+        let Some(rest) = line.trim().strip_prefix("| `") else {
+            continue;
+        };
+        let Some((token, after)) = rest.split_once("` | ") else {
+            continue;
+        };
+        if token.is_empty()
+            || !token
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            continue;
+        }
+        let Some(row) = after.strip_suffix(" |") else {
+            continue;
+        };
+        rows.push((token.to_string(), row.to_string()));
+    }
+    rows
+}
+
+fn normalize_error_code_row_text(row: &str) -> String {
+    row.replace('`', "")
+}
+
 fn enum_variants_from_all_blocks(src: &str, enum_name: &str) -> Vec<Vec<String>> {
     let needle = format!("enum {enum_name} {{");
     let mut blocks = Vec::new();
@@ -672,49 +700,92 @@ fn error_code_reference_documents_every_error_code() {
         variants.len()
     );
 
-    let missing: Vec<String> = variants
+    let source_tokens: BTreeSet<String> = variants
         .iter()
-        .map(|v| to_screaming_snake(v))
-        .filter(|token| !doc.contains(token.as_str()))
+        .map(|variant| to_screaming_snake(variant))
+        .collect();
+    let all_tokens: BTreeSet<String> = ErrorCode::ALL
+        .iter()
+        .map(|code| {
+            serde_json::to_value(code)
+                .expect("ErrorCode::ALL member must serialize")
+                .as_str()
+                .expect("ErrorCode wire value must be a string")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        all_tokens, source_tokens,
+        "ErrorCode::ALL must contain every enum variant exactly once"
+    );
+
+    let non_emitted_tokens: BTreeSet<String> = ErrorCode::NON_EMITTED
+        .iter()
+        .map(|code| {
+            serde_json::to_value(code)
+                .expect("NON_EMITTED member must serialize")
+                .as_str()
+                .expect("ErrorCode wire value must be a string")
+                .to_string()
+        })
+        .collect();
+    assert!(
+        non_emitted_tokens.is_subset(&all_tokens),
+        "ErrorCode::NON_EMITTED must be a subset of ErrorCode::ALL"
+    );
+    let emitted_tokens: BTreeSet<String> = all_tokens
+        .difference(&non_emitted_tokens)
+        .cloned()
         .collect();
 
+    let rows = error_code_table_rows(&doc);
+    let mut seen = BTreeSet::new();
+    let mut duplicates = Vec::new();
+    for (token, _) in &rows {
+        if !seen.insert(token.clone()) {
+            duplicates.push(token.clone());
+        }
+    }
+    let documented: BTreeSet<String> = seen;
+    let missing: Vec<_> = emitted_tokens.difference(&documented).cloned().collect();
+    let unexpected: Vec<_> = documented.difference(&emitted_tokens).cloned().collect();
     assert!(
-        missing.is_empty(),
-        "docs/reference/error-codes.md is missing {} error code(s) that exist in \
-         src/protocol/error_codes.rs: {missing:?}",
-        missing.len()
+        missing.is_empty() && unexpected.is_empty() && duplicates.is_empty(),
+        "docs/reference/error-codes.md table rows must cover exactly the emitted ErrorCode \
+         set; missing={missing:?}, unexpected={unexpected:?}, duplicates={duplicates:?}"
     );
 }
 
 #[test]
-fn error_code_reference_rows_match_corrected_descriptions() {
+fn error_code_reference_rows_match_descriptions() {
     let root = repo_root();
     let doc = read_file(&root.join("docs/reference/error-codes.md"));
-    for code in [
-        ErrorCode::AuthorityNotSupported,
-        ErrorCode::SpectatorNotAllowed,
-        ErrorCode::SpectatorJoinFailed,
-    ] {
-        let token = serde_json::to_string(&code).expect("serialize error code");
+    let rows: BTreeSet<(String, String)> = error_code_table_rows(&doc).into_iter().collect();
+    let mut failures = Vec::new();
+    for code in ErrorCode::ALL {
+        if ErrorCode::NON_EMITTED.contains(code) {
+            continue;
+        }
+        let token = serde_json::to_string(code).expect("serialize ErrorCode");
         let token = token.trim_matches('"');
-        let prefix = format!("| `{token}` | ");
-        let row = doc
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .unwrap_or_else(|| {
-                panic!("docs/reference/error-codes.md is missing table row for {token}")
-            });
-        let documented = row
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(" |"))
-            .unwrap_or_else(|| panic!("malformed table row for {token}: {row}"))
-            .replace('`', "");
-        assert_eq!(
-            documented,
-            code.description(),
-            "docs/reference/error-codes.md row for {token}"
-        );
+        let Some((_, documented)) = rows.iter().find(|(row_token, _)| row_token == token) else {
+            failures.push(format!("{token}: missing table row"));
+            continue;
+        };
+        let documented = normalize_error_code_row_text(documented);
+        if documented != code.description() {
+            failures.push(format!(
+                "{token}: row={documented:?} description={:?}",
+                code.description()
+            ));
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "docs/reference/error-codes.md rows must match ErrorCode::description() for every \
+         emitted code:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]

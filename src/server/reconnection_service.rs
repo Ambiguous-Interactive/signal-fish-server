@@ -1366,7 +1366,7 @@ impl EnhancedGameServer {
                         claim_guard,
                         &restore,
                         "Storage error",
-                        ErrorCode::InternalError,
+                        ErrorCode::StorageError,
                         operation_id,
                     )
                     .await;
@@ -1535,7 +1535,7 @@ impl EnhancedGameServer {
                     let (reason, error_code) = if room_missing {
                         ("Room not found", ErrorCode::RoomNotFound)
                     } else {
-                        ("Storage error", ErrorCode::InternalError)
+                        ("Storage error", ErrorCode::StorageError)
                     };
                     tracing::error!(
                         %reconnect_player_id,
@@ -1576,7 +1576,7 @@ impl EnhancedGameServer {
                             claim_guard,
                             &restore,
                             "Failed to clear old peer endpoint",
-                            ErrorCode::InternalError,
+                            ErrorCode::StorageError,
                             operation_id,
                         )
                         .await;
@@ -1695,7 +1695,7 @@ impl EnhancedGameServer {
                         claim_guard,
                         &restore,
                         "Storage error",
-                        ErrorCode::InternalError,
+                        ErrorCode::StorageError,
                         operation_id,
                     )
                     .await;

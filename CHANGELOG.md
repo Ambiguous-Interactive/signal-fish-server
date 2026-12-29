@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `ErrorCode::ALL` lists every public error-code variant for exhaustive checks and code generators (#2237).
+
 ### Changed
 
 - The published crate no longer includes twenty more inline test modules, which makes the crate download smaller (#2000).
@@ -17,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Dashboard history now records configured `active_connections` and `rooms_created` fields instead of falling back to `active_rooms` (#2220).
+- Error descriptions and the error-code reference now match all server emission causes, and reconnect storage faults report `STORAGE_ERROR` instead of `INTERNAL_ERROR` (#2237).
 
 ## [0.18.0] - 2026-12-27
 

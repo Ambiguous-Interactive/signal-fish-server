@@ -5555,9 +5555,9 @@ async fn reconnect_membership_restore_storage_error_releases_claim_for_retry() {
     );
     match recv(&mut current_rx).await.as_ref() {
         ServerMessage::ReconnectionFailed { error_code, .. } => {
-            assert_eq!(*error_code, ErrorCode::InternalError);
+            assert_eq!(*error_code, ErrorCode::StorageError);
         }
-        other => panic!("expected ReconnectionFailed(InternalError), got {other:?}"),
+        other => panic!("expected ReconnectionFailed(StorageError), got {other:?}"),
     }
     let room = server
         .database

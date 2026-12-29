@@ -3285,6 +3285,397 @@ fn spec_documents_exactly_the_emitted_error_codes() {
     }
 }
 
+fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
+    fn blank(bytes: &mut [u8], start: usize, end: usize) {
+        for byte in &mut bytes[start..end] {
+            *byte = b' ';
+        }
+    }
+
+    fn raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let raw_prefix = if bytes.get(start) == Some(&b'r') {
+            start
+        } else if bytes.get(start) == Some(&b'b') && bytes.get(start + 1) == Some(&b'r') {
+            start + 1
+        } else {
+            return None;
+        };
+        if start > 0 {
+            let previous = bytes[start - 1];
+            if previous.is_ascii_alphanumeric() || previous == b'_' {
+                return None;
+            }
+        }
+        let mut quote = raw_prefix + 1;
+        while bytes.get(quote) == Some(&b'#') {
+            quote += 1;
+        }
+        if bytes.get(quote) != Some(&b'"') {
+            return None;
+        }
+        let hashes = quote - raw_prefix - 1;
+        let mut cursor = quote + 1;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'"' {
+                let closing = cursor + 1;
+                let mut matched = 0;
+                while matched < hashes && bytes.get(closing + matched) == Some(&b'#') {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    return Some(closing + hashes);
+                }
+            }
+            cursor += 1;
+        }
+        Some(bytes.len())
+    }
+
+    fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+        match bytes.get(start + 1) {
+            Some(b'\\') => {
+                let mut cursor = start + 3;
+                while cursor < bytes.len() && cursor <= start + 16 {
+                    match bytes[cursor] {
+                        b'\'' => return Some(cursor + 1),
+                        b'\n' => return None,
+                        _ => cursor += 1,
+                    }
+                }
+                None
+            }
+            Some(first_byte) => {
+                let width = if *first_byte < 0x80 {
+                    1
+                } else if first_byte & 0xe0 == 0xc0 {
+                    2
+                } else if first_byte & 0xf0 == 0xe0 {
+                    3
+                } else if first_byte & 0xf8 == 0xf0 {
+                    4
+                } else {
+                    return None;
+                };
+                let closing = start + 1 + width;
+                (bytes.get(closing) == Some(&b'\'')).then_some(closing + 1)
+            }
+            None => None,
+        }
+    }
+
+    fn is_test_only_cfg(content: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(content) else {
+            return false;
+        };
+        let text = text.trim();
+        if text == "test" || text == "signal_fish_repository_tests" {
+            return true;
+        }
+        let Some(inner) = text
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            return false;
+        };
+        let mut depth = 0i32;
+        let mut predicate_start = 0usize;
+        let mut predicates = Vec::new();
+        for (index, ch) in inner.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    predicates.push(inner[predicate_start..index].trim());
+                    predicate_start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        predicates.push(inner[predicate_start..].trim());
+        predicates
+            .iter()
+            .any(|predicate| *predicate == "test" || *predicate == "signal_fish_repository_tests")
+    }
+
+    fn strip_test_only_items(bytes: &mut [u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"#[cfg(") {
+                if let Some(close_offset) = bytes[i + 6..].iter().position(|byte| *byte == b']') {
+                    let close = i + 6 + close_offset;
+                    let content_end = if close > i + 6 && bytes[close - 1] == b')' {
+                        close - 1
+                    } else {
+                        close
+                    };
+                    if is_test_only_cfg(&bytes[i + 6..content_end]) {
+                        let mut cursor = close + 1;
+                        let mut parens = 0i32;
+                        let mut brackets = 0i32;
+                        let mut saw_item_keyword = false;
+                        while cursor < bytes.len() {
+                            let byte = bytes[cursor];
+                            match byte {
+                                b'(' => parens += 1,
+                                b')' => parens -= 1,
+                                b'[' => brackets += 1,
+                                b']' => brackets -= 1,
+                                _ => {}
+                            }
+                            if parens == 0 && brackets == 0 {
+                                if matches!(byte, b'{' | b';' | b',') {
+                                    break;
+                                }
+                                if byte.is_ascii_alphabetic() {
+                                    let start = cursor;
+                                    let mut end = cursor;
+                                    while end < bytes.len()
+                                        && (bytes[end].is_ascii_alphanumeric()
+                                            || bytes[end] == b'_')
+                                    {
+                                        end += 1;
+                                    }
+                                    if matches!(
+                                        &bytes[start..end],
+                                        b"mod"
+                                            | b"fn"
+                                            | b"impl"
+                                            | b"struct"
+                                            | b"enum"
+                                            | b"trait"
+                                            | b"union"
+                                            | b"use"
+                                            | b"const"
+                                            | b"static"
+                                            | b"type"
+                                    ) {
+                                        saw_item_keyword = true;
+                                    }
+                                    cursor = end;
+                                    continue;
+                                }
+                            }
+                            cursor += 1;
+                        }
+                        if saw_item_keyword {
+                            let mut parens = 0i32;
+                            let mut brackets = 0i32;
+                            let mut end = None;
+                            while cursor < bytes.len() {
+                                match bytes[cursor] {
+                                    b'(' => parens += 1,
+                                    b')' => parens -= 1,
+                                    b'[' => brackets += 1,
+                                    b']' => brackets -= 1,
+                                    b';' if parens == 0 && brackets == 0 => {
+                                        end = Some(cursor + 1);
+                                        break;
+                                    }
+                                    b'{' if parens == 0 && brackets == 0 => {
+                                        let mut depth = 0usize;
+                                        let mut cursor = cursor;
+                                        while cursor < bytes.len() {
+                                            if bytes[cursor] == b'{' {
+                                                depth += 1;
+                                            } else if bytes[cursor] == b'}' {
+                                                depth -= 1;
+                                                if depth == 0 {
+                                                    end = Some(cursor + 1);
+                                                    break;
+                                                }
+                                            }
+                                            cursor += 1;
+                                        }
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                                cursor += 1;
+                            }
+                            if let Some(end) = end {
+                                blank(bytes, i, end);
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    let mut sanitized = source.as_bytes().to_vec();
+    let mut i = 0;
+    while i < sanitized.len() {
+        if sanitized[i..].starts_with(b"//") {
+            let end = sanitized[i..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(sanitized.len(), |offset| i + offset);
+            blank(&mut sanitized, i, end);
+            i = end;
+        } else if sanitized[i..].starts_with(b"/*") {
+            let mut depth = 1usize;
+            let mut cursor = i + 2;
+            while cursor < sanitized.len() && depth > 0 {
+                if sanitized[cursor..].starts_with(b"/*") {
+                    depth += 1;
+                    cursor += 2;
+                } else if sanitized[cursor..].starts_with(b"*/") {
+                    depth -= 1;
+                    cursor += 2;
+                } else {
+                    cursor += 1;
+                }
+            }
+            blank(&mut sanitized, i, cursor);
+            i = cursor;
+        } else if let Some(end) = raw_string_end(&sanitized, i) {
+            blank(&mut sanitized, i, end);
+            i = end;
+        } else if sanitized[i] == b'\'' {
+            if let Some(end) = char_literal_end(&sanitized, i) {
+                blank(&mut sanitized, i, end);
+                i = end;
+            } else {
+                i += 1;
+            }
+        } else if sanitized[i] == b'"' {
+            let mut cursor = i + 1;
+            while cursor < sanitized.len() {
+                match sanitized[cursor] {
+                    b'\\' => cursor = (cursor + 2).min(sanitized.len()),
+                    b'"' => {
+                        cursor += 1;
+                        break;
+                    }
+                    _ => cursor += 1,
+                }
+            }
+            blank(&mut sanitized, i, cursor);
+            i = cursor;
+        } else {
+            i += 1;
+        }
+    }
+    strip_test_only_items(&mut sanitized);
+    sanitized
+}
+
+fn contains_error_code_reference(code: &[u8], variant: &str) -> bool {
+    let needle = format!("ErrorCode::{variant}");
+    code.windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+#[test]
+fn production_reference_scan_ignores_comments_and_literals() {
+    let source = r##"// ErrorCode::Commented
+let a = "ErrorCode::InString";
+let b = r#"ErrorCode::InRawString"#;
+let c = b"ErrorCode::InBytes";
+let d = br#"embedded " ErrorCode::InRawByteString "#;
+let quote = '"';
+fn lifetime<'a>(value: &'a str) -> &'a str { value }
+/* ErrorCode::InBlockComment */
+#[cfg(test)]
+mod tests {
+    fn helper() {
+        let _ = ErrorCode::InTestModule;
+    }
+}
+#[cfg(all(test, signal_fish_repository_tests))]
+mod repo_tests {
+    fn helper() {
+        let _ = ErrorCode::InRepositoryTestModule;
+    }
+}
+#[cfg(all(feature = "example", test))]
+mod reordered_tests {
+    fn helper() {
+        let _ = ErrorCode::InReorderedTestModule;
+    }
+}
+#[cfg(test)]
+fn test_helper() {
+    let _ = ErrorCode::InTestFunction;
+}
+let real = ErrorCode::Real;
+"##;
+    let code = rust_code_without_comments_or_literals(source);
+    for ignored in [
+        "Commented",
+        "InString",
+        "InRawString",
+        "InBytes",
+        "InRawByteString",
+        "InBlockComment",
+        "InTestModule",
+        "InRepositoryTestModule",
+        "InReorderedTestModule",
+        "InTestFunction",
+    ] {
+        assert!(
+            !contains_error_code_reference(&code, ignored),
+            "literal, comment, or test-only item {ignored} must not count as a production reference"
+        );
+    }
+    assert!(contains_error_code_reference(&code, "Real"));
+}
+
+#[test]
+fn every_emitted_error_code_has_a_production_reference() {
+    use signal_fish_server::protocol::ErrorCode;
+
+    fn visit(dir: &Path, variants: &BTreeSet<String>, used: &mut BTreeSet<String>) {
+        for entry in fs::read_dir(dir).expect("production source directory must be readable") {
+            let path = entry.expect("source entry must be readable").path();
+            if path.is_dir() {
+                visit(&path, variants, used);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                && !path.ends_with("protocol/error_codes.rs")
+            {
+                let code =
+                    String::from_utf8(rust_code_without_comments_or_literals(&read_file(&path)))
+                        .expect("sanitized Rust source must remain UTF-8");
+                let marker = "ErrorCode::";
+                let mut rest = code.as_str();
+                while let Some(position) = rest.find(marker) {
+                    let after = &rest[position + marker.len()..];
+                    let ident: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if variants.contains(&ident) {
+                        used.insert(ident);
+                    }
+                    rest = after;
+                }
+            }
+        }
+    }
+
+    let source = read_file(&repo_root().join("src/protocol/error_codes.rs"));
+    let variants = enum_variants(&source, "ErrorCode");
+    let non_emitted: BTreeSet<String> = ErrorCode::NON_EMITTED
+        .iter()
+        .map(|code| format!("{code:?}"))
+        .collect();
+    let emitted: BTreeSet<String> = variants
+        .into_iter()
+        .filter(|variant| !non_emitted.contains(variant))
+        .collect();
+    let mut used = BTreeSet::new();
+    visit(&repo_root().join("src"), &emitted, &mut used);
+    let unused: Vec<_> = emitted.difference(&used).cloned().collect();
+    assert!(
+        unused.is_empty(),
+        "emitted ErrorCode variants must have a production ErrorCode::<Variant> reference: \
+         unused={unused:?}"
+    );
+}
+
 #[test]
 fn non_emitted_error_codes_have_only_pinned_production_references() {
     use signal_fish_server::protocol::ErrorCode;
