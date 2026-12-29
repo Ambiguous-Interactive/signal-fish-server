@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::InMemoryDatabase;
 
 fn sample(rooms: usize) -> DashboardMetricsSnapshot {
     DashboardMetricsSnapshot {
@@ -184,4 +185,210 @@ fn dashboard_history_rollover_profile() {
         );
         std::hint::black_box(state);
     }
+}
+
+/// The staleness gate is a monotonic elapsed decision: with no snapshot it
+/// reports stale, a fresh snapshot clears it, and it flips only when
+/// tokio time passes `stale_after`. Paused time would keep the gate fresh
+/// forever against a wall-clock implementation, so this test pins the
+/// decision input, not just the boundary.
+#[tokio::test(start_paused = true)]
+async fn staleness_gate_decides_on_monotonic_elapsed_time() {
+    let metrics = Arc::new(crate::metrics::ServerMetrics::new());
+    let stale_after = Duration::from_secs(120);
+    let cache = DashboardMetricsCache::new(
+        Duration::from_secs(60),
+        stale_after,
+        metrics,
+        1,
+        &[DashboardHistoryField::ActiveRooms],
+    );
+
+    assert!(
+        cache.view().await.stale,
+        "no snapshot yet: the cache must report stale"
+    );
+
+    let fresh = DashboardMetricsSnapshot {
+        rooms_by_game: HashMap::new(),
+        player_percentiles: HashMap::new(),
+        game_percentiles: HashMap::new(),
+        active_rooms: 0,
+        active_connections: 0,
+        rooms_created: 0,
+        fetched_at: jiff::Timestamp::now(),
+        fetched_at_instant: tokio::time::Instant::now(),
+    };
+    cache.inner.write().await.snapshot = Some(fresh);
+    assert!(
+        !cache.view().await.stale,
+        "a fresh snapshot must not report stale"
+    );
+
+    // Exactly at the boundary the cache is still fresh; one tick past it
+    // the gate flips.
+    tokio::time::advance(stale_after).await;
+    assert!(
+        !cache.view().await.stale,
+        "staleness boundary is strict (elapsed > stale_after)"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        cache.view().await.stale,
+        "a snapshot older than stale_after must report stale"
+    );
+}
+
+#[tokio::test]
+async fn spawned_refresh_task_does_not_outlive_cache_owner() {
+    let metrics = Arc::new(crate::metrics::ServerMetrics::new());
+    let cache = Arc::new(DashboardMetricsCache::new(
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        metrics,
+        1,
+        &[DashboardHistoryField::ActiveRooms],
+    ));
+    let database: Arc<dyn GameDatabase> = Arc::new(InMemoryDatabase::new());
+    let cache_weak = Arc::downgrade(&cache);
+    let database_weak = Arc::downgrade(&database);
+
+    let refresh_task = cache.spawn(Arc::clone(&database));
+    drop(cache);
+    drop(database);
+
+    tokio::time::timeout(Duration::from_secs(1), refresh_task)
+        .await
+        .expect("the refresh task should stop when its owner drops")
+        .expect("the refresh task should not panic");
+
+    assert!(
+        cache_weak.upgrade().is_none(),
+        "the refresh task must release the cache when its owner drops"
+    );
+    assert!(
+        database_weak.upgrade().is_none(),
+        "the refresh task must release the database when its owner drops"
+    );
+}
+
+#[tokio::test]
+async fn spawned_refresh_task_refreshes_while_cache_is_owned() {
+    let metrics = Arc::new(crate::metrics::ServerMetrics::new());
+    let cache = Arc::new(DashboardMetricsCache::new(
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        Arc::clone(&metrics),
+        1,
+        &[DashboardHistoryField::ActiveRooms],
+    ));
+    let database: Arc<dyn GameDatabase> = Arc::new(InMemoryDatabase::new());
+    let refresh_task = cache.spawn(Arc::clone(&database));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if metrics.snapshot().await.dashboard_cache.refresh_count > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("an owned cache should complete its initial refresh");
+
+    drop(cache);
+    drop(database);
+    tokio::time::timeout(Duration::from_secs(1), refresh_task)
+        .await
+        .expect("the refresh task should stop after the cache drops")
+        .expect("the refresh task should not panic");
+}
+
+#[tokio::test]
+async fn in_flight_refresh_releases_owners_when_cache_drops() {
+    let metrics = Arc::new(crate::metrics::ServerMetrics::new());
+    let cache = Arc::new(DashboardMetricsCache::new(
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        metrics,
+        1,
+        &[DashboardHistoryField::ActiveRooms],
+    ));
+    let database: Arc<dyn GameDatabase> = Arc::new(InMemoryDatabase::new());
+    let cache_weak = Arc::downgrade(&cache);
+    let database_weak = Arc::downgrade(&database);
+    cache.pause_next_refresh_for_test();
+    let refresh_task = cache.spawn(Arc::clone(&database));
+    cache.wait_for_paused_refresh_for_test().await;
+
+    drop(cache);
+    drop(database);
+    tokio::time::timeout(Duration::from_secs(1), refresh_task)
+        .await
+        .expect("dropping the cache should cancel an in-flight refresh")
+        .expect("the refresh task should not panic");
+
+    assert!(
+        cache_weak.upgrade().is_none(),
+        "an in-flight refresh must not retain the cache"
+    );
+    assert!(
+        database_weak.upgrade().is_none(),
+        "cancelling an in-flight refresh must release the database"
+    );
+}
+
+#[test]
+fn history_capacity_scales_with_window() {
+    let refresh = Duration::from_secs(5);
+    let capacity = DashboardMetricsCache::history_capacity_for_window(refresh, /*window*/ 300);
+    assert_eq!(capacity, 60);
+}
+
+#[test]
+fn history_capacity_clamps_to_at_least_one_sample() {
+    let refresh = Duration::from_secs(10);
+    let capacity = DashboardMetricsCache::history_capacity_for_window(refresh, /*window*/ 3);
+    assert_eq!(capacity, 1);
+}
+
+#[test]
+fn history_capacity_is_capped() {
+    let refresh = Duration::from_secs(1);
+    let capacity = DashboardMetricsCache::history_capacity_for_window(
+        refresh,
+        DASHBOARD_CACHE_HISTORY_MAX_CAPACITY as u64 * 10,
+    );
+    assert_eq!(capacity, DASHBOARD_CACHE_HISTORY_MAX_CAPACITY);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn history_entries_respect_selected_fields() {
+    let snapshot = DashboardMetricsSnapshot {
+        rooms_by_game: HashMap::from([("game".into(), 5usize)]),
+        player_percentiles: HashMap::from([("p50".into(), 3.0)]),
+        game_percentiles: HashMap::from([("game".into(), HashMap::from([("p95".into(), 4.0)]))]),
+        active_rooms: 42,
+        active_connections: 7,
+        rooms_created: 9,
+        fetched_at: jiff::Timestamp::now(),
+        fetched_at_instant: tokio::time::Instant::now(),
+    };
+
+    let fields = HistoryFields::from_fields(&[
+        DashboardHistoryField::ActiveRooms,
+        DashboardHistoryField::PlayerPercentiles,
+    ]);
+
+    let entry = DashboardHistoryEntry::from_snapshot(&snapshot, &fields);
+    assert_eq!(entry.active_rooms, Some(42));
+    assert!(entry.active_connections.is_none());
+    assert!(entry.rooms_created.is_none());
+    assert!(entry.rooms_by_game.is_none());
+    assert!(entry.game_percentiles.is_none());
+    let player_data = entry
+        .player_percentiles
+        .expect("player percentiles should be present");
+    assert_eq!(player_data.get("p50"), Some(&3.0));
 }
