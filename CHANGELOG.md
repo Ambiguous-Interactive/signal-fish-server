@@ -122,12 +122,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Linux release binaries and images use profile-guided builds that cut server CPU per message by 14-25%; aarch64 needs glibc 2.39 and releases attach `*.profdata` (#1931).
+- Linux binaries and images use profile-guided builds that cut server CPU per message by 14-25% on c6g/c6i; aarch64 needs glibc 2.39 and releases attach `*.profdata` (#1931).
 - With `enable_batching` off (default), live writes flush up to 16 queued frames together in order, cutting server CPU per message by 23% in a local 2x16 measurement (#1928).
-- The outbound queue, writer, and ping probe wake only when work exists, cutting server CPU per message by 4.6% without changing delivery, close, or backpressure (#1941).
+- The outbound queue, writer, and ping probe wake only for work, cutting server CPU per message 4.6% in a local 2x16 run; delivery, close, and backpressure stay unchanged (#1941).
 - The `trace-validation` tracer now records coalesced writes and includes a checked-in coalesced-write fixture replayed by TLC on pull requests (#1928).
 - **Breaking:** Add the hidden `ServerMessage::GameDataRaw` variant, which carries text game data as raw JSON and encodes on the wire as `GameData` (#1929).
-- Without token binding, JSON `GameData` with `type` first now relays the `data` bytes unchanged and charges their exact length; other cases keep the previous form (#1929).
+- Without token binding, JSON `GameData` with `type` first and no duplicate keys relays `data` unchanged and charges its exact length; other cases keep the prior form (#1929).
 - **Breaking:** Add the hidden `ClientMessage::GameDataRaw` variant as the inbound form of JSON `GameData` whose payload the server keeps as received (#1929).
 
 ### Security
