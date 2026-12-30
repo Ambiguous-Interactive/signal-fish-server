@@ -2,18 +2,32 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::{Attribute, ImplItem, Item, Meta, Token};
+
 mod common;
 
 use common::repo_root;
 
-const PUBLISHED_CRATE_MAX_BYTES: u64 = 760_000;
+const PUBLISHED_CRATE_MAX_BYTES: u64 = 750_000;
 
-const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
+/// Inline test modules that still ship inside `src/` files.
+///
+/// Extraction debt is a ratchet: remove entries as modules move to
+/// repository-only `*_tests.rs` files, and never add entries. New tests belong
+/// in a repository-only `*_tests.rs` module declared with
+/// `#[cfg(all(test, signal_fish_repository_tests))]` and `#[path = "..."]`, or
+/// in `tests/`.
+const SHIPPED_INLINE_TEST_MODULE_BASELINE: &[(&str, &str)] = &[];
+
+const REPOSITORY_ONLY_TEST_MODULES: [&str; 100] = [
     "src/auth/middleware_tests.rs",
     "src/auth/rate_limiter_tests.rs",
     "src/cli_tests.rs",
     "src/config/ice_url_tests.rs",
     "src/config/loader_tests.rs",
+    "src/config/logging_tests.rs",
     "src/config/mod_tests.rs",
     "src/config/protocol_tests.rs",
     "src/config/security_tests.rs",
@@ -35,6 +49,7 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
     "src/database/room_code_tests.rs",
     "src/deadline_tests.rs",
     "src/distributed_tests.rs",
+    "src/logging_tests.rs",
     "src/metrics_tests.rs",
     "src/protocol/binary_tests.rs",
     "src/protocol/compact_tests.rs",
@@ -51,10 +66,13 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
     "src/reconnection_tests.rs",
     "src/retry_tests.rs",
     "src/security/connect_token_tests.rs",
+    "src/security/constant_time_eq_tests.rs",
     "src/security/crypto_tests.rs",
     "src/security/lean_tls_tests.rs",
     "src/security/origin_gate_tests.rs",
     "src/security/origin_tests.rs",
+    "src/security/response_headers_tests.rs",
+    "src/security/tls_tests.rs",
     "src/security/turn_credentials_tests.rs",
     "src/serve_stack_parity_tests.rs",
     "src/server/app_admission_tests.rs",
@@ -63,6 +81,7 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
     "src/server/connection_manager_tests.rs",
     "src/server/constructor_validation_tests.rs",
     "src/server/dashboard_cache_tests.rs",
+    "src/server/duration_conversion_tests.rs",
     "src/server/game_data_tests.rs",
     "src/server/heartbeat_tests.rs",
     "src/server/maintenance_admission_tests.rs",
@@ -72,10 +91,12 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
     "src/server/moderation_tests.rs",
     "src/server/ready_state_tests.rs",
     "src/server/reconnection_replay_tests.rs",
+    "src/server/relay_policy_tests.rs",
     "src/server/relay_projection_cache_tests.rs",
     "src/server/room_service_tests.rs",
     "src/server/session_policy_tests.rs",
     "src/server/shutdown_tests.rs",
+    "src/server/signaling_json_length_tests.rs",
     "src/server/signaling_tests.rs",
     "src/server/spectator_service_tests.rs",
     "src/session_admission_tests.rs",
@@ -84,6 +105,7 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
     "src/session_records_tests.rs",
     "src/shutdown_drain_tests.rs",
     "src/trace_validation_tests.rs",
+    "src/wall_time_tests.rs",
     "src/websocket/batching_tests.rs",
     "src/websocket/connection_tests.rs",
     "src/websocket/core_home_tests.rs",
@@ -91,6 +113,7 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
     "src/websocket/core_threads_tests.rs",
     "src/websocket/handler_tests.rs",
     "src/websocket/metrics_tests.rs",
+    "src/websocket/mod_tests.rs",
     "src/websocket/prometheus_tests.rs",
     "src/websocket/reconnect_partial_write_tests.rs",
     "src/websocket/reconnect_tls_write_tests.rs",
@@ -100,6 +123,183 @@ const REPOSITORY_ONLY_TEST_MODULES: [&str; 90] = [
     "src/websocket/token_binding_tests.rs",
     "src/websocket/upgrade_rejection_log_tests.rs",
 ];
+
+fn attribute_is_test_only_cfg(attribute: &Attribute) -> bool {
+    let Meta::List(list) = &attribute.meta else {
+        return false;
+    };
+    if !attribute.path().is_ident("cfg") {
+        return false;
+    }
+    let Ok(meta) = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+    else {
+        return false;
+    };
+    meta.len() == 1 && meta.first().is_some_and(meta_requires_test)
+}
+
+fn meta_requires_test(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => {
+            let Ok(items) =
+                Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+            else {
+                return false;
+            };
+            items.iter().any(meta_requires_test)
+        }
+        _ => false,
+    }
+}
+
+fn attrs_have_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("test")
+            || (attr.path().segments.len() > 1
+                && attr
+                    .path()
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "test"))
+    })
+}
+
+fn item_has_direct_test(item: &Item) -> bool {
+    match item {
+        Item::Fn(function) => attrs_have_test(&function.attrs),
+        Item::Impl(item_impl) => item_impl.items.iter().any(|impl_item| {
+            matches!(impl_item, ImplItem::Fn(function) if attrs_have_test(&function.attrs))
+        }),
+        _ => false,
+    }
+}
+
+fn collect_inline_test_modules(items: &[Item], prefix: &str, found: &mut Vec<String>) {
+    for item in items {
+        let Item::Mod(module) = item else {
+            continue;
+        };
+        let Some((_, inner)) = &module.content else {
+            continue;
+        };
+        let name = module.ident.to_string();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}::{name}")
+        };
+        let is_test_module = module.attrs.iter().any(attribute_is_test_only_cfg)
+            || inner.iter().any(item_has_direct_test);
+        if is_test_module {
+            found.push(path);
+            continue;
+        }
+        collect_inline_test_modules(inner, &path, found);
+    }
+}
+
+fn inline_test_modules_in_source(file: &str, source: &str) -> Vec<String> {
+    let parsed = syn::parse_file(source)
+        .unwrap_or_else(|error| panic!("{file} must parse as Rust syntax: {error}"));
+    let mut found = Vec::new();
+    collect_inline_test_modules(&parsed.items, "", &mut found);
+    found.sort();
+    found
+}
+
+#[test]
+fn shipped_src_contains_no_inline_test_modules() {
+    let repository_only = REPOSITORY_ONLY_TEST_MODULES
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut actual = Vec::new();
+    for path in command_stdout("git", &["ls-files", "src"])
+        .lines()
+        .filter(|path| path.ends_with(".rs") && !repository_only.contains(*path))
+    {
+        let source = std::fs::read_to_string(repo_root().join(path))
+            .unwrap_or_else(|error| panic!("failed to read {path}: {error}"));
+        for module in inline_test_modules_in_source(path, &source) {
+            actual.push((path.to_owned(), module));
+        }
+    }
+    actual.sort();
+    let baseline = SHIPPED_INLINE_TEST_MODULE_BASELINE
+        .iter()
+        .map(|(path, module)| ((*path).to_owned(), (*module).to_owned()))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        actual, baseline,
+        "inline test modules must not ship in src/. Move tests to a repository-only \
+         *_tests.rs module declared with #[cfg(all(test, signal_fish_repository_tests))] \
+         and #[path = \"...\"] or to tests/. Lower SHIPPED_INLINE_TEST_MODULE_BASELINE \
+         when an existing inline module is extracted."
+    );
+}
+
+#[test]
+fn inline_test_module_detector_flags_added_module_and_clears_after_removal() {
+    let production = "pub fn ready() -> bool {\n    true\n}\n";
+    let cases = [
+        ("production-only", production, Vec::<String>::new()),
+        (
+            "cfg-test-module",
+            "pub fn ready() -> bool {\n    true\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ready() {\n        assert!(super::ready());\n    }\n}\n",
+            vec!["tests".to_owned()],
+        ),
+        (
+            "cfg-all-test-module",
+            "#[cfg(all(test, feature = \"tls\"))]\nmod gated {\n    #[test]\n    fn ready() {}\n}\n",
+            vec!["gated".to_owned()],
+        ),
+        (
+            "nested-test-module",
+            "mod outer {\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn ready() {}\n    }\n}\n",
+            vec!["outer::tests".to_owned()],
+        ),
+        (
+            "direct-test-module",
+            "mod embedded {\n    #[test]\n    fn ready() {}\n}\n",
+            vec!["embedded".to_owned()],
+        ),
+        (
+            "runtime-gated-module",
+            "#[cfg(any(test, feature = \"x\"))]\nmod sometimes {\n    #[test]\n    fn ready() {}\n}\n",
+            vec!["sometimes".to_owned()],
+        ),
+        (
+            "runtime-only-module",
+            "#[cfg(any(test, feature = \"x\"))]\nmod sometimes {\n    pub fn ready() {}\n}\n",
+            Vec::new(),
+        ),
+    ];
+
+    for (name, source, expected) in cases {
+        assert_eq!(
+            inline_test_modules_in_source(name, source),
+            expected,
+            "detector case {name}"
+        );
+    }
+
+    let added = format!(
+        "{production}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn ready() {{\n        assert!(super::ready());\n    }}\n}}\n"
+    );
+    assert_eq!(
+        inline_test_modules_in_source("fixture.rs", &added),
+        ["tests".to_owned()]
+    );
+    let removed = added.replacen(
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn ready() {\n        assert!(super::ready());\n    }\n}\n",
+        "",
+        1,
+    );
+    assert_eq!(removed, format!("{production}\n"));
+    assert!(inline_test_modules_in_source("fixture.rs", &removed).is_empty());
+}
 
 #[test]
 fn repository_only_test_module_inventory_matches_tracked_test_modules() {

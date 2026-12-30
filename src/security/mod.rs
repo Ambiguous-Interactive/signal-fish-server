@@ -70,26 +70,6 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-#[cfg(test)]
-mod constant_time_eq_tests {
-    use super::constant_time_eq;
-
-    #[test]
-    fn equal_strings_match() {
-        assert!(constant_time_eq("s3cr3t-token", "s3cr3t-token"));
-        assert!(constant_time_eq("", ""));
-    }
-
-    #[test]
-    fn different_content_same_length_does_not_match() {
-        assert!(!constant_time_eq("abcdef", "abcdeg"));
-        assert!(!constant_time_eq("abcdef", "zbcdef"));
-    }
-
-    #[test]
-    fn different_length_does_not_match() {
-        assert!(!constant_time_eq("abc", "abcd"));
-        assert!(!constant_time_eq("abcd", "abc"));
-        assert!(!constant_time_eq("token", ""));
-    }
-}
+#[cfg(all(test, signal_fish_repository_tests))]
+#[path = "constant_time_eq_tests.rs"]
+mod constant_time_eq_tests;

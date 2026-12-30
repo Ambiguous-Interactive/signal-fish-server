@@ -209,7 +209,7 @@ Always test: empty collections, Unicode input, zero-value parameters, concurrent
 
 ## Test Organization
 
-Unit tests: `#[cfg(test)] mod tests { }` co-located with code in `src/`.
+Unit tests: repository-only `*_tests.rs` files behind `#[cfg(all(test, signal_fish_repository_tests))]` and `#[path = "..."]`; no inline test modules in shipped `src/`.
 Integration tests: `tests/` directory. Share utilities via `tests/common/mod.rs`.
 
 ---
