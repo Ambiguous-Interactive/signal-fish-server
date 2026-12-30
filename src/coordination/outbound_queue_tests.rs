@@ -2,6 +2,19 @@ use serde_json::json;
 
 use super::*;
 
+/// #636: an idle connection's shared queue state stays small. The production
+/// `SharedQueue` was 784 bytes before the rare state became lazy or boxed; the
+/// test build adds test-only atomics and pause state, so its ceiling is 552.
+#[test]
+fn shared_queue_state_stays_small() {
+    let size = std::mem::size_of::<SharedQueue>();
+    println!("SHARED_QUEUE_BYTES={size}");
+    assert!(
+        size <= 552,
+        "SharedQueue grew to {size} bytes; keep rare queue state lazy or boxed"
+    );
+}
+
 /// #2057: only a compact recipient with at least one codec reads codec
 /// profiles.
 #[test]
@@ -39,8 +52,8 @@ fn relay_stats() -> Arc<ServerMessage> {
 #[tokio::test]
 async fn zero_capacities_are_normalized_to_one_slot_per_lane() {
     let (tx, mut rx) = channel(0, 0);
-    assert_eq!(rx.shared.data_capacity, 1);
-    assert_eq!(rx.shared.control_capacity, 1);
+    assert_eq!(rx.shared.state().data_capacity, 1);
+    assert_eq!(rx.shared.state().control_capacity, 1);
 
     tx.try_enqueue_control(message(1)).unwrap();
     assert_eq!(message_id(&rx.recv().await.unwrap().unwrap()), 1);
@@ -506,8 +519,8 @@ fn batch_written_counts_equal_per_frame_counts() {
     }
     batch.record_written_by_class([3, 0, 2]);
 
-    let counters = batch.shared.state().counters;
-    assert_eq!(counters, per_frame.shared.state().counters);
+    let counters = batch.shared.state().delivery_counters();
+    assert_eq!(counters, per_frame.shared.state().delivery_counters());
     assert_eq!(
         (
             counters.reliable.delivered,
@@ -1575,7 +1588,7 @@ async fn latest_supersede_requires_matching_stream_owner_and_room() {
     {
         let state = rx.shared.state();
         assert_eq!(state.data.len(), 3);
-        assert_eq!(state.counters.latest.superseded, 0);
+        assert_eq!(state.delivery_counters().latest.superseded, 0);
         drop(state);
     }
     drop(tx);
@@ -1625,7 +1638,7 @@ async fn latest_supersede_requires_the_matching_key_value() {
     {
         let state = rx.shared.state();
         assert_eq!(state.data.len(), 2);
-        assert_eq!(state.counters.latest.superseded, 0);
+        assert_eq!(state.delivery_counters().latest.superseded, 0);
         drop(state);
     }
     drop(tx);
@@ -1688,9 +1701,10 @@ async fn room_transition_shields_stale_generation_rows_from_latest_scans() {
     {
         let state = rx.shared.state();
         assert_eq!(state.data.len(), 3);
-        assert_eq!(state.counters.latest.dropped_full, 1);
-        assert_eq!(state.counters.latest.superseded, 0);
-        assert_eq!(state.counters.volatile.dropped, 0);
+        let counters = state.delivery_counters();
+        assert_eq!(counters.latest.dropped_full, 1);
+        assert_eq!(counters.latest.superseded, 0);
+        assert_eq!(counters.volatile.dropped, 0);
         drop(state);
     }
     assert!(!tx.is_closed());
@@ -1864,7 +1878,7 @@ async fn a_queued_report_never_advances_the_unsupported_frontier() {
     let mut queued = report(rx.recv().await.unwrap().unwrap());
     assert_eq!(queued.per_class.latest.dropped_full, 1);
     assert_eq!(
-        rx.shared.state().wire_counters,
+        rx.shared.state().wire_counters(),
         DeliveryCountersByClass::default(),
         "popping a report must not advance the frontier before its write succeeds"
     );
@@ -1922,7 +1936,7 @@ fn report_write_guard_preserves_evidence_and_fences_retries() {
     assert!(rx.abandoned_in_flight_write());
     assert_eq!(rx.pending_unsupported_report(), Some(evidence));
     assert_eq!(
-        rx.shared.state().wire_counters,
+        rx.shared.state().wire_counters(),
         DeliveryCountersByClass::default()
     );
     rx.begin_report_write().resolve();
@@ -1965,7 +1979,11 @@ fn an_uncommitted_report_leaves_every_range_pending() {
         "a committed report retires its ranges"
     );
     assert_eq!(
-        rx.shared.state().wire_counters.reliable.unsupported_format,
+        rx.shared
+            .state()
+            .wire_counters()
+            .reliable
+            .unsupported_format,
         3,
         "the frontier advances on commit, and only then"
     );
@@ -3036,7 +3054,11 @@ fn pre_v3_recipients_accumulate_no_delivery_report() {
     assert!(rx.record_unsupported_format(unsupported_metadata(DeliveryClass::Reliable, 4, 1)));
     assert!(rx.pending_unsupported_report().is_none());
     assert_eq!(
-        rx.shared.state().counters.reliable.unsupported_format,
+        rx.shared
+            .state()
+            .delivery_counters()
+            .reliable
+            .unsupported_format,
         1,
         "the omission is still counted internally"
     );
@@ -3072,6 +3094,8 @@ async fn unsupported_notice_limiter_bounds_sender_state() {
             .unsupported_notices
             .lock()
             .expect("notice limiter poisoned")
+            .as_ref()
+            .expect("notice limiter initialized")
             .senders
             .len(),
         MAX_UNSUPPORTED_NOTICE_SENDERS
@@ -3539,8 +3563,9 @@ async fn reliable_deadline_cache_survives_lossy_mutation_and_receive_cancellatio
                 tx.try_enqueue_data(data(5, DeliveryClass::Latest, Some(11), 5))
                     .unwrap();
                 check(&rx);
-                assert_eq!(rx.shared.state().counters.latest.superseded, 1);
-                assert_eq!(rx.shared.state().counters.volatile.dropped, 1);
+                let counters = rx.shared.state().delivery_counters();
+                assert_eq!(counters.latest.superseded, 1);
+                assert_eq!(counters.volatile.dropped, 1);
             }
             while !rx.is_empty() {
                 check(&rx);
