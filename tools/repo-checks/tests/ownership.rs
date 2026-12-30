@@ -140,7 +140,11 @@ fn cargo_package_include_exclusions(manifest: &str) -> BTreeSet<String> {
                 .as_str()
                 .expect("Cargo.toml package include entries must be strings")
         })
-        .filter_map(|entry| entry.strip_prefix("!/").map(str::to_owned))
+        .filter_map(|entry| {
+            entry
+                .strip_prefix('!')
+                .map(|excluded| excluded.strip_prefix('/').unwrap_or(excluded).to_owned())
+        })
         .collect()
 }
 
@@ -148,14 +152,22 @@ fn package_include_exclusion_violations(
     repository_only: &BTreeSet<String>,
     cargo_exclusions: &BTreeSet<String>,
 ) -> Vec<String> {
-    repository_only
-        .difference(cargo_exclusions)
-        .map(|path| {
-            format!(
-                "REPOSITORY_ONLY_TEST_MODULES entry `{path}` is missing from the Cargo.toml package include exclusions (`!/{path}`)"
-            )
-        })
-        .collect()
+    let mut violations = BTreeSet::new();
+    for path in repository_only.difference(cargo_exclusions) {
+        violations.insert(format!(
+            "REPOSITORY_ONLY_TEST_MODULES entry `{path}` is missing from the Cargo.toml package include exclusions (`!/{path}`)"
+        ));
+    }
+    for path in cargo_exclusions
+        .iter()
+        .filter(|path| path.starts_with("src/"))
+        .filter(|path| !repository_only.contains(*path))
+    {
+        violations.insert(format!(
+            "Cargo.toml package include exclusion `!/{path}` is stale and is missing from REPOSITORY_ONLY_TEST_MODULES"
+        ));
+    }
+    violations.into_iter().collect()
 }
 
 #[test]
@@ -190,11 +202,26 @@ include = ["/src/**", "/README.md"]
         "{missing:#?}"
     );
 
+    let stale_manifest = r#"[package]
+name = "fixture"
+include = ["/src/**", "!/src/example_checks.rs"]
+"#;
+    let stale = package_include_exclusion_violations(
+        &BTreeSet::new(),
+        &cargo_package_include_exclusions(stale_manifest),
+    );
+    assert_eq!(stale.len(), 1, "{stale:#?}");
+    assert!(
+        stale[0].contains("stale") && stale[0].contains("`!/src/example_checks.rs`"),
+        "{stale:#?}"
+    );
+
     let excluded_manifest = r#"[package]
 name = "fixture"
 include = [
     "/src/**",
-    '!/src/example_checks.rs',
+    '!src/example_checks.rs',
+    "!/docs/extra.md",
     "/README.md",
 ]
 "#;
