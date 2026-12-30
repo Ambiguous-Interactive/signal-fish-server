@@ -167,8 +167,10 @@ Config and binary wire-format drift rules:
   hooks, and methods together)
   `#[cfg(all(test, signal_fish_repository_tests))]`, matching the
   `pause_next_add_player_for_test` precedent in `src/database/mod.rs`. Keep
-  plain `#[cfg(test)]` only for items whose users live in test modules inside
-  packaged files (e.g. `mod tests` at the bottom of `src/database/mod.rs`).
+  plain `#[cfg(test)]` only for items whose users remain in packaged files.
+  Do not add inline test modules to shipped `src/` files; new unit tests belong
+  in repository-only `*_tests.rs` files or in `tests/`, and the package
+  contents ratchet fails when a shipped file adds an inline test module.
   The verifier is the class sweep: its packaged `-D warnings` build fails on
   any instance, so run
   `cargo nextest run --locked --test package_contents_tests -E 'test(published_crate_contains_only_runtime_sources_and_metadata)'`

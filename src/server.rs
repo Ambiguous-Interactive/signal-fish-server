@@ -41,16 +41,8 @@ fn signed_duration_from_std(duration: Duration) -> jiff::SignedDuration {
 #[cfg(signal_fish_repository_tests)]
 mod constructor_validation_tests;
 
-#[cfg(test)]
-mod duration_conversion_tests {
-    use super::*;
-
-    #[test]
-    fn extreme_std_duration_saturates_without_panicking() {
-        let converted = std::panic::catch_unwind(|| signed_duration_from_std(Duration::MAX));
-        assert_eq!(converted.ok(), Some(jiff::SignedDuration::MAX));
-    }
-}
+#[cfg(all(test, signal_fish_repository_tests))]
+mod duration_conversion_tests;
 
 mod admin;
 #[cfg(test)]

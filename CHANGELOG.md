@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The published crate no longer includes the next ten inline test modules, which makes the crate download smaller (#2000).
 - The published crate excludes ten more inline test modules, which reduces the download size (#2000).
 - The published crate excludes the next ten inline test modules, which reduces the download size (#2000).
+- The published crate excludes the last ten inline test modules, which reduces the download size (#2000).
 - The Ping schedule now shares the writer and the WebSocket read buffer starts at 512 B, which uses less idle memory; stalled writes still close at the Pong timeout (#636).
 - Idle connections use about 811 bytes less heap in the 64-connection footprint test because connection and session records are boxed (#636).
 

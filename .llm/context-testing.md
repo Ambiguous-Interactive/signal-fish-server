@@ -70,6 +70,16 @@ See [storage maintenance](../docs/development/devcontainer-storage.md).
   sequence. If a test relies on defaults, add a fixture invariant so a future
   default/static value collision fails before it weakens the ordering assertion.
 
+## Test Source Placement
+
+New unit tests belong in repository-only `src/**/*_tests.rs` files declared
+with `#[cfg(all(test, signal_fish_repository_tests))]` and `#[path = "..."]`,
+or in `tests/`. Do not add inline `#[cfg(test)] mod tests { ... }` blocks to
+shipped `src/` files. `tests/package_contents_tests.rs` ratchets shipped inline
+test modules at zero and fails when one is added, and `Cargo.toml`, `build.rs`,
+and `tests/package_contents_tests.rs` must list every repository-only test
+module.
+
 ## Zero-Flakiness Policy (zero tolerance)
 
 A **flaky test** is any test whose pass/fail outcome can change without a change
