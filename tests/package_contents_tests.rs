@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 use syn::parse::Parser;
@@ -235,6 +235,343 @@ fn inline_test_modules_in_source(file: &str, source: &str) -> Vec<String> {
     found
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OutOfLineTestModuleDeclaration {
+    declaring_file: String,
+    candidates: Vec<String>,
+}
+
+fn default_module_child_candidates(file: &Path, module_name: &str) -> [PathBuf; 2] {
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    let stem = file.file_stem().and_then(|stem| stem.to_str());
+    let module_dir = if matches!(stem, Some("lib" | "main" | "mod")) {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem.unwrap_or_default())
+    };
+    [
+        module_dir.join(format!("{module_name}.rs")),
+        module_dir.join(module_name).join("mod.rs"),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModulePathOverride {
+    path: String,
+    always_applies: bool,
+}
+
+fn cfg_list_items(list: &syn::MetaList) -> Option<Vec<Meta>> {
+    Punctuated::<Meta, Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())
+        .ok()
+        .map(|items| items.into_iter().collect())
+}
+
+fn cfg_meta_truth_values(meta: &Meta, test: bool) -> (bool, bool) {
+    match meta {
+        Meta::Path(path) if path.is_ident("test") => (!test, test),
+        Meta::List(list) if list.path.is_ident("not") => cfg_list_items(list)
+            .and_then(|items| match items.as_slice() {
+                [item] => Some(cfg_meta_truth_values(item, test)),
+                _ => None,
+            })
+            .map_or((true, true), |(may_be_false, may_be_true)| {
+                (may_be_true, may_be_false)
+            }),
+        Meta::List(list) if list.path.is_ident("all") => {
+            cfg_list_items(list).map_or((true, true), |items| {
+                let values = items
+                    .iter()
+                    .map(|item| cfg_meta_truth_values(item, test))
+                    .collect::<Vec<_>>();
+                (
+                    values.iter().any(|(may_be_false, _)| *may_be_false),
+                    values.iter().all(|(_, may_be_true)| *may_be_true),
+                )
+            })
+        }
+        Meta::List(list) if list.path.is_ident("any") => {
+            cfg_list_items(list).map_or((true, true), |items| {
+                let values = items
+                    .iter()
+                    .map(|item| cfg_meta_truth_values(item, test))
+                    .collect::<Vec<_>>();
+                (
+                    values.iter().all(|(may_be_false, _)| *may_be_false),
+                    values.iter().any(|(_, may_be_true)| *may_be_true),
+                )
+            })
+        }
+        _ => (true, true),
+    }
+}
+
+fn collect_path_overrides(
+    meta: &Meta,
+    test_context: bool,
+    enclosing_always_applies: bool,
+    overrides: &mut Vec<ModulePathOverride>,
+) -> Result<(), String> {
+    if let Meta::NameValue(name_value) = meta {
+        if name_value.path.is_ident("path") {
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(path),
+                ..
+            }) = &name_value.value
+            else {
+                return Err("`path` attribute must be a string literal".to_owned());
+            };
+            overrides.push(ModulePathOverride {
+                path: path.value(),
+                always_applies: enclosing_always_applies,
+            });
+        }
+        return Ok(());
+    }
+    let Meta::List(list) = meta else {
+        return Ok(());
+    };
+    if !list.path.is_ident("cfg_attr") {
+        return Ok(());
+    }
+    let items = cfg_list_items(list).ok_or_else(|| "malformed `cfg_attr` attribute".to_owned())?;
+    let Some((condition, nested_attrs)) = items.split_first() else {
+        return Err("`cfg_attr` attribute requires a condition".to_owned());
+    };
+    let (may_be_false, may_be_true) = cfg_meta_truth_values(condition, test_context);
+    if !may_be_true {
+        return Ok(());
+    }
+    for nested in nested_attrs {
+        collect_path_overrides(
+            nested,
+            test_context,
+            enclosing_always_applies && !may_be_false,
+            overrides,
+        )?;
+    }
+    Ok(())
+}
+
+fn module_path_overrides(module: &syn::ItemMod) -> Result<Vec<ModulePathOverride>, String> {
+    let mut overrides = Vec::new();
+    for attribute in &module.attrs {
+        collect_path_overrides(&attribute.meta, true, true, &mut overrides)
+            .map_err(|error| format!("module `{}`: {error}", module.ident))?;
+    }
+    overrides.sort();
+    overrides.dedup();
+    Ok(overrides)
+}
+
+fn out_of_line_module_candidates(
+    file: &Path,
+    module: &syn::ItemMod,
+    overrides: &[ModulePathOverride],
+) -> Vec<String> {
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    let mut candidates = overrides
+        .iter()
+        .map(|override_path| normalize_repository_path(&parent.join(&override_path.path)))
+        .collect::<Vec<_>>();
+    if !overrides
+        .iter()
+        .any(|override_path| override_path.always_applies)
+    {
+        candidates.extend(
+            default_module_child_candidates(file, &module.ident.to_string())
+                .iter()
+                .map(|candidate| normalize_repository_path(candidate)),
+        );
+    }
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+fn inline_module_virtual_files(
+    file: &Path,
+    module: &syn::ItemMod,
+    overrides: &[ModulePathOverride],
+) -> Vec<PathBuf> {
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    let mut files = overrides
+        .iter()
+        .map(|override_path| parent.join(&override_path.path).join("mod.rs"))
+        .collect::<Vec<_>>();
+    if !overrides
+        .iter()
+        .any(|override_path| override_path.always_applies)
+    {
+        files.push(default_module_child_candidates(file, &module.ident.to_string())[1].clone());
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn normalize_repository_path(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                assert!(
+                    parts.pop().is_some(),
+                    "module path must stay inside the repository: {}",
+                    path.display()
+                );
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                panic!(
+                    "module path must be relative to the repository: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    parts.join("/")
+}
+
+fn collect_out_of_line_test_modules(
+    items: &[Item],
+    declaring_file: &str,
+    virtual_file: &Path,
+    inherited_test_only: bool,
+    found: &mut Vec<OutOfLineTestModuleDeclaration>,
+) {
+    for item in items {
+        let Item::Mod(module) = item else {
+            continue;
+        };
+        let test_only = inherited_test_only || module.attrs.iter().any(attribute_is_test_only_cfg);
+        if let Some((_, inner)) = &module.content {
+            let overrides = module_path_overrides(module)
+                .unwrap_or_else(|error| panic!("{declaring_file}: {error}"));
+            for nested_virtual in inline_module_virtual_files(virtual_file, module, &overrides) {
+                collect_out_of_line_test_modules(
+                    inner,
+                    declaring_file,
+                    &nested_virtual,
+                    test_only,
+                    found,
+                );
+            }
+            continue;
+        }
+        if !test_only {
+            continue;
+        }
+        let overrides = module_path_overrides(module)
+            .unwrap_or_else(|error| panic!("{declaring_file}: {error}"));
+        let candidates = out_of_line_module_candidates(virtual_file, module, &overrides);
+        found.push(OutOfLineTestModuleDeclaration {
+            declaring_file: declaring_file.to_owned(),
+            candidates,
+        });
+    }
+}
+
+fn out_of_line_test_module_declarations_in_source(
+    file: &str,
+    source: &str,
+) -> Vec<OutOfLineTestModuleDeclaration> {
+    out_of_line_test_module_declarations_in_source_with_context(file, source, false)
+}
+
+fn out_of_line_test_module_declarations_in_source_with_context(
+    file: &str,
+    source: &str,
+    inherited_test_only: bool,
+) -> Vec<OutOfLineTestModuleDeclaration> {
+    let parsed = syn::parse_file(source)
+        .unwrap_or_else(|error| panic!("{file} must parse as Rust syntax: {error}"));
+    let mut found = Vec::new();
+    collect_out_of_line_test_modules(
+        &parsed.items,
+        file,
+        Path::new(file),
+        inherited_test_only,
+        &mut found,
+    );
+    found.sort();
+    found
+}
+
+fn tracked_out_of_line_test_module_declarations() -> Vec<OutOfLineTestModuleDeclaration> {
+    let repository_only = REPOSITORY_ONLY_TEST_MODULES
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut declarations = Vec::new();
+    for path in command_stdout("git", &["ls-files", "src"])
+        .lines()
+        .filter(|path| path.ends_with(".rs"))
+    {
+        let source = std::fs::read_to_string(repo_root().join(path))
+            .unwrap_or_else(|error| panic!("failed to read {path}: {error}"));
+        declarations.extend(out_of_line_test_module_declarations_in_source_with_context(
+            path,
+            &source,
+            repository_only.contains(path),
+        ));
+    }
+    declarations.sort();
+    declarations
+}
+
+fn existing_declaration_targets(
+    root: &Path,
+    declaration: &OutOfLineTestModuleDeclaration,
+) -> Vec<String> {
+    declaration
+        .candidates
+        .iter()
+        .filter(|candidate| root.join(candidate).is_file())
+        .cloned()
+        .collect()
+}
+
+fn resolved_out_of_line_test_module_declarations() -> Vec<(String, String)> {
+    let root = repo_root();
+    let mut resolved = Vec::new();
+    for declaration in tracked_out_of_line_test_module_declarations() {
+        let existing = existing_declaration_targets(&root, &declaration);
+        assert!(
+            !existing.is_empty(),
+            "{} declares a test-gated out-of-line module with candidates {:?}; no target file exists",
+            declaration.declaring_file,
+            declaration.candidates
+        );
+        for target in existing {
+            // The package include only admits /src/**, so targets outside src
+            // cannot ship and do not need a repository-only inventory entry.
+            if target.starts_with("src/") {
+                resolved.push((declaration.declaring_file.clone(), target));
+            }
+        }
+    }
+    resolved.sort();
+    resolved
+}
+
+fn repository_only_test_module_violations(
+    declarations: &[(String, String)],
+    repository_only: &BTreeSet<String>,
+) -> Vec<String> {
+    declarations
+        .iter()
+        .filter(|(_, target)| !repository_only.contains(target))
+        .map(|(declaring_file, target)| {
+            format!(
+                "{declaring_file} declares test-gated out-of-line module `{target}`, which is missing from REPOSITORY_ONLY_TEST_MODULES"
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn shipped_src_contains_no_inline_test_modules() {
     let repository_only = REPOSITORY_ONLY_TEST_MODULES
@@ -355,23 +692,31 @@ fn inline_test_module_detector_flags_added_module_and_clears_after_removal() {
 
 #[test]
 fn repository_only_test_module_inventory_matches_tracked_test_modules() {
-    let tracked = command_stdout("git", &["ls-files", "src"])
+    let tracked_suffix_modules = command_stdout("git", &["ls-files", "src"])
         .lines()
         .filter(|path| {
             path.ends_with("_tests.rs") || path.ends_with("_test.rs") || path.ends_with("/tests.rs")
         })
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
+    let declared_modules = resolved_out_of_line_test_module_declarations()
+        .into_iter()
+        .map(|(_, target)| target)
+        .collect::<BTreeSet<_>>();
+    let required = tracked_suffix_modules
+        .union(&declared_modules)
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let inventoried = REPOSITORY_ONLY_TEST_MODULES
         .iter()
         .map(|path| (*path).to_owned())
         .collect::<BTreeSet<_>>();
-    let missing = tracked
+    let missing = required
         .difference(&inventoried)
         .cloned()
         .collect::<Vec<_>>();
     let unexpected = inventoried
-        .difference(&tracked)
+        .difference(&required)
         .cloned()
         .collect::<Vec<_>>();
 
@@ -379,8 +724,245 @@ fn repository_only_test_module_inventory_matches_tracked_test_modules() {
         missing.is_empty() && unexpected.is_empty(),
         "standalone repository test module inventory drifted from tracked src files\n\
          missing from REPOSITORY_ONLY_TEST_MODULES: {missing:#?}\n\
-         listed but not a tracked test module: {unexpected:#?}"
+         listed but not a tracked or declared test module: {unexpected:#?}"
     );
+}
+
+#[test]
+fn test_gated_out_of_line_modules_must_be_inventoried() {
+    let declarations = resolved_out_of_line_test_module_declarations();
+    assert!(
+        !declarations.is_empty(),
+        "the tracked source scan must find the declared repository-only test modules"
+    );
+    let inventoried = REPOSITORY_ONLY_TEST_MODULES
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect::<BTreeSet<_>>();
+    let violations = repository_only_test_module_violations(&declarations, &inventoried);
+
+    assert!(
+        violations.is_empty(),
+        "test-gated out-of-line module declarations must be repository-only:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn test_gated_out_of_line_module_declaration_requires_inventory() {
+    let source = r#"
+pub fn ready() -> bool {
+    true
+}
+
+#[cfg(test)]
+#[path = "example_checks.rs"]
+mod tests;
+"#;
+    let declarations = out_of_line_test_module_declarations_in_source("src/feature.rs", source);
+    assert_eq!(
+        declarations,
+        vec![OutOfLineTestModuleDeclaration {
+            declaring_file: "src/feature.rs".to_owned(),
+            candidates: vec!["src/example_checks.rs".to_owned()],
+        }]
+    );
+    let cfg_attr_source = source.replace(
+        "#[path = \"example_checks.rs\"]",
+        "#[cfg_attr(test, path = \"example_checks.rs\")]",
+    );
+    assert_eq!(
+        out_of_line_test_module_declarations_in_source("src/feature.rs", &cfg_attr_source),
+        declarations
+    );
+    let resolved = vec![(
+        "src/feature.rs".to_owned(),
+        "src/example_checks.rs".to_owned(),
+    )];
+    let missing = repository_only_test_module_violations(&resolved, &BTreeSet::new());
+    assert_eq!(missing.len(), 1, "{missing:#?}");
+    assert!(
+        missing[0].contains("missing from REPOSITORY_ONLY_TEST_MODULES"),
+        "{missing:#?}"
+    );
+
+    let inventoried = BTreeSet::from(["src/example_checks.rs".to_owned()]);
+    assert!(repository_only_test_module_violations(&resolved, &inventoried).is_empty());
+}
+
+#[test]
+fn out_of_line_declarations_in_repository_only_files_are_inventoried() {
+    let source = "mod fixture;\n#[path = \"custom_checks.rs\"]\nmod custom;\n";
+    let declarations = out_of_line_test_module_declarations_in_source_with_context(
+        "src/feature_tests.rs",
+        source,
+        true,
+    );
+    assert_eq!(
+        declarations,
+        vec![
+            OutOfLineTestModuleDeclaration {
+                declaring_file: "src/feature_tests.rs".to_owned(),
+                candidates: vec!["src/custom_checks.rs".to_owned()],
+            },
+            OutOfLineTestModuleDeclaration {
+                declaring_file: "src/feature_tests.rs".to_owned(),
+                candidates: vec![
+                    "src/feature_tests/fixture.rs".to_owned(),
+                    "src/feature_tests/fixture/mod.rs".to_owned(),
+                ],
+            },
+        ]
+    );
+    let resolved = vec![
+        (
+            "src/feature_tests.rs".to_owned(),
+            "src/custom_checks.rs".to_owned(),
+        ),
+        (
+            "src/feature_tests.rs".to_owned(),
+            "src/feature_tests/fixture.rs".to_owned(),
+        ),
+    ];
+    let only_fixture = BTreeSet::from(["src/feature_tests/fixture.rs".to_owned()]);
+    let missing = repository_only_test_module_violations(&resolved, &only_fixture);
+    assert_eq!(missing.len(), 1, "{missing:#?}");
+    assert!(missing[0].contains("src/custom_checks.rs"), "{missing:#?}");
+}
+
+#[test]
+fn conditional_out_of_line_test_module_targets_require_every_existing_file_inventoried() {
+    let fixture = tempfile::tempdir().expect("temporary fixture directory is created");
+    let root = fixture.path();
+    for path in ["src/feature/checks.rs", "src/custom_checks.rs"] {
+        let target = root.join(path);
+        std::fs::create_dir_all(target.parent().expect("fixture parent"))
+            .expect("fixture directory is created");
+        std::fs::write(target, "fn fixture() {}\n").expect("fixture module is written");
+    }
+    let source =
+        "#[cfg(test)]\n#[cfg_attr(feature = \"tls\", path = \"custom_checks.rs\")]\nmod checks;\n";
+    let declarations = out_of_line_test_module_declarations_in_source("src/feature.rs", source);
+    let resolved = declarations
+        .iter()
+        .flat_map(|declaration| {
+            existing_declaration_targets(root, declaration)
+                .into_iter()
+                .map(|target| (declaration.declaring_file.clone(), target))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|(_, target)| target.as_str())
+            .collect::<Vec<_>>(),
+        vec!["src/custom_checks.rs", "src/feature/checks.rs"]
+    );
+
+    let only_default = BTreeSet::from(["src/feature/checks.rs".to_owned()]);
+    let missing = repository_only_test_module_violations(&resolved, &only_default);
+    assert_eq!(missing.len(), 1, "{missing:#?}");
+    assert!(missing[0].contains("src/custom_checks.rs"), "{missing:#?}");
+
+    let both = BTreeSet::from([
+        "src/custom_checks.rs".to_owned(),
+        "src/feature/checks.rs".to_owned(),
+    ]);
+    assert!(repository_only_test_module_violations(&resolved, &both).is_empty());
+}
+
+#[test]
+fn out_of_line_test_module_resolution_handles_paths_and_default_children() {
+    let cases = [
+        (
+            "path override",
+            "src/feature.rs",
+            "#[cfg(test)]\n#[path = \"example_checks.rs\"]\nmod tests;\n",
+            vec!["src/example_checks.rs"],
+        ),
+        (
+            "cfg-attr test path override",
+            "src/feature.rs",
+            "#[cfg(test)]\n#[cfg_attr(test, path = \"custom_checks.rs\")]\nmod checks;\n",
+            vec!["src/custom_checks.rs"],
+        ),
+        (
+            "cfg-attr conditional path keeps default",
+            "src/feature.rs",
+            "#[cfg(test)]\n#[cfg_attr(feature = \"tls\", path = \"custom_checks.rs\")]\nmod checks;\n",
+            vec![
+                "src/custom_checks.rs",
+                "src/feature/checks.rs",
+                "src/feature/checks/mod.rs",
+            ],
+        ),
+        (
+            "cfg-attr not test path ignored",
+            "src/feature.rs",
+            "#[cfg(test)]\n#[cfg_attr(not(test), path = \"custom_checks.rs\")]\nmod checks;\n",
+            vec!["src/feature/checks.rs", "src/feature/checks/mod.rs"],
+        ),
+        (
+            "default sibling directory",
+            "src/feature.rs",
+            "#[cfg(test)]\nmod feature_checks;\n",
+            vec!["src/feature/feature_checks.rs", "src/feature/feature_checks/mod.rs"],
+        ),
+        (
+            "crate root default",
+            "src/lib.rs",
+            "#[cfg(all(test, signal_fish_repository_tests))]\nmod checks;\n",
+            vec!["src/checks.rs", "src/checks/mod.rs"],
+        ),
+        (
+            "module root default",
+            "src/websocket/mod.rs",
+            "#[cfg(test)]\nmod checks;\n",
+            vec!["src/websocket/checks.rs", "src/websocket/checks/mod.rs"],
+        ),
+        (
+            "file module default",
+            "src/server.rs",
+            "#[cfg(test)]\n#[cfg(signal_fish_repository_tests)]\nmod checks;\n",
+            vec!["src/server/checks.rs", "src/server/checks/mod.rs"],
+        ),
+        (
+            "nested inline module path",
+            "src/feature.rs",
+            "mod outer {\n    #[cfg(test)]\n    #[path = \"nested_checks.rs\"]\n    mod checks;\n}\n",
+            vec!["src/feature/outer/nested_checks.rs"],
+        ),
+        (
+            "nested inline module default",
+            "src/feature.rs",
+            "mod outer {\n    #[cfg(test)]\n    mod checks;\n}\n",
+            vec!["src/feature/outer/checks.rs", "src/feature/outer/checks/mod.rs"],
+        ),
+        (
+            "production module",
+            "src/feature.rs",
+            "mod runtime;\n#[cfg(feature = \"tls\")]\nmod tls_only;\n",
+            vec![],
+        ),
+        (
+            "runtime-gated module",
+            "src/feature.rs",
+            "#[cfg(any(test, feature = \"allocation-tracking\"))]\nmod checks;\n",
+            vec![],
+        ),
+    ];
+
+    for (name, file, source, expected) in cases {
+        let actual = out_of_line_test_module_declarations_in_source(file, source)
+            .into_iter()
+            .map(|declaration| declaration.candidates)
+            .collect::<Vec<_>>();
+        if expected.is_empty() {
+            assert!(actual.is_empty(), "resolver case `{name}`: {actual:#?}");
+        } else {
+            assert_eq!(actual, vec![expected], "resolver case `{name}`");
+        }
+    }
 }
 
 fn command_output(program: &str, args: &[&str]) -> Output {
