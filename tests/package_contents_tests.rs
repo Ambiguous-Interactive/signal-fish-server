@@ -506,24 +506,32 @@ fn shipped_out_of_line_test_module_declarations() -> Vec<OutOfLineTestModuleDecl
     declarations
 }
 
+fn existing_declaration_targets(
+    root: &Path,
+    declaration: &OutOfLineTestModuleDeclaration,
+) -> Vec<String> {
+    declaration
+        .candidates
+        .iter()
+        .filter(|candidate| root.join(candidate).is_file())
+        .cloned()
+        .collect()
+}
+
 fn resolved_shipped_out_of_line_test_module_declarations() -> Vec<(String, String)> {
     let root = repo_root();
     let mut resolved = Vec::new();
     for declaration in shipped_out_of_line_test_module_declarations() {
-        let existing = declaration
-            .candidates
-            .iter()
-            .filter(|candidate| root.join(candidate).is_file())
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            existing.len(),
-            1,
-            "{} declares a test-gated out-of-line module with candidates {:?}; expected exactly one existing target",
+        let existing = existing_declaration_targets(&root, &declaration);
+        assert!(
+            !existing.is_empty(),
+            "{} declares a test-gated out-of-line module with candidates {:?}; no target file exists",
             declaration.declaring_file,
             declaration.candidates
         );
-        resolved.push((declaration.declaring_file, existing[0].clone()));
+        for target in existing {
+            resolved.push((declaration.declaring_file.clone(), target));
+        }
     }
     resolved.sort();
     resolved
@@ -760,6 +768,47 @@ mod tests;
 
     let inventoried = BTreeSet::from(["src/example_checks.rs".to_owned()]);
     assert!(repository_only_test_module_violations(&resolved, &inventoried).is_empty());
+}
+
+#[test]
+fn conditional_out_of_line_test_module_targets_require_every_existing_file_inventoried() {
+    let fixture = tempfile::tempdir().expect("temporary fixture directory is created");
+    let root = fixture.path();
+    for path in ["src/feature/checks.rs", "src/custom_checks.rs"] {
+        let target = root.join(path);
+        std::fs::create_dir_all(target.parent().expect("fixture parent"))
+            .expect("fixture directory is created");
+        std::fs::write(target, "fn fixture() {}\n").expect("fixture module is written");
+    }
+    let source =
+        "#[cfg(test)]\n#[cfg_attr(feature = \"tls\", path = \"custom_checks.rs\")]\nmod checks;\n";
+    let declarations = out_of_line_test_module_declarations_in_source("src/feature.rs", source);
+    let resolved = declarations
+        .iter()
+        .flat_map(|declaration| {
+            existing_declaration_targets(root, declaration)
+                .into_iter()
+                .map(|target| (declaration.declaring_file.clone(), target))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|(_, target)| target.as_str())
+            .collect::<Vec<_>>(),
+        vec!["src/custom_checks.rs", "src/feature/checks.rs"]
+    );
+
+    let only_default = BTreeSet::from(["src/feature/checks.rs".to_owned()]);
+    let missing = repository_only_test_module_violations(&resolved, &only_default);
+    assert_eq!(missing.len(), 1, "{missing:#?}");
+    assert!(missing[0].contains("src/custom_checks.rs"), "{missing:#?}");
+
+    let both = BTreeSet::from([
+        "src/custom_checks.rs".to_owned(),
+        "src/feature/checks.rs".to_owned(),
+    ]);
+    assert!(repository_only_test_module_violations(&resolved, &both).is_empty());
 }
 
 #[test]
