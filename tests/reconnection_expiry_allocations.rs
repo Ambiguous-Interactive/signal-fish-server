@@ -12,6 +12,32 @@ use std::time::Duration;
 #[global_allocator]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
+const RECONNECT_TABLE_RECORDS: u128 = 4_096;
+const RECONNECT_TABLE_ROOMS: u128 = 64;
+const RECONNECT_TABLE_BYTES_PER_RECORD_CEILING: usize = 768;
+
+fn live_heap_bytes() -> usize {
+    let stats = ALLOCATOR.stats();
+    stats.bytes_allocated - stats.bytes_deallocated
+}
+
+fn reconnect_table_player_info(player: PlayerId) -> PlayerInfo {
+    PlayerInfo {
+        id: player,
+        name: "player".into(),
+        is_authority: false,
+        is_ready: false,
+        connected_at: Some(jiff::Timestamp::now()),
+        connection_info: None,
+        epoch: None,
+        seq: None,
+        sender_index: None,
+        region_id: "test".into(),
+        game_data_codecs: None,
+        game_data_format: None,
+    }
+}
+
 async fn unchanged_reconnect_expiry_preserves_replay_without_allocating() {
     allocation_harness::warm_current_thread_runtime().await;
     let mut profiles = Vec::with_capacity(4);
@@ -205,6 +231,82 @@ async fn claimed_disconnect_skips_retained_metadata_copies() {
     }
 }
 
+async fn reconnect_record_table_growth_is_bounded_and_reused() {
+    allocation_harness::warm_current_thread_runtime().await;
+    let metrics = Arc::new(ServerMetrics::new());
+    let manager = ReconnectionManager::new(300, 2, Arc::clone(&metrics));
+    let before = live_heap_bytes();
+    let mut profiles = Vec::new();
+    for index in 1..=RECONNECT_TABLE_RECORDS {
+        let player = PlayerId::from_u128(index);
+        let room = RoomId::from_u128(index % RECONNECT_TABLE_ROOMS + 1);
+        manager
+            .register_disconnection(
+                player,
+                room,
+                false,
+                Some(reconnect_table_player_info(player)),
+                0,
+            )
+            .await;
+        if matches!(index, 64 | 512 | RECONNECT_TABLE_RECORDS) {
+            let live = live_heap_bytes().saturating_sub(before);
+            let per_record = live / usize::try_from(index).unwrap();
+            println!(
+                "RECONNECT_TABLE_PROFILE records={index} live={live} bytes_per_record={per_record}"
+            );
+            profiles.push((index, per_record));
+        }
+    }
+    let first_cycle = live_heap_bytes().saturating_sub(before);
+    for (index, per_record) in &profiles {
+        assert!(
+            *per_record <= RECONNECT_TABLE_BYTES_PER_RECORD_CEILING,
+            "the reconnection table holds {per_record} bytes per record at {index} records, over its {RECONNECT_TABLE_BYTES_PER_RECORD_CEILING}-byte ceiling"
+        );
+    }
+    assert_eq!(
+        metrics.reconnection_sessions_active.load(Ordering::Relaxed),
+        u64::try_from(RECONNECT_TABLE_RECORDS).unwrap()
+    );
+
+    for index in 1..=RECONNECT_TABLE_RECORDS {
+        assert!(
+            manager
+                .discard_pending_reconnection(&PlayerId::from_u128(index))
+                .await,
+            "discard pending record {index}"
+        );
+    }
+    let after_discard = live_heap_bytes();
+    for index in 1..=RECONNECT_TABLE_RECORDS {
+        let player = PlayerId::from_u128(index);
+        let room = RoomId::from_u128(index % RECONNECT_TABLE_ROOMS + 1);
+        manager
+            .register_disconnection(
+                player,
+                room,
+                false,
+                Some(reconnect_table_player_info(player)),
+                0,
+            )
+            .await;
+    }
+    let second_cycle = live_heap_bytes().saturating_sub(before);
+    println!(
+        "RECONNECT_TABLE_REUSE first_cycle={first_cycle} after_discard={} second_cycle={second_cycle}",
+        after_discard.saturating_sub(before)
+    );
+    assert!(
+        second_cycle <= first_cycle.saturating_add(4 * 1024),
+        "re-registering the same records grew the table instead of reusing it: first={first_cycle} second={second_cycle}"
+    );
+    assert_eq!(
+        metrics.reconnection_sessions_active.load(Ordering::Relaxed),
+        u64::try_from(RECONNECT_TABLE_RECORDS).unwrap()
+    );
+}
+
 fn main() {
     allocation_harness::run_trials(vec![
         allocation_harness::trial("claimed_disconnect_skips_retained_metadata_copies", || {
@@ -229,6 +331,12 @@ fn main() {
                     .block_on(
                         reconnect_expiry_keeps_shared_room_replay_until_the_last_record_expires(),
                     );
+            },
+        ),
+        allocation_harness::trial(
+            "reconnect_record_table_growth_is_bounded_and_reused",
+            || {
+                allocation_harness::block_on(reconnect_record_table_growth_is_bounded_and_reused());
             },
         ),
     ]);

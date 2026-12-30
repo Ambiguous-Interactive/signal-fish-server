@@ -152,6 +152,70 @@ pub(crate) enum OwnedRoomOperationPanicPoint {
 pub mod allocation_benchmark {
     pub use super::game_data::broadcast_game_data_with;
 
+    /// Test-only barrier that holds disconnected connections before room cleanup.
+    pub struct CloseCleanupTestGate {
+        entered_count: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::watch::Sender<usize>,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl CloseCleanupTestGate {
+        fn new() -> Self {
+            Self {
+                entered_count: std::sync::atomic::AtomicUsize::new(0),
+                entered: tokio::sync::watch::channel(0).0,
+                release: tokio::sync::watch::channel(false).0,
+            }
+        }
+
+        /// Wait until `expected` closing connections reach the cleanup pause.
+        pub async fn wait_until_entered(&self, expected: usize) {
+            let mut entered = self.entered.subscribe();
+            loop {
+                if *entered.borrow() >= expected {
+                    return;
+                }
+                if entered.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        /// Release every connection that waits at the cleanup pause.
+        pub fn release(&self) {
+            let _ = self.release.send_replace(true);
+        }
+
+        pub(super) async fn pause(&self) {
+            let count = self
+                .entered_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1);
+            let _ = self.entered.send_replace(count);
+            let mut release = self.release.subscribe();
+            if *release.borrow() {
+                return;
+            }
+            while release.changed().await.is_ok() {
+                if *release.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Hold every disconnecting connection before its room cleanup starts.
+    pub fn install_close_cleanup_test_gate(
+        server: &super::EnhancedGameServer,
+    ) -> std::sync::Arc<CloseCleanupTestGate> {
+        let gate = std::sync::Arc::new(CloseCleanupTestGate::new());
+        *server
+            .close_cleanup_test_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::clone(&gate));
+        gate
+    }
+
     /// Warm the exact connection's close-wait locks before steady-state measurements.
     pub fn warm_close_waiters_for_measurement(
         server: &super::EnhancedGameServer,
@@ -693,6 +757,8 @@ pub struct EnhancedGameServer {
     fail_retain_room_publication_snapshot: AtomicBool,
     #[cfg(test)]
     reconnect_teardown_test_gate: StdMutex<Option<Arc<ReconnectTeardownTestGate>>>,
+    #[cfg(feature = "allocation-tracking")]
+    close_cleanup_test_gate: StdMutex<Option<Arc<allocation_benchmark::CloseCleanupTestGate>>>,
     #[cfg(test)]
     missing_lifecycle_leave_test_gate: StdMutex<Option<Arc<MissingLifecycleLeaveTestGate>>>,
     #[cfg(test)]
@@ -1232,6 +1298,8 @@ impl EnhancedGameServer {
             fail_retain_room_publication_snapshot: AtomicBool::new(false),
             #[cfg(test)]
             reconnect_teardown_test_gate: StdMutex::new(None),
+            #[cfg(feature = "allocation-tracking")]
+            close_cleanup_test_gate: StdMutex::new(None),
             #[cfg(test)]
             missing_lifecycle_leave_test_gate: StdMutex::new(None),
             #[cfg(test)]
@@ -1976,6 +2044,11 @@ impl EnhancedGameServer {
         if registered_reconnect {
             self.pause_after_reconnect_registration_for_test().await;
         }
+        #[cfg(feature = "allocation-tracking")]
+        if registered_reconnect {
+            self.pause_after_reconnect_registration_for_measurement()
+                .await;
+        }
 
         if self.is_draining() {
             self.connection_manager
@@ -2302,6 +2375,18 @@ impl EnhancedGameServer {
         if let Some(gate) = gate {
             gate.armed.notify_one();
             gate.release.notified().await;
+        }
+    }
+
+    #[cfg(feature = "allocation-tracking")]
+    async fn pause_after_reconnect_registration_for_measurement(&self) {
+        let gate = self
+            .close_cleanup_test_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(gate) = gate {
+            gate.pause().await;
         }
     }
 
