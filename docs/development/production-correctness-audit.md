@@ -55,7 +55,7 @@ audit conclusion. Findings below describe only the exact paths investigated.
 | A09 | `server/authority.rs`, `moderation.rs` | AuthorityRequest, kick, ban, unban, transfer, code rotation, access changes | Initial; concurrent transfer/start and host election checked in session 483; queued transfer and kick on close repaired in F406 and F407; queued room-code rotation repaired in F410; queued unban repaired in F412; queued access changes repaired in F413 |
 | A10 | `server/spectator_service.rs`, `spectator_handlers.rs` | Join/leave spectator, role exclusion, rosters, stale detach, moderation | Initial; lost terminal events during detach panic recovery recorded in F31; spectator baseline versus ready-off/start in session 589; spectator departure versus ready-off/start in session 592 |
 | A11 | `server/session_policy.rs`, `signaling.rs` | ProvideConnectionInfo, Signal, plan selection, host eligibility, generations, fallback | Initial; explicit hostless relay reset in F38; concurrent join/start mesh publications in session 471; backpressured signal/departure ordering in session 502; signals from evicted senders in F383 |
-| A12 | `server/message_router.rs`, `relay_policy.rs` | Dispatch, TransportStatus, negotiated capabilities, stale source identity | Initial; concurrent library transport-status publication in F100; reports from evicted connections in F382 |
+| A12 | `server/message_router.rs`, `relay_policy.rs` | Dispatch, TransportStatus, negotiated capabilities, stale source identity | Initial; concurrent library transport-status publication in F100; reports from evicted connections in F382; post-handshake router Authenticate refusal repaired in F428 |
 | A13 | `server/game_data.rs`, `coordination/mod.rs` | JSON/binary GameData, acceptance stamps, exact recipient set, fan-out | Initial; embedded gameplay crossing reconnect repaired in F123; exact JSON sizing in F228 |
 | A14 | `coordination/outbound_queue.rs`, `protocol/delivery.rs` | Reliable/latest/volatile, sequence ranges, generations, sojourn, bounded memory | Initial |
 | A15 | `websocket/sending.rs`, `batching.rs`, writer in `connection.rs` | Encoding, partial writes, idle reports, cancellation, terminal close | Initial; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415; aggregate reconnect admission bound in F21; socket close before queue commit in F22 |
@@ -20492,3 +20492,22 @@ dashboard and metrics filter tests pass in Nextest
 These checks cover the cache and JSON projection, not external dashboard
 consumers or long-running scrape behavior. The wider A01–A22 audit remains
 open.
+
+### F428 — Router ignored a post-handshake Authenticate
+
+Issue: #2242 (A12/P20 audit slice). Base:
+`704690aa6509ddfaf6e90c2b946b769a6ca294eb`; Linux ARM64, Rust 1.94.0.
+`docs/protocol.md` says a second `Authenticate` after the handshake, or a
+late first `Authenticate` under the open policy, is refused with an `Error`
+frame carrying `INVALID_INPUT`. The WebSocket handshake path already does
+this. The public router path only logged a warning and sent no reply.
+
+`post_handshake_authenticate_is_refused_with_invalid_input` failed on base
+with `timed out waiting for post-handshake authenticate refusal`; the
+repaired router sends one ordered `INVALID_INPUT` error through the existing
+source-lifecycle refusal path and sends no trailing frame. The same test
+passes on the repaired source.
+
+This closes the router branch of the terminal-reply slice. The full
+request-path table, legacy/correlated mapping centralization, formal backend,
+and source fault controls remain open in #2242 and P20/Q01.
