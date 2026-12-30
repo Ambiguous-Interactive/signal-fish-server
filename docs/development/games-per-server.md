@@ -1495,6 +1495,28 @@ measures 9,674 bytes per connection on the candidate. No wire, API, or
 observable behavior changed. This is a local heap result, not a new
 t4g.micro capacity sweep.
 
+The third finite #636 obligation made rare outbound queue state lazy. The
+production `SharedQueue` fell from 784 to 448 bytes. Unsupported-format gaps
+and notice throttles allocate on first use; delivery counters and the flushed
+frontier share one lazy box; capacity-release timestamps allocate only after a
+lane fills; the first member index stays inline; and the duplicate capacity
+fields are gone. The same tracked plain-TCP test ran five fresh default runs
+per arm:
+
+| Arm | Runs (bytes per connection) | Median |
+| --- | --- | ---: |
+| Base `1d642fd2` | 9,947; 9,963; 9,956; 9,963; 9,979 | 9,963 |
+| Candidate | 9,564; 9,551; 9,560; 9,548; 9,552 | 9,552 |
+
+The median fell by 411 bytes per connection (4.13%), and every candidate run
+is below every base run. With `--features core-runtimes`, the candidate
+measured 9,595 to 9,597 bytes per connection on the default runtime and 9,265
+to 9,269 on room cores. The plain-TCP ceiling fell from 11 KiB to 10 KiB.
+The `shared_queue_state_stays_small` unit test caps the test-build
+`SharedQueue` at 552 bytes; the candidate measures 528 bytes. No wire, API, or
+observable behavior changed. This is a local heap result, not a new t4g.micro
+capacity sweep.
+
 The same test also guards idle TLS connections when the `tls` feature is
 enabled. The TLS trial opens 16 warmup connections (8 two-player rooms) and 64
 measured connections (32 two-player rooms) through the production TLS

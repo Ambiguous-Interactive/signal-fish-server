@@ -563,6 +563,21 @@ fn decrement_counter(counter: &mut usize, counter_name: &'static str) {
     }
 }
 
+/// Per-connection delivery counters and the flushed wire frontier.
+///
+/// The two copies are equal to the all-zero default on a connection that has
+/// not relayed game data, so they allocate only on first delivery (#636).
+#[derive(Debug, Default)]
+struct DeliveryCounters {
+    current: DeliveryCountersByClass,
+    /// The counter frontier successfully written and flushed to the socket.
+    ///
+    /// A queued report is stamped against this frontier immediately before its
+    /// socket write and advances it only after that write succeeds. A cancelled
+    /// or failed write therefore cannot influence any later report.
+    wire: DeliveryCountersByClass,
+}
+
 #[derive(Debug)]
 struct QueueState {
     legacy: VecDeque<QueuedOutbound>,
@@ -584,14 +599,11 @@ struct QueueState {
     #[cfg(feature = "allocation-tracking")]
     sender_clone_operations: usize,
     permit_count: usize,
-    counters: DeliveryCountersByClass,
-    /// The counter frontier successfully written and flushed to the socket.
-    ///
-    /// A queued report is stamped against this frontier immediately before its
-    /// socket write and advances it only after that write succeeds. A cancelled
-    /// or failed write therefore cannot influence any later report.
-    wire_counters: DeliveryCountersByClass,
-    pending_unsupported: PendingUnsupported,
+    /// Delivery counters and wire frontier, allocated on first delivery.
+    delivery_counters: Option<Box<DeliveryCounters>>,
+    /// Unsupported-format omissions waiting for their report, allocated only
+    /// after the first omission.
+    pending_unsupported: Option<Box<PendingUnsupported>>,
     enqueue_generation: u64,
     receive_generation: u64,
     active_room: Option<RoomId>,
@@ -599,8 +611,9 @@ struct QueueState {
     control_capacity: usize,
     /// When each lane most recently became non-full and then stayed non-full.
     /// A refill to capacity clears the timestamp; later pops while capacity is
-    /// already available preserve the original transition instant.
-    capacity_available_since: [Option<Instant>; 3],
+    /// already available preserve the original transition instant. Allocated
+    /// only after a lane first fills.
+    capacity_available_since: Option<Box<[Option<Instant>; 3]>>,
 }
 
 /// Exact omissions discovered by the socket writer that have not reached the
@@ -764,7 +777,6 @@ impl QueueState {
 
     /// Initialize queue lanes, delivery counters and reliable deadline caches.
     fn new(data_capacity: usize, control_capacity: usize) -> Self {
-        let now = Instant::now();
         Self {
             legacy: VecDeque::new(),
             control: VecDeque::new(),
@@ -783,16 +795,50 @@ impl QueueState {
             #[cfg(feature = "allocation-tracking")]
             sender_clone_operations: 0,
             permit_count: 0,
-            counters: DeliveryCountersByClass::default(),
-            wire_counters: DeliveryCountersByClass::default(),
-            pending_unsupported: PendingUnsupported::default(),
+            delivery_counters: None,
+            pending_unsupported: None,
             enqueue_generation: 0,
             receive_generation: 0,
             active_room: None,
             data_capacity,
             control_capacity,
-            capacity_available_since: [Some(now); 3],
+            capacity_available_since: None,
         }
+    }
+
+    fn delivery_counters(&self) -> DeliveryCountersByClass {
+        self.delivery_counters
+            .as_ref()
+            .map_or(DeliveryCountersByClass::default(), |counters| {
+                counters.current
+            })
+    }
+
+    fn wire_counters(&self) -> DeliveryCountersByClass {
+        self.delivery_counters
+            .as_ref()
+            .map_or(DeliveryCountersByClass::default(), |counters| counters.wire)
+    }
+
+    fn delivery_counters_mut(&mut self) -> &mut DeliveryCounters {
+        self.delivery_counters
+            .get_or_insert_with(|| Box::new(DeliveryCounters::default()))
+    }
+
+    fn current_counters_mut(&mut self) -> &mut DeliveryCountersByClass {
+        &mut self.delivery_counters_mut().current
+    }
+
+    fn set_wire_counters(&mut self, counters: DeliveryCountersByClass) {
+        if self.delivery_counters.is_none() && counters == DeliveryCountersByClass::default() {
+            return;
+        }
+        self.delivery_counters_mut().wire = counters;
+    }
+
+    fn pending_unsupported_mut(&mut self) -> &mut PendingUnsupported {
+        self.pending_unsupported
+            .get_or_insert_with(|| Box::new(PendingUnsupported::default()))
     }
 
     /// Refresh the selected lane after a reliable row leaves the resident queue.
@@ -890,16 +936,26 @@ impl QueueState {
             Lane::Control => self.control_capacity,
         };
         let available = self.lane_len_with_reservations(lane) < capacity;
-        let Some(available_since) = self.capacity_available_since.get_mut(lane.index()) else {
+        if !available {
+            let available_since = self
+                .capacity_available_since
+                .get_or_insert_with(|| Box::new([Some(Instant::now()); 3]));
+            if let Some(entry) = available_since.get_mut(lane.index()) {
+                *entry = None;
+            } else {
+                tracing::error!(?lane, "outbound queue lane is missing capacity state");
+            }
+            return;
+        }
+        let Some(available_since) = self.capacity_available_since.as_deref_mut() else {
+            return;
+        };
+        let Some(entry) = available_since.get_mut(lane.index()) else {
             tracing::error!(?lane, "outbound queue lane is missing capacity state");
             return;
         };
-        if available {
-            if available_since.is_none() {
-                *available_since = Some(Instant::now());
-            }
-        } else {
-            *available_since = None;
+        if entry.is_none() {
+            *entry = Some(Instant::now());
         }
     }
 
@@ -974,26 +1030,74 @@ const MEMBER_INDEX_GENERATIONS: usize = 4;
 /// items after a newer generation records its index, and a rolled-back
 /// assignment returns to an older generation, so each generation keeps its
 /// own index.
+///
+/// The common single-generation case stays inline. A Vec grows only when a
+/// reconnect or room switch records a second generation (#636).
 #[derive(Debug, Default)]
-struct MemberIndexes {
-    entries: Vec<(u64, u32)>,
+enum MemberIndexes {
+    #[default]
+    Empty,
+    One {
+        generation: u64,
+        index: u32,
+    },
+    Many(Vec<(u64, u32)>),
 }
 
 impl MemberIndexes {
     fn record(&mut self, generation: u64, index: u32) {
-        // A record for this or an older generation forgets the newer ones:
-        // they were rolled back.
-        self.entries.retain(|(recorded, _)| *recorded < generation);
-        self.entries.push((generation, index));
-        let excess = self.entries.len().saturating_sub(MEMBER_INDEX_GENERATIONS);
-        self.entries.drain(..excess);
+        match self {
+            Self::Empty => {
+                *self = Self::One { generation, index };
+            }
+            Self::One {
+                generation: recorded,
+                index: recorded_index,
+            } => {
+                // A record for this or an older generation forgets the newer
+                // one: it was rolled back.
+                if *recorded < generation {
+                    let previous = (*recorded, *recorded_index);
+                    *self = Self::Many(vec![previous, (generation, index)]);
+                } else {
+                    *self = Self::One { generation, index };
+                }
+            }
+            Self::Many(entries) => {
+                // A record for this or an older generation forgets the newer
+                // ones: they were rolled back.
+                entries.retain(|(recorded, _)| *recorded < generation);
+                entries.push((generation, index));
+                let excess = entries.len().saturating_sub(MEMBER_INDEX_GENERATIONS);
+                if excess > 0 {
+                    entries.drain(..excess);
+                }
+                if entries.len() <= 1 {
+                    let entry = entries.pop();
+                    *self = match entry {
+                        Some((recorded, recorded_index)) => Self::One {
+                            generation: recorded,
+                            index: recorded_index,
+                        },
+                        None => Self::Empty,
+                    };
+                }
+            }
+        }
     }
 
     fn get(&self, generation: u64) -> Option<u32> {
-        self.entries
-            .iter()
-            .find(|(recorded, _)| *recorded == generation)
-            .map(|(_, index)| *index)
+        match self {
+            Self::Empty => None,
+            Self::One {
+                generation: recorded,
+                index,
+            } => (*recorded == generation).then_some(*index),
+            Self::Many(entries) => entries
+                .iter()
+                .find(|(recorded, _)| *recorded == generation)
+                .map(|(_, index)| *index),
+        }
     }
 }
 
@@ -1054,9 +1158,8 @@ struct SharedQueue {
     abandoned_in_flight_write: AtomicBool,
     /// A report may be retained by the sink without a confirmed ledger commit.
     ambiguous_report_write: AtomicBool,
-    unsupported_notices: Mutex<UnsupportedNoticeLimiter>,
-    data_capacity: usize,
-    control_capacity: usize,
+    /// Unsupported-format advisory throttle, allocated on first use.
+    unsupported_notices: Mutex<Option<Box<UnsupportedNoticeLimiter>>>,
     metrics: Option<Arc<crate::metrics::ServerMetrics>>,
 }
 
@@ -1203,15 +1306,12 @@ impl SharedQueue {
         self.state().depth_and_oldest()
     }
 
-    fn capacity(&self, lane: Lane) -> usize {
-        match lane {
-            Lane::Legacy | Lane::Data => self.data_capacity,
-            Lane::Control => self.control_capacity,
-        }
-    }
-
     fn has_capacity(&self, state: &QueueState, lane: Lane) -> bool {
-        state.lane_len_with_reservations(lane) < self.capacity(lane)
+        let capacity = match lane {
+            Lane::Legacy | Lane::Data => state.data_capacity,
+            Lane::Control => state.control_capacity,
+        };
+        state.lane_len_with_reservations(lane) < capacity
     }
 
     fn v3(&self) -> bool {
@@ -1338,7 +1438,8 @@ impl CapacityReleaseWitness {
         Arc::ptr_eq(&self.shared, shared)
             && state
                 .capacity_available_since
-                .get(self.lane.index())
+                .as_deref()
+                .and_then(|available_since| available_since.get(self.lane.index()))
                 .copied()
                 .flatten()
                 .is_some_and(|available_since| {
@@ -1507,9 +1608,7 @@ fn channel_inner(
         member_indexes: Mutex::new(MemberIndexes::default()),
         abandoned_in_flight_write: AtomicBool::new(false),
         ambiguous_report_write: AtomicBool::new(false),
-        unsupported_notices: Mutex::new(UnsupportedNoticeLimiter::default()),
-        data_capacity,
-        control_capacity,
+        unsupported_notices: Mutex::new(None),
         metrics,
     });
     (
@@ -1551,7 +1650,7 @@ impl OutboundSender {
 
     pub fn record_abandoned(&self, class: DeliveryClass, count: u64) {
         let mut state = self.shared.state();
-        increment_abandoned(&mut state.counters, class, count);
+        increment_abandoned(state.current_counters_mut(), class, count);
         drop(state);
         self.shared.record_abandoned(class, count);
     }
@@ -1894,11 +1993,12 @@ impl OutboundSender {
                 return self.fail_accountability(state, data);
             };
             let gap = predecessor_metadata.gap(DeliveryGapReason::LatestSuperseded);
-            if !can_record_gap(&state, self.shared.control_capacity, &gap) {
+            if !can_record_gap(&state, &gap) {
                 return self.fail_accountability(state, data);
             }
             state.data.remove(position);
-            state.counters.latest.superseded = state.counters.latest.superseded.saturating_add(1);
+            let counters = state.current_counters_mut();
+            counters.latest.superseded = counters.latest.superseded.saturating_add(1);
             self.shared.record_superseded();
             enqueue_gap_report(&mut state, gap);
             push_data_arrived_at(
@@ -1939,11 +2039,12 @@ impl OutboundSender {
                 return self.fail_accountability(state, data);
             };
             let gap = evicted_metadata.gap(DeliveryGapReason::VolatileDropped);
-            if !can_record_gap(&state, self.shared.control_capacity, &gap) {
+            if !can_record_gap(&state, &gap) {
                 return self.fail_accountability(state, data);
             }
             state.data.remove(position);
-            state.counters.volatile.dropped = state.counters.volatile.dropped.saturating_add(1);
+            let counters = state.current_counters_mut();
+            counters.volatile.dropped = counters.volatile.dropped.saturating_add(1);
             self.shared.record_dropped(DeliveryClass::Volatile);
             enqueue_gap_report(&mut state, gap);
             push_data(
@@ -1961,11 +2062,11 @@ impl OutboundSender {
             })
         } else {
             let gap = metadata.gap(DeliveryGapReason::LatestDroppedFull);
-            if !can_record_gap(&state, self.shared.control_capacity, &gap) {
+            if !can_record_gap(&state, &gap) {
                 return self.fail_accountability(state, data);
             }
-            state.counters.latest.dropped_full =
-                state.counters.latest.dropped_full.saturating_add(1);
+            let counters = state.current_counters_mut();
+            counters.latest.dropped_full = counters.latest.dropped_full.saturating_add(1);
             self.shared.record_attempted(DeliveryClass::Latest);
             self.shared.record_dropped_full();
             enqueue_gap_report(&mut state, gap);
@@ -2018,11 +2119,12 @@ impl OutboundSender {
             }
             None => metadata.gap(DeliveryGapReason::VolatileDropped),
         };
-        if !can_record_gap(&state, self.shared.control_capacity, &gap) {
+        if !can_record_gap(&state, &gap) {
             return self.fail_accountability(state, data);
         }
 
-        state.counters.volatile.dropped = state.counters.volatile.dropped.saturating_add(1);
+        let counters = state.current_counters_mut();
+        counters.volatile.dropped = counters.volatile.dropped.saturating_add(1);
         self.shared.record_attempted(DeliveryClass::Volatile);
         self.shared.record_dropped(DeliveryClass::Volatile);
         if let Some(position) = volatile_position {
@@ -2263,7 +2365,7 @@ impl OutboundSender {
         data: OutboundData,
     ) -> Result<EnqueueOutcome, TryEnqueueError<OutboundData>> {
         state.accountability_failed = true;
-        increment_abandoned(&mut state.counters, data.class(), 1);
+        increment_abandoned(state.current_counters_mut(), data.class(), 1);
         self.shared.record_attempted(data.class());
         self.shared.record_abandoned(data.class(), 1);
         drop(state);
@@ -2306,7 +2408,7 @@ impl OutboundSender {
         if !state.accepting() {
             return Err(TryEnqueueError::Closed(relay_stats));
         }
-        let counters = state.counters;
+        let counters = state.delivery_counters();
         let generation = state.enqueue_generation;
         let report_reused = state.control.back_mut().is_some_and(|queued| {
             if queued.generation != generation {
@@ -2323,7 +2425,7 @@ impl OutboundSender {
         });
 
         let occupied = state.lane_len_with_reservations(Lane::Control);
-        let available = self.shared.control_capacity.saturating_sub(occupied);
+        let available = state.control_capacity.saturating_sub(occupied);
         let report_slots = usize::from(!report_reused);
         if available < report_slots {
             return Err(TryEnqueueError::Full(
@@ -2561,6 +2663,7 @@ impl OutboundReceiver {
             .unsupported_notices
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert_with(|| Box::new(UnsupportedNoticeLimiter::default()))
             .observe(sender, Instant::now())
     }
 
@@ -2961,7 +3064,7 @@ impl OutboundReceiver {
 
     pub fn record_written(&self, class: DeliveryClass) {
         let mut state = self.shared.state();
-        increment_delivered(&mut state.counters, class, 1);
+        increment_delivered(state.current_counters_mut(), class, 1);
         drop(state);
         self.shared.record_delivered(class);
     }
@@ -2972,7 +3075,7 @@ impl OutboundReceiver {
     pub(crate) fn record_written_by_class(&self, written: [u64; 3]) {
         let mut state = self.shared.state();
         for (class, count) in WRITTEN_CLASS_ORDER.into_iter().zip(written) {
-            increment_delivered(&mut state.counters, class, count);
+            increment_delivered(state.current_counters_mut(), class, count);
         }
         drop(state);
         for (class, count) in WRITTEN_CLASS_ORDER.into_iter().zip(written) {
@@ -2984,7 +3087,7 @@ impl OutboundReceiver {
 
     pub fn record_abandoned(&self, class: DeliveryClass, count: u64) {
         let mut state = self.shared.state();
-        increment_abandoned(&mut state.counters, class, count);
+        increment_abandoned(state.current_counters_mut(), class, count);
         drop(state);
         self.shared.record_abandoned(class, count);
     }
@@ -3040,7 +3143,7 @@ impl OutboundReceiver {
     /// exactly once either way.
     pub fn record_unsupported_format(&self, metadata: DataDeliveryMetadata) -> bool {
         let mut state = self.shared.state();
-        increment_unsupported(&mut state.counters, metadata.class);
+        increment_unsupported(state.current_counters_mut(), metadata.class);
         self.shared.record_unsupported(metadata.class);
         // A recipient that never negotiated v3 receives no `DeliveryReport` at
         // all, so nothing may accumulate for it: the pending buffer must stay
@@ -3049,7 +3152,7 @@ impl OutboundReceiver {
             return true;
         }
         let gap = metadata.gap(DeliveryGapReason::UnsupportedFormat);
-        state.pending_unsupported.append(&gap, metadata.class)
+        state.pending_unsupported_mut().append(&gap, metadata.class)
     }
 
     /// Hold an already-counted omission whose range could not be coalesced
@@ -3064,14 +3167,18 @@ impl OutboundReceiver {
         }
         let gap = metadata.gap(DeliveryGapReason::UnsupportedFormat);
         let mut state = self.shared.state();
-        state.pending_unsupported.append(&gap, metadata.class)
+        state.pending_unsupported_mut().append(&gap, metadata.class)
     }
 
     /// Whether unsupported-format ranges are waiting for their report. That
     /// report goes before any other frame, so the coalesced writer leaves
     /// such a write to the single-item path.
     pub(crate) fn has_pending_unsupported_report(&self) -> bool {
-        !self.shared.state().pending_unsupported.is_empty()
+        self.shared
+            .state()
+            .pending_unsupported
+            .as_ref()
+            .is_some_and(|pending| !pending.is_empty())
     }
 
     /// The coalesced unsupported-format report to write before any other frame,
@@ -3085,39 +3192,47 @@ impl OutboundReceiver {
     /// `unsupported_format` counter delta whose exact ranges had not been sent.
     pub fn pending_unsupported_report(&self) -> Option<DeliveryReportPayload> {
         let state = self.shared.state();
-        state.pending_unsupported.peek(state.wire_counters)
+        let pending = state.pending_unsupported.as_ref()?;
+        pending.peek(state.wire_counters())
     }
 
     /// Stamp a queued report against the last counter frontier successfully
     /// sent and flushed to the socket, without advancing that frontier.
     pub(crate) fn prepare_report_for_wire(&self, report: &mut DeliveryReportPayload) {
         let state = self.shared.state();
-        report.per_class = max_counters(report.per_class, state.wire_counters);
-        // `state.counters` may already count omissions that are still pending
-        // (they are counted when discovered, reported when their coalesced range
-        // reaches the wire), so clamp unsupported-format counters to the
-        // frontier whose exact ranges were already written. The writer flushes
-        // the pending ranges immediately after this report.
-        report.per_class.reliable.unsupported_format =
-            state.wire_counters.reliable.unsupported_format;
-        report.per_class.latest.unsupported_format = state.wire_counters.latest.unsupported_format;
-        report.per_class.volatile.unsupported_format =
-            state.wire_counters.volatile.unsupported_format;
+        let wire_counters = state.wire_counters();
+        report.per_class = max_counters(report.per_class, wire_counters);
+        // The current counters may already count omissions that are still
+        // pending (they are counted when discovered, reported when their
+        // coalesced range reaches the wire), so clamp unsupported-format
+        // counters to the frontier whose exact ranges were already written.
+        // The writer flushes the pending ranges immediately after this report.
+        report.per_class.reliable.unsupported_format = wire_counters.reliable.unsupported_format;
+        report.per_class.latest.unsupported_format = wire_counters.latest.unsupported_format;
+        report.per_class.volatile.unsupported_format = wire_counters.volatile.unsupported_format;
     }
 
     /// Advance the successful socket-write frontier after a queued report
     /// send/flush succeeds.
     pub(crate) fn confirm_report_written(&self, per_class: DeliveryCountersByClass) {
         let mut state = self.shared.state();
-        state.wire_counters = max_counters(state.wire_counters, per_class);
+        let next = max_counters(state.wire_counters(), per_class);
+        state.set_wire_counters(next);
     }
 
     /// Retire the ranges a written report carried and advance the wire frontier
     /// by exactly the omissions it accounted for.
     pub fn commit_pending_unsupported_report(&self, report: &DeliveryReportPayload) {
         let mut state = self.shared.state();
-        state.pending_unsupported.commit(report);
-        state.wire_counters = max_counters(state.wire_counters, report.per_class);
+        let pending_is_empty = state.pending_unsupported.as_mut().is_some_and(|pending| {
+            pending.commit(report);
+            pending.is_empty()
+        });
+        if pending_is_empty {
+            state.pending_unsupported = None;
+        }
+        let next = max_counters(state.wire_counters(), report.per_class);
+        state.set_wire_counters(next);
     }
 
     /// When a coalesced unsupported-format report must reach the recipient even
@@ -3133,12 +3248,16 @@ impl OutboundReceiver {
         if !self.supports_v3() {
             return None;
         }
-        self.shared.state().pending_unsupported.flush_deadline()
+        self.shared
+            .state()
+            .pending_unsupported
+            .as_ref()
+            .and_then(|pending| pending.flush_deadline())
     }
 
     pub(crate) fn record_unsupported_class(&self, class: DeliveryClass) {
         let mut state = self.shared.state();
-        increment_unsupported(&mut state.counters, class);
+        increment_unsupported(state.current_counters_mut(), class);
         drop(state);
         self.shared.record_unsupported(class);
     }
@@ -3492,7 +3611,7 @@ fn oldest_volatile_position(data: &VecDeque<QueuedOutbound>, generation: u64) ->
 
 fn enqueue_gap_report(state: &mut QueueState, gap: DeliveryGap) {
     let generation = state.enqueue_generation;
-    let counters = state.counters;
+    let counters = state.delivery_counters();
     if let Some(QueuedOutbound {
         payload: OutboundPayload::DeliveryReport(report),
         generation: report_generation,
@@ -3507,7 +3626,7 @@ fn enqueue_gap_report(state: &mut QueueState, gap: DeliveryGap) {
     enqueue_delivery_report(state, vec![gap]);
 }
 
-fn can_record_gap(state: &QueueState, control_capacity: usize, gap: &DeliveryGap) -> bool {
+fn can_record_gap(state: &QueueState, gap: &DeliveryGap) -> bool {
     let can_append = state.control.back().is_some_and(|queued| {
         queued.generation == state.enqueue_generation
             && matches!(
@@ -3521,7 +3640,7 @@ fn can_record_gap(state: &QueueState, control_capacity: usize, gap: &DeliveryGap
             .len()
             .saturating_add(state.barriers.len())
             .saturating_add(state.reserved_control)
-            < control_capacity
+            < state.control_capacity
 }
 
 fn report_can_append(report: &DeliveryReportPayload, gap: &DeliveryGap) -> bool {
@@ -3567,7 +3686,7 @@ fn gaps_merge(left: &DeliveryGap, right: &DeliveryGap) -> bool {
 fn enqueue_delivery_report(state: &mut QueueState, gaps: Vec<DeliveryGap>) {
     state.control.push_back(QueuedOutbound {
         payload: OutboundPayload::DeliveryReport(Box::new(DeliveryReportPayload {
-            per_class: state.counters,
+            per_class: state.delivery_counters(),
             gaps,
         })),
         delivery_class: None,
