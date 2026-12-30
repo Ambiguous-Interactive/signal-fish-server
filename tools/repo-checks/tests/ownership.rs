@@ -141,9 +141,14 @@ fn cargo_package_include_exclusions(manifest: &str) -> BTreeSet<String> {
                 .expect("Cargo.toml package include entries must be strings")
         })
         .filter_map(|entry| {
-            entry
-                .strip_prefix('!')
-                .map(|excluded| excluded.strip_prefix('/').unwrap_or(excluded).to_owned())
+            entry.strip_prefix('!').map(|excluded| {
+                let normalized = excluded.replace('\\', "/");
+                let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+                normalized
+                    .strip_prefix('/')
+                    .unwrap_or(normalized)
+                    .to_owned()
+            })
         })
         .collect()
 }
@@ -221,12 +226,17 @@ name = "fixture"
 include = [
     "/src/**",
     '!src/example_checks.rs',
+    "!./src/custom_checks.rs",
     "!/docs/extra.md",
     "/README.md",
 ]
 "#;
+    let inventory_with_custom = BTreeSet::from([
+        "src/example_checks.rs".to_owned(),
+        "src/custom_checks.rs".to_owned(),
+    ]);
     assert!(package_include_exclusion_violations(
-        &inventory,
+        &inventory_with_custom,
         &cargo_package_include_exclusions(excluded_manifest),
     )
     .is_empty());
