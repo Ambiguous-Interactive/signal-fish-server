@@ -214,6 +214,63 @@ fn game_data_effective_cap_uses_one_resolver() {
     );
 }
 
+/// Every room baseline uses the shared snapshot projection.
+///
+/// `RoomJoined`, `SpectatorJoined`, and `Reconnected` share membership,
+/// readiness, codec-field, and ordering rules. Their payload literals live in
+/// `src/server/room_snapshot.rs`; a new baseline builder elsewhere would drift
+/// from that projection. The guard scans production server source and fails on
+/// direct payload construction outside the shared owner.
+#[test]
+fn room_baseline_payloads_use_shared_snapshot_projection() {
+    let root = repo_root();
+    let mut files = vec![root.join("src/server.rs")];
+    collect_files(&root.join("src/server"), "rs", &mut files);
+
+    const OWNER_FILE: &str = "src/server/room_snapshot.rs";
+    const PAYLOADS: [&str; 3] = [
+        "RoomJoinedPayload",
+        "SpectatorJoinedPayload",
+        "ReconnectedPayload",
+    ];
+    let mut violations = Vec::new();
+
+    for file in &files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.ends_with("_tests.rs") || relative == OWNER_FILE {
+            continue;
+        }
+        let source = read_file(file);
+        let production: String = source
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact: String = production
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        for payload in PAYLOADS {
+            let literal = format!("{payload}{{");
+            if compact.contains(&literal) {
+                violations.push(format!(
+                    "  {relative}: direct `{payload}` construction outside `{OWNER_FILE}`"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Room baselines must use the shared projection in `{OWNER_FILE}`:\n{}",
+        violations.join("\n")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Guard 2 — in-process Axum servers must use the scoped fixture
 // ---------------------------------------------------------------------------

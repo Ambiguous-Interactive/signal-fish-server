@@ -19,8 +19,8 @@ use crate::coordination::{
 use crate::database::GameDatabase;
 use crate::distributed::{keep_lease_renewed, DistributedLock};
 use crate::protocol::{
-    validation, ErrorCode, PlayerId, PlayerInfo, Room, RoomId, ServerMessage, SpectatorInfo,
-    SpectatorJoinedPayload, SpectatorStateChangeReason,
+    validation, ErrorCode, PlayerId, Room, RoomId, ServerMessage, SpectatorInfo,
+    SpectatorStateChangeReason,
 };
 use crate::rate_limit::RoomRateLimiter;
 use crate::reconnection::ReconnectionManager;
@@ -703,21 +703,15 @@ impl SpectatorService {
                 self.trigger_spectator_join_panic_for_test(
                     SpectatorJoinPanicPoint::JoinAfterGenerationAdvance,
                 );
-                let recipient_is_v3 = self.connection_manager.supports_v3(player_id);
-                let recipient_is_compact = recipient_is_v3
-                    && self
-                        .connection_manager
-                        .supports_compact_game_data(player_id);
+                let recipient = super::room_snapshot::RoomSnapshotRecipient::for_connection(
+                    &self.connection_manager,
+                    player_id,
+                );
                 // A codec spectator takes the next room index (#2057). It
                 // orders this join against each sender's stream reset: the
                 // writer withholds stateful frames whose basis is below it.
-                let recipient_reads_codecs = recipient_is_compact
-                    && !self
-                        .connection_manager
-                        .game_data_codecs(player_id)
-                        .is_empty();
                 let mut spectator = spectator;
-                if recipient_reads_codecs {
+                if recipient.reads_codecs {
                     // A room that used every index (#2049) admits no new
                     // incarnation, as a seat join is refused.
                     let Some(index) = self
@@ -774,7 +768,9 @@ impl SpectatorService {
                 // Never turn a storage read failure into an empty roster.
                 #[cfg(feature = "allocation-tracking")]
                 super::allocation_benchmark::record_spectator_allocation_stage("roster");
-                let spectator_snapshot: Vec<_> = current_room.spectators.into_values().collect();
+                let mut spectator_snapshot: Vec<_> =
+                    current_room.spectators.into_values().collect();
+                spectator_snapshot.sort_unstable_by_key(|spectator| spectator.id);
 
                 let join_reason = SpectatorStateChangeReason::Joined;
                 let drain = self.shutdown_drain_rx.clone();
@@ -801,55 +797,28 @@ impl SpectatorService {
                         Box::new(move |seated_player_ids| {
                             Box::pin(async move {
                                 let seated_player_ids = sorted_routed_player_ids(seated_player_ids);
-                                let mut current_players: Vec<PlayerInfo> = current_room
-                                    .players
-                                    .into_values()
-                                    .filter_map(|mut player| {
-                                        let relay_stamp = connection_manager
-                                            .current_relay_stamp_in_room(&player.id, &room.id);
-                                        let is_published =
-                                            seated_player_ids.binary_search(&player.id).is_ok();
-                                        if !is_published {
-                                            return None;
-                                        }
-                                        player.clear_connection_fields();
-                                        if !recipient_is_v3 {
-                                            return Some(player);
-                                        }
-                                        let stamp = relay_stamp?;
-                                        player.epoch = Some(stamp.epoch);
-                                        player.seq = Some(stamp.seq);
-                                        player.sender_index =
-                                            recipient_is_compact.then_some(stamp.sender_index);
-                                        Some(player)
-                                    })
-                                    .collect();
-                                super::ready_state::apply_snapshot_readiness(
-                                    &mut current_players,
-                                    &ready_players,
+                                let snapshot = super::room_snapshot::project_room_recipient(
+                                    &connection_manager,
+                                    &current_room.id,
+                                    super::room_snapshot::project_room_roster(
+                                        current_room.players.into_values(),
+                                        snapshot_spectators,
+                                        ready_players,
+                                        &seated_player_ids,
+                                    ),
+                                    &recipient,
                                 );
-                                let mut snapshot_spectators = snapshot_spectators;
-                                if recipient_reads_codecs {
-                                    connection_manager.fill_snapshot_codec_profiles(
-                                        &mut current_players,
-                                        &mut snapshot_spectators,
-                                        &room.id,
-                                    );
-                                }
                                 Ok(Arc::new(
-                                    (ServerMessage::SpectatorJoined(Box::new(
-                                        SpectatorJoinedPayload {
-                                            room_id: current_room.id,
-                                            room_code: current_room.code,
-                                            spectator_id: *player_id,
-                                            game_name: current_room.game_name,
-                                            current_players,
-                                            current_spectators: snapshot_spectators,
-                                            lobby_state: current_room.lobby_state,
-                                            reason: Some(SpectatorStateChangeReason::Joined),
-                                        },
-                                    )))
-                                    .correlate_room_operation(operation_id),
+                                    snapshot
+                                        .into_spectator_joined(
+                                            current_room.id,
+                                            current_room.code,
+                                            current_room.game_name,
+                                            current_room.lobby_state,
+                                            *player_id,
+                                            SpectatorStateChangeReason::Joined,
+                                        )
+                                        .correlate_room_operation(operation_id),
                                 ))
                             })
                         }),

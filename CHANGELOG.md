@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Room, spectator, and reconnect snapshots now list players, spectators, and ready players in deterministic ID order (#2250).
 - The published crate no longer includes twenty more inline test modules, which makes the crate download smaller (#2000).
 - The published crate no longer includes ten more inline test modules, which makes the crate download smaller (#2000).
 - The published crate no longer includes the next ten inline test modules, which makes the crate download smaller (#2000).
