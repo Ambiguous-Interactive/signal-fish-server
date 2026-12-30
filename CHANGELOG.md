@@ -97,14 +97,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- With timer batching off, the WebSocket writer yields once before draining when recently coalesced, so fan-out frames share the flush; single-frame writes never yield (#2009).
+- With timer batching off (default), the WebSocket writer yields when recently coalesced so fan-out frames share the flush; connections that stay single-frame never yield (#2009).
 
 ## [0.16.1] - 2026-12-12
 
 ### Added
 
 - `security.security_headers`, off by default, adds the five origin nginx headers to every main-listener response, WebSocket upgrade, and origin gate refusal (#1994).
-- `security.origin_gate` (default off) returns 403 unless `x-signal-fish-origin` matches the current or previous secret; `exempt_loopback` admits local probes (#1975).
+- `security.origin_gate` (default off) returns 403 unless the gate header (default `x-signal-fish-origin`) has the current or previous secret; `exempt_loopback` skips it (#1975).
 - With built-in TLS, `SIGHUP` reloads the certificate, key and client CA bundle for new handshakes without restart; a failed reload keeps the certificate and logs an error (#1975).
 - `security.origin_gate.allowed_paths` limits gated requests to exact RFC 3986 paths or returns 404, refuses invalid entries, and lets exempt loopback reach all paths (#1975).
 - WebSocket upgrade logs now include `probe_attempt_id` from a valid `x-signal-fish-probe-attempt-id` header (1 to 64 ASCII letters, digits, or hyphens) (#1994).
