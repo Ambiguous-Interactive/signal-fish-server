@@ -149,6 +149,14 @@ fn meta_requires_test(meta: &Meta) -> bool {
             };
             items.iter().any(meta_requires_test)
         }
+        Meta::List(list) if list.path.is_ident("any") => {
+            let Ok(items) =
+                Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+            else {
+                return false;
+            };
+            !items.is_empty() && items.iter().all(meta_requires_test)
+        }
         _ => false,
     }
 }
@@ -264,6 +272,16 @@ fn inline_test_module_detector_flags_added_module_and_clears_after_removal() {
             "direct-test-module",
             "mod embedded {\n    #[test]\n    fn ready() {}\n}\n",
             vec!["embedded".to_owned()],
+        ),
+        (
+            "cfg-any-test-module",
+            "#[cfg(any(test))]\nmod support {\n    pub fn sample() {}\n}\n",
+            vec!["support".to_owned()],
+        ),
+        (
+            "cfg-any-all-test-module",
+            "#[cfg(any(test, all(test, feature = \"tls\")))]\nmod gated {\n    pub fn sample() {}\n}\n",
+            vec!["gated".to_owned()],
         ),
         (
             "runtime-gated-module",
