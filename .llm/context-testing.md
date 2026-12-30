@@ -76,9 +76,11 @@ New unit tests belong in repository-only `src/**/*_tests.rs` files declared
 with `#[cfg(all(test, signal_fish_repository_tests))]` and `#[path = "..."]`,
 or in `tests/`. Do not add inline `#[cfg(test)] mod tests { ... }` blocks to
 shipped `src/` files. `tests/package_contents_tests.rs` ratchets shipped inline
-test modules at zero and fails when one is added, and `Cargo.toml`, `build.rs`,
-and `tests/package_contents_tests.rs` must list every repository-only test
-module.
+test modules at zero and fails when one is added. `Cargo.toml`, `build.rs`, and
+`tests/package_contents_tests.rs` must list every repository-only test module.
+The package guard also resolves every test-gated out-of-line `mod` declaration
+in shipped `src/` files, including `#[path]` and default child paths, so a
+custom file name must be listed and excluded too.
 
 ## Zero-Flakiness Policy (zero tolerance)
 
