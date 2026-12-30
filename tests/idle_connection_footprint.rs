@@ -154,6 +154,12 @@ impl<S: Read + Write> IdleClient<S> {
         ));
         self.wait_for("RoomJoined");
     }
+
+    #[cfg(feature = "allocation-tracking")]
+    fn send_close(&mut self) {
+        self.0.write_all(&[0x88, 0x80, 0, 0, 0, 0]).unwrap();
+        self.0.flush().unwrap();
+    }
 }
 
 /// Connection sets that can add authenticated clients to the measurement.
@@ -162,28 +168,41 @@ trait FootprintClients {
     fn open(&mut self, addr: SocketAddr, count: usize, players: usize);
 }
 
-struct IdleClients(Vec<IdleClient<TcpStream>>);
+struct IdleClients {
+    clients: Vec<IdleClient<TcpStream>>,
+    next_index: usize,
+}
 
 impl IdleClients {
     fn new() -> Self {
-        Self(Vec::with_capacity(
-            WARMUP_CONNECTIONS + MEASURED_CONNECTIONS,
-        ))
+        Self {
+            clients: Vec::with_capacity(WARMUP_CONNECTIONS + MEASURED_CONNECTIONS),
+            next_index: 0,
+        }
+    }
+
+    #[cfg(feature = "allocation-tracking")]
+    fn starting_at(next_index: usize) -> Self {
+        Self {
+            clients: Vec::with_capacity(WARMUP_CONNECTIONS + MEASURED_CONNECTIONS),
+            next_index,
+        }
     }
 }
 
 impl FootprintClients for IdleClients {
     fn connection_count(&self) -> usize {
-        self.0.len()
+        self.clients.len()
     }
 
     /// Open `count` authenticated connections, with `players` in each room.
     fn open(&mut self, addr: SocketAddr, count: usize, players: usize) {
-        let start = self.0.len();
-        for index in start..start + count {
+        for _ in 0..count {
+            let index = self.next_index;
+            self.next_index = self.next_index.saturating_add(1);
             let mut client = IdleClient::connect(addr);
             client.authenticate_and_join(index, players);
-            self.0.push(client);
+            self.clients.push(client);
         }
     }
 }
@@ -344,6 +363,107 @@ fn idle_connection_on_core_runtimes_keeps_the_same_footprint() {
         running.shutdown().await;
         cores.stop().await;
     });
+}
+
+/// Connections that stay open while the close measurement runs, so one-time
+/// maps, room tables, and client buffers stay in the baseline.
+#[cfg(feature = "allocation-tracking")]
+const CLOSE_WARMUP_CONNECTIONS: usize = 16;
+/// Connections closed at once while their room cleanup waits.
+#[cfg(feature = "allocation-tracking")]
+const CLOSE_MEASURED_CONNECTIONS: usize = 64;
+/// Inbound frame size that grows every measured connection's read buffer before
+/// it closes. Without early socket release, that buffer stays while cleanup waits.
+#[cfg(feature = "allocation-tracking")]
+const CLOSE_READ_BUFFER_FRAME_BYTES: usize = 8 * 1024;
+/// Heap bytes per closed connection while its room cleanup waits. This test
+/// measures about 9.9 KiB locally; retaining the grown receive buffer raises it
+/// to about 20.5 KiB. See the performance ledger.
+#[cfg(feature = "allocation-tracking")]
+const CLOSE_HEAP_BYTES_PER_CONNECTION_CEILING: usize = 12 * 1024;
+/// Tasks per closed connection while its room cleanup waits.
+#[cfg(feature = "allocation-tracking")]
+const CLOSE_TASKS_PER_CONNECTION_CEILING: usize = 4;
+
+/// A mass close keeps bounded per-connection heap and tasks while room cleanup
+/// waits. The warmup connections stay open, so the baseline holds one-time
+/// server state; the measured connections are dropped before measurement.
+#[cfg(feature = "allocation-tracking")]
+fn closed_connections_keep_a_bounded_heap_while_cleanup_waits() {
+    use signal_fish_server::server::allocation_benchmark::install_close_cleanup_test_gate;
+
+    let runtime = server_runtime();
+    let (running, server) = runtime.block_on(async {
+        let server = idle_server().await;
+        let router = create_standalone_router("http://localhost:3000").with_state(server.clone());
+        let running = RunningTestServer::spawn(server.clone(), router).await;
+        (running, server)
+    });
+    let runtimes = [runtime.handle().clone()];
+
+    let mut warmup = IdleClients::new();
+    warmup.open(running.addr(), CLOSE_WARMUP_CONNECTIONS, 2);
+    let (heap_baseline, tasks_baseline) = settled_footprint(&runtimes);
+
+    let mut measured = IdleClients::starting_at(CLOSE_WARMUP_CONNECTIONS);
+    measured.open(running.addr(), CLOSE_MEASURED_CONNECTIONS, 2);
+    assert_eq!(
+        measured.connection_count(),
+        CLOSE_MEASURED_CONNECTIONS,
+        "measured connection count"
+    );
+
+    let gate = install_close_cleanup_test_gate(&server);
+    {
+        let invalid_frame = format!(
+            r#"{{"type":"NotAMessage","data":"{}"}}"#,
+            "x".repeat(CLOSE_READ_BUFFER_FRAME_BYTES)
+        );
+        for client in &mut measured.clients {
+            client.send(&invalid_frame);
+        }
+    }
+    for client in &mut measured.clients {
+        client.send_close();
+    }
+    drop(measured);
+
+    runtime.block_on(async {
+        tokio::time::timeout(
+            DEADLINE,
+            gate.wait_until_entered(CLOSE_MEASURED_CONNECTIONS),
+        )
+        .await
+        .expect("all closed connections reach the room-cleanup pause");
+    });
+    let (heap_paused, tasks_paused) = settled_footprint(&runtimes);
+    let heap_delta = heap_paused.saturating_sub(heap_baseline);
+    let heap_per_connection = heap_delta / CLOSE_MEASURED_CONNECTIONS;
+    let tasks_delta = tasks_paused.saturating_sub(tasks_baseline);
+    let tasks_per_connection = tasks_delta / CLOSE_MEASURED_CONNECTIONS;
+    println!(
+        "CLOSE_CONNECTION_FOOTPRINT connections={CLOSE_MEASURED_CONNECTIONS} \
+         tasks={tasks_delta} tasks_per_connection={tasks_per_connection} \
+         heap={heap_delta} heap_per_connection={heap_per_connection}"
+    );
+    assert!(
+        heap_paused >= heap_baseline,
+        "paused cleanup heap {heap_paused} is below baseline {heap_baseline}"
+    );
+    assert!(
+        heap_per_connection <= CLOSE_HEAP_BYTES_PER_CONNECTION_CEILING,
+        "a closed connection retains {heap_per_connection} heap bytes while cleanup waits, over its {CLOSE_HEAP_BYTES_PER_CONNECTION_CEILING}-byte ceiling"
+    );
+    let task_ceiling =
+        CLOSE_TASKS_PER_CONNECTION_CEILING.saturating_mul(CLOSE_MEASURED_CONNECTIONS);
+    assert!(
+        tasks_delta <= task_ceiling,
+        "closed connections retain {tasks_delta} tasks ({tasks_per_connection} per connection) while cleanup waits, over the {task_ceiling}-task ceiling"
+    );
+
+    gate.release();
+    drop(warmup);
+    runtime.block_on(running.shutdown());
 }
 
 #[cfg(feature = "tls")]
@@ -692,6 +812,11 @@ fn main() {
         allocation_harness::trial(
             "idle_connection_on_core_runtimes_keeps_the_same_footprint",
             idle_connection_on_core_runtimes_keeps_the_same_footprint,
+        ),
+        #[cfg(feature = "allocation-tracking")]
+        allocation_harness::trial(
+            "closed_connections_keep_a_bounded_heap_while_cleanup_waits",
+            closed_connections_keep_a_bounded_heap_while_cleanup_waits,
         ),
         #[cfg(feature = "tls")]
         allocation_harness::trial(

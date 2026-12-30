@@ -183,6 +183,8 @@ pub(super) async fn create_test_server_with_message_coordinator_and_lock(
         unregister_workers: maintenance_workers::MaintenanceWorkers::default(),
         fail_retain_room_publication_snapshot: AtomicBool::new(false),
         reconnect_teardown_test_gate: StdMutex::new(None),
+        #[cfg(feature = "allocation-tracking")]
+        close_cleanup_test_gate: StdMutex::new(None),
         missing_lifecycle_leave_test_gate: StdMutex::new(None),
         moderation_eviction_test_gate: StdMutex::new(None),
         moderation_lifecycle_test_gate: StdMutex::new(None),

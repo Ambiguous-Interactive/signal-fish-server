@@ -1,26 +1,11 @@
 {
-  "base": "e4f145b119828eeba789ded183269a7efb446091",
-  "reason": "Extract the shared MessagePack and JSON payload boundary decoders into protocol/binary.rs and use them from sending.rs and token_binding.rs. Server runtime behavior is unchanged.",
+  "base": "f5e508a8adc72ca9c700c2df63b3c7c33e791bdd",
+  "reason": "Add a dev-only allocation-tracking barrier before room cleanup so the close-time heap guard can pause all closing connections. Production builds and runtime behavior are unchanged.",
   "files": [
     {
-      "path": "src/protocol/binary.rs",
-      "before": "6755c58d5e4beabb65eab5adde318ccc3734a811",
-      "after": "a8795c6fd735c73a189f33ecacc1fd756f92d4d8"
-    },
-    {
-      "path": "src/protocol/mod.rs",
-      "before": "d5b2293c7b0fa145bb010b73cb67c65a9c2ab623",
-      "after": "f21fb583ad47f532cc824e81e61d1f8d379ee8de"
-    },
-    {
-      "path": "src/websocket/sending.rs",
-      "before": "360714d1433dc81e235b4ada86aa7ef116006247",
-      "after": "5bfe7fb81522c87b5556c8ac2090923867d423f3"
-    },
-    {
-      "path": "src/websocket/token_binding.rs",
-      "before": "0c577978e1111b6a34b4990f5910cc281531f9b3",
-      "after": "cf278724458bec982b54acd6452172e1694b79d2"
+      "path": "src/server.rs",
+      "before": "6a8d6cad10ad3fa8c3c622e9ec8813712189dfbe",
+      "after": "e55a5af547c76e61c57a5b169f36a3e52cd3a2c6"
     }
   ]
 }

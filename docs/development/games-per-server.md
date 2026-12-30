@@ -1516,3 +1516,33 @@ Negative controls: the pre-#2219 source fails the TLS trial's task assertion
 with 256 tasks for 64 connections (one extra Ping task per connection) and
 15,318 bytes per connection. Disabling lean TLS buffers on the current source
 holds 19,495 bytes per connection and fails the 15 KiB ceiling.
+
+### #636 close-time and reconnection-record guards
+
+`tests/idle_connection_footprint.rs` also guards mass close while
+`allocation-tracking` is enabled. The trial keeps 16 warmup connections open,
+opens 64 measured two-player connections, sends each an 8 KiB invalid text
+frame to grow its read buffer, and closes all 64 at once. A dev-only gate holds
+every unregister before room cleanup. The trial drops the client objects first
+and requires at most 4 tasks and 12 KiB of live heap per closed connection,
+measured from the 16-connection baseline.
+
+Command: `cargo nextest run --profile ci --cargo-profile ci --locked
+--all-features --test idle_connection_footprint --no-capture`. On Linux
+aarch64, Rust 1.94.0, system allocator, the trial measured 9,856 bytes and 256
+tasks (4 tasks per connection) for 64 closed connections. Negative control:
+restoring the borrowed receive drain, which keeps the 8 KiB read buffer alive
+while cleanup waits, measured 20,528 bytes per connection and failed the 12 KiB
+ceiling.
+
+`tests/reconnection_expiry_allocations.rs` guards the reconnect-record table.
+The trial registers 4,096 disconnected players across 64 rooms and requires at
+most 768 bytes per record at 64, 512, and 4,096 records. It discards every
+record and registers the same players again, requiring no table growth. The
+boxed table measured 666, 510, and 490 bytes per record and reused the exact
+2,010,384-byte live table on the second cycle. Negative control: storing inline
+records measured 1,042 bytes per record at 64 records and 866 at 4,096 and
+failed the ceiling.
+
+Command: `cargo nextest run --profile ci --cargo-profile ci --locked
+--all-features --test reconnection_expiry_allocations --no-capture`.
