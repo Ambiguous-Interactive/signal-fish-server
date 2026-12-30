@@ -91,6 +91,7 @@ mod room_service;
 #[cfg(test)]
 #[cfg(signal_fish_repository_tests)]
 mod room_service_tests;
+mod room_snapshot;
 mod roster_retry;
 mod session_policy;
 #[cfg(test)]

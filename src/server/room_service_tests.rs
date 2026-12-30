@@ -21318,16 +21318,41 @@ impl ArrivalRoom {
         (baseline.reconnection_token.clone().unwrap(), receiver)
     }
 
-    /// Bring one more client into the room and return the players that its
-    /// snapshot lists. `returning` is the disconnected seat and the token that
-    /// [`Arrival::Reconnect`] restores.
-    async fn arrive(
+    async fn connect_with_codecs(
+        &self,
+        version: u16,
+        codec_capable: bool,
+    ) -> (PlayerId, mpsc::Receiver<Arc<ServerMessage>>) {
+        let (player, receiver) = self.connect(version).await;
+        if codec_capable {
+            self.server.set_client_game_data_format(
+                &player,
+                crate::protocol::GameDataEncoding::MessagePack,
+            );
+            self.server.set_client_compact_game_data(&player, true);
+            self.server.set_client_game_data_codecs(
+                &player,
+                crate::protocol::compact::GameDataCodecSet::all(),
+            );
+        }
+        (player, receiver)
+    }
+
+    /// Bring one more client into the room and return its baseline plus the
+    /// arriving socket identity. `returning` is the disconnected seat and the
+    /// token that [`Arrival::Reconnect`] restores.
+    async fn arrive_baseline(
         &self,
         version: u16,
         arrival: Arrival,
         returning: (&crate::protocol::RoomJoinedPayload, &str),
-    ) -> (Vec<PlayerInfo>, mpsc::Receiver<Arc<ServerMessage>>) {
-        let (arriving, mut receiver) = self.connect(version).await;
+        codec_capable: bool,
+    ) -> (
+        Arc<ServerMessage>,
+        mpsc::Receiver<Arc<ServerMessage>>,
+        PlayerId,
+    ) {
+        let (arriving, mut receiver) = self.connect_with_codecs(version, codec_capable).await;
         match arrival {
             Arrival::Join => self.join(&arriving, "Arriving").await,
             Arrival::Spectate => {
@@ -21351,6 +21376,20 @@ impl ArrivalRoom {
             }
         }
         let baseline = receiver.recv().await.unwrap();
+        (baseline, receiver, arriving)
+    }
+
+    /// Bring one more client into the room and return the players that its
+    /// snapshot lists.
+    async fn arrive(
+        &self,
+        version: u16,
+        arrival: Arrival,
+        returning: (&crate::protocol::RoomJoinedPayload, &str),
+    ) -> (Vec<PlayerInfo>, mpsc::Receiver<Arc<ServerMessage>>) {
+        let (baseline, receiver, _) = self
+            .arrive_baseline(version, arrival, returning, false)
+            .await;
         let players = match baseline.as_ref() {
             ServerMessage::RoomJoined(payload) => payload.current_players.clone(),
             ServerMessage::SpectatorJoined(payload) => payload.current_players.clone(),
@@ -21361,12 +21400,120 @@ impl ArrivalRoom {
     }
 }
 
+fn baseline_roster(message: &ServerMessage) -> &[PlayerInfo] {
+    match message {
+        ServerMessage::RoomJoined(payload) => &payload.current_players,
+        ServerMessage::SpectatorJoined(payload) => &payload.current_players,
+        ServerMessage::Reconnected(payload) => &payload.current_players,
+        other => panic!("expected a room baseline, got {other:?}"),
+    }
+}
+
+fn baseline_spectators(message: &ServerMessage) -> &[SpectatorInfo] {
+    match message {
+        ServerMessage::RoomJoined(payload) => &payload.current_spectators,
+        ServerMessage::SpectatorJoined(payload) => &payload.current_spectators,
+        ServerMessage::Reconnected(payload) => &payload.current_spectators,
+        other => panic!("expected a room baseline, got {other:?}"),
+    }
+}
+
+#[test]
+fn shared_room_snapshot_projection_filters_orders_and_clears_connection_fields() {
+    use crate::protocol::compact::GameDataCodecSet;
+    use crate::protocol::GameDataEncoding;
+
+    let player = |id: u128| PlayerInfo {
+        id: PlayerId::from_u128(id),
+        name: format!("Player{id}"),
+        is_authority: false,
+        is_ready: false,
+        connected_at: None,
+        connection_info: None,
+        epoch: Some(7),
+        seq: Some(9),
+        sender_index: Some(11),
+        region_id: "test".into(),
+        game_data_codecs: Some(GameDataCodecSet::all()),
+        game_data_format: Some(GameDataEncoding::MessagePack),
+    };
+    let spectator = |id: u128| SpectatorInfo {
+        id: PlayerId::from_u128(id),
+        name: format!("Viewer{id}"),
+        connected_at: None,
+        sender_index: Some(13),
+        game_data_codecs: Some(GameDataCodecSet::all()),
+        game_data_format: Some(GameDataEncoding::MessagePack),
+    };
+    let snapshot = super::room_snapshot::project_room_roster(
+        vec![player(4), player(1), player(3), player(2)],
+        vec![spectator(20), spectator(10)],
+        vec![PlayerId::from_u128(3), PlayerId::from_u128(1)],
+        &[
+            PlayerId::from_u128(1),
+            PlayerId::from_u128(3),
+            PlayerId::from_u128(4),
+        ],
+    );
+    let listed_players: Vec<_> = snapshot
+        .current_players
+        .iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(
+        listed_players,
+        [
+            PlayerId::from_u128(1),
+            PlayerId::from_u128(3),
+            PlayerId::from_u128(4)
+        ],
+        "seated membership filters the roster and sorts it by id"
+    );
+    assert_eq!(
+        snapshot.ready_players,
+        [PlayerId::from_u128(1), PlayerId::from_u128(3)],
+        "the ready list is sorted"
+    );
+    let listed_spectators: Vec<_> = snapshot
+        .current_spectators
+        .iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(
+        listed_spectators,
+        [PlayerId::from_u128(10), PlayerId::from_u128(20)],
+        "spectators are sorted by id"
+    );
+    for entry in &snapshot.current_players {
+        assert_eq!(
+            entry.is_ready,
+            snapshot.ready_players.contains(&entry.id),
+            "readiness is projected onto the player"
+        );
+        assert_eq!(entry.epoch, None);
+        assert_eq!(entry.seq, None);
+        assert_eq!(entry.sender_index, None);
+        assert_eq!(entry.game_data_codecs, None);
+        assert_eq!(entry.game_data_format, None);
+    }
+    for entry in &snapshot.current_spectators {
+        assert_eq!(entry.sender_index, Some(13));
+        assert_eq!(entry.game_data_codecs, Some(GameDataCodecSet::all()));
+        assert_eq!(entry.game_data_format, Some(GameDataEncoding::MessagePack));
+    }
+}
+
 /// A dead recipient loses its delivery route before its own teardown sends
 /// `PlayerLeft`. Until then it holds its seat, so each new baseline must list
-/// it: a client cannot apply a `PlayerLeft` for a player it never saw.
+/// it: a client cannot apply a `PlayerLeft` for a player it never saw. All
+/// three baseline paths must project the same roster, order, readiness, and
+/// codec fields from the shared snapshot builder.
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
+    use crate::protocol::compact::GameDataCodecSet;
+    use crate::protocol::GameDataEncoding;
+
     for (version, arrival) in Arrival::CASES {
         let case = format!("v{version} {arrival:?}");
         let room = ArrivalRoom {
@@ -21374,9 +21521,40 @@ async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
         };
         let server = &room.server;
         let (host, mut host_rx) = room.seat("Host").await;
+        let fixed_spectator_ids = [PlayerId::from_u128(0x20), PlayerId::from_u128(0x10)];
+        for (id, name) in [
+            (fixed_spectator_ids[0], "WatcherB"),
+            (fixed_spectator_ids[1], "WatcherA"),
+        ] {
+            assert!(
+                server
+                    .database()
+                    .add_spectator_to_room(
+                        &host.room_id,
+                        SpectatorInfo {
+                            id,
+                            name: name.to_string(),
+                            connected_at: None,
+                            sender_index: None,
+                            game_data_codecs: None,
+                            game_data_format: None,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                "{case}: fixed spectator must be admitted"
+            );
+        }
         let (closing, closing_rx) = room.seat("Closing").await;
         let closing = closing.player_id;
         let (returning, _returning_rx) = room.seat("Returning").await;
+        for player in [host.player_id, closing] {
+            server.set_client_game_data_format(&player, GameDataEncoding::MessagePack);
+            server.set_client_compact_game_data(&player, true);
+            server.set_client_game_data_codecs(&player, GameDataCodecSet::all());
+        }
+        server.handle_player_ready(&host.player_id).await;
+        server.handle_player_ready(&closing).await;
         server.unregister_client(&returning.player_id).await;
 
         // One member's socket dies. The room transaction of a peer's reconnect
@@ -21397,12 +21575,114 @@ async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
         );
         drain_queued_messages(&mut host_rx);
 
-        let (players, mut arriving_rx) = room.arrive(version, arrival, (&returning, &token)).await;
+        let (baseline, mut arriving_rx, arriving_id) = room
+            .arrive_baseline(version, arrival, (&returning, &token), version == 3)
+            .await;
+        let players = baseline_roster(&baseline);
+
+        let mut expected_players = vec![host.player_id, closing];
+        match arrival {
+            Arrival::Join => expected_players.push(arriving_id),
+            Arrival::Spectate => {}
+            Arrival::Reconnect => expected_players.push(returning.player_id),
+        }
+        expected_players.sort_unstable();
+        let listed_ids: Vec<_> = players.iter().map(|player| player.id).collect();
+        assert_eq!(
+            listed_ids, expected_players,
+            "{case}: exact roster membership and order"
+        );
+
+        let mut expected_ready = vec![host.player_id, closing];
+        expected_ready.sort_unstable();
+        match (arrival, baseline.as_ref()) {
+            (Arrival::Join, ServerMessage::RoomJoined(payload)) => {
+                assert_eq!(payload.player_id, arriving_id, "{case}");
+                assert_eq!(
+                    payload.ready_players, expected_ready,
+                    "{case}: sorted ready list"
+                );
+            }
+            (Arrival::Spectate, ServerMessage::SpectatorJoined(payload)) => {
+                assert_eq!(payload.spectator_id, arriving_id, "{case}");
+            }
+            (Arrival::Reconnect, ServerMessage::Reconnected(payload)) => {
+                assert_eq!(payload.player_id, returning.player_id, "{case}");
+                assert_eq!(
+                    payload.ready_players, expected_ready,
+                    "{case}: sorted ready list"
+                );
+            }
+            other => panic!("{case}: expected the arrival baseline, got {other:?}"),
+        }
+
+        let mut expected_spectators = fixed_spectator_ids.to_vec();
+        if matches!(arrival, Arrival::Spectate) {
+            expected_spectators.push(arriving_id);
+        }
+        expected_spectators.sort_unstable();
+        let listed_spectators: Vec<_> = baseline_spectators(&baseline)
+            .iter()
+            .map(|spectator| spectator.id)
+            .collect();
+        assert_eq!(
+            listed_spectators, expected_spectators,
+            "{case}: exact spectator roster and order"
+        );
+
+        let has_codec_profile = version == 3;
+        for player in players {
+            assert_eq!(
+                player.is_ready,
+                expected_ready.contains(&player.id),
+                "{case}: readiness for {}",
+                player.id
+            );
+            assert_eq!(player.epoch.is_some(), version == 3, "{case}");
+            assert_eq!(player.seq.is_some(), version == 3, "{case}");
+            assert_eq!(player.sender_index.is_some(), version == 3, "{case}");
+            assert_eq!(
+                player.game_data_codecs,
+                has_codec_profile.then(GameDataCodecSet::all),
+                "{case}: codec ids for {}",
+                player.id
+            );
+            assert_eq!(
+                player.game_data_format,
+                has_codec_profile.then_some(GameDataEncoding::MessagePack),
+                "{case}: codec format for {}",
+                player.id
+            );
+        }
+        for spectator in baseline_spectators(&baseline) {
+            let live_arriving = matches!(arrival, Arrival::Spectate) && spectator.id == arriving_id;
+            let has_spectator_profile = version == 3 && live_arriving;
+            assert_eq!(
+                spectator.game_data_codecs,
+                has_spectator_profile.then(GameDataCodecSet::all),
+                "{case}: spectator codec ids for {}",
+                spectator.id
+            );
+            assert_eq!(
+                spectator.game_data_format,
+                has_spectator_profile.then_some(GameDataEncoding::MessagePack),
+                "{case}: spectator codec format for {}",
+                spectator.id
+            );
+            assert_eq!(
+                spectator.sender_index.is_some(),
+                has_spectator_profile,
+                "{case}: spectator index for {}",
+                spectator.id
+            );
+        }
+
         let listed = players
             .iter()
             .find(|player| player.id == closing)
             .unwrap_or_else(|| panic!("{case}: the baseline omits a seated player: {players:?}"));
         assert_eq!(listed.epoch.is_some(), version == 3, "{case}");
+        let closing_epoch = listed.epoch;
         assert!(
             drain_queued_messages(&mut host_rx).iter().any(|message| {
                 matches!(
@@ -21430,7 +21710,10 @@ async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
         };
         assert_eq!(*departed, closing, "{case}");
         if version == 3 {
-            assert_eq!(*epoch, listed.epoch, "{case}: the baseline names the epoch");
+            assert_eq!(
+                *epoch, closing_epoch,
+                "{case}: the baseline names the epoch"
+            );
         }
     }
 }

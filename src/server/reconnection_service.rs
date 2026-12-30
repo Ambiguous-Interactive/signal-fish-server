@@ -1840,17 +1840,10 @@ impl EnhancedGameServer {
         // atomic registration builder below. An earlier DB snapshot cannot tell
         // whether a concurrent join is already routed or is still waiting to
         // publish PlayerJoined after this baseline.
-        let recipient_is_v3 = self.connection_manager.supports_v3(reconnect_player_id);
-        let recipient_is_compact = recipient_is_v3
-            && self
-                .connection_manager
-                .supports_compact_game_data(reconnect_player_id);
-        // A codec recipient reads each member's codec profile (#2057).
-        let recipient_reads_codecs = recipient_is_compact
-            && !self
-                .connection_manager
-                .game_data_codecs(reconnect_player_id)
-                .is_empty();
+        let recipient = super::room_snapshot::RoomSnapshotRecipient::for_connection(
+            &self.connection_manager,
+            reconnect_player_id,
+        );
         let response_room_id = *room_id;
         let response_player_id = *reconnect_player_id;
         let reconnection_manager_for_baseline = Arc::clone(reconnection_manager);
@@ -1894,7 +1887,7 @@ impl EnhancedGameServer {
                                 })?
                                 .ok_or_else(|| anyhow::anyhow!("reconnect room disappeared"))?,
                         );
-                        let mut response_players = server
+                        let response_players = server
                             .database
                             .get_room_players(&response_room_id)
                             .await
@@ -1903,11 +1896,12 @@ impl EnhancedGameServer {
                                     "failed to fetch reconnect baseline players: {error}"
                                 )
                             })?;
-                        response_players
-                            .retain(|player| seated_player_ids.binary_search(&player.id).is_ok());
-                        if !response_players
-                            .iter()
-                            .any(|player| player.id == response_player_id)
+                        if seated_player_ids
+                            .binary_search(&response_player_id)
+                            .is_err()
+                            || !response_players
+                                .iter()
+                                .any(|player| player.id == response_player_id)
                         {
                             return Err(anyhow::anyhow!(
                                 "restored player missing from reconnect baseline"
@@ -1918,13 +1912,12 @@ impl EnhancedGameServer {
                             server.room_coordinator.as_ref(),
                         )
                         .await;
-                        super::ready_state::apply_snapshot_readiness(
-                            &mut response_players,
-                            &ready_players,
+                        let roster = super::room_snapshot::project_room_roster(
+                            response_players,
+                            current_room.get_spectators(),
+                            ready_players,
+                            &seated_player_ids,
                         );
-                        for player in &mut response_players {
-                            player.clear_connection_fields();
-                        }
 
                         recovery_for_baseline
                             .lock()
@@ -1939,7 +1932,8 @@ impl EnhancedGameServer {
                                 });
                             let snapshot = ReconnectPublicationSnapshot {
                                 room: Arc::clone(&current_room),
-                                session_players: response_players
+                                session_players: roster
+                                    .current_players
                                     .iter()
                                     .map(|player| {
                                         crate::database::SessionPlayer::for_transport(
@@ -1948,7 +1942,8 @@ impl EnhancedGameServer {
                                         )
                                     })
                                     .collect(),
-                                actor: response_players
+                                actor: roster
+                                    .current_players
                                     .iter()
                                     .find(|player| player.id == response_player_id)
                                     .cloned(),
@@ -1970,39 +1965,31 @@ impl EnhancedGameServer {
                         // both the snapshot epoch and watermark, so concurrent
                         // leave/unregister can only filter a player, never create
                         // an epoch-less or incomplete v3 baseline.
-                        let sender_watermarks = if recipient_is_v3 {
+                        let roster = super::room_snapshot::project_room_recipient(
+                            &server.connection_manager,
+                            &response_room_id,
+                            roster,
+                            &recipient,
+                        );
+                        let sender_watermarks = if recipient.is_v3 {
                             // Keep the owned roster allocation while removing
                             // unrouted members. Each retained player's fields
                             // and watermark share the same stamp read (#1454).
-                            let mut watermarks = Vec::with_capacity(response_players.len());
-                            response_players.retain_mut(|player| {
-                                let Some(stamp) = server
-                                    .connection_manager
-                                    .current_relay_stamp_in_room(&player.id, &response_room_id)
-                                else {
-                                    return false;
+                            let mut watermarks = Vec::with_capacity(roster.current_players.len());
+                            for player in &roster.current_players {
+                                let (Some(epoch), Some(seq)) = (player.epoch, player.seq) else {
+                                    continue;
                                 };
-                                player.epoch = Some(stamp.epoch);
-                                player.seq = Some(stamp.seq);
-                                player.sender_index =
-                                    recipient_is_compact.then_some(stamp.sender_index);
                                 watermarks.push(SenderWatermark {
                                     player_id: player.id,
-                                    epoch: stamp.epoch,
-                                    seq: stamp.seq,
+                                    epoch,
+                                    seq,
                                 });
-                                true
-                            });
+                            }
                             watermarks
                         } else {
                             Vec::new()
                         };
-                        let mut response_ready_players = ready_players;
-                        response_ready_players.retain(|player_id| {
-                            response_players
-                                .iter()
-                                .any(|player| player.id == *player_id)
-                        });
                         // Never replay the reconnecting player's OWN membership
                         // deltas back to it: on reconnect it is being RESTORED
                         // (its presence is in the `Reconnected` snapshot and
@@ -2056,7 +2043,7 @@ impl EnhancedGameServer {
                         // The v3-only `spectator_count` on the spectator
                         // fan-outs is stripped the same way so the frozen v2
                         // bytes stay count-free (issue #525).
-                        if !recipient_is_v3 {
+                        if !recipient.is_v3 {
                             for event in &mut missed_events.events {
                                 match event {
                                     ServerMessage::PlayerJoined { player } => {
@@ -2092,7 +2079,7 @@ impl EnhancedGameServer {
                         // the v2 wire). `Unavailable` wins over `Truncated`: a
                         // zero-capacity ring evicts everything, but the honest
                         // contract is "replay is off, resync".
-                        let replay = if recipient_is_v3 {
+                        let replay = if recipient.is_v3 {
                             Some(
                                 if reconnection_manager_for_baseline.event_buffer_size() == 0 {
                                     ReplayStatus::Unavailable
@@ -2106,52 +2093,28 @@ impl EnhancedGameServer {
                             None
                         };
                         let missed_events = missed_events.events;
-                        let mut current_spectators = current_room.get_spectators();
-                        if recipient_reads_codecs {
-                            server.connection_manager.fill_snapshot_codec_profiles(
-                                &mut response_players,
-                                &mut current_spectators,
-                                &response_room_id,
-                            );
-                        }
-                        let baseline = (ServerMessage::Reconnected(Box::new(ReconnectedPayload {
-                            room_id: response_room_id,
-                            room_code: current_room.code.clone(),
-                            player_id: response_player_id,
-                            game_name: current_room.game_name.clone(),
-                            max_players: current_room.max_players,
-                            supports_authority: current_room.supports_authority,
-                            current_players: response_players,
-                            is_authority: current_room.authority_player == Some(response_player_id),
-                            lobby_state: current_room.lobby_state.clone(),
-                            ready_players: response_ready_players,
-                            relay_type: current_room.relay_type.clone(),
-                            current_spectators,
-                            // v3 ICE pre-gather (deferred refinement): empty —
-                            // and skipped on the wire — unless this reconnector passes
-                            // the pre-gather gate (its original credentials may have
-                            // expired while it was away), so v2 bytes are untouched. A
-                            // reconnect into a Finalized room gets fresh ICE from the
-                            // late-join SessionPlan below instead (never both).
-                            ice_servers: server
-                                .pregather_ice_servers(&current_room, &response_player_id),
-                            missed_events,
-                            replay,
-                            sender_watermarks,
-                            // Rotate: the token just used was consumed with the
-                            // completed claim; the restored player gets a fresh one
-                            // for its NEXT unexpected disconnect (v3+ only).
-                            reconnection_token: server
-                                .pre_issue_reconnection_token_for(
-                                    &response_player_id,
-                                    response_room_id,
-                                )
-                                .await,
-                        })))
-                        .correlate_room_operation(operation_id);
+                        let ice_servers =
+                            server.pregather_ice_servers(&current_room, &response_player_id);
+                        // Rotate: the token just used was consumed with the
+                        // completed claim; the restored player gets a fresh one
+                        // for its NEXT unexpected disconnect (v3+ only).
+                        let reconnection_token = server
+                            .pre_issue_reconnection_token_for(&response_player_id, response_room_id)
+                            .await;
+                        let baseline = roster
+                            .into_reconnected(
+                                &current_room,
+                                response_player_id,
+                                ice_servers,
+                                missed_events,
+                                replay,
+                                sender_watermarks,
+                                reconnection_token,
+                            )
+                            .correlate_room_operation(operation_id);
                         Ok(Arc::new(bound_reconnect_baseline(
                             baseline,
-                            recipient_is_v3,
+                            recipient.is_v3,
                             server.config().max_outbound_message_size,
                         )?))
                     })

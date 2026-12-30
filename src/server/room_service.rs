@@ -11,7 +11,7 @@ use crate::database::{CreateRoomError, PendingRoomCreation};
 use crate::distributed::{LeaseRenewalGuard, LockHandle};
 use crate::protocol::validation;
 use crate::protocol::{
-    ErrorCode, LobbyState, PlayerId, PlayerInfo, RelayTransport, Room, RoomId, RoomJoinedPayload,
+    ErrorCode, LobbyState, PlayerId, PlayerInfo, RelayTransport, Room, RoomId,
     RoomPasswordCredential, ServerMessage,
 };
 use futures_util::FutureExt;
@@ -925,17 +925,10 @@ impl EnhancedGameServer {
                     super::OwnedRoomOperationPanicPoint::JoinAfterAdmission,
                 );
 
-                let recipient_is_v3 = self.connection_manager.supports_v3(player_id);
-                let recipient_is_compact = recipient_is_v3
-                    && self
-                        .connection_manager
-                        .supports_compact_game_data(player_id);
-                // A codec recipient reads each member's codec profile (#2057).
-                let recipient_reads_codecs = recipient_is_compact
-                    && !self
-                        .connection_manager
-                        .game_data_codecs(player_id)
-                        .is_empty();
+                let recipient = super::room_snapshot::RoomSnapshotRecipient::for_connection(
+                    &self.connection_manager,
+                    player_id,
+                );
                 let server = Arc::clone(&self);
                 let response_player_id = *player_id;
                 let response_room_id = room.id;
@@ -974,7 +967,7 @@ impl EnhancedGameServer {
                                             anyhow::anyhow!("joined room disappeared")
                                         })?,
                                 );
-                                let mut current_players = server
+                                let current_players = server
                                     .database
                                     .get_room_players(&response_room_id)
                                     .await
@@ -983,60 +976,34 @@ impl EnhancedGameServer {
                                             "failed to fetch joined player baseline: {error}"
                                         )
                                     })?;
-                                current_players.retain(|player| {
-                                    seated_player_ids.binary_search(&player.id).is_ok()
-                                });
-                                if !current_players
-                                    .iter()
-                                    .any(|player| player.id == response_player_id)
+                                if seated_player_ids
+                                    .binary_search(&response_player_id)
+                                    .is_err()
+                                    || !current_players
+                                        .iter()
+                                        .any(|player| player.id == response_player_id)
                                 {
                                     return Err(anyhow::anyhow!(
                                         "joiner missing from routed room baseline"
                                     ));
                                 }
 
-                                let mut ready_players = super::ready_state::snapshot_ready_players(
+                                let ready_players = super::ready_state::snapshot_ready_players(
                                     &current_room,
                                     server.room_coordinator.as_ref(),
                                 )
                                 .await;
-                                super::ready_state::apply_snapshot_readiness(
-                                    &mut current_players,
-                                    &ready_players,
+                                let snapshot = super::room_snapshot::project_room_recipient(
+                                    &server.connection_manager,
+                                    &response_room_id,
+                                    super::room_snapshot::project_room_roster(
+                                        current_players,
+                                        current_room.get_spectators(),
+                                        ready_players,
+                                        &seated_player_ids,
+                                    ),
+                                    &recipient,
                                 );
-                                for player in &mut current_players {
-                                    player.clear_connection_fields();
-                                }
-                                if recipient_is_v3 {
-                                    current_players.retain_mut(|player| {
-                                        let Some(stamp) =
-                                            server.connection_manager.current_relay_stamp_in_room(
-                                                &player.id,
-                                                &response_room_id,
-                                            )
-                                        else {
-                                            return false;
-                                        };
-                                        player.epoch = Some(stamp.epoch);
-                                        player.seq = Some(stamp.seq);
-                                        player.sender_index =
-                                            recipient_is_compact.then_some(stamp.sender_index);
-                                        true
-                                    });
-                                }
-                                ready_players.retain(|ready_player_id| {
-                                    current_players
-                                        .iter()
-                                        .any(|player| player.id == *ready_player_id)
-                                });
-                                let mut current_spectators = current_room.get_spectators();
-                                if recipient_reads_codecs {
-                                    server.connection_manager.fill_snapshot_codec_profiles(
-                                        &mut current_players,
-                                        &mut current_spectators,
-                                        &response_room_id,
-                                    );
-                                }
                                 panic_recovery_in_builder
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1052,33 +1019,23 @@ impl EnhancedGameServer {
                                     server.database.publish_room(&response_room_id).await?;
                                 }
 
+                                let ice_servers = server
+                                    .pregather_ice_servers(&current_room, &response_player_id);
+                                let reconnection_token = server
+                                    .pre_issue_reconnection_token_for(
+                                        &response_player_id,
+                                        current_room.id,
+                                    )
+                                    .await;
                                 Ok(Arc::new(
-                                    (ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
-                                        room_id: current_room.id,
-                                        room_code: current_room.code.clone(),
-                                        player_id: response_player_id,
-                                        game_name: current_room.game_name.clone(),
-                                        max_players: current_room.max_players,
-                                        supports_authority: current_room.supports_authority,
-                                        current_players,
-                                        is_authority: current_room.authority_player
-                                            == Some(response_player_id),
-                                        lobby_state: current_room.lobby_state.clone(),
-                                        ready_players,
-                                        relay_type: current_room.relay_type.clone(),
-                                        current_spectators,
-                                        ice_servers: server.pregather_ice_servers(
+                                    snapshot
+                                        .into_room_joined(
                                             &current_room,
-                                            &response_player_id,
-                                        ),
-                                        reconnection_token: server
-                                            .pre_issue_reconnection_token_for(
-                                                &response_player_id,
-                                                current_room.id,
-                                            )
-                                            .await,
-                                    })))
-                                    .correlate_room_operation(operation_id),
+                                            response_player_id,
+                                            ice_servers,
+                                            reconnection_token,
+                                        )
+                                        .correlate_room_operation(operation_id),
                                 ))
                             })
                         }),
