@@ -97,35 +97,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- With timer batching off (the default), the live WebSocket writer yields once to the runtime before it drains its queue while the connection has
-  recently coalesced (a write with more than one frame in its last 16 writes), so frames that a runnable fan-out queues join the same flush. Under load,
-  writes stay coalesced instead of falling to about one frame per write. A connection whose writes carry one frame does not yield (#2009).
+- With timer batching off (default), the WebSocket writer yields when recently coalesced so fan-out frames share the flush; connections that stay single-frame never yield (#2009).
 
 ## [0.16.1] - 2026-12-12
 
 ### Added
 
-- `security.security_headers`, off by default, adds the five security headers that the origin nginx sets (`X-Content-Type-Options`, `X-Frame-Options`,
-  `Referrer-Policy`, `Content-Security-Policy: frame-ancestors 'none'` and `Permissions-Policy`) to every HTTP response of the main listener, the
-  WebSocket upgrade and the origin gate's refusals included (#1994).
-- `security.origin_gate`, an optional origin-header gate, off by default. When it is on, every HTTP request on the main listener, the WebSocket upgrade included, gets 403
-  unless the gate header (`x-signal-fish-origin` by default) carries the current or the previous secret. This lets a server behind a CDN such as CloudFront refuse direct
-  requests without a reverse proxy. `exempt_loopback` admits local health probes, also on a dual-stack listener. Startup fails when a secret is missing or has anything but visible
-  ASCII and inner spaces. `--print-config` redacts both secrets (#1975).
-- With built-in TLS, `SIGHUP` to the server process now also reads the certificate, the key and the client CA bundle again, so a renewed certificate needs
-  no restart. New handshakes get the new certificate, and open connections stay up. A failed reload keeps the running certificate and logs an error (#1975).
-- `security.origin_gate.allowed_paths`, an optional list of exact paths. With it, a request that passes the origin gate may reach only those paths; any other path
-  gets 404, as a proxy that routes only some locations does. Empty, the default, allows every path. Exempt loopback peers reach every path. Startup
-  refuses an entry that is not an RFC 3986 request path, such as one with a query, a backslash or a broken `%XX` escape (#1975).
-- The WebSocket upgrade log lines (accepted, rejected, and failed after the 101 response) now carry `probe_attempt_id` when the request has one valid
-  `x-signal-fish-probe-attempt-id` header: 1 to 64 ASCII letters, digits or hyphens. Other values are not logged. This joins an upgrade probe failure to
-  the server log without a reverse proxy (#1994).
-- `security.origin_gate.client_ip_source` (`cloudfront-viewer-address` or `x-forwarded-for`) takes the client address from that header on a request
-  that carries the gate secret, so the per-IP connection limit, the app rate budgets and the logs count each client behind a CDN, not the CDN edge.
-  Startup fails when it is set and the gate is off (#1993).
-- The deployment guide has a recipe for running behind a CDN without a reverse proxy: built-in TLS with `SIGHUP` reload, the origin gate, the route
-  allowlist, the client address header and the security headers, the CDN viewer, origin, cache and header settings, a
-  check that the viewer address header arrives, and the limits that remain (#1975).
+- `security.security_headers`, off by default, adds the five origin nginx headers to every main-listener response, WebSocket upgrade, and origin gate refusal (#1994).
+- `security.origin_gate` (default off) returns 403 unless the gate header (default `x-signal-fish-origin`) has the current or previous secret; `exempt_loopback` skips it (#1975).
+- With built-in TLS, `SIGHUP` reloads the certificate, key and client CA bundle for new handshakes without restart; a failed reload keeps the certificate and logs an error (#1975).
+- `security.origin_gate.allowed_paths` limits gated requests to exact RFC 3986 paths or returns 404, refuses invalid entries, and lets exempt loopback reach all paths (#1975).
+- WebSocket upgrade logs now include `probe_attempt_id` from a valid `x-signal-fish-probe-attempt-id` header (1 to 64 ASCII letters, digits, or hyphens) (#1994).
+- `security.origin_gate.client_ip_source` (`cloudfront-viewer-address` or `x-forwarded-for`) reads the client address from gated requests and requires the gate (#1993).
+- The deployment guide adds a CDN recipe without a reverse proxy for TLS, `SIGHUP` reload, origin gate, route allowlist, client address and security headers, and limits (#1975).
 
 ## [0.16.0] - 2026-12-12
 
