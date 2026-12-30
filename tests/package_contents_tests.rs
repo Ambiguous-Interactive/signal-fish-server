@@ -161,16 +161,35 @@ fn meta_requires_test(meta: &Meta) -> bool {
     }
 }
 
+fn path_is_test(path: &syn::Path) -> bool {
+    path.is_ident("test")
+        || (path.segments.len() > 1
+            && path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "test"))
+}
+
+fn meta_is_test_attr(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path_is_test(path),
+        Meta::NameValue(name_value) => path_is_test(&name_value.path),
+        Meta::List(list) => {
+            if list.path.is_ident("cfg_attr") {
+                let Ok(items) =
+                    Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+                else {
+                    return false;
+                };
+                return items.iter().skip(1).any(meta_is_test_attr);
+            }
+            path_is_test(&list.path)
+        }
+    }
+}
+
 fn attrs_have_test(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("test")
-            || (attr.path().segments.len() > 1
-                && attr
-                    .path()
-                    .segments
-                    .last()
-                    .is_some_and(|segment| segment.ident == "test"))
-    })
+    attrs.iter().any(|attr| meta_is_test_attr(&attr.meta))
 }
 
 fn item_has_direct_test(item: &Item) -> bool {
@@ -272,6 +291,21 @@ fn inline_test_module_detector_flags_added_module_and_clears_after_removal() {
             "direct-test-module",
             "mod embedded {\n    #[test]\n    fn ready() {}\n}\n",
             vec!["embedded".to_owned()],
+        ),
+        (
+            "cfg-attr-test-module",
+            "mod tests {\n    #[cfg_attr(test, test)]\n    fn added_test() {}\n}\n",
+            vec!["tests".to_owned()],
+        ),
+        (
+            "cfg-attr-nested-test-module",
+            "mod support {\n    #[cfg_attr(test, tokio::test)]\n    async fn added_test() {}\n}\n",
+            vec!["support".to_owned()],
+        ),
+        (
+            "cfg-attr-non-test-module",
+            "mod support {\n    #[cfg_attr(test, allow(dead_code))]\n    fn helper() {}\n}\n",
+            Vec::new(),
         ),
         (
             "cfg-any-test-module",
