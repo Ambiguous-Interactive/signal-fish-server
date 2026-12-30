@@ -255,36 +255,160 @@ fn default_module_child_candidates(file: &Path, module_name: &str) -> [PathBuf; 
     ]
 }
 
-fn module_path_override(module: &syn::ItemMod) -> Result<Option<String>, String> {
-    let mut override_path = None;
-    for attribute in &module.attrs {
-        if !attribute.path().is_ident("path") {
-            continue;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModulePathOverride {
+    path: String,
+    always_applies: bool,
+}
+
+fn cfg_list_items(list: &syn::MetaList) -> Option<Vec<Meta>> {
+    Punctuated::<Meta, Token![,]>::parse_terminated
+        .parse2(list.tokens.clone())
+        .ok()
+        .map(|items| items.into_iter().collect())
+}
+
+fn cfg_meta_truth_values(meta: &Meta, test: bool) -> (bool, bool) {
+    match meta {
+        Meta::Path(path) if path.is_ident("test") => (!test, test),
+        Meta::List(list) if list.path.is_ident("not") => cfg_list_items(list)
+            .and_then(|items| match items.as_slice() {
+                [item] => Some(cfg_meta_truth_values(item, test)),
+                _ => None,
+            })
+            .map_or((true, true), |(may_be_false, may_be_true)| {
+                (may_be_true, may_be_false)
+            }),
+        Meta::List(list) if list.path.is_ident("all") => {
+            cfg_list_items(list).map_or((true, true), |items| {
+                let values = items
+                    .iter()
+                    .map(|item| cfg_meta_truth_values(item, test))
+                    .collect::<Vec<_>>();
+                (
+                    values.iter().any(|(may_be_false, _)| *may_be_false),
+                    values.iter().all(|(_, may_be_true)| *may_be_true),
+                )
+            })
         }
-        let Meta::NameValue(name_value) = &attribute.meta else {
-            return Err(format!(
-                "module `{}` has a non-string `path` attribute",
-                module.ident
-            ));
-        };
-        let syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(path),
-            ..
-        }) = &name_value.value
-        else {
-            return Err(format!(
-                "module `{}` has a non-literal `path` attribute",
-                module.ident
-            ));
-        };
-        if override_path.replace(path.value()).is_some() {
-            return Err(format!(
-                "module `{}` has more than one `path` attribute",
-                module.ident
-            ));
+        Meta::List(list) if list.path.is_ident("any") => {
+            cfg_list_items(list).map_or((true, true), |items| {
+                let values = items
+                    .iter()
+                    .map(|item| cfg_meta_truth_values(item, test))
+                    .collect::<Vec<_>>();
+                (
+                    values.iter().all(|(may_be_false, _)| *may_be_false),
+                    values.iter().any(|(_, may_be_true)| *may_be_true),
+                )
+            })
         }
+        _ => (true, true),
     }
-    Ok(override_path)
+}
+
+fn collect_path_overrides(
+    meta: &Meta,
+    test_context: bool,
+    enclosing_always_applies: bool,
+    overrides: &mut Vec<ModulePathOverride>,
+) -> Result<(), String> {
+    if let Meta::NameValue(name_value) = meta {
+        if name_value.path.is_ident("path") {
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(path),
+                ..
+            }) = &name_value.value
+            else {
+                return Err("`path` attribute must be a string literal".to_owned());
+            };
+            overrides.push(ModulePathOverride {
+                path: path.value(),
+                always_applies: enclosing_always_applies,
+            });
+        }
+        return Ok(());
+    }
+    let Meta::List(list) = meta else {
+        return Ok(());
+    };
+    if !list.path.is_ident("cfg_attr") {
+        return Ok(());
+    }
+    let items = cfg_list_items(list).ok_or_else(|| "malformed `cfg_attr` attribute".to_owned())?;
+    let Some((condition, nested_attrs)) = items.split_first() else {
+        return Err("`cfg_attr` attribute requires a condition".to_owned());
+    };
+    let (may_be_false, may_be_true) = cfg_meta_truth_values(condition, test_context);
+    if !may_be_true {
+        return Ok(());
+    }
+    for nested in nested_attrs {
+        collect_path_overrides(
+            nested,
+            test_context,
+            enclosing_always_applies && !may_be_false,
+            overrides,
+        )?;
+    }
+    Ok(())
+}
+
+fn module_path_overrides(module: &syn::ItemMod) -> Result<Vec<ModulePathOverride>, String> {
+    let mut overrides = Vec::new();
+    for attribute in &module.attrs {
+        collect_path_overrides(&attribute.meta, true, true, &mut overrides)
+            .map_err(|error| format!("module `{}`: {error}", module.ident))?;
+    }
+    overrides.sort();
+    overrides.dedup();
+    Ok(overrides)
+}
+
+fn out_of_line_module_candidates(
+    file: &Path,
+    module: &syn::ItemMod,
+    overrides: &[ModulePathOverride],
+) -> Vec<String> {
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    let mut candidates = overrides
+        .iter()
+        .map(|override_path| normalize_repository_path(&parent.join(&override_path.path)))
+        .collect::<Vec<_>>();
+    if !overrides
+        .iter()
+        .any(|override_path| override_path.always_applies)
+    {
+        candidates.extend(
+            default_module_child_candidates(file, &module.ident.to_string())
+                .iter()
+                .map(|candidate| normalize_repository_path(candidate)),
+        );
+    }
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+fn inline_module_virtual_files(
+    file: &Path,
+    module: &syn::ItemMod,
+    overrides: &[ModulePathOverride],
+) -> Vec<PathBuf> {
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    let mut files = overrides
+        .iter()
+        .map(|override_path| parent.join(&override_path.path).join("mod.rs"))
+        .collect::<Vec<_>>();
+    if !overrides
+        .iter()
+        .any(|override_path| override_path.always_applies)
+    {
+        files.push(default_module_child_candidates(file, &module.ident.to_string())[1].clone());
+    }
+    files.sort();
+    files.dedup();
+    files
 }
 
 fn normalize_repository_path(path: &Path) -> String {
@@ -323,39 +447,26 @@ fn collect_out_of_line_test_modules(
             continue;
         };
         let test_only = inherited_test_only || module.attrs.iter().any(attribute_is_test_only_cfg);
-        let path_override = module_path_override(module)
-            .unwrap_or_else(|error| panic!("{declaring_file}: {error}"));
         if let Some((_, inner)) = &module.content {
-            let nested_virtual = match path_override {
-                Some(path) => {
-                    let parent = virtual_file.parent().unwrap_or_else(|| Path::new(""));
-                    parent.join(path).join("mod.rs")
-                }
-                None => default_module_child_candidates(virtual_file, &module.ident.to_string())[1]
-                    .clone(),
-            };
-            collect_out_of_line_test_modules(
-                inner,
-                declaring_file,
-                &nested_virtual,
-                test_only,
-                found,
-            );
+            let overrides = module_path_overrides(module)
+                .unwrap_or_else(|error| panic!("{declaring_file}: {error}"));
+            for nested_virtual in inline_module_virtual_files(virtual_file, module, &overrides) {
+                collect_out_of_line_test_modules(
+                    inner,
+                    declaring_file,
+                    &nested_virtual,
+                    test_only,
+                    found,
+                );
+            }
             continue;
         }
         if !test_only {
             continue;
         }
-        let candidates = match path_override {
-            Some(path) => {
-                let parent = virtual_file.parent().unwrap_or_else(|| Path::new(""));
-                vec![normalize_repository_path(&parent.join(path))]
-            }
-            None => default_module_child_candidates(virtual_file, &module.ident.to_string())
-                .iter()
-                .map(|candidate| normalize_repository_path(candidate))
-                .collect(),
-        };
+        let overrides = module_path_overrides(module)
+            .unwrap_or_else(|error| panic!("{declaring_file}: {error}"));
+        let candidates = out_of_line_module_candidates(virtual_file, module, &overrides);
         found.push(OutOfLineTestModuleDeclaration {
             declaring_file: declaring_file.to_owned(),
             candidates,
@@ -628,6 +739,14 @@ mod tests;
             candidates: vec!["src/example_checks.rs".to_owned()],
         }]
     );
+    let cfg_attr_source = source.replace(
+        "#[path = \"example_checks.rs\"]",
+        "#[cfg_attr(test, path = \"example_checks.rs\")]",
+    );
+    assert_eq!(
+        out_of_line_test_module_declarations_in_source("src/feature.rs", &cfg_attr_source),
+        declarations
+    );
     let resolved = vec![(
         "src/feature.rs".to_owned(),
         "src/example_checks.rs".to_owned(),
@@ -651,6 +770,28 @@ fn out_of_line_test_module_resolution_handles_paths_and_default_children() {
             "src/feature.rs",
             "#[cfg(test)]\n#[path = \"example_checks.rs\"]\nmod tests;\n",
             vec!["src/example_checks.rs"],
+        ),
+        (
+            "cfg-attr test path override",
+            "src/feature.rs",
+            "#[cfg(test)]\n#[cfg_attr(test, path = \"custom_checks.rs\")]\nmod checks;\n",
+            vec!["src/custom_checks.rs"],
+        ),
+        (
+            "cfg-attr conditional path keeps default",
+            "src/feature.rs",
+            "#[cfg(test)]\n#[cfg_attr(feature = \"tls\", path = \"custom_checks.rs\")]\nmod checks;\n",
+            vec![
+                "src/custom_checks.rs",
+                "src/feature/checks.rs",
+                "src/feature/checks/mod.rs",
+            ],
+        ),
+        (
+            "cfg-attr not test path ignored",
+            "src/feature.rs",
+            "#[cfg(test)]\n#[cfg_attr(not(test), path = \"custom_checks.rs\")]\nmod checks;\n",
+            vec!["src/feature/checks.rs", "src/feature/checks/mod.rs"],
         ),
         (
             "default sibling directory",
