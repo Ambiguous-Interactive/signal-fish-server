@@ -80,7 +80,8 @@ test modules at zero and fails when one is added. `Cargo.toml`, `build.rs`, and
 `tests/package_contents_tests.rs` must list every repository-only test module.
 The package guard also resolves every test-gated out-of-line `mod` declaration
 in shipped `src/` files, including `#[path]` and default child paths, so a
-custom file name must be listed and excluded too.
+custom file name must be listed in `REPOSITORY_ONLY_TEST_MODULES`; the
+repository ownership check requires the matching Cargo include exclusion.
 
 ## Zero-Flakiness Policy (zero tolerance)
 

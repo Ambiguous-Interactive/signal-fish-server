@@ -418,131 +418,19 @@ fn resolved_shipped_out_of_line_test_module_declarations() -> Vec<(String, Strin
     resolved
 }
 
-fn next_non_whitespace_or_comment(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-) -> Option<char> {
-    loop {
-        let character = chars.next()?;
-        if character == '#' {
-            for skipped in chars.by_ref() {
-                if skipped == '\n' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if character.is_whitespace() {
-            continue;
-        }
-        return Some(character);
-    }
-}
-
-fn parse_toml_basic_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut value = String::new();
-    while let Some(character) = chars.next() {
-        match character {
-            '"' => return value,
-            '\\' => match chars
-                .next()
-                .expect("TOML escape must have a following byte")
-            {
-                '"' => value.push('"'),
-                '\\' => value.push('\\'),
-                'n' => value.push('\n'),
-                'r' => value.push('\r'),
-                't' => value.push('\t'),
-                escaped => panic!("unsupported TOML basic-string escape `\\{escaped}`"),
-            },
-            other => value.push(other),
-        }
-    }
-    panic!("unterminated TOML basic string");
-}
-
-fn parse_toml_string_array(text: &str) -> Vec<String> {
-    let mut chars = text.chars().peekable();
-    let first = next_non_whitespace_or_comment(&mut chars).expect("TOML array must start");
-    assert_eq!(first, '[', "expected a TOML array, found `{first}`");
-    let mut entries = Vec::new();
-    loop {
-        let token = next_non_whitespace_or_comment(&mut chars).expect("unterminated TOML array");
-        match token {
-            ']' => return entries,
-            ',' => {}
-            '"' => entries.push(parse_toml_basic_string(&mut chars)),
-            other => panic!("unexpected TOML array token `{other}`"),
-        }
-    }
-}
-
-fn cargo_package_include_entries(manifest: &str) -> Vec<String> {
-    let mut in_package = false;
-    let mut package_text = String::new();
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_package = trimmed == "[package]";
-            continue;
-        }
-        if in_package {
-            package_text.push_str(line);
-            package_text.push('\n');
-        }
-    }
-
-    for (index, _) in package_text.match_indices("include") {
-        let line_start = package_text[..index]
-            .rfind('\n')
-            .map_or(0, |position| position + 1);
-        if !package_text[line_start..index].trim().is_empty() {
-            continue;
-        }
-        let after_key = package_text[index + "include".len()..].trim_start();
-        let Some(after_equals) = after_key.strip_prefix('=') else {
-            continue;
-        };
-        return parse_toml_string_array(after_equals);
-    }
-    panic!("Cargo.toml [package] must define an include array");
-}
-
-fn cargo_package_include_exclusions(manifest: &str) -> BTreeSet<String> {
-    cargo_package_include_entries(manifest)
-        .into_iter()
-        .filter_map(|entry| entry.strip_prefix("!/").map(str::to_owned))
-        .collect()
-}
-
 fn repository_only_test_module_violations(
     declarations: &[(String, String)],
     repository_only: &BTreeSet<String>,
-    cargo_exclusions: &BTreeSet<String>,
 ) -> Vec<String> {
-    let mut violations = BTreeSet::new();
-    for (declaring_file, target) in declarations {
-        if !repository_only.contains(target) {
-            violations.insert(format!(
+    declarations
+        .iter()
+        .filter(|(_, target)| !repository_only.contains(target))
+        .map(|(declaring_file, target)| {
+            format!(
                 "{declaring_file} declares test-gated out-of-line module `{target}`, which is missing from REPOSITORY_ONLY_TEST_MODULES"
-            ));
-        }
-        if !cargo_exclusions.contains(target) {
-            violations.insert(format!(
-                "{declaring_file} declares test-gated out-of-line module `{target}`, which is missing from the Cargo.toml package include exclusions"
-            ));
-        }
-    }
-    for path in repository_only.difference(cargo_exclusions) {
-        violations.insert(format!(
-            "REPOSITORY_ONLY_TEST_MODULES entry `{path}` is missing from the Cargo.toml package include exclusions"
-        ));
-    }
-    for path in cargo_exclusions.difference(repository_only) {
-        violations.insert(format!(
-            "Cargo.toml package include exclusion `!/{path}` is missing from REPOSITORY_ONLY_TEST_MODULES"
-        ));
-    }
-    violations.into_iter().collect()
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -702,7 +590,7 @@ fn repository_only_test_module_inventory_matches_tracked_test_modules() {
 }
 
 #[test]
-fn test_gated_out_of_line_modules_must_be_inventoried_and_excluded() {
+fn test_gated_out_of_line_modules_must_be_inventoried() {
     let declarations = resolved_shipped_out_of_line_test_module_declarations();
     assert!(
         !declarations.is_empty(),
@@ -712,11 +600,7 @@ fn test_gated_out_of_line_modules_must_be_inventoried_and_excluded() {
         .iter()
         .map(|path| (*path).to_owned())
         .collect::<BTreeSet<_>>();
-    let manifest = std::fs::read_to_string(repo_root().join("Cargo.toml"))
-        .expect("Cargo.toml must be readable");
-    let exclusions = cargo_package_include_exclusions(&manifest);
-    let violations =
-        repository_only_test_module_violations(&declarations, &inventoried, &exclusions);
+    let violations = repository_only_test_module_violations(&declarations, &inventoried);
 
     assert!(
         violations.is_empty(),
@@ -726,7 +610,7 @@ fn test_gated_out_of_line_modules_must_be_inventoried_and_excluded() {
 }
 
 #[test]
-fn test_gated_out_of_line_module_declaration_requires_inventory_and_exclusion() {
+fn test_gated_out_of_line_module_declaration_requires_inventory() {
     let source = r#"
 pub fn ready() -> bool {
     true
@@ -748,32 +632,15 @@ mod tests;
         "src/feature.rs".to_owned(),
         "src/example_checks.rs".to_owned(),
     )];
-    let empty = BTreeSet::new();
-    let missing_both = repository_only_test_module_violations(&resolved, &empty, &empty);
+    let missing = repository_only_test_module_violations(&resolved, &BTreeSet::new());
+    assert_eq!(missing.len(), 1, "{missing:#?}");
     assert!(
-        missing_both
-            .iter()
-            .any(|violation| violation.contains("missing from REPOSITORY_ONLY_TEST_MODULES")),
-        "{missing_both:#?}"
-    );
-    assert!(
-        missing_both.iter().any(|violation| violation
-            .contains("missing from the Cargo.toml package include exclusions")),
-        "{missing_both:#?}"
+        missing[0].contains("missing from REPOSITORY_ONLY_TEST_MODULES"),
+        "{missing:#?}"
     );
 
     let inventoried = BTreeSet::from(["src/example_checks.rs".to_owned()]);
-    let inventory_only = repository_only_test_module_violations(&resolved, &inventoried, &empty);
-    assert!(
-        inventory_only
-            .iter()
-            .any(|violation| violation.contains("src/feature.rs")
-                && violation.contains("missing from the Cargo.toml package include exclusions")),
-        "{inventory_only:#?}"
-    );
-
-    let excluded = BTreeSet::from(["src/example_checks.rs".to_owned()]);
-    assert!(repository_only_test_module_violations(&resolved, &inventoried, &excluded).is_empty());
+    assert!(repository_only_test_module_violations(&resolved, &inventoried).is_empty());
 }
 
 #[test]
@@ -846,29 +713,6 @@ fn out_of_line_test_module_resolution_handles_paths_and_default_children() {
             assert_eq!(actual, vec![expected], "resolver case `{name}`");
         }
     }
-}
-
-#[test]
-fn cargo_package_include_exclusions_parse_only_package_include_entries() {
-    let manifest = r#"[package]
-name = "fixture"
-include = [
-    "/src/**",
-    "!/src/example_checks.rs", # a comment
-    "/README.md",
-]
-
-[dependencies]
-include = ["!/src/not_package.rs"]
-"#;
-    assert_eq!(
-        cargo_package_include_entries(manifest),
-        vec!["/src/**", "!/src/example_checks.rs", "/README.md"]
-    );
-    assert_eq!(
-        cargo_package_include_exclusions(manifest),
-        BTreeSet::from(["src/example_checks.rs".to_owned()])
-    );
 }
 
 fn command_output(program: &str, args: &[&str]) -> Output {
