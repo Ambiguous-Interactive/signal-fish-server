@@ -1,21 +1,26 @@
 {
-  "base": "46db9592a9bd55c8629794df07f03b441d842dd1",
-  "reason": "Move the effective game-data payload cap fallback and clamp into one shared resolver used by the text lane, binary lane, and ProtocolInfo disclosure (#2248). Server runtime behavior is unchanged.",
+  "base": "e4f145b119828eeba789ded183269a7efb446091",
+  "reason": "Extract the shared MessagePack and JSON payload boundary decoders into protocol/binary.rs and use them from sending.rs and token_binding.rs. Server runtime behavior is unchanged.",
   "files": [
     {
-      "path": "src/config/security.rs",
-      "before": "79133f233b748bda534fab10afa1867836473904",
-      "after": "d16338a62fe86c5db4cd8bff0a850f8459b9b520"
+      "path": "src/protocol/binary.rs",
+      "before": "6755c58d5e4beabb65eab5adde318ccc3734a811",
+      "after": "a8795c6fd735c73a189f33ecacc1fd756f92d4d8"
     },
     {
-      "path": "src/protocol/types.rs",
-      "before": "4064eff2ceb121fd6b88d6981e01007cff7588e1",
-      "after": "7131f057d056bec5cadb00cd8e2647708c9177b3"
+      "path": "src/protocol/mod.rs",
+      "before": "d5b2293c7b0fa145bb010b73cb67c65a9c2ab623",
+      "after": "f21fb583ad47f532cc824e81e61d1f8d379ee8de"
     },
     {
-      "path": "src/server/game_data.rs",
-      "before": "8de3676a214b7625709e9c2729a51093d40bd385",
-      "after": "3b11f13c66efc7f253d5635e756158c92e84d444"
+      "path": "src/websocket/sending.rs",
+      "before": "360714d1433dc81e235b4ada86aa7ef116006247",
+      "after": "5bfe7fb81522c87b5556c8ac2090923867d423f3"
+    },
+    {
+      "path": "src/websocket/token_binding.rs",
+      "before": "0c577978e1111b6a34b4990f5910cc281531f9b3",
+      "after": "cf278724458bec982b54acd6452172e1694b79d2"
     }
   ]
 }

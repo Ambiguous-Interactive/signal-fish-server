@@ -1,8 +1,9 @@
-//! Strict decoding for the protocol-v3 binary game-data wire envelope.
+//! Strict decoding and bounded payload validation for binary protocol data.
 
 use rmp::decode::{read_bin_len, read_int, read_map_len, read_str_from_slice};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 
+use super::relay_value::RelayValue;
 use super::{GameDataEncoding, PlayerId};
 
 /// The mandatory metadata carried by every protocol-v3 binary game-data frame.
@@ -386,6 +387,103 @@ pub(crate) fn msgpack_scan(payload: &[u8], limit: usize) -> MessagePackScan {
 /// so the caller never reports a shallower error than the decoder would.
 pub fn msgpack_depth_within(payload: &[u8], limit: usize) -> bool {
     msgpack_scan(payload, limit).within_depth
+}
+
+/// A refused MessagePack payload before or during bounded decode.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MessagePackPayloadError {
+    #[error("MessagePack nesting exceeds the {max_depth}-level decode limit")]
+    NestingTooDeep { max_depth: usize },
+    #[error("MessagePack payload has trailing bytes after the first value")]
+    TrailingBytes,
+    #[error(transparent)]
+    Decode(#[from] rmp_serde::decode::Error),
+}
+
+/// Decode exactly one MessagePack value within the container depth limit.
+///
+/// `max_depth` must not exceed [`MSGPACK_MAX_NESTING_DEPTH`], the scanner's
+/// fixed stack capacity.
+pub(crate) fn decode_message_pack_payload<T>(
+    payload: &[u8],
+    max_depth: usize,
+) -> Result<T, MessagePackPayloadError>
+where
+    T: DeserializeOwned,
+{
+    let scan = msgpack_scan(payload, max_depth);
+    if !scan.within_depth {
+        return Err(MessagePackPayloadError::NestingTooDeep { max_depth });
+    }
+    if scan.has_trailing_bytes(payload.len()) {
+        return Err(MessagePackPayloadError::TrailingBytes);
+    }
+    Ok(rmp_serde::from_slice(payload)?)
+}
+
+/// Decode exactly one MessagePack relay payload as JSON without private keys.
+pub(crate) fn decode_message_pack_relay_value(
+    payload: &[u8],
+    max_depth: usize,
+) -> Result<serde_json::Value, MessagePackPayloadError> {
+    decode_message_pack_payload::<RelayValue>(payload, max_depth).map(|RelayValue(value)| value)
+}
+
+/// A refused JSON relay payload before or during bounded decode.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JsonPayloadError {
+    #[error("JSON nesting exceeds the {max_depth}-level decode limit")]
+    NestingTooDeep { max_depth: usize },
+    #[error(transparent)]
+    Decode(#[from] serde_json::Error),
+}
+
+/// Decode exactly one bounded JSON relay payload without private keys.
+pub(crate) fn decode_json_relay_value(
+    payload: &[u8],
+    max_depth: usize,
+) -> Result<serde_json::Value, JsonPayloadError> {
+    let value: RelayValue = serde_json::from_slice(payload)?;
+    if !json_payload_depth_within(payload, max_depth) {
+        return Err(JsonPayloadError::NestingTooDeep { max_depth });
+    }
+    Ok(value.0)
+}
+
+/// True when a valid JSON payload nests at most `limit` containers.
+///
+/// The caller parses the payload first, so this scan can count the raw
+/// structure without a second decode. It reads the bytes instead of the
+/// decoded value because duplicate object members are overwritten in the
+/// value and could otherwise hide a deep member.
+pub(crate) fn json_payload_depth_within(payload: &[u8], limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in payload {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > limit {
+                    return false;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
 }
 
 fn read_string<'a>(remaining: &mut &'a [u8], field: &str) -> Result<&'a str, String> {

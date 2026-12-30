@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::binary::json_payload_depth_within;
 use crate::protocol::{
     decode_v3_binary_game_data, ConnectionInfo, LobbyState, PlayerInfo, ReconnectedPayload,
     ReplayStatus, RoomId, ServerMessage, SpectatorInfo, SpectatorJoinedPayload,
@@ -493,6 +494,63 @@ fn binary_json_fallback_refuses_message_pack_trailing_bytes() {
                     if reason.contains("trailing bytes")
             ),
             "compact fallback frame must refuse trailing bytes"
+        );
+    }
+}
+
+#[test]
+fn binary_json_fallback_refuses_json_trailing_and_truncated_payloads() {
+    assert_eq!(
+        decode_binary_to_json(GameDataEncoding::Json, br#"{"x":1}"#)
+            .expect("one complete JSON value still converts"),
+        serde_json::json!({"x": 1})
+    );
+    for payload in [
+        &br#"{"x":1} null"#[..],
+        &br#"{"x":1} x"#[..],
+        &br#"{"x":"#[..],
+    ] {
+        assert!(
+            decode_binary_to_json(GameDataEncoding::Json, payload).is_err(),
+            "invalid or trailing JSON must refuse conversion: {payload:?}"
+        );
+    }
+
+    let trailing = compact_binary_message(
+        GameDataEncoding::Json,
+        br#"{"x":1} null"#.to_vec(),
+        Some(crate::protocol::DeliveryClass::Latest),
+        Some(7),
+    );
+    for preflight in [
+        BinaryFallbackPreflight::NotNeeded,
+        preflight_binary_fallback(&trailing, GameDataEncoding::MessagePack, None),
+    ] {
+        let result = materialize_game_data_frame(
+            &trailing,
+            true,
+            GameDataEncoding::MessagePack,
+            preflight,
+            None,
+        );
+        assert!(
+            matches!(result, Err(GameDataMaterializationError::Undeliverable(_))),
+            "legacy fallback must refuse trailing JSON"
+        );
+    }
+    for preflight in [
+        BinaryFallbackPreflight::NotNeeded,
+        preflight_binary_fallback(&trailing, GameDataEncoding::MessagePack, None),
+    ] {
+        let result = materialize_compact_game_data_frame(
+            &trailing,
+            GameDataEncoding::MessagePack,
+            preflight,
+            None,
+        );
+        assert!(
+            matches!(result, Err(GameDataMaterializationError::Undeliverable(_))),
+            "compact fallback must refuse trailing JSON"
         );
     }
 }

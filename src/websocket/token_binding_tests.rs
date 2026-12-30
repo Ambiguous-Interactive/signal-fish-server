@@ -530,6 +530,37 @@ fn token_binding_authenticates_binary_envelope() {
 /// Bytes after the map must fail closed instead of being ignored while the
 /// signed payload verifies.
 #[test]
+fn token_binding_refuses_binary_envelope_over_depth_and_truncation() {
+    let secret: Arc<[u8]> = Arc::from([5_u8; 32]);
+    let handshake = handshake_with_secret(Arc::clone(&secret), false, None);
+    let payload = vec![0x81, 0xa4, b'd', b'a', b't', b'a', 0x01];
+    let frame = TokenBoundBinaryFrame {
+        token_binding: proof(
+            secret.as_ref(),
+            TOKEN_BINDING_BINARY_DOMAIN,
+            &payload,
+            1,
+            None,
+        ),
+        payload: payload.clone(),
+    };
+    let encoded = rmp_serde::to_vec_named(&frame).expect("encode binary envelope");
+
+    let mut deep = vec![0x91u8; crate::protocol::MSGPACK_MAX_NESTING_DEPTH + 1];
+    deep.push(0xc0);
+    assert!(matches!(
+        parse_binary_message(&deep, &handshake),
+        Err(TokenBindingViolation::MalformedEnvelope)
+    ));
+
+    let truncated = &encoded[..encoded.len() - 1];
+    assert!(matches!(
+        parse_binary_message(truncated, &handshake),
+        Err(TokenBindingViolation::InvalidBinaryEnvelope(_))
+    ));
+}
+
+#[test]
 fn token_binding_refuses_binary_envelope_trailing_bytes() {
     let secret: Arc<[u8]> = Arc::from([4_u8; 32]);
     let handshake = handshake_with_secret(Arc::clone(&secret), false, None);
