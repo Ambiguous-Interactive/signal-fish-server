@@ -117,43 +117,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The Dockerfile accepts an optional `pgo` build context of `<rust-triple>.profdata` files. With it, the amd64 and arm64 builds use profile-guided optimization,
-  and a build fails when a profile does not cover every server function or does not match one. `--build-arg PGO_GENERATE=1` builds an instrumented
-  server for training. Without these, the image builds as before (#1931).
-- `signal_fish_websocket_flush_frames`, a Prometheus histogram of the frames each live write of queued items flushes to the socket, with buckets at 1, 2, 4, 8 and 16. Its mean
-  (`_sum / _count`) shows how many frames each socket write carries; control and report writes count as 1. The JSON snapshot has the same data at
-  `connections.websocket_flush_frames`, and the capacity runner records `_sum` and `_count` in every interval sample (#1928).
+- Dockerfile accepts an optional `pgo` context of `<rust-triple>.profdata` for exact-coverage amd64/arm64 profile-guided builds; `PGO_GENERATE=1` builds a training server (#1931).
+- `signal_fish_websocket_flush_frames` counts frames per socket write, mirrors at `connections.websocket_flush_frames`, and records `_sum`/`_count` per capacity sample (#1928).
 
 ### Changed
 
-- The Linux x86_64 and aarch64 release binaries and the amd64 and arm64 container images now build with profile-guided optimization. Each release trains
-  its profiles from its own source; in the #1931 measurements on c6g.large and c6i.large, a PGO build cut server CPU per received message by 14-25%. The
-  aarch64 Linux binary now builds natively on an Ubuntu 24.04 Arm runner, so it needs glibc 2.39, and each release attaches its profiles (`*.profdata`)
-  (#1931).
-- With `enable_batching` off (the default), the connection writer sends the game data already queued behind a frame with that frame, in one socket flush, not one flush
-  per frame. A flush carries up to 16 frames, and the frames after the first carry up to 32 KiB. The writer never waits for more frames, and frame order does not change. A
-  `latest` value already in a flush can no longer be superseded, and a close can count up to 16 frames of a flush as abandoned. A frame with less than half of its sojourn
-  budget left is still written alone. In a local aarch64 measurement with 2 rooms of 16 players and jittered sends, server CPU per received message fell
-  by 23%. With 2 or 4 players per room on a shared tick, CPU per received message was within noise, and p99 latency with 4 players was 0.06 ms above the
-  baseline range (#1928).
-- The outbound queue, the connection writer, and the ping probe now wake a task only when it has work, and delivery, close, and backpressure behavior do not
-  change. In a local aarch64 measurement with 2 rooms of 16 players, server CPU per received message fell by 4.6%; with 4 players per room it was within noise (#1941).
-- The delivery-contract trace recorder (feature `trace-validation`) now traces a coalesced write: `WriterStart` for its first item, `WriterFeed` for each item that joins it, and
-  one `WriterDrain` per item in FIFO order. A connection with a trace recorder now coalesces as well. A feed after a close request, a new write while another owns items, and a
-  drain out of order record `Unsupported` and end the projection, and a coalesced write that a close cancels records `Unsupported`. A recorder-captured coalesced write and its
-  teardown are a checked-in fixture that TLC replays on pull requests (#1928).
-- **Breaking:** Add the hidden `ServerMessage::GameDataRaw` variant to the Rust server API. It carries text game data with the payload as JSON text and goes on the wire as
-  `GameData`, with the payload bytes as received (#1929).
-- On a connection without token binding, the server now relays the `data` of a JSON `GameData` message byte for byte as the client sent it, when `type` comes before
-  `data`. Key order, whitespace, and number spelling no longer change, and the server no longer builds a JSON tree for the payload. The JSON payload cap and the relay byte
-  budgets charge the length of the payload as relayed, so whitespace in a payload now counts. Token-bound connections, messages with `data` before `type`, and payloads
-  that repeat an object key keep the previous form (#1929).
-- **Breaking:** Add the hidden `ClientMessage::GameDataRaw` variant to the Rust server API. It is the inbound form of a JSON `GameData` message whose payload the server
-  keeps as received (#1929).
+- Linux binaries and images use profile-guided builds that cut server CPU per message by 14-25% on c6g/c6i; aarch64 needs glibc 2.39 and releases attach `*.profdata` (#1931).
+- With `enable_batching` off (default), live writes flush up to 16 queued frames together in order, cutting server CPU per message by 23% in a local 2x16 measurement (#1928).
+- The outbound queue, writer, and ping probe wake only for work, cutting server CPU per message 4.6% in a local 2x16 run; delivery, close, and backpressure stay unchanged (#1941).
+- The `trace-validation` tracer now records coalesced writes and includes a checked-in coalesced-write fixture replayed by TLC on pull requests (#1928).
+- **Breaking:** Add the hidden `ServerMessage::GameDataRaw` variant, which carries text game data as raw JSON and encodes on the wire as `GameData` (#1929).
+- Without token binding, JSON `GameData` with `type` first and no duplicate keys relays `data` unchanged and charges its exact length; other cases keep the prior form (#1929).
+- **Breaking:** Add the hidden `ClientMessage::GameDataRaw` variant as the inbound form of JSON `GameData` whose payload the server keeps as received (#1929).
 
 ### Security
 
-- Upgrade serde_json to 1.0.157 (RUSTSEC-2026-0650). A crafted text or binary message can no longer stop the server with a stack overflow (#1958).
+- Upgrade `serde_json` to 1.0.157 to fix RUSTSEC-2026-0650, where a crafted text or binary message could stop the server with a stack overflow (#1958).
 
 ## [0.15.0] - 2026-12-06
 
