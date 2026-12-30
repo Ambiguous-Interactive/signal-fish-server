@@ -1529,7 +1529,7 @@ measured from the 16-connection baseline.
 
 Command: `cargo nextest run --profile ci --cargo-profile ci --locked
 --all-features --test idle_connection_footprint --no-capture`. On Linux
-aarch64, Rust 1.94.0, system allocator, the trial measured 9,867 bytes and 256
+aarch64, Rust 1.94.0, system allocator, the trial measured 9,856 bytes and 256
 tasks (4 tasks per connection) for 64 closed connections. Negative control:
 restoring the borrowed receive drain, which keeps the 8 KiB read buffer alive
 while cleanup waits, measured 20,528 bytes per connection and failed the 12 KiB

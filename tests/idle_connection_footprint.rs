@@ -454,9 +454,11 @@ fn closed_connections_keep_a_bounded_heap_while_cleanup_waits() {
         heap_per_connection <= CLOSE_HEAP_BYTES_PER_CONNECTION_CEILING,
         "a closed connection retains {heap_per_connection} heap bytes while cleanup waits, over its {CLOSE_HEAP_BYTES_PER_CONNECTION_CEILING}-byte ceiling"
     );
+    let task_ceiling =
+        CLOSE_TASKS_PER_CONNECTION_CEILING.saturating_mul(CLOSE_MEASURED_CONNECTIONS);
     assert!(
-        tasks_per_connection <= CLOSE_TASKS_PER_CONNECTION_CEILING,
-        "a closed connection retains {tasks_per_connection} tasks while cleanup waits, over its {CLOSE_TASKS_PER_CONNECTION_CEILING}-task ceiling"
+        tasks_delta <= task_ceiling,
+        "closed connections retain {tasks_delta} tasks ({tasks_per_connection} per connection) while cleanup waits, over the {task_ceiling}-task ceiling"
     );
 
     gate.release();

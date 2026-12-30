@@ -154,7 +154,6 @@ pub mod allocation_benchmark {
 
     /// Test-only barrier that holds disconnected connections before room cleanup.
     pub struct CloseCleanupTestGate {
-        entered_count: std::sync::atomic::AtomicUsize,
         entered: tokio::sync::watch::Sender<usize>,
         release: tokio::sync::watch::Sender<bool>,
     }
@@ -162,7 +161,6 @@ pub mod allocation_benchmark {
     impl CloseCleanupTestGate {
         fn new() -> Self {
             Self {
-                entered_count: std::sync::atomic::AtomicUsize::new(0),
                 entered: tokio::sync::watch::channel(0).0,
                 release: tokio::sync::watch::channel(false).0,
             }
@@ -187,11 +185,8 @@ pub mod allocation_benchmark {
         }
 
         pub(super) async fn pause(&self) {
-            let count = self
-                .entered_count
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                .saturating_add(1);
-            let _ = self.entered.send_replace(count);
+            self.entered
+                .send_modify(|count| *count = count.saturating_add(1));
             let mut release = self.release.subscribe();
             if *release.borrow() {
                 return;
