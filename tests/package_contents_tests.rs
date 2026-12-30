@@ -478,15 +478,29 @@ fn out_of_line_test_module_declarations_in_source(
     file: &str,
     source: &str,
 ) -> Vec<OutOfLineTestModuleDeclaration> {
+    out_of_line_test_module_declarations_in_source_with_context(file, source, false)
+}
+
+fn out_of_line_test_module_declarations_in_source_with_context(
+    file: &str,
+    source: &str,
+    inherited_test_only: bool,
+) -> Vec<OutOfLineTestModuleDeclaration> {
     let parsed = syn::parse_file(source)
         .unwrap_or_else(|error| panic!("{file} must parse as Rust syntax: {error}"));
     let mut found = Vec::new();
-    collect_out_of_line_test_modules(&parsed.items, file, Path::new(file), false, &mut found);
+    collect_out_of_line_test_modules(
+        &parsed.items,
+        file,
+        Path::new(file),
+        inherited_test_only,
+        &mut found,
+    );
     found.sort();
     found
 }
 
-fn shipped_out_of_line_test_module_declarations() -> Vec<OutOfLineTestModuleDeclaration> {
+fn tracked_out_of_line_test_module_declarations() -> Vec<OutOfLineTestModuleDeclaration> {
     let repository_only = REPOSITORY_ONLY_TEST_MODULES
         .iter()
         .copied()
@@ -494,12 +508,14 @@ fn shipped_out_of_line_test_module_declarations() -> Vec<OutOfLineTestModuleDecl
     let mut declarations = Vec::new();
     for path in command_stdout("git", &["ls-files", "src"])
         .lines()
-        .filter(|path| path.ends_with(".rs") && !repository_only.contains(*path))
+        .filter(|path| path.ends_with(".rs"))
     {
         let source = std::fs::read_to_string(repo_root().join(path))
             .unwrap_or_else(|error| panic!("failed to read {path}: {error}"));
-        declarations.extend(out_of_line_test_module_declarations_in_source(
-            path, &source,
+        declarations.extend(out_of_line_test_module_declarations_in_source_with_context(
+            path,
+            &source,
+            repository_only.contains(path),
         ));
     }
     declarations.sort();
@@ -518,10 +534,10 @@ fn existing_declaration_targets(
         .collect()
 }
 
-fn resolved_shipped_out_of_line_test_module_declarations() -> Vec<(String, String)> {
+fn resolved_out_of_line_test_module_declarations() -> Vec<(String, String)> {
     let root = repo_root();
     let mut resolved = Vec::new();
-    for declaration in shipped_out_of_line_test_module_declarations() {
+    for declaration in tracked_out_of_line_test_module_declarations() {
         let existing = existing_declaration_targets(&root, &declaration);
         assert!(
             !existing.is_empty(),
@@ -530,7 +546,11 @@ fn resolved_shipped_out_of_line_test_module_declarations() -> Vec<(String, Strin
             declaration.candidates
         );
         for target in existing {
-            resolved.push((declaration.declaring_file.clone(), target));
+            // The package include only admits /src/**, so targets outside src
+            // cannot ship and do not need a repository-only inventory entry.
+            if target.starts_with("src/") {
+                resolved.push((declaration.declaring_file.clone(), target));
+            }
         }
     }
     resolved.sort();
@@ -679,7 +699,7 @@ fn repository_only_test_module_inventory_matches_tracked_test_modules() {
         })
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    let declared_modules = resolved_shipped_out_of_line_test_module_declarations()
+    let declared_modules = resolved_out_of_line_test_module_declarations()
         .into_iter()
         .map(|(_, target)| target)
         .collect::<BTreeSet<_>>();
@@ -710,10 +730,10 @@ fn repository_only_test_module_inventory_matches_tracked_test_modules() {
 
 #[test]
 fn test_gated_out_of_line_modules_must_be_inventoried() {
-    let declarations = resolved_shipped_out_of_line_test_module_declarations();
+    let declarations = resolved_out_of_line_test_module_declarations();
     assert!(
         !declarations.is_empty(),
-        "the shipped source scan must find the declared repository-only test modules"
+        "the tracked source scan must find the declared repository-only test modules"
     );
     let inventoried = REPOSITORY_ONLY_TEST_MODULES
         .iter()
@@ -768,6 +788,46 @@ mod tests;
 
     let inventoried = BTreeSet::from(["src/example_checks.rs".to_owned()]);
     assert!(repository_only_test_module_violations(&resolved, &inventoried).is_empty());
+}
+
+#[test]
+fn out_of_line_declarations_in_repository_only_files_are_inventoried() {
+    let source = "mod fixture;\n#[path = \"custom_checks.rs\"]\nmod custom;\n";
+    let declarations = out_of_line_test_module_declarations_in_source_with_context(
+        "src/feature_tests.rs",
+        source,
+        true,
+    );
+    assert_eq!(
+        declarations,
+        vec![
+            OutOfLineTestModuleDeclaration {
+                declaring_file: "src/feature_tests.rs".to_owned(),
+                candidates: vec!["src/custom_checks.rs".to_owned()],
+            },
+            OutOfLineTestModuleDeclaration {
+                declaring_file: "src/feature_tests.rs".to_owned(),
+                candidates: vec![
+                    "src/feature_tests/fixture.rs".to_owned(),
+                    "src/feature_tests/fixture/mod.rs".to_owned(),
+                ],
+            },
+        ]
+    );
+    let resolved = vec![
+        (
+            "src/feature_tests.rs".to_owned(),
+            "src/custom_checks.rs".to_owned(),
+        ),
+        (
+            "src/feature_tests.rs".to_owned(),
+            "src/feature_tests/fixture.rs".to_owned(),
+        ),
+    ];
+    let only_fixture = BTreeSet::from(["src/feature_tests/fixture.rs".to_owned()]);
+    let missing = repository_only_test_module_violations(&resolved, &only_fixture);
+    assert_eq!(missing.len(), 1, "{missing:#?}");
+    assert!(missing[0].contains("src/custom_checks.rs"), "{missing:#?}");
 }
 
 #[test]
