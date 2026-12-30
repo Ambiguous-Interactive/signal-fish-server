@@ -32,9 +32,13 @@ mod test_helpers;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use common::{read_file, repo_root, strip_comment_lines};
 use saphyr::{LoadableYamlNode, Yaml};
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Meta, Token};
 
 /// Extract the top-level variant identifiers of `enum <enum_name>` from Rust
 /// source. Variants are the brace-depth-0 lines inside the enum body whose first
@@ -3563,6 +3567,94 @@ fn rust_code_without_comments_or_literals(source: &str) -> Vec<u8> {
     sanitized
 }
 
+/// Resolve every module file declared through `#[path = "..."]` under a
+/// test-only cfg. Test-like file names alone are not enough.
+fn repository_only_test_modules() -> &'static BTreeSet<PathBuf> {
+    static MODULES: OnceLock<BTreeSet<PathBuf>> = OnceLock::new();
+    MODULES.get_or_init(|| {
+        let mut files = Vec::new();
+        collect_rust_files(&repo_root().join("src"), &mut files);
+        let mut modules = BTreeSet::new();
+        for candidate in files {
+            let Ok(content) = fs::read_to_string(&candidate) else {
+                continue;
+            };
+            let Ok(parsed) = syn::parse_file(&content) else {
+                continue;
+            };
+            let Some(parent) = candidate.parent() else {
+                continue;
+            };
+            for item in parsed.items {
+                let syn::Item::Mod(module) = item else {
+                    continue;
+                };
+                if module.content.is_some() || !module.attrs.iter().any(attribute_is_test_only_cfg)
+                {
+                    continue;
+                }
+                for attribute in &module.attrs {
+                    if !attribute.path().is_ident("path") {
+                        continue;
+                    }
+                    if let Meta::NameValue(name_value) = &attribute.meta {
+                        if let syn::Expr::Lit(expression) = &name_value.value {
+                            if let syn::Lit::Str(literal) = &expression.lit {
+                                modules.insert(parent.join(literal.value()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        modules
+    })
+}
+
+fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("production source directory must be readable") {
+        let path = entry.expect("source entry must be readable").path();
+        if path.is_dir() {
+            collect_rust_files(&path, files);
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+}
+
+fn is_repository_only_test_module(path: &Path) -> bool {
+    repository_only_test_modules().contains(path)
+}
+
+fn attribute_is_test_only_cfg(attribute: &Attribute) -> bool {
+    let Meta::List(list) = &attribute.meta else {
+        return false;
+    };
+    if !attribute.path().is_ident("cfg") {
+        return false;
+    }
+    let Ok(meta) = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+    else {
+        return false;
+    };
+    meta.len() == 1 && meta.first().is_some_and(meta_requires_test)
+}
+
+fn meta_requires_test(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => {
+            let Ok(items) =
+                Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())
+            else {
+                return false;
+            };
+            items.iter().any(meta_requires_test)
+        }
+        _ => false,
+    }
+}
+
 fn contains_error_code_reference(code: &[u8], variant: &str) -> bool {
     let needle = format!("ErrorCode::{variant}");
     code.windows(needle.len())
@@ -3635,6 +3727,7 @@ fn every_emitted_error_code_has_a_production_reference() {
                 visit(&path, variants, used);
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
                 && !path.ends_with("protocol/error_codes.rs")
+                && !is_repository_only_test_module(&path)
             {
                 let code =
                     String::from_utf8(rust_code_without_comments_or_literals(&read_file(&path)))
@@ -3692,6 +3785,7 @@ fn non_emitted_error_codes_have_only_pinned_production_references() {
                 visit(root, &path, variants, references);
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
                 && !path.ends_with("protocol/error_codes.rs")
+                && !is_repository_only_test_module(&path)
             {
                 let source = strip_comment_lines(&read_file(&path));
                 let relative = path

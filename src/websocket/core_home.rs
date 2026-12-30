@@ -130,7 +130,7 @@ impl CoreRuntimes {
     }
 
     /// The core with this index, if the process has it.
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn core(&self, index: u16) -> Option<CoreId> {
         self.cores.get(usize::from(index)).map(|_| CoreId(index))
     }
