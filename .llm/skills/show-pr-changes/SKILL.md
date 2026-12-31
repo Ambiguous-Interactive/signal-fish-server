@@ -32,7 +32,7 @@ Add this table for runtime, allocation, memory, throughput, or artifact-size cha
 For a change with no runtime path, still keep the table and write
 `No runtime or allocation change` on each side.
 
-| Case | Runtime before | Runtime after | Allocated before | Allocated after |
+| Case | Runtime before | Runtime after | Allocated before (bytes) | Allocated after (bytes) |
 | --- | --- | --- | --- | --- |
 | The workload measured | 12.4 µs | 11.8 µs | 3,456 B | 3,200 B |
 

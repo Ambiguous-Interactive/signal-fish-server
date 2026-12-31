@@ -30,7 +30,7 @@
      toolchain, workload, and repeats under the table. For a change with no
      runtime path, write "No runtime or allocation change" in each cell. -->
 
-| Case | Runtime before | Runtime after | Allocated before | Allocated after |
+| Case | Runtime before | Runtime after | Allocated before (bytes) | Allocated after (bytes) |
 | --- | --- | --- | --- | --- |
 |  |  |  |  |  |
 
