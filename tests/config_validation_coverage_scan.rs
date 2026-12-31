@@ -568,7 +568,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
             fn qualified_other(value: &other::UsedConfig) {
                 let _ = value.ignored;
             }
-            fn via_alias(config: &ConfigAlias) {
+            pub fn via_alias(config: &ConfigAlias) {
                 if config.alias_used {}
             }
             mod helper {
@@ -579,16 +579,22 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
             fn make(config: &UsedConfig) -> &UsedConfig {
                 config
             }
-            fn via_qualified_fn() {
+            pub fn via_qualified_fn() {
                 let value = helper::make();
                 let _ = value.ignored;
             }
-            fn read_map_values(values: &std::collections::HashMap<UsedConfig, Other>) {
+            pub fn read_map_values(values: &std::collections::HashMap<UsedConfig, Other>) {
                 for (_, value) in values {
                     let _ = value.ignored;
                 }
             }
-            fn production(config: &UsedConfig, other: &Other, configs: &[UsedConfig]) {
+            fn unreachable_private(config: &UsedConfig) {
+                if config.ignored {}
+            }
+            fn unreachable_enum() {
+                if let Choice::Ignored = Choice::Ignored {}
+            }
+            pub fn production(config: &UsedConfig, other: &Other, configs: &[UsedConfig]) {
                 for mapped in configs.iter().map(|_| Other { ignored: false }) {
                     let _ = mapped.ignored;
                 }
@@ -731,7 +737,7 @@ fn test_same_named_config_types_in_different_modules_keep_distinct_consumption()
         "src/server.rs".to_string(),
         r#"
             use crate::config::{Mode, Settings};
-            fn uses(settings: &Settings) {
+            pub fn uses(settings: &Settings) {
                 if settings.enabled {}
                 if let Mode::On = Mode::On {}
             }
@@ -1174,6 +1180,136 @@ fn collect_rust_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
 }
 
 #[derive(Default)]
+struct CalledNameCollector {
+    names: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for CalledNameCollector {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = call.func.as_ref() {
+            if let Some(segment) = path.path.segments.last() {
+                self.names.insert(segment.ident.to_string());
+            }
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.names.insert(call.method.to_string());
+        syn::visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        if let Some(segment) = path.path.segments.last() {
+            self.names.insert(segment.ident.to_string());
+        }
+        syn::visit::visit_expr_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        collect_token_identifiers(mac.tokens.clone(), &mut self.names);
+    }
+}
+
+fn collect_token_identifiers(tokens: TokenStream, names: &mut HashSet<String>) {
+    for token in tokens {
+        match token {
+            TokenTree::Ident(ident) => {
+                names.insert(ident.to_string());
+            }
+            TokenTree::Group(group) => collect_token_identifiers(group.stream(), names),
+            _ => {}
+        }
+    }
+}
+
+struct FunctionDefinition {
+    name: String,
+    root: bool,
+    references: HashSet<String>,
+}
+
+fn collect_function_definitions(items: &[syn::Item], definitions: &mut Vec<FunctionDefinition>) {
+    for item in items {
+        if item_attributes(item).is_some_and(attrs_are_test_only) {
+            continue;
+        }
+        match item {
+            syn::Item::Fn(function) => {
+                let mut collector = CalledNameCollector::default();
+                collector.visit_block(&function.block);
+                definitions.push(FunctionDefinition {
+                    name: function.sig.ident.to_string(),
+                    root: !matches!(function.vis, syn::Visibility::Inherited)
+                        || function.sig.ident == "main",
+                    references: collector.names,
+                });
+            }
+            syn::Item::Impl(item_impl) => {
+                for impl_item in &item_impl.items {
+                    let syn::ImplItem::Fn(method) = impl_item else {
+                        continue;
+                    };
+                    if attrs_are_test_only(&method.attrs) {
+                        continue;
+                    }
+                    let mut collector = CalledNameCollector::default();
+                    collector.visit_block(&method.block);
+                    definitions.push(FunctionDefinition {
+                        name: method.sig.ident.to_string(),
+                        root: item_impl.trait_.is_some()
+                            || !matches!(method.vis, syn::Visibility::Inherited),
+                        references: collector.names,
+                    });
+                }
+            }
+            syn::Item::Mod(module)
+                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            {
+                if let Some((_, items)) = &module.content {
+                    collect_function_definitions(items, definitions);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn reachable_production_functions(parsed_production: &[(String, syn::File)]) -> HashSet<String> {
+    let mut definitions = Vec::new();
+    for (_, parsed) in parsed_production {
+        collect_function_definitions(&parsed.items, &mut definitions);
+    }
+    let mut by_name: HashMap<String, Vec<&FunctionDefinition>> = HashMap::new();
+    for definition in &definitions {
+        by_name
+            .entry(definition.name.clone())
+            .or_default()
+            .push(definition);
+    }
+    let mut reachable = HashSet::new();
+    let mut pending = Vec::new();
+    for definition in &definitions {
+        if definition.root && reachable.insert(definition.name.clone()) {
+            pending.push(definition.name.clone());
+        }
+    }
+    while let Some(name) = pending.pop() {
+        let Some(definitions) = by_name.get(&name) else {
+            continue;
+        };
+        for definition in definitions {
+            for reference in &definition.references {
+                if by_name.contains_key(reference) && reachable.insert(reference.clone()) {
+                    pending.push(reference.clone());
+                }
+            }
+        }
+    }
+    reachable
+}
+
+#[derive(Default)]
 struct ProductionConsumption {
     field_accesses: BTreeSet<(String, String)>,
     enum_variants: BTreeSet<(String, String)>,
@@ -1308,7 +1444,8 @@ fn production_consumption(
                 .map(|(enum_identity, _)| enum_identity)
         })
         .collect();
-    let mut walker = ConsumptionWalker::new(&index, &config_enum_types);
+    let reachable_functions = reachable_production_functions(&parsed_production);
+    let mut walker = ConsumptionWalker::new(&index, &config_enum_types, &reachable_functions);
     for (file, parsed) in &parsed_production {
         let bindings = collect_config_type_bindings(&parsed.items, &index);
         walker.module_path = production_module_path(file);
@@ -2012,6 +2149,7 @@ fn self_type_identity(
 struct ConsumptionWalker<'a> {
     index: &'a TypeIndex,
     config_enum_names: &'a HashSet<String>,
+    reachable_functions: &'a HashSet<String>,
     result: ProductionConsumption,
     scopes: Vec<HashMap<String, String>>,
     config_type_bindings: Vec<HashMap<String, String>>,
@@ -2020,10 +2158,15 @@ struct ConsumptionWalker<'a> {
 }
 
 impl<'a> ConsumptionWalker<'a> {
-    fn new(index: &'a TypeIndex, config_enum_names: &'a HashSet<String>) -> Self {
+    fn new(
+        index: &'a TypeIndex,
+        config_enum_names: &'a HashSet<String>,
+        reachable_functions: &'a HashSet<String>,
+    ) -> Self {
         Self {
             index,
             config_enum_names,
+            reachable_functions,
             result: ProductionConsumption::default(),
             scopes: Vec::new(),
             config_type_bindings: Vec::new(),
@@ -2613,7 +2756,11 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if attrs_are_test_only(&item.attrs) {
+        if attrs_are_test_only(&item.attrs)
+            || !self
+                .reachable_functions
+                .contains(&item.sig.ident.to_string())
+        {
             return;
         }
         let previous = self.self_type.take();
@@ -2629,7 +2776,11 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if attrs_are_test_only(&item.attrs) {
+        if attrs_are_test_only(&item.attrs)
+            || !self
+                .reachable_functions
+                .contains(&item.sig.ident.to_string())
+        {
             return;
         }
         let self_type = self.self_type.clone();
