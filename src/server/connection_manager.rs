@@ -18,7 +18,6 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::auth::middleware::ResolvedAppContext;
 use crate::auth::AppContext;
 use crate::coordination::{
     ClientDeliveryHandle, CloseReason, ConnectionCloseSignal, DeliverySender, MessageCoordinator,
@@ -33,14 +32,6 @@ use crate::rate_limit::{ErrorReplyBudget, ErrorReplyGate};
 use super::RegisterClientError;
 
 pub(crate) use crate::session_capability::{NegotiatedProtocol, TransportStatusUpdate};
-
-/// Application quota fields needed by room admission and reconnection (#636).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AppPolicy {
-    pub id: Uuid,
-    pub max_rooms: Option<u32>,
-    pub max_players_per_room: Option<u8>,
-}
 
 #[derive(Debug)]
 pub(crate) struct ClientConnection {
@@ -65,7 +56,7 @@ pub(crate) struct ClientConnection {
     pub assignment_gate: Arc<tokio::sync::Mutex<()>>,
     pub client_addr: SocketAddr,
     pub game_data_format: GameDataEncoding,
-    pub app_context: Option<ResolvedAppContext>,
+    pub app_context: Option<AppContext>,
     /// Authenticated identity that newly issued reconnect credentials must
     /// retain. Present only for certificate-bound token-binding sessions.
     pub reconnection_identity: Option<Box<Arc<str>>>,
@@ -475,18 +466,6 @@ impl ClientLifecycle {
             self.lock_attempt_notify.notify_one();
         }
         Arc::clone(&self.gate).lock_owned().await
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn lock_attempt_count_for_test(&self) -> usize {
-        self.lock_attempts.load(Ordering::Acquire)
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) async fn wait_for_lock_attempt_after_for_test(&self, previous: usize) {
-        while self.lock_attempt_count_for_test() <= previous {
-            self.lock_attempt_notify.notified().await;
-        }
     }
 
     pub(crate) fn player_id(&self) -> PlayerId {
@@ -956,30 +935,6 @@ impl ConnectionManager {
             )),
             sender_indexes: DashMap::new(),
         }
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn pause_admission_for_test(
-        &self,
-        client_addr: SocketAddr,
-    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
-        let reached = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        self.admission_pauses.insert(
-            client_addr,
-            (Arc::clone(&reached), Arc::clone(&release), false),
-        );
-        (reached, release)
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn fail_admission_for_test(
-        &self,
-        client_addr: SocketAddr,
-    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
-        let (reached, release) = self.pause_admission_for_test(client_addr);
-        self.admission_pauses.get_mut(&client_addr).unwrap().2 = true;
-        (reached, release)
     }
 
     pub async fn register_client(
@@ -1465,13 +1420,6 @@ impl ConnectionManager {
         Some(index)
     }
 
-    /// Set the next compact sender index of `room_id`, for exhaustion tests.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(super) fn set_next_sender_index_for_test(&self, room_id: RoomId, next: u64) {
-        self.sender_indexes.entry(room_id).or_default().next = next;
-    }
-
     /// Advance a room's index counter and return the value it held (#2049).
     /// After the room issues `u32::MAX`, this gives `None`: an index is never
     /// reused, so the caller refuses the new incarnation.
@@ -1690,15 +1638,6 @@ impl ConnectionManager {
             && client.pending_room_assignment.is_none()
             && client.game_data_sender_index == index)
             .then_some(owner)
-    }
-
-    /// The number of owner entries `room_id` holds, for leak tests.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(super) fn sender_index_owner_count(&self, room_id: &RoomId) -> usize {
-        self.sender_indexes
-            .get(room_id)
-            .map_or(0, |room| room.owners.len())
     }
 
     /// Rooms that hold compact sender-index state, for the maintenance sweep.
@@ -2101,40 +2040,15 @@ impl ConnectionManager {
     }
 
     pub fn set_app_context(&self, player_id: &PlayerId, app_context: AppContext) {
-        self.set_resolved_app_context(
-            player_id,
-            ResolvedAppContext::Configured(Arc::new(app_context)),
-        );
-    }
-
-    pub(crate) fn set_resolved_app_context(
-        &self,
-        player_id: &PlayerId,
-        app_context: ResolvedAppContext,
-    ) {
         if let Some(mut connection) = self.clients.get_mut(player_id) {
             connection.app_context = Some(app_context);
         }
     }
 
     pub fn app_context(&self, player_id: &PlayerId) -> Option<AppContext> {
-        self.clients.get(player_id).and_then(|conn| {
-            conn.app_context
-                .as_ref()
-                .map(ResolvedAppContext::to_app_context)
-        })
-    }
-
-    /// Project only the application fields that room admission and
-    /// reconnection read, without materializing a full [`AppContext`] (#636).
-    pub(crate) fn app_policy(&self, player_id: &PlayerId) -> Option<AppPolicy> {
-        self.clients.get(player_id).and_then(|conn| {
-            conn.app_context.as_ref().map(|context| AppPolicy {
-                id: context.id(),
-                max_rooms: context.max_rooms(),
-                max_players_per_room: context.max_players_per_room(),
-            })
-        })
+        self.clients
+            .get(player_id)
+            .and_then(|conn| conn.app_context.clone())
     }
 
     /// Read the sender's relay-relevant allowlist policy without cloning the
@@ -2148,8 +2062,8 @@ impl ConnectionManager {
             conn.app_context
                 .as_ref()
                 .map(|ctx| crate::rate_limit::AppRelayPolicy {
-                    app_id: ctx.id(),
-                    max_relay_bytes: ctx.max_relay_bytes(),
+                    app_id: ctx.id,
+                    max_relay_bytes: ctx.max_relay_bytes,
                 })
         })
     }
@@ -2173,7 +2087,7 @@ impl ConnectionManager {
     pub fn app_id(&self, player_id: &PlayerId) -> Option<Uuid> {
         self.clients
             .get(player_id)
-            .and_then(|connection| connection.app_context.as_ref().map(ResolvedAppContext::id))
+            .and_then(|connection| connection.app_context.as_ref().map(|context| context.id))
     }
 
     /// Capture the terminal relay watermark and clear membership under one
@@ -2291,23 +2205,6 @@ impl ConnectionManager {
                 warn!(%player_id, %err, "Failed to roll back delivery generation");
             }
         }
-    }
-
-    /// Advance the relay sequence and return the full relay stamp — the next
-    /// `seq` (protocol v3; first stamp is 1) together with the current
-    /// incarnation `epoch` — for `player_id`'s next relayed game-data message
-    /// in `expected_room`. Room membership and the counter advance are checked
-    /// under one entry lock, so concurrent leave/unregister cannot reset `seq`
-    /// and then leak a duplicate stamp into the old room. `None` cancels that
-    /// stale relay without consuming a sequence number.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub fn next_relay_stamp_in_room(
-        &self,
-        player_id: &PlayerId,
-        expected_room: &RoomId,
-    ) -> Option<RelayStamp> {
-        self.advance_relay_stamp(player_id, expected_room, None, None)
     }
 
     /// Advance the sender's relay stamp as [`Self::next_relay_stamp_in_room`]
@@ -2451,27 +2348,6 @@ impl ConnectionManager {
             .then_some(client.membership_generation)
     }
 
-    /// Read a connection's current epoch in unit tests without advancing it.
-    /// Production metadata reads must use [`Self::current_relay_stamp_in_room`]
-    /// so an epoch cannot be projected across a concurrent room transition.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub fn game_data_epoch(&self, player_id: &PlayerId) -> Option<u32> {
-        self.clients
-            .get(player_id)
-            .map(|client| client.game_data_epoch)
-    }
-
-    /// Force an incarnation bump in unit tests (simulates what a reconnect
-    /// reassignment does). Production epochs only move through join/reassign.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub fn bump_game_data_epoch_for_test(&self, player_id: &PlayerId) {
-        if let Some(mut client) = self.clients.get_mut(player_id) {
-            client.game_data_epoch = client.game_data_epoch.saturating_add(1);
-        }
-    }
-
     pub fn record_ping(&self, player_id: &PlayerId) {
         if let Some(mut client) = self.clients.get_mut(player_id) {
             client.last_ping = Instant::now();
@@ -2523,22 +2399,6 @@ impl ConnectionManager {
         self.clients
             .get(player_id)
             .is_some_and(|client| Arc::ptr_eq(&client.lifecycle, lifecycle))
-    }
-
-    /// Current and prior membership generation for the player, for tests that
-    /// pin advance/rollback symmetry of the delivery state.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(crate) fn delivery_generation_for_test(
-        &self,
-        player_id: &PlayerId,
-    ) -> Option<(Uuid, Option<Uuid>)> {
-        self.clients.get(player_id).map(|client| {
-            (
-                client.membership_generation,
-                client.prior_membership_generation,
-            )
-        })
     }
 
     pub fn has_client(&self, player_id: &PlayerId) -> bool {
@@ -2894,17 +2754,6 @@ impl ConnectionManager {
     ) -> Option<ConnectionCloseSignal> {
         let entry = self.clients.get(player_id)?;
         Arc::ptr_eq(&entry.lifecycle, lifecycle).then(|| entry.close.clone())
-    }
-
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub fn remove_client(&self, player_id: &PlayerId) -> Option<ClientConnection> {
-        // Test fixtures use this convenience to simulate a complete departure;
-        // honor the production ordering invariant by clearing membership (and
-        // therefore capturing/resetting its tail) before physical removal.
-        let _ = self.clear_room_assignment_guarded(player_id, None);
-        self.remove_client_for_unregistration(player_id, || false)
-            .map(|(connection, _)| connection)
     }
 
     pub fn remove_client_for_unregistration<F>(

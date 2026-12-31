@@ -2989,7 +2989,7 @@ async fn handle_socket_supervised(
                                     // apply).
                                     match server_clone
                                         .app_id_allowlist
-                                        .resolve_app_id_for_connection(&app_id, addr.ip())
+                                        .resolve_app_id(&app_id, addr.ip())
                                         .await
                                     {
                                         Ok(info) => {
@@ -3008,7 +3008,7 @@ async fn handle_socket_supervised(
                                             // (`app_handshake_complete` is only
                                             // committed on full success).
                                             let token_required = info
-                                                .require_connect_token()
+                                                .require_connect_token
                                                 .unwrap_or_else(|| server_clone.connect_token_required());
                                             if let Some(token) = connect_token.as_deref() {
                                                 if let Err(error) =
@@ -3172,13 +3172,9 @@ async fn handle_socket_supervised(
 
                                             app_handshake_complete = true;
                                             authenticate_processed = true;
-                                            server_clone.set_client_resolved_app_context(
-                                                &active_player_id,
-                                                info.clone(),
-                                            );
-                                            if let Some(context) = info.configured_context() {
-                                                server_clone.apply_app_bandwidth_policy(context);
-                                            }
+                                            server_clone
+                                                .set_client_app_context(&active_player_id, info.clone());
+                                            server_clone.apply_app_bandwidth_policy(&info);
                                             let supported_formats = server_clone
                                                 .protocol_config()
                                                 .supported_game_data_formats();
@@ -3316,7 +3312,7 @@ async fn handle_socket_supervised(
 
                                             tracing::info!(
                                                 %active_player_id,
-                                                app_name = %info.name(),
+                                                app_name = %info.name,
                                                 app_id = %app_id,
                                                 ?sdk_version,
                                                 ?platform,
@@ -3327,16 +3323,13 @@ async fn handle_socket_supervised(
                                             );
 
                                             // Send success response
-                                            let app_rate_limits = info.rate_limits();
                                             let auth_response = ServerMessage::Authenticated {
-                                                app_name: info.name().to_string(),
-                                                organization: info
-                                                    .organization()
-                                                    .map(str::to_string),
+                                                app_name: info.name.clone(),
+                                                organization: info.organization.clone(),
                                                 rate_limits: RateLimitInfo {
-                                                    per_minute: app_rate_limits.per_minute,
-                                                    per_hour: app_rate_limits.per_hour,
-                                                    per_day: app_rate_limits.per_day,
+                                                    per_minute: info.rate_limits.per_minute,
+                                                    per_hour: info.rate_limits.per_hour,
+                                                    per_day: info.rate_limits.per_day,
                                                 },
                                             };
 
