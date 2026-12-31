@@ -571,6 +571,23 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
             fn via_alias(config: &ConfigAlias) {
                 let _ = config.alias_used;
             }
+            mod helper {
+                pub fn make() -> super::Other {
+                    Other { ignored: false }
+                }
+            }
+            fn make(config: &UsedConfig) -> &UsedConfig {
+                config
+            }
+            fn via_qualified_fn() {
+                let value = helper::make();
+                let _ = value.ignored;
+            }
+            fn read_map_values(values: &std::collections::HashMap<UsedConfig, Other>) {
+                for (_, value) in values {
+                    let _ = value.ignored;
+                }
+            }
             fn production(config: &UsedConfig, other: &Other, configs: &[UsedConfig]) {
                 for mapped in configs.iter().map(|_| Other { ignored: false }) {
                     let _ = mapped.ignored;
@@ -675,7 +692,8 @@ fn test_same_named_config_types_in_different_modules_keep_distinct_consumption()
             r#"
                 pub mod first;
                 pub mod second;
-                pub use first::{Mode, Settings};
+                pub mod z_facade;
+                pub use z_facade::{Mode, Settings};
             "#
             .to_string(),
         ),
@@ -694,6 +712,13 @@ fn test_same_named_config_types_in_different_modules_keep_distinct_consumption()
                 #[derive(Deserialize)]
                 pub struct Settings { pub enabled: bool }
                 pub enum Mode { On, Off }
+            "#
+            .to_string(),
+        ),
+        (
+            "src/config/z_facade.rs".to_string(),
+            r#"
+                pub use super::first::{Mode, Settings};
             "#
             .to_string(),
         ),
@@ -777,7 +802,10 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(variant.as_str(), wire);
         assert_eq!(variant.to_string(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
-        exercised.insert(("LogLevel".to_string(), format!("{variant:?}")));
+        exercised.insert((
+            "config::logging::LogLevel".to_string(),
+            format!("{variant:?}"),
+        ));
     }
     assert_eq!(
         serde_json::from_str::<LogLevel>(r#""warning""#).unwrap(),
@@ -795,7 +823,10 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(parsed, variant);
         assert_eq!(variant.as_str(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
-        exercised.insert(("LogFormat".to_string(), format!("{variant:?}")));
+        exercised.insert((
+            "config::logging::LogFormat".to_string(),
+            format!("{variant:?}"),
+        ));
     }
 
     let auth_modes = [
@@ -810,7 +841,10 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(variant.as_str(), wire);
         assert_eq!(variant.to_string(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
-        exercised.insert(("ClientAuthMode".to_string(), format!("{variant:?}")));
+        exercised.insert((
+            "config::security::ClientAuthMode".to_string(),
+            format!("{variant:?}"),
+        ));
     }
 
     let providers = [
@@ -823,7 +857,10 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(parsed, variant);
         assert_eq!(variant.as_str(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
-        exercised.insert(("TlsCryptoProvider".to_string(), format!("{variant:?}")));
+        exercised.insert((
+            "config::security::TlsCryptoProvider".to_string(),
+            format!("{variant:?}"),
+        ));
     }
 
     let sources = [
@@ -838,7 +875,10 @@ fn test_config_enum_variants_have_behavioral_controls() {
             serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
         assert_eq!(parsed, variant);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
-        exercised.insert(("ClientIpSource".to_string(), format!("{variant:?}")));
+        exercised.insert((
+            "config::security::ClientIpSource".to_string(),
+            format!("{variant:?}"),
+        ));
     }
 
     let history_fields = [
@@ -862,7 +902,10 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(variant.as_str(), wire);
         assert_eq!(variant.to_string(), wire);
         assert_eq!(serde_json::to_value(&variant).unwrap(), wire);
-        exercised.insert(("DashboardHistoryField".to_string(), format!("{variant:?}")));
+        exercised.insert((
+            "config::defaults::DashboardHistoryField".to_string(),
+            format!("{variant:?}"),
+        ));
     }
 
     let compatibility = SdkCompatibilityConfig {
@@ -880,7 +923,10 @@ fn test_config_enum_variants_have_behavioral_controls() {
             SdkCompatibilityError::VersionTooLow { .. } => "VersionTooLow",
         };
         assert_eq!(actual, expected);
-        exercised.insert(("SdkCompatibilityError".to_string(), actual.to_string()));
+        exercised.insert((
+            "config::protocol::SdkCompatibilityError".to_string(),
+            actual.to_string(),
+        ));
     };
     record_sdk_error(
         compatibility
@@ -921,13 +967,7 @@ fn test_config_enum_variants_have_behavioral_controls() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let discovered: BTreeSet<(String, String)> = config_source_files(&root)
         .iter()
-        .flat_map(|(file, content)| {
-            config_enum_variants(file, content)
-                .into_iter()
-                .map(|(identity, variant)| {
-                    (type_name_from_identity(&identity).to_string(), variant)
-                })
-        })
+        .flat_map(|(file, content)| config_enum_variants(file, content))
         .collect();
     let missing: Vec<_> = discovered.difference(&exercised).cloned().collect();
     let stale: Vec<_> = exercised.difference(&discovered).cloned().collect();
@@ -1237,9 +1277,15 @@ fn production_consumption(
             &mut index.production_types_by_name,
         );
     }
-    for (file, parsed) in &parsed_config {
-        let mut module = config_module_path(file);
-        collect_config_exports(&parsed.items, &mut module, &mut index);
+    loop {
+        let before = index.config_module_exports.clone();
+        for (file, parsed) in &parsed_config {
+            let mut module = config_module_path(file);
+            collect_config_exports(&parsed.items, &mut module, &mut index);
+        }
+        if index.config_module_exports == before {
+            break;
+        }
     }
     for (file, parsed) in &parsed_config {
         let mut module = config_module_path(file);
@@ -1696,19 +1742,23 @@ fn resolve_type_identity(
                 return Some(identity);
             }
             if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
-                for argument in &arguments.args {
-                    if let syn::GenericArgument::Type(ty) = argument {
-                        if let Some(found) = resolve_type_identity(
-                            ty,
-                            index,
-                            bindings,
-                            self_type,
-                            current_module,
-                            in_config_module,
-                        ) {
-                            return Some(found);
-                        }
-                    }
+                let type_arguments: Vec<&syn::Type> = arguments
+                    .args
+                    .iter()
+                    .filter_map(|argument| match argument {
+                        syn::GenericArgument::Type(ty) => Some(ty),
+                        _ => None,
+                    })
+                    .collect();
+                if type_arguments.len() == 1 {
+                    return resolve_type_identity(
+                        type_arguments[0],
+                        index,
+                        bindings,
+                        self_type,
+                        current_module,
+                        in_config_module,
+                    );
                 }
             }
             None
@@ -2205,6 +2255,77 @@ impl<'a> ConsumptionWalker<'a> {
         }
     }
 
+    fn unique_free_fn_return_type(&self, name: &str, owner_prefix: &str) -> Option<String> {
+        let mut matches = self
+            .index
+            .free_fn_returns
+            .iter()
+            .filter(|((owner, function_name), _)| {
+                function_name == name && owner.starts_with(owner_prefix)
+            })
+            .map(|((_, _), return_type)| return_type.clone());
+        let first = matches.next();
+        if first.is_some() && matches.next().is_some() {
+            None
+        } else {
+            first
+        }
+    }
+
+    fn resolve_free_fn_return_type(&self, path: &syn::Path) -> Option<String> {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let name = segments.last()?.clone();
+        let prefix = &segments[..segments.len().saturating_sub(1)];
+        if prefix.is_empty() {
+            let owner = module_owner("prod", &self.module_path);
+            if let Some(return_type) = self.index.free_fn_returns.get(&(owner, name.clone())) {
+                return Some(return_type.clone());
+            }
+            return self.unique_free_fn_return_type(&name, "");
+        }
+        if let Some(config_position) = prefix.iter().rposition(|segment| segment == "config") {
+            let module = &prefix[config_position + 1..];
+            let owner = module_owner("config", module);
+            if let Some(return_type) = self.index.free_fn_returns.get(&(owner, name.clone())) {
+                return Some(return_type.clone());
+            }
+            return self.unique_free_fn_return_type(&name, "config");
+        }
+        let mut candidates: Vec<Vec<String>> = Vec::new();
+        if prefix[0] == "self" {
+            let mut module = self.module_path.clone();
+            module.extend_from_slice(&prefix[1..]);
+            candidates.push(module);
+        } else if prefix[0] == "super" {
+            let mut module = self.module_path.clone();
+            let mut cursor = 0;
+            while cursor < prefix.len() && prefix[cursor] == "super" {
+                module.pop();
+                cursor += 1;
+            }
+            module.extend_from_slice(&prefix[cursor..]);
+            candidates.push(module);
+        } else if prefix[0] == "crate" {
+            candidates.push(prefix[1..].to_vec());
+        } else {
+            let mut relative = self.module_path.clone();
+            relative.extend_from_slice(prefix);
+            candidates.push(relative);
+            candidates.push(prefix.to_vec());
+        }
+        for module in candidates {
+            let owner = module_owner("prod", &module);
+            if let Some(return_type) = self.index.free_fn_returns.get(&(owner, name.clone())) {
+                return Some(return_type.clone());
+            }
+        }
+        None
+    }
+
     fn expr_type(&self, expr: &syn::Expr) -> Option<String> {
         match expr {
             syn::Expr::Path(path) if path.path.segments.len() == 1 => {
@@ -2290,27 +2411,7 @@ impl<'a> ConsumptionWalker<'a> {
                 if matches!(last.as_str(), "Some" | "Ok" | "Err") {
                     return call.args.first().and_then(|arg| self.expr_type(arg));
                 }
-                let owner = module_owner("prod", &self.module_path);
-                if let Some(return_type) = self
-                    .index
-                    .free_fn_returns
-                    .get(&(owner, last.clone()))
-                    .cloned()
-                {
-                    return Some(return_type);
-                }
-                let mut matches = self
-                    .index
-                    .free_fn_returns
-                    .iter()
-                    .filter(|((_, name), _)| name == last)
-                    .map(|(_, return_type)| return_type.clone());
-                let first = matches.next();
-                if first.is_some() && matches.next().is_some() {
-                    None
-                } else {
-                    first
-                }
+                self.resolve_free_fn_return_type(&path.path)
             }
             syn::Expr::Try(try_expr) => self.expr_type(&try_expr.expr),
             syn::Expr::Await(await_expr) => self.expr_type(&await_expr.base),
