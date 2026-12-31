@@ -29,13 +29,15 @@
 //!   no true guard, and the Z3 config-closure proof set (proof set J) checks
 //!   the admitted set's actual semantics.
 //! - Field consumption is member-access based and requires the access owner
-//!   type to match the config struct. Owner types come from a lightweight
-//!   syntactic resolver over parameters, fields, locals, calls, patterns, and
-//!   macro field chains; unresolved receiver chains do not count. Enum variants
-//!   are resolved through config-module imports or qualified config paths.
-//!   Test-only items, inline `mod tests`, and repository-only test modules are
-//!   ignored. The behavioral control test records each variant it actually
-//!   exercises and fails if any public config enum variant is missing.
+//!   type to match the config struct. Config and production type identities are
+//!   kept separate; owner types come from a lightweight syntactic resolver over
+//!   parameters, fields, locals, calls, patterns, iterator closures, match/if-let
+//!   bindings, and evaluating macro field chains. Unresolved receiver chains do
+//!   not count. Enum variants are resolved through module/block-scoped imports
+//!   from the config module or qualified config paths. Test-only items, inline
+//!   `mod tests`, and repository-only test modules are ignored. The behavioral
+//!   control test records each variant it actually exercises and fails if any
+//!   public config enum variant is missing.
 //! - Guard detection is name-based (`fn validate*`). Every such function in
 //!   `src/config/` is a real validation guard today; a future non-guard
 //!   `validate*` function that merely mentions a field would mask it here.
@@ -393,7 +395,7 @@ fn test_every_config_field_is_consumed_or_exempt_with_rationale() {
         for (struct_name, field_name) in config_fields(file, content) {
             if consumption
                 .field_accesses
-                .contains(&(struct_name.clone(), field_name.clone()))
+                .contains(&(format!("config::{struct_name}"), field_name.clone()))
             {
                 continue;
             }
@@ -516,6 +518,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                 pub used: bool,
                 pub ignored: bool,
                 pub macro_used: bool,
+                pub guard_used: bool,
                 cache: bool,
                 #[cfg(test)]
                 pub test_only_field: bool,
@@ -536,7 +539,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let production_files = [(
         "src/server.rs".to_string(),
         r#"
-            use crate::config::Choice;
+            use crate::config::{Choice, UsedConfig};
             pub struct Other { pub ignored: bool }
             mod unrelated {
                 enum Choice { Used, Ignored }
@@ -545,13 +548,32 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                     let _ = Choice::Ignored;
                 }
             }
-            fn production(config: &UsedConfig, other: &Other) {
+            mod other {
+                pub struct UsedConfig { pub ignored: bool }
+                fn reads(value: &UsedConfig) {
+                    let _ = value.ignored;
+                }
+            }
+            fn production(config: &UsedConfig, other: &Other, configs: &[UsedConfig]) {
+                for mapped in configs.iter().map(|_| Other { ignored: false }) {
+                    let _ = mapped.ignored;
+                }
                 let ignored = true;
                 let _ = ignored;
                 let _ = other.ignored;
                 let _ = config.used;
                 let _ = format!("{}", config.macro_used);
+                let _ = match () {
+                    _ if config.guard_used => true,
+                    _ => false,
+                };
+                let _ = stringify!(config.ignored);
+                let _ = stringify!(Choice::Ignored);
                 let _ = Choice::Used;
+                {
+                    enum Choice { Used, Ignored }
+                    let _ = Choice::Ignored;
+                }
                 #[cfg(test)]
                 let _ = config.ignored;
                 #[cfg(test)]
@@ -585,7 +607,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
         .filter(|(struct_name, field)| {
             !consumption
                 .field_accesses
-                .contains(&(struct_name.clone(), field.clone()))
+                .contains(&(format!("config::{struct_name}"), field.clone()))
         })
         .collect();
     let unused_variants: Vec<(String, String)> = config_files
@@ -982,7 +1004,8 @@ struct ProductionConsumption {
 
 #[derive(Default)]
 struct TypeIndex {
-    known_types: HashSet<String>,
+    config_types: HashSet<String>,
+    production_types: HashSet<String>,
     struct_fields: HashMap<String, HashMap<String, Option<String>>>,
     free_fn_returns: HashMap<String, String>,
     method_returns: HashMap<(String, String), String>,
@@ -1008,16 +1031,19 @@ fn production_consumption(
             (file.clone(), parsed)
         })
         .collect();
-    let mut known_types = HashSet::new();
-    for (_, parsed) in parsed_config.iter().chain(parsed_production.iter()) {
-        collect_known_types(&parsed.items, &mut known_types);
+    let mut index = TypeIndex::default();
+    for (_, parsed) in &parsed_config {
+        collect_known_types(&parsed.items, &mut index.config_types);
     }
-    let mut index = TypeIndex {
-        known_types,
-        ..TypeIndex::default()
-    };
-    for (_, parsed) in parsed_config.iter().chain(parsed_production.iter()) {
-        collect_type_definitions(&parsed.items, &mut index);
+    for (_, parsed) in &parsed_production {
+        collect_known_types(&parsed.items, &mut index.production_types);
+    }
+    for (_, parsed) in &parsed_config {
+        collect_config_type_definitions(&parsed.items, &mut index);
+    }
+    for (_, parsed) in &parsed_production {
+        let bindings = collect_config_type_bindings(&parsed.items, &index.config_types);
+        collect_production_type_definitions(&parsed.items, &mut index, &bindings);
     }
     let config_enum_names: HashSet<String> = config_files
         .iter()
@@ -1027,12 +1053,13 @@ fn production_consumption(
                 .map(|(enum_name, _)| enum_name)
         })
         .collect();
-    let mut walker = ConsumptionWalker::new(&index, &config_enum_names);
+    let config_types = index.config_types.clone();
+    let mut walker = ConsumptionWalker::new(&index, &config_types, &config_enum_names);
     for (_, parsed) in &parsed_production {
-        let bindings = collect_config_enum_bindings(&parsed.items, &config_enum_names);
-        walker.enum_bindings.push(bindings);
+        let bindings = collect_config_type_bindings(&parsed.items, &index.config_types);
+        walker.config_type_bindings.push(bindings);
         walker.visit_file(parsed);
-        walker.enum_bindings.pop();
+        walker.config_type_bindings.pop();
     }
     walker.result
 }
@@ -1058,12 +1085,102 @@ fn collect_known_types(items: &[syn::Item], known_types: &mut HashSet<String>) {
     }
 }
 
-fn collect_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
+fn resolve_path_identity(
+    path: &syn::Path,
+    index: &TypeIndex,
+    bindings: &HashMap<String, String>,
+    self_type: Option<&str>,
+) -> Option<String> {
+    let segments: Vec<&syn::PathSegment> = path.segments.iter().collect();
+    let last = segments.last()?;
+    let name = last.ident.to_string();
+    if name == "Self" {
+        return self_type.map(str::to_string);
+    }
+    let qualified_config = segments[..segments.len().saturating_sub(1)]
+        .iter()
+        .any(|segment| segment.ident == "config")
+        && index.config_types.contains(&name);
+    if qualified_config {
+        return Some(format!("config::{name}"));
+    }
+    if let Some(actual) = bindings.get(&name) {
+        if index.config_types.contains(actual) {
+            return Some(format!("config::{actual}"));
+        }
+    }
+    if index.production_types.contains(&name) {
+        return Some(format!("prod::{name}"));
+    }
+    if index.config_types.contains(&name) {
+        return Some(format!("config::{name}"));
+    }
+    None
+}
+
+fn resolve_type_identity(
+    ty: &syn::Type,
+    index: &TypeIndex,
+    bindings: &HashMap<String, String>,
+    self_type: Option<&str>,
+    in_config_module: bool,
+) -> Option<String> {
+    match ty {
+        syn::Type::Path(path) => {
+            let segment = path.path.segments.last()?;
+            let name = segment.ident.to_string();
+            let identity = if in_config_module && index.config_types.contains(&name) {
+                Some(format!("config::{name}"))
+            } else if in_config_module && index.production_types.contains(&name) {
+                Some(format!("prod::{name}"))
+            } else {
+                resolve_path_identity(&path.path, index, bindings, self_type)
+            };
+            if identity.is_some() {
+                return identity;
+            }
+            if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
+                for argument in &arguments.args {
+                    if let syn::GenericArgument::Type(ty) = argument {
+                        if let Some(found) =
+                            resolve_type_identity(ty, index, bindings, self_type, in_config_module)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        syn::Type::Reference(ty) => {
+            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
+        }
+        syn::Type::Paren(ty) => {
+            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
+        }
+        syn::Type::Group(ty) => {
+            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
+        }
+        syn::Type::Ptr(ty) => {
+            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
+        }
+        syn::Type::Slice(ty) => {
+            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
+        }
+        syn::Type::Array(ty) => {
+            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
+        }
+        _ => None,
+    }
+}
+
+fn collect_config_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
+    let bindings = HashMap::new();
     for item in items {
         match item {
             syn::Item::Struct(item) if !attrs_are_test_only(&item.attrs) => {
-                let struct_name = item.ident.to_string();
-                let fields = index.struct_fields.entry(struct_name).or_default();
+                let identity = format!("config::{}", item.ident);
+                let mut fields_to_insert = Vec::new();
                 for field in &item.fields {
                     if attrs_are_test_only(&field.attrs) {
                         continue;
@@ -1071,12 +1188,18 @@ fn collect_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
                     let Some(field_name) = field.ident.as_ref() else {
                         continue;
                     };
-                    let field_type = named_type(&field.ty, &index.known_types);
-                    fields.entry(field_name.to_string()).or_insert(field_type);
+                    let field_type = resolve_type_identity(&field.ty, index, &bindings, None, true);
+                    fields_to_insert.push((field_name.to_string(), field_type));
+                }
+                let fields = index.struct_fields.entry(identity).or_default();
+                for (field_name, field_type) in fields_to_insert {
+                    fields.entry(field_name).or_insert(field_type);
                 }
             }
             syn::Item::Fn(item) if !attrs_are_test_only(&item.attrs) => {
-                if let Some(return_type) = return_type_name(&item.sig.output, &index.known_types) {
+                if let Some(return_type) =
+                    return_type_identity(&item.sig.output, index, &bindings, None, true)
+                {
                     index
                         .free_fn_returns
                         .entry(item.sig.ident.to_string())
@@ -1084,7 +1207,8 @@ fn collect_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
                 }
             }
             syn::Item::Impl(item) if !attrs_are_test_only(&item.attrs) => {
-                let Some(self_type) = self_type_name(&item.self_ty) else {
+                let Some(self_type) = self_type_identity(&item.self_ty, index, &bindings, true)
+                else {
                     continue;
                 };
                 for impl_item in &item.items {
@@ -1094,9 +1218,13 @@ fn collect_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
                     if attrs_are_test_only(&function.attrs) {
                         continue;
                     }
-                    if let Some(return_type) =
-                        return_type_name(&function.sig.output, &index.known_types)
-                    {
+                    if let Some(return_type) = return_type_identity(
+                        &function.sig.output,
+                        index,
+                        &bindings,
+                        Some(&self_type),
+                        true,
+                    ) {
                         index
                             .method_returns
                             .entry((self_type.clone(), function.sig.ident.to_string()))
@@ -1108,7 +1236,7 @@ fn collect_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
                 if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
             {
                 if let Some((_, items)) = &module.content {
-                    collect_type_definitions(items, index);
+                    collect_config_type_definitions(items, index);
                 }
             }
             _ => {}
@@ -1116,75 +1244,152 @@ fn collect_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
     }
 }
 
-fn return_type_name(output: &syn::ReturnType, known_types: &HashSet<String>) -> Option<String> {
-    let syn::ReturnType::Type(_, ty) = output else {
-        return None;
-    };
-    named_type(ty, known_types)
-}
-
-fn self_type_name(ty: &syn::Type) -> Option<String> {
-    match ty {
-        syn::Type::Path(path) => path
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string()),
-        syn::Type::Reference(reference) => self_type_name(&reference.elem),
-        _ => None,
-    }
-}
-
-/// The first known struct or enum name named by a type, unwrapping references
-/// and container generics such as `Option<...>`, `Vec<...>`, and `Arc<...>`.
-fn named_type(ty: &syn::Type, known_types: &HashSet<String>) -> Option<String> {
-    match ty {
-        syn::Type::Path(path) => {
-            let segment = path.path.segments.last()?;
-            let name = segment.ident.to_string();
-            if known_types.contains(&name) {
-                return Some(name);
+fn collect_production_type_definitions(
+    items: &[syn::Item],
+    index: &mut TypeIndex,
+    bindings: &HashMap<String, String>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Struct(item) if !attrs_are_test_only(&item.attrs) => {
+                let identity = format!("prod::{}", item.ident);
+                let mut fields_to_insert = Vec::new();
+                for field in &item.fields {
+                    if attrs_are_test_only(&field.attrs) {
+                        continue;
+                    }
+                    let Some(field_name) = field.ident.as_ref() else {
+                        continue;
+                    };
+                    let field_type = resolve_type_identity(&field.ty, index, bindings, None, false);
+                    fields_to_insert.push((field_name.to_string(), field_type));
+                }
+                let fields = index.struct_fields.entry(identity).or_default();
+                for (field_name, field_type) in fields_to_insert {
+                    fields.entry(field_name).or_insert(field_type);
+                }
             }
-            if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
-                for argument in &arguments.args {
-                    if let syn::GenericArgument::Type(ty) = argument {
-                        if let Some(found) = named_type(ty, known_types) {
-                            return Some(found);
-                        }
+            syn::Item::Fn(item) if !attrs_are_test_only(&item.attrs) => {
+                if let Some(return_type) =
+                    return_type_identity(&item.sig.output, index, bindings, None, false)
+                {
+                    index
+                        .free_fn_returns
+                        .entry(item.sig.ident.to_string())
+                        .or_insert(return_type);
+                }
+            }
+            syn::Item::Impl(item) if !attrs_are_test_only(&item.attrs) => {
+                let Some(self_type) = self_type_identity(&item.self_ty, index, bindings, false)
+                else {
+                    continue;
+                };
+                for impl_item in &item.items {
+                    let syn::ImplItem::Fn(function) = impl_item else {
+                        continue;
+                    };
+                    if attrs_are_test_only(&function.attrs) {
+                        continue;
+                    }
+                    if let Some(return_type) = return_type_identity(
+                        &function.sig.output,
+                        index,
+                        bindings,
+                        Some(&self_type),
+                        false,
+                    ) {
+                        index
+                            .method_returns
+                            .entry((self_type.clone(), function.sig.ident.to_string()))
+                            .or_insert(return_type);
                     }
                 }
             }
-            None
+            syn::Item::Mod(module)
+                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            {
+                if let Some((_, items)) = &module.content {
+                    let module_bindings = collect_config_type_bindings(items, &index.config_types);
+                    collect_production_type_definitions(items, index, &module_bindings);
+                }
+            }
+            _ => {}
         }
-        syn::Type::Reference(ty) => named_type(&ty.elem, known_types),
-        syn::Type::Paren(ty) => named_type(&ty.elem, known_types),
-        syn::Type::Group(ty) => named_type(&ty.elem, known_types),
-        syn::Type::Ptr(ty) => named_type(&ty.elem, known_types),
-        syn::Type::Slice(ty) => named_type(&ty.elem, known_types),
-        syn::Type::Array(ty) => named_type(&ty.elem, known_types),
+    }
+}
+
+fn return_type_identity(
+    output: &syn::ReturnType,
+    index: &TypeIndex,
+    bindings: &HashMap<String, String>,
+    self_type: Option<&str>,
+    in_config_module: bool,
+) -> Option<String> {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return None;
+    };
+    resolve_type_identity(ty, index, bindings, self_type, in_config_module)
+}
+
+fn self_type_identity(
+    ty: &syn::Type,
+    index: &TypeIndex,
+    bindings: &HashMap<String, String>,
+    in_config_module: bool,
+) -> Option<String> {
+    match ty {
+        syn::Type::Path(path) => {
+            let name = path.path.segments.last()?.ident.to_string();
+            if in_config_module && index.config_types.contains(&name) {
+                Some(format!("config::{name}"))
+            } else {
+                resolve_path_identity(&path.path, index, bindings, None)
+            }
+        }
+        syn::Type::Reference(reference) => {
+            self_type_identity(&reference.elem, index, bindings, in_config_module)
+        }
         _ => None,
     }
 }
 
 struct ConsumptionWalker<'a> {
     index: &'a TypeIndex,
+    config_types: &'a HashSet<String>,
     config_enum_names: &'a HashSet<String>,
     result: ProductionConsumption,
     scopes: Vec<HashMap<String, String>>,
-    enum_bindings: Vec<HashMap<String, String>>,
+    config_type_bindings: Vec<HashMap<String, String>>,
     self_type: Option<String>,
 }
 
 impl<'a> ConsumptionWalker<'a> {
-    fn new(index: &'a TypeIndex, config_enum_names: &'a HashSet<String>) -> Self {
+    fn new(
+        index: &'a TypeIndex,
+        config_types: &'a HashSet<String>,
+        config_enum_names: &'a HashSet<String>,
+    ) -> Self {
         Self {
             index,
+            config_types,
             config_enum_names,
             result: ProductionConsumption::default(),
             scopes: Vec::new(),
-            enum_bindings: Vec::new(),
+            config_type_bindings: Vec::new(),
             self_type: None,
         }
+    }
+
+    fn resolve_type_name(&self, ty: &syn::Type) -> Option<String> {
+        let empty = HashMap::new();
+        let bindings = self.config_type_bindings.last().unwrap_or(&empty);
+        resolve_type_identity(ty, self.index, bindings, self.self_type.as_deref(), false)
+    }
+
+    fn resolve_path_type(&self, path: &syn::Path) -> Option<String> {
+        let empty = HashMap::new();
+        let bindings = self.config_type_bindings.last().unwrap_or(&empty);
+        resolve_path_identity(path, self.index, bindings, self.self_type.as_deref())
     }
 
     fn record_enum_path(&mut self, path: &syn::Path) {
@@ -1206,9 +1411,10 @@ impl<'a> ConsumptionWalker<'a> {
         let owner = if qualified_config {
             Some(owner.clone())
         } else {
-            self.enum_bindings
+            self.config_type_bindings
                 .last()
                 .and_then(|bindings| bindings.get(owner).cloned())
+                .filter(|owner| self.config_enum_names.contains(owner))
         };
         if let Some(owner) = owner {
             self.result.enum_variants.insert((owner, variant.clone()));
@@ -1217,9 +1423,10 @@ impl<'a> ConsumptionWalker<'a> {
 
     fn record_macro_enum(&mut self, owner: &str, variant: &str) {
         if let Some(actual) = self
-            .enum_bindings
+            .config_type_bindings
             .last()
             .and_then(|bindings| bindings.get(owner).cloned())
+            .filter(|actual| self.config_enum_names.contains(actual))
         {
             self.result
                 .enum_variants
@@ -1237,6 +1444,83 @@ impl<'a> ConsumptionWalker<'a> {
             .find_map(|scope| scope.get(name).cloned())
     }
 
+    fn closure_param_type(
+        &self,
+        closure: &syn::ExprClosure,
+        ident: &str,
+        default_type: Option<&str>,
+    ) -> Option<String> {
+        for input in &closure.inputs {
+            match input {
+                syn::Pat::Type(typed) => {
+                    if let syn::Pat::Ident(pattern) = typed.pat.as_ref() {
+                        if pattern.ident == ident {
+                            return self
+                                .resolve_type_name(&typed.ty)
+                                .or_else(|| default_type.map(str::to_string));
+                        }
+                    }
+                }
+                syn::Pat::Ident(pattern) if pattern.ident == ident => {
+                    return default_type.map(str::to_string);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn closure_expr_type(
+        &self,
+        closure: &syn::ExprClosure,
+        expr: &syn::Expr,
+        default_type: Option<&str>,
+    ) -> Option<String> {
+        match expr {
+            syn::Expr::Path(path) if path.path.segments.len() == 1 => self.closure_param_type(
+                closure,
+                &path.path.segments[0].ident.to_string(),
+                default_type,
+            ),
+            syn::Expr::MethodCall(call)
+                if matches!(
+                    call.method.to_string().as_str(),
+                    "clone" | "as_ref" | "as_deref" | "as_mut" | "unwrap" | "expect"
+                ) =>
+            {
+                self.closure_expr_type(closure, &call.receiver, default_type)
+            }
+            syn::Expr::Struct(struct_expr) => self.resolve_path_type(&struct_expr.path),
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(path) = call.func.as_ref() else {
+                    return None;
+                };
+                let last = path.path.segments.last()?.ident.to_string();
+                if matches!(last.as_str(), "Some" | "Ok" | "Err") {
+                    return call
+                        .args
+                        .first()
+                        .and_then(|arg| self.closure_expr_type(closure, arg, default_type));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn closure_output_type(
+        &self,
+        closure: &syn::ExprClosure,
+        default_type: Option<&str>,
+    ) -> Option<String> {
+        if !matches!(closure.output, syn::ReturnType::Default) {
+            if let syn::ReturnType::Type(_, ty) = &closure.output {
+                return self.resolve_type_name(ty);
+            }
+        }
+        self.closure_expr_type(closure, &closure.body, default_type)
+    }
+
     fn bind_pattern(&mut self, pattern: &syn::Pat, ty: Option<String>) {
         match pattern {
             syn::Pat::Ident(pattern) => {
@@ -1249,6 +1533,8 @@ impl<'a> ConsumptionWalker<'a> {
             }
             syn::Pat::Reference(pattern) => self.bind_pattern(&pattern.pat, ty),
             syn::Pat::Paren(pattern) => self.bind_pattern(&pattern.pat, ty),
+            syn::Pat::Type(pattern) => self.bind_pattern(&pattern.pat, ty),
+            syn::Pat::Guard(pattern) => self.bind_pattern(&pattern.pat, ty),
             syn::Pat::Tuple(pattern) => {
                 for element in &pattern.elems {
                     self.bind_pattern(element, ty.clone());
@@ -1265,9 +1551,7 @@ impl<'a> ConsumptionWalker<'a> {
                 }
             }
             syn::Pat::Struct(pattern) => {
-                let struct_ty = pat_struct_type_name(pattern, &self.index.known_types)
-                    .filter(|name| self.index.known_types.contains(name))
-                    .or_else(|| ty.clone());
+                let struct_ty = self.resolve_path_type(&pattern.path).or_else(|| ty.clone());
                 for field in &pattern.fields {
                     let field_ty = match (&struct_ty, &field.member) {
                         (Some(struct_ty), syn::Member::Named(member)) => self
@@ -1335,17 +1619,23 @@ impl<'a> ConsumptionWalker<'a> {
                         | "iter_mut"
                         | "into_iter"
                         | "enumerate"
-                        | "map"
                         | "filter"
-                        | "filter_map"
-                        | "flat_map"
                         | "any"
                         | "all"
                         | "find"
-                        | "find_map"
                         | "for_each"
                 ) {
                     return receiver_type;
+                }
+                if matches!(
+                    method.as_str(),
+                    "map" | "filter_map" | "flat_map" | "find_map"
+                ) {
+                    let closure = call.args.first().and_then(|argument| match argument {
+                        syn::Expr::Closure(closure) => Some(closure),
+                        _ => None,
+                    })?;
+                    return self.closure_output_type(closure, receiver_type.as_deref());
                 }
                 let receiver_type = receiver_type?;
                 self.index
@@ -1390,12 +1680,7 @@ impl<'a> ConsumptionWalker<'a> {
             syn::Expr::Reference(reference) => self.expr_type(&reference.expr),
             syn::Expr::Unary(unary) => self.expr_type(&unary.expr),
             syn::Expr::Index(index) => self.expr_type(&index.expr),
-            syn::Expr::Struct(struct_expr) => struct_expr
-                .path
-                .segments
-                .last()
-                .map(|segment| segment.ident.to_string())
-                .filter(|name| self.index.known_types.contains(name)),
+            syn::Expr::Struct(struct_expr) => self.resolve_path_type(&struct_expr.path),
             syn::Expr::Match(match_expr) => {
                 let scrutinee_type = self.expr_type(&match_expr.expr);
                 for arm in &match_expr.arms {
@@ -1433,9 +1718,11 @@ impl<'a> ConsumptionWalker<'a> {
     ) {
         self.scopes.push(HashMap::new());
         for input in &closure.inputs {
+            self.visit_pat(input);
             match input {
                 syn::Pat::Type(typed) => {
-                    let ty = named_type(&typed.ty, &self.index.known_types)
+                    let ty = self
+                        .resolve_type_name(&typed.ty)
                         .or_else(|| default_type.clone());
                     self.bind_pattern(&typed.pat, ty);
                 }
@@ -1531,11 +1818,11 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
         let bindings = item
             .content
             .as_ref()
-            .map(|(_, items)| collect_config_enum_bindings(items, self.config_enum_names))
+            .map(|(_, items)| collect_config_type_bindings(items, self.config_types))
             .unwrap_or_default();
-        self.enum_bindings.push(bindings);
+        self.config_type_bindings.push(bindings);
         syn::visit::visit_item_mod(self, item);
-        self.enum_bindings.pop();
+        self.config_type_bindings.pop();
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
@@ -1543,7 +1830,9 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
             return;
         }
         let previous = self.self_type.take();
-        self.self_type = self_type_name(&item.self_ty);
+        let empty = HashMap::new();
+        let bindings = self.config_type_bindings.last().unwrap_or(&empty);
+        self.self_type = self_type_identity(&item.self_ty, self.index, bindings, false);
         syn::visit::visit_item_impl(self, item);
         self.self_type = previous;
     }
@@ -1574,9 +1863,21 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_block(&mut self, item: &'ast syn::Block) {
+        let mut type_bindings = self
+            .config_type_bindings
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        for statement in &item.stmts {
+            if let syn::Stmt::Item(item) = statement {
+                apply_config_type_item(item, self.config_types, &mut type_bindings);
+            }
+        }
+        self.config_type_bindings.push(type_bindings);
         self.scopes.push(HashMap::new());
         syn::visit::visit_block(self, item);
         self.scopes.pop();
+        self.config_type_bindings.pop();
     }
 
     fn visit_stmt(&mut self, item: &'ast syn::Stmt) {
@@ -1604,10 +1905,7 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
         }
         self.visit_pat(&item.pat);
         let (explicit_type, binding_pattern) = match &item.pat {
-            syn::Pat::Type(typed) => (
-                named_type(&typed.ty, &self.index.known_types),
-                typed.pat.as_ref(),
-            ),
+            syn::Pat::Type(typed) => (self.resolve_type_name(&typed.ty), typed.pat.as_ref()),
             pattern => (None, pattern),
         };
         let inferred_type = item
@@ -1640,9 +1938,7 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_pat_struct(&mut self, item: &'ast syn::PatStruct) {
-        let owner = pat_struct_type_name(item, &self.index.known_types)
-            .filter(|name| self.index.known_types.contains(name))
-            .or_else(|| self.self_type.clone());
+        let owner = self.resolve_path_type(&item.path);
         if let Some(owner) = owner {
             for field in &item.fields {
                 self.record_field(&owner, &field.member);
@@ -1681,8 +1977,8 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
                 continue;
             }
             self.scopes.push(HashMap::new());
-            self.visit_pat(&arm.pat);
             self.bind_pattern(&arm.pat, scrutinee_type.clone());
+            self.visit_pat(&arm.pat);
             self.visit_expr(&arm.body);
             self.scopes.pop();
         }
@@ -1724,7 +2020,9 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        self.record_macro_accesses(mac.tokens.clone());
+        if macro_evaluates_arguments(&mac.path) {
+            self.record_macro_accesses(mac.tokens.clone());
+        }
         syn::visit::visit_macro(self, mac);
     }
 }
@@ -1736,7 +2034,8 @@ impl ConsumptionWalker<'_> {
             let syn::FnArg::Typed(parameter) = input else {
                 continue;
             };
-            let ty = named_type(&parameter.ty, &self.index.known_types);
+            self.visit_pat(&parameter.pat);
+            let ty = self.resolve_type_name(&parameter.ty);
             self.bind_pattern(&parameter.pat, ty);
         }
         self.visit_block(block);
@@ -1780,29 +2079,34 @@ fn pattern_binds_ident(pattern: &syn::Pat, target: &str) -> bool {
     }
 }
 
-fn collect_config_enum_bindings(
+fn collect_config_type_bindings(
     items: &[syn::Item],
     config_enum_names: &HashSet<String>,
 ) -> HashMap<String, String> {
     let mut bindings = HashMap::new();
     for item in items {
-        if item_attributes(item).is_some_and(attrs_are_test_only) {
-            continue;
-        }
-        match item {
-            syn::Item::Use(use_item) => collect_use_tree_bindings(
-                &use_item.tree,
-                &mut Vec::new(),
-                config_enum_names,
-                &mut bindings,
-            ),
-            syn::Item::Enum(item) => {
-                bindings.remove(&item.ident.to_string());
-            }
-            _ => {}
-        }
+        apply_config_type_item(item, config_enum_names, &mut bindings);
     }
     bindings
+}
+
+fn apply_config_type_item(
+    item: &syn::Item,
+    config_enum_names: &HashSet<String>,
+    bindings: &mut HashMap<String, String>,
+) {
+    if item_attributes(item).is_some_and(attrs_are_test_only) {
+        return;
+    }
+    match item {
+        syn::Item::Use(use_item) => {
+            collect_use_tree_bindings(&use_item.tree, &mut Vec::new(), config_enum_names, bindings)
+        }
+        syn::Item::Enum(item) => {
+            bindings.remove(&item.ident.to_string());
+        }
+        _ => {}
+    }
 }
 
 fn collect_use_tree_bindings(
@@ -1847,11 +2151,6 @@ fn collect_use_tree_bindings(
     }
 }
 
-fn pat_struct_type_name(pattern: &syn::PatStruct, known_types: &HashSet<String>) -> Option<String> {
-    let name = pattern.path.segments.last()?.ident.to_string();
-    (name == "Self" || known_types.contains(&name)).then_some(name)
-}
-
 fn flatten_tokens(tokens: TokenStream, out: &mut Vec<TokenTree>) {
     for token in tokens {
         match token {
@@ -1859,6 +2158,45 @@ fn flatten_tokens(tokens: TokenStream, out: &mut Vec<TokenTree>) {
             other => out.push(other),
         }
     }
+}
+
+fn macro_evaluates_arguments(path: &syn::Path) -> bool {
+    let Some(segment) = path.segments.last() else {
+        return false;
+    };
+    matches!(
+        segment.ident.to_string().as_str(),
+        "format"
+            | "format_args"
+            | "write"
+            | "writeln"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "panic"
+            | "unreachable"
+            | "todo"
+            | "unimplemented"
+            | "dbg"
+            | "matches"
+            | "vec"
+            | "json"
+            | "trace"
+            | "debug"
+            | "info"
+            | "warn"
+            | "error"
+            | "event"
+            | "span"
+            | "instrument"
+    )
 }
 
 fn item_attributes(item: &syn::Item) -> Option<&[Attribute]> {
