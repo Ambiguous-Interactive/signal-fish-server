@@ -30,14 +30,14 @@
 //!   the admitted set's actual semantics.
 //! - Field consumption is member-access based and requires the access owner
 //!   type to match the config struct. Config and production type identities are
-//!   kept separate; owner types come from a lightweight syntactic resolver over
-//!   parameters, fields, locals, calls, patterns, iterator closures, match/if-let
-//!   bindings, and evaluating macro field chains. Unresolved receiver chains do
-//!   not count. Enum variants are resolved through module/block-scoped imports
-//!   from the config module or qualified config paths. Test-only items, inline
-//!   `mod tests`, and repository-only test modules are ignored. The behavioral
-//!   control test records each variant it actually exercises and fails if any
-//!   public config enum variant is missing.
+//!   module-qualified and kept separate; owner types come from a lightweight
+//!   syntactic resolver over parameters, fields, locals, calls, patterns,
+//!   iterator closures, match/if-let bindings, and evaluating macro field
+//!   chains. Unresolved receiver chains do not count. Enum variants are resolved
+//!   through module/block-scoped imports from the config module or qualified
+//!   config paths. Test-only items, inline `mod tests`, and repository-only test
+//!   modules are ignored. The behavioral control test records each variant it
+//!   actually exercises and fails if any public config enum variant is missing.
 //! - Guard detection is name-based (`fn validate*`). Every such function in
 //!   `src/config/` is a real validation guard today; a future non-guard
 //!   `validate*` function that merely mentions a field would mask it here.
@@ -392,13 +392,14 @@ fn test_every_config_field_is_consumed_or_exempt_with_rationale() {
     let consumption = production_consumption(&config_files, &production_files);
     let mut violations = Vec::new();
     for (file, content) in &config_files {
-        for (struct_name, field_name) in config_fields(file, content) {
+        for (struct_id, field_name) in config_fields(file, content) {
             if consumption
                 .field_accesses
-                .contains(&(format!("config::{struct_name}"), field_name.clone()))
+                .contains(&(struct_id.clone(), field_name.clone()))
             {
                 continue;
             }
+            let struct_name = type_name_from_identity(&struct_id);
             if EXEMPT_CONFIG_FIELDS
                 .iter()
                 .any(|(exempt_struct, exempt_field, _)| {
@@ -427,7 +428,11 @@ fn test_config_field_exemptions_name_real_fields_with_rationale() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fields: BTreeSet<(String, String)> = config_source_files(&root)
         .iter()
-        .flat_map(|(file, content)| config_fields(file, content))
+        .flat_map(|(file, content)| {
+            config_fields(file, content)
+                .into_iter()
+                .map(|(identity, field)| (type_name_from_identity(&identity).to_string(), field))
+        })
         .collect();
     let mut stale = Vec::new();
     for (struct_name, field_name, rationale) in EXEMPT_CONFIG_FIELDS {
@@ -453,13 +458,14 @@ fn test_every_config_enum_variant_is_consumed_or_exempt_with_rationale() {
     let consumption = production_consumption(&config_files, &production_files);
     let mut violations = Vec::new();
     for (file, content) in &config_files {
-        for (enum_name, variant_name) in config_enum_variants(file, content) {
+        for (enum_id, variant_name) in config_enum_variants(file, content) {
             if consumption
                 .enum_variants
-                .contains(&(enum_name.clone(), variant_name.clone()))
+                .contains(&(enum_id.clone(), variant_name.clone()))
             {
                 continue;
             }
+            let enum_name = type_name_from_identity(&enum_id);
             if EXEMPT_CONFIG_ENUM_VARIANTS
                 .iter()
                 .any(|(exempt_enum, exempt_variant, _)| {
@@ -489,7 +495,13 @@ fn test_config_enum_variant_exemptions_name_real_variants_with_rationale() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let variants: BTreeSet<(String, String)> = config_source_files(&root)
         .iter()
-        .flat_map(|(file, content)| config_enum_variants(file, content))
+        .flat_map(|(file, content)| {
+            config_enum_variants(file, content)
+                .into_iter()
+                .map(|(identity, variant)| {
+                    (type_name_from_identity(&identity).to_string(), variant)
+                })
+        })
         .collect();
     let mut stale = Vec::new();
     for (enum_name, variant_name, rationale) in EXEMPT_CONFIG_ENUM_VARIANTS {
@@ -612,10 +624,10 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let unused_fields: Vec<(String, String)> = config_files
         .iter()
         .flat_map(|(file, content)| config_fields(file, content))
-        .filter(|(struct_name, field)| {
+        .filter(|(struct_id, field)| {
             !consumption
                 .field_accesses
-                .contains(&(format!("config::{struct_name}"), field.clone()))
+                .contains(&(struct_id.clone(), field.clone()))
         })
         .collect();
     let unused_variants: Vec<(String, String)> = config_files
@@ -625,14 +637,104 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
         .collect();
     assert_eq!(
         unused_fields,
-        vec![("UsedConfig".to_string(), "ignored".to_string())],
+        vec![(
+            "config::fixture::UsedConfig".to_string(),
+            "ignored".to_string()
+        )],
         "the detector must flag the field with no production consumption reference"
     );
     assert_eq!(
         unused_variants,
-        vec![("Choice".to_string(), "Ignored".to_string())],
+        vec![("config::fixture::Choice".to_string(), "Ignored".to_string())],
         "the detector must flag the variant with no production consumption reference"
     );
+}
+
+#[test]
+fn test_same_named_config_types_in_different_modules_keep_distinct_consumption() {
+    let config_files = vec![
+        (
+            "src/config/mod.rs".to_string(),
+            r#"
+                pub mod first;
+                pub mod second;
+                pub use first::{Mode, Settings};
+            "#
+            .to_string(),
+        ),
+        (
+            "src/config/first.rs".to_string(),
+            r#"
+                #[derive(Deserialize)]
+                pub struct Settings { pub enabled: bool }
+                pub enum Mode { On, Off }
+            "#
+            .to_string(),
+        ),
+        (
+            "src/config/second.rs".to_string(),
+            r#"
+                #[derive(Deserialize)]
+                pub struct Settings { pub enabled: bool }
+                pub enum Mode { On, Off }
+            "#
+            .to_string(),
+        ),
+    ];
+    let production_files = [(
+        "src/server.rs".to_string(),
+        r#"
+            use crate::config::{Mode, Settings};
+            fn uses(settings: &Settings) {
+                let _ = settings.enabled;
+                let _ = Mode::On;
+            }
+        "#
+        .to_string(),
+    )];
+    let consumption = production_consumption(&config_files, &production_files);
+    assert!(
+        consumption
+            .field_accesses
+            .contains(&("config::first::Settings".to_string(), "enabled".to_string())),
+        "the re-exported settings struct must count as consumed"
+    );
+    assert!(
+        !consumption.field_accesses.contains(&(
+            "config::second::Settings".to_string(),
+            "enabled".to_string()
+        )),
+        "a same-named struct in another config module must stay unconsumed"
+    );
+    assert!(
+        consumption
+            .enum_variants
+            .contains(&("config::first::Mode".to_string(), "On".to_string())),
+        "the re-exported enum must count as consumed"
+    );
+    assert!(
+        !consumption
+            .enum_variants
+            .contains(&("config::second::Mode".to_string(), "On".to_string())),
+        "a same-named enum in another config module must stay unconsumed"
+    );
+    let discovered_fields: BTreeSet<_> = config_files
+        .iter()
+        .flat_map(|(file, content)| config_fields(file, content))
+        .collect();
+    assert!(
+        discovered_fields.contains(&("config::first::Settings".to_string(), "enabled".to_string()))
+    );
+    assert!(discovered_fields.contains(&(
+        "config::second::Settings".to_string(),
+        "enabled".to_string()
+    )));
+    let discovered_variants: BTreeSet<_> = config_files
+        .iter()
+        .flat_map(|(file, content)| config_enum_variants(file, content))
+        .collect();
+    assert!(discovered_variants.contains(&("config::first::Mode".to_string(), "On".to_string())));
+    assert!(discovered_variants.contains(&("config::second::Mode".to_string(), "On".to_string())));
 }
 
 #[test]
@@ -802,7 +904,13 @@ fn test_config_enum_variants_have_behavioral_controls() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let discovered: BTreeSet<(String, String)> = config_source_files(&root)
         .iter()
-        .flat_map(|(file, content)| config_enum_variants(file, content))
+        .flat_map(|(file, content)| {
+            config_enum_variants(file, content)
+                .into_iter()
+                .map(|(identity, variant)| {
+                    (type_name_from_identity(&identity).to_string(), variant)
+                })
+        })
         .collect();
     let missing: Vec<_> = discovered.difference(&exercised).cloned().collect();
     let stale: Vec<_> = exercised.difference(&discovered).cloned().collect();
@@ -1014,9 +1122,61 @@ struct ProductionConsumption {
 struct TypeIndex {
     config_types: HashSet<String>,
     production_types: HashSet<String>,
+    config_types_by_name: HashMap<String, BTreeSet<String>>,
+    production_types_by_name: HashMap<String, BTreeSet<String>>,
+    config_module_exports: HashMap<String, HashMap<String, String>>,
     struct_fields: HashMap<String, HashMap<String, Option<String>>>,
-    free_fn_returns: HashMap<String, String>,
+    free_fn_returns: HashMap<(String, String), String>,
     method_returns: HashMap<(String, String), String>,
+}
+
+fn qualified_identity(prefix: &str, module: &[String], name: &str) -> String {
+    if module.is_empty() {
+        format!("{prefix}::{name}")
+    } else {
+        format!("{prefix}::{}::{name}", module.join("::"))
+    }
+}
+
+fn module_owner(prefix: &str, module: &[String]) -> String {
+    if module.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}::{}", module.join("::"))
+    }
+}
+
+fn type_name_from_identity(identity: &str) -> &str {
+    identity.rsplit("::").next().unwrap_or(identity)
+}
+
+fn module_path_from_file(file: &str, base: &str, root_file_stems: &[&str]) -> Vec<String> {
+    let normalized = file.replace('\\', "/");
+    let relative = normalized
+        .strip_prefix(base)
+        .map(|rest| rest.trim_start_matches('/'))
+        .unwrap_or(normalized.as_str());
+    let without_extension = relative.strip_suffix(".rs").unwrap_or(relative);
+    let mut segments: Vec<String> = without_extension
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect();
+    if segments
+        .last()
+        .is_some_and(|last| root_file_stems.contains(&last.as_str()))
+    {
+        segments.pop();
+    }
+    segments
+}
+
+fn config_module_path(file: &str) -> Vec<String> {
+    module_path_from_file(file, "src/config", &["mod"])
+}
+
+fn production_module_path(file: &str) -> Vec<String> {
+    module_path_from_file(file, "src", &["lib", "mod"])
 }
 
 fn production_consumption(
@@ -1040,31 +1200,51 @@ fn production_consumption(
         })
         .collect();
     let mut index = TypeIndex::default();
-    for (_, parsed) in &parsed_config {
-        collect_known_types(&parsed.items, &mut index.config_types);
+    for (file, parsed) in &parsed_config {
+        let mut module = config_module_path(file);
+        collect_known_types(
+            &parsed.items,
+            &mut module,
+            "config",
+            &mut index.config_types,
+            &mut index.config_types_by_name,
+        );
     }
-    for (_, parsed) in &parsed_production {
-        collect_known_types(&parsed.items, &mut index.production_types);
+    for (file, parsed) in &parsed_production {
+        let mut module = production_module_path(file);
+        collect_known_types(
+            &parsed.items,
+            &mut module,
+            "prod",
+            &mut index.production_types,
+            &mut index.production_types_by_name,
+        );
     }
-    for (_, parsed) in &parsed_config {
-        collect_config_type_definitions(&parsed.items, &mut index);
+    for (file, parsed) in &parsed_config {
+        let mut module = config_module_path(file);
+        collect_config_exports(&parsed.items, &mut module, &mut index);
     }
-    for (_, parsed) in &parsed_production {
-        let bindings = collect_config_type_bindings(&parsed.items, &index.config_types);
-        collect_production_type_definitions(&parsed.items, &mut index, &bindings);
+    for (file, parsed) in &parsed_config {
+        let mut module = config_module_path(file);
+        collect_config_type_definitions(&parsed.items, &mut module, &mut index);
     }
-    let config_enum_names: HashSet<String> = config_files
+    for (file, parsed) in &parsed_production {
+        let mut module = production_module_path(file);
+        let bindings = collect_config_type_bindings(&parsed.items, &index);
+        collect_production_type_definitions(&parsed.items, &mut module, &mut index, &bindings);
+    }
+    let config_enum_types: HashSet<String> = config_files
         .iter()
         .flat_map(|(file, content)| {
             config_enum_variants(file, content)
                 .into_iter()
-                .map(|(enum_name, _)| enum_name)
+                .map(|(enum_identity, _)| enum_identity)
         })
         .collect();
-    let config_types = index.config_types.clone();
-    let mut walker = ConsumptionWalker::new(&index, &config_types, &config_enum_names);
-    for (_, parsed) in &parsed_production {
-        let bindings = collect_config_type_bindings(&parsed.items, &index.config_types);
+    let mut walker = ConsumptionWalker::new(&index, &config_enum_types);
+    for (file, parsed) in &parsed_production {
+        let bindings = collect_config_type_bindings(&parsed.items, &index);
+        walker.module_path = production_module_path(file);
         walker.config_type_bindings.push(bindings);
         walker.visit_file(parsed);
         walker.config_type_bindings.pop();
@@ -1072,23 +1252,313 @@ fn production_consumption(
     walker.result
 }
 
-fn collect_known_types(items: &[syn::Item], known_types: &mut HashSet<String>) {
+fn collect_known_types(
+    items: &[syn::Item],
+    module: &mut Vec<String>,
+    prefix: &str,
+    types: &mut HashSet<String>,
+    by_name: &mut HashMap<String, BTreeSet<String>>,
+) {
     for item in items {
         match item {
             syn::Item::Struct(item) if !attrs_are_test_only(&item.attrs) => {
-                known_types.insert(item.ident.to_string());
+                let name = item.ident.to_string();
+                let identity = qualified_identity(prefix, module, &name);
+                types.insert(identity.clone());
+                by_name.entry(name).or_default().insert(identity);
             }
             syn::Item::Enum(item) if !attrs_are_test_only(&item.attrs) => {
-                known_types.insert(item.ident.to_string());
+                let name = item.ident.to_string();
+                let identity = qualified_identity(prefix, module, &name);
+                types.insert(identity.clone());
+                by_name.entry(name).or_default().insert(identity);
             }
-            syn::Item::Mod(module)
-                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            syn::Item::Mod(module_item)
+                if module_item.ident != "tests" && !attrs_are_test_only(&module_item.attrs) =>
             {
-                if let Some((_, items)) = &module.content {
-                    collect_known_types(items, known_types);
+                if let Some((_, items)) = &module_item.content {
+                    module.push(module_item.ident.to_string());
+                    collect_known_types(items, module, prefix, types, by_name);
+                    module.pop();
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn resolve_config_type_reference(
+    index: &TypeIndex,
+    module: &[String],
+    name: &str,
+) -> Option<String> {
+    let direct = qualified_identity("config", module, name);
+    if index.config_types.contains(&direct) {
+        return Some(direct);
+    }
+    if let Some(mapped) = index
+        .config_module_exports
+        .get(&module.join("::"))
+        .and_then(|exports| exports.get(name))
+    {
+        return Some(mapped.clone());
+    }
+    if module.is_empty() {
+        if let Some(candidates) = index.config_types_by_name.get(name) {
+            if candidates.len() == 1 {
+                return candidates.iter().next().cloned();
+            }
+        }
+    }
+    None
+}
+
+fn config_use_module_candidates(current_module: &[String], prefix: &[String]) -> Vec<Vec<String>> {
+    let mut candidates = Vec::new();
+    if let Some(position) = prefix.iter().rposition(|segment| segment == "config") {
+        candidates.push(prefix[position + 1..].to_vec());
+        return candidates;
+    }
+    if prefix.first().map(String::as_str) == Some("crate") {
+        candidates.push(prefix[1..].to_vec());
+        return candidates;
+    }
+    if prefix.first().map(String::as_str) == Some("self") {
+        let mut module = current_module.to_vec();
+        module.extend_from_slice(&prefix[1..]);
+        candidates.push(module);
+        return candidates;
+    }
+    if prefix.first().map(String::as_str) == Some("super") {
+        let mut module = current_module.to_vec();
+        let mut cursor = 0;
+        while cursor < prefix.len() && prefix[cursor] == "super" {
+            module.pop();
+            cursor += 1;
+        }
+        module.extend_from_slice(&prefix[cursor..]);
+        candidates.push(module);
+    }
+    let mut relative = current_module.to_vec();
+    relative.extend_from_slice(prefix);
+    if !candidates.contains(&relative) {
+        candidates.push(relative);
+    }
+    if !candidates.contains(&prefix.to_vec()) {
+        candidates.push(prefix.to_vec());
+    }
+    candidates
+}
+
+fn resolve_config_use_target(
+    index: &TypeIndex,
+    current_module: &[String],
+    prefix: &[String],
+    name: &str,
+) -> Option<String> {
+    for module in config_use_module_candidates(current_module, prefix) {
+        if let Some(identity) = resolve_config_type_reference(index, &module, name) {
+            return Some(identity);
+        }
+    }
+    None
+}
+
+fn collect_config_exports(items: &[syn::Item], module: &mut Vec<String>, index: &mut TypeIndex) {
+    for item in items {
+        if item_attributes(item).is_some_and(attrs_are_test_only) {
+            continue;
+        }
+        match item {
+            syn::Item::Use(use_item) => {
+                let current_module = module.clone();
+                collect_config_use_exports(&use_item.tree, &mut Vec::new(), &current_module, index);
+            }
+            syn::Item::Mod(module_item)
+                if module_item.ident != "tests" && !attrs_are_test_only(&module_item.attrs) =>
+            {
+                if let Some((_, items)) = &module_item.content {
+                    module.push(module_item.ident.to_string());
+                    collect_config_exports(items, module, index);
+                    module.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_config_use_exports(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    current_module: &[String],
+    index: &mut TypeIndex,
+) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            collect_config_use_exports(&path.tree, prefix, current_module, index);
+            prefix.pop();
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_config_use_exports(item, prefix, current_module, index);
+            }
+        }
+        syn::UseTree::Name(name) => {
+            let original = name.ident.to_string();
+            let resolved = resolve_config_use_target(index, current_module, prefix, &original);
+            if let Some(identity) = resolved {
+                index
+                    .config_module_exports
+                    .entry(current_module.join("::"))
+                    .or_default()
+                    .insert(original, identity);
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            let original = rename.ident.to_string();
+            let resolved = resolve_config_use_target(index, current_module, prefix, &original);
+            if let Some(identity) = resolved {
+                index
+                    .config_module_exports
+                    .entry(current_module.join("::"))
+                    .or_default()
+                    .insert(rename.rename.to_string(), identity);
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            let mut imported = Vec::new();
+            for candidate in config_use_module_candidates(current_module, prefix) {
+                let module_prefix = if candidate.is_empty() {
+                    "config::".to_string()
+                } else {
+                    format!("config::{}::", candidate.join("::"))
+                };
+                for identity in &index.config_types {
+                    if let Some(rest) = identity.strip_prefix(&module_prefix) {
+                        if !rest.contains("::") {
+                            imported.push((rest.to_string(), identity.clone()));
+                        }
+                    }
+                }
+                if let Some(exports) = index.config_module_exports.get(&candidate.join("::")) {
+                    imported.extend(exports.iter().map(|(name, id)| (name.clone(), id.clone())));
+                }
+                if !imported.is_empty() {
+                    break;
+                }
+            }
+            let exports = index
+                .config_module_exports
+                .entry(current_module.join("::"))
+                .or_default();
+            for (name, identity) in imported {
+                exports.insert(name, identity);
+            }
+        }
+    }
+}
+
+fn collect_config_type_bindings(items: &[syn::Item], index: &TypeIndex) -> HashMap<String, String> {
+    let mut bindings = HashMap::new();
+    for item in items {
+        apply_config_type_item(item, index, &mut bindings);
+    }
+    bindings
+}
+
+fn apply_config_type_item(
+    item: &syn::Item,
+    index: &TypeIndex,
+    bindings: &mut HashMap<String, String>,
+) {
+    if item_attributes(item).is_some_and(attrs_are_test_only) {
+        return;
+    }
+    match item {
+        syn::Item::Use(use_item) => {
+            collect_use_tree_bindings(&use_item.tree, &mut Vec::new(), index, bindings);
+        }
+        syn::Item::Enum(item) => {
+            bindings.remove(&item.ident.to_string());
+        }
+        syn::Item::Struct(item) => {
+            bindings.remove(&item.ident.to_string());
+        }
+        syn::Item::Type(item) => {
+            bindings.remove(&item.ident.to_string());
+        }
+        _ => {}
+    }
+}
+
+fn collect_use_tree_bindings(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    index: &TypeIndex,
+    bindings: &mut HashMap<String, String>,
+) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            collect_use_tree_bindings(&path.tree, prefix, index, bindings);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => {
+            let local = name.ident.to_string();
+            bindings.remove(&local);
+            if let Some(config_position) = prefix.iter().rposition(|segment| segment == "config") {
+                if let Some(identity) =
+                    resolve_config_type_reference(index, &prefix[config_position + 1..], &local)
+                {
+                    bindings.insert(local, identity);
+                }
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            let original = rename.ident.to_string();
+            let local = rename.rename.to_string();
+            bindings.remove(&local);
+            if let Some(config_position) = prefix.iter().rposition(|segment| segment == "config") {
+                if let Some(identity) =
+                    resolve_config_type_reference(index, &prefix[config_position + 1..], &original)
+                {
+                    bindings.insert(local, identity);
+                }
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            let Some(config_position) = prefix.iter().rposition(|segment| segment == "config")
+            else {
+                return;
+            };
+            let scope = prefix[config_position + 1..].to_vec();
+            let mut imported = Vec::new();
+            let scope_key = scope.join("::");
+            if let Some(exports) = index.config_module_exports.get(&scope_key) {
+                imported.extend(exports.iter().map(|(name, id)| (name.clone(), id.clone())));
+            }
+            let module_prefix = if scope.is_empty() {
+                "config::".to_string()
+            } else {
+                format!("config::{}::", scope.join("::"))
+            };
+            for identity in &index.config_types {
+                if let Some(rest) = identity.strip_prefix(&module_prefix) {
+                    if !rest.contains("::") {
+                        imported.push((rest.to_string(), identity.clone()));
+                    }
+                }
+            }
+            for (name, identity) in imported {
+                bindings.insert(name, identity);
+            }
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_tree_bindings(item, prefix, index, bindings);
+            }
         }
     }
 }
@@ -1098,37 +1568,91 @@ fn resolve_path_identity(
     index: &TypeIndex,
     bindings: &HashMap<String, String>,
     self_type: Option<&str>,
+    current_module: &[String],
+    in_config_module: bool,
 ) -> Option<String> {
-    let segments: Vec<&syn::PathSegment> = path.segments.iter().collect();
-    let last = segments.last()?;
-    let name = last.ident.to_string();
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let name = segments.last()?;
     if name == "Self" {
         return self_type.map(str::to_string);
     }
-    let qualified_config = segments[..segments.len().saturating_sub(1)]
-        .iter()
-        .any(|segment| segment.ident == "config")
-        && index.config_types.contains(&name);
-    if qualified_config {
-        return Some(format!("config::{name}"));
-    }
-    let unqualified = segments.len() == 1
-        || segments
-            .first()
-            .is_some_and(|segment| segment.ident == "self")
-            && segments.len() == 2;
-    if unqualified {
-        if let Some(actual) = bindings.get(&name) {
+    let prefix = &segments[..segments.len().saturating_sub(1)];
+    if in_config_module {
+        for module in config_use_module_candidates(current_module, prefix) {
+            if let Some(identity) = resolve_config_type_reference(index, &module, name) {
+                return Some(identity);
+            }
+        }
+        if let Some(actual) = bindings.get(name) {
             if index.config_types.contains(actual) {
-                return Some(format!("config::{actual}"));
+                return Some(actual.clone());
+            }
+        }
+        if prefix.is_empty() || (prefix.len() == 1 && prefix[0] == "self") {
+            if let Some(candidates) = index.config_types_by_name.get(name) {
+                if candidates.len() == 1 {
+                    return candidates.iter().next().cloned();
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(config_position) = prefix.iter().rposition(|segment| segment == "config") {
+        return resolve_config_type_reference(index, &prefix[config_position + 1..], name);
+    }
+    let unqualified = prefix.is_empty() || (prefix.len() == 1 && prefix[0] == "self");
+    if unqualified {
+        if let Some(actual) = bindings.get(name) {
+            if index.config_types.contains(actual) {
+                return Some(actual.clone());
             }
         }
     }
-    if index.production_types.contains(&name) {
-        return Some(format!("prod::{name}"));
+    let mut production_candidates: Vec<Vec<String>> = Vec::new();
+    if prefix.is_empty() {
+        production_candidates.push(current_module.to_vec());
+    } else if prefix[0] == "self" {
+        let mut module = current_module.to_vec();
+        module.extend_from_slice(&prefix[1..]);
+        production_candidates.push(module);
+    } else if prefix[0] == "super" {
+        let mut module = current_module.to_vec();
+        let mut cursor = 0;
+        while cursor < prefix.len() && prefix[cursor] == "super" {
+            module.pop();
+            cursor += 1;
+        }
+        module.extend_from_slice(&prefix[cursor..]);
+        production_candidates.push(module);
+    } else if prefix[0] == "crate" {
+        production_candidates.push(prefix[1..].to_vec());
+    } else {
+        let mut relative = current_module.to_vec();
+        relative.extend_from_slice(prefix);
+        production_candidates.push(relative);
+        production_candidates.push(prefix.to_vec());
     }
-    if unqualified && index.config_types.contains(&name) {
-        return Some(format!("config::{name}"));
+    for module in production_candidates {
+        let identity = qualified_identity("prod", &module, name);
+        if index.production_types.contains(&identity) {
+            return Some(identity);
+        }
+    }
+    if let Some(candidates) = index.production_types_by_name.get(name) {
+        if candidates.len() == 1 {
+            return candidates.iter().next().cloned();
+        }
+    }
+    if unqualified {
+        if let Some(candidates) = index.config_types_by_name.get(name) {
+            if candidates.len() == 1 {
+                return candidates.iter().next().cloned();
+            }
+        }
     }
     None
 }
@@ -1138,28 +1662,33 @@ fn resolve_type_identity(
     index: &TypeIndex,
     bindings: &HashMap<String, String>,
     self_type: Option<&str>,
+    current_module: &[String],
     in_config_module: bool,
 ) -> Option<String> {
     match ty {
         syn::Type::Path(path) => {
             let segment = path.path.segments.last()?;
-            let name = segment.ident.to_string();
-            let identity = if in_config_module && index.config_types.contains(&name) {
-                Some(format!("config::{name}"))
-            } else if in_config_module && index.production_types.contains(&name) {
-                Some(format!("prod::{name}"))
-            } else {
-                resolve_path_identity(&path.path, index, bindings, self_type)
-            };
-            if identity.is_some() {
-                return identity;
+            if let Some(identity) = resolve_path_identity(
+                &path.path,
+                index,
+                bindings,
+                self_type,
+                current_module,
+                in_config_module,
+            ) {
+                return Some(identity);
             }
             if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
                 for argument in &arguments.args {
                     if let syn::GenericArgument::Type(ty) = argument {
-                        if let Some(found) =
-                            resolve_type_identity(ty, index, bindings, self_type, in_config_module)
-                        {
+                        if let Some(found) = resolve_type_identity(
+                            ty,
+                            index,
+                            bindings,
+                            self_type,
+                            current_module,
+                            in_config_module,
+                        ) {
                             return Some(found);
                         }
                     }
@@ -1167,34 +1696,68 @@ fn resolve_type_identity(
             }
             None
         }
-        syn::Type::Reference(ty) => {
-            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
-        }
-        syn::Type::Paren(ty) => {
-            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
-        }
-        syn::Type::Group(ty) => {
-            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
-        }
-        syn::Type::Ptr(ty) => {
-            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
-        }
-        syn::Type::Slice(ty) => {
-            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
-        }
-        syn::Type::Array(ty) => {
-            resolve_type_identity(&ty.elem, index, bindings, self_type, in_config_module)
-        }
+        syn::Type::Reference(ty) => resolve_type_identity(
+            &ty.elem,
+            index,
+            bindings,
+            self_type,
+            current_module,
+            in_config_module,
+        ),
+        syn::Type::Paren(ty) => resolve_type_identity(
+            &ty.elem,
+            index,
+            bindings,
+            self_type,
+            current_module,
+            in_config_module,
+        ),
+        syn::Type::Group(ty) => resolve_type_identity(
+            &ty.elem,
+            index,
+            bindings,
+            self_type,
+            current_module,
+            in_config_module,
+        ),
+        syn::Type::Ptr(ty) => resolve_type_identity(
+            &ty.elem,
+            index,
+            bindings,
+            self_type,
+            current_module,
+            in_config_module,
+        ),
+        syn::Type::Slice(ty) => resolve_type_identity(
+            &ty.elem,
+            index,
+            bindings,
+            self_type,
+            current_module,
+            in_config_module,
+        ),
+        syn::Type::Array(ty) => resolve_type_identity(
+            &ty.elem,
+            index,
+            bindings,
+            self_type,
+            current_module,
+            in_config_module,
+        ),
         _ => None,
     }
 }
 
-fn collect_config_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
+fn collect_config_type_definitions(
+    items: &[syn::Item],
+    module: &mut Vec<String>,
+    index: &mut TypeIndex,
+) {
     let bindings = HashMap::new();
     for item in items {
         match item {
             syn::Item::Struct(item) if !attrs_are_test_only(&item.attrs) => {
-                let identity = format!("config::{}", item.ident);
+                let identity = qualified_identity("config", module, &item.ident.to_string());
                 let mut fields_to_insert = Vec::new();
                 for field in &item.fields {
                     if attrs_are_test_only(&field.attrs) {
@@ -1203,7 +1766,8 @@ fn collect_config_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
                     let Some(field_name) = field.ident.as_ref() else {
                         continue;
                     };
-                    let field_type = resolve_type_identity(&field.ty, index, &bindings, None, true);
+                    let field_type =
+                        resolve_type_identity(&field.ty, index, &bindings, None, module, true);
                     fields_to_insert.push((field_name.to_string(), field_type));
                 }
                 let fields = index.struct_fields.entry(identity).or_default();
@@ -1213,16 +1777,17 @@ fn collect_config_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
             }
             syn::Item::Fn(item) if !attrs_are_test_only(&item.attrs) => {
                 if let Some(return_type) =
-                    return_type_identity(&item.sig.output, index, &bindings, None, true)
+                    return_type_identity(&item.sig.output, index, &bindings, None, module, true)
                 {
-                    index
-                        .free_fn_returns
-                        .entry(item.sig.ident.to_string())
-                        .or_insert(return_type);
+                    index.free_fn_returns.insert(
+                        (module_owner("config", module), item.sig.ident.to_string()),
+                        return_type,
+                    );
                 }
             }
             syn::Item::Impl(item) if !attrs_are_test_only(&item.attrs) => {
-                let Some(self_type) = self_type_identity(&item.self_ty, index, &bindings, true)
+                let Some(self_type) =
+                    self_type_identity(&item.self_ty, index, &bindings, module, true)
                 else {
                     continue;
                 };
@@ -1238,6 +1803,7 @@ fn collect_config_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
                         index,
                         &bindings,
                         Some(&self_type),
+                        module,
                         true,
                     ) {
                         index
@@ -1247,11 +1813,13 @@ fn collect_config_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
                     }
                 }
             }
-            syn::Item::Mod(module)
-                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            syn::Item::Mod(module_item)
+                if module_item.ident != "tests" && !attrs_are_test_only(&module_item.attrs) =>
             {
-                if let Some((_, items)) = &module.content {
-                    collect_config_type_definitions(items, index);
+                if let Some((_, items)) = &module_item.content {
+                    module.push(module_item.ident.to_string());
+                    collect_config_type_definitions(items, module, index);
+                    module.pop();
                 }
             }
             _ => {}
@@ -1261,13 +1829,14 @@ fn collect_config_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
 
 fn collect_production_type_definitions(
     items: &[syn::Item],
+    module: &mut Vec<String>,
     index: &mut TypeIndex,
     bindings: &HashMap<String, String>,
 ) {
     for item in items {
         match item {
             syn::Item::Struct(item) if !attrs_are_test_only(&item.attrs) => {
-                let identity = format!("prod::{}", item.ident);
+                let identity = qualified_identity("prod", module, &item.ident.to_string());
                 let mut fields_to_insert = Vec::new();
                 for field in &item.fields {
                     if attrs_are_test_only(&field.attrs) {
@@ -1276,7 +1845,8 @@ fn collect_production_type_definitions(
                     let Some(field_name) = field.ident.as_ref() else {
                         continue;
                     };
-                    let field_type = resolve_type_identity(&field.ty, index, bindings, None, false);
+                    let field_type =
+                        resolve_type_identity(&field.ty, index, bindings, None, module, false);
                     fields_to_insert.push((field_name.to_string(), field_type));
                 }
                 let fields = index.struct_fields.entry(identity).or_default();
@@ -1286,16 +1856,17 @@ fn collect_production_type_definitions(
             }
             syn::Item::Fn(item) if !attrs_are_test_only(&item.attrs) => {
                 if let Some(return_type) =
-                    return_type_identity(&item.sig.output, index, bindings, None, false)
+                    return_type_identity(&item.sig.output, index, bindings, None, module, false)
                 {
-                    index
-                        .free_fn_returns
-                        .entry(item.sig.ident.to_string())
-                        .or_insert(return_type);
+                    index.free_fn_returns.insert(
+                        (module_owner("prod", module), item.sig.ident.to_string()),
+                        return_type,
+                    );
                 }
             }
             syn::Item::Impl(item) if !attrs_are_test_only(&item.attrs) => {
-                let Some(self_type) = self_type_identity(&item.self_ty, index, bindings, false)
+                let Some(self_type) =
+                    self_type_identity(&item.self_ty, index, bindings, module, false)
                 else {
                     continue;
                 };
@@ -1311,6 +1882,7 @@ fn collect_production_type_definitions(
                         index,
                         bindings,
                         Some(&self_type),
+                        module,
                         false,
                     ) {
                         index
@@ -1320,12 +1892,14 @@ fn collect_production_type_definitions(
                     }
                 }
             }
-            syn::Item::Mod(module)
-                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            syn::Item::Mod(module_item)
+                if module_item.ident != "tests" && !attrs_are_test_only(&module_item.attrs) =>
             {
-                if let Some((_, items)) = &module.content {
-                    let module_bindings = collect_config_type_bindings(items, &index.config_types);
-                    collect_production_type_definitions(items, index, &module_bindings);
+                if let Some((_, items)) = &module_item.content {
+                    module.push(module_item.ident.to_string());
+                    let module_bindings = collect_config_type_bindings(items, index);
+                    collect_production_type_definitions(items, module, index, &module_bindings);
+                    module.pop();
                 }
             }
             _ => {}
@@ -1338,59 +1912,51 @@ fn return_type_identity(
     index: &TypeIndex,
     bindings: &HashMap<String, String>,
     self_type: Option<&str>,
+    current_module: &[String],
     in_config_module: bool,
 ) -> Option<String> {
     let syn::ReturnType::Type(_, ty) = output else {
         return None;
     };
-    resolve_type_identity(ty, index, bindings, self_type, in_config_module)
+    resolve_type_identity(
+        ty,
+        index,
+        bindings,
+        self_type,
+        current_module,
+        in_config_module,
+    )
 }
 
 fn self_type_identity(
     ty: &syn::Type,
     index: &TypeIndex,
     bindings: &HashMap<String, String>,
+    current_module: &[String],
     in_config_module: bool,
 ) -> Option<String> {
-    match ty {
-        syn::Type::Path(path) => {
-            let name = path.path.segments.last()?.ident.to_string();
-            if in_config_module && index.config_types.contains(&name) {
-                Some(format!("config::{name}"))
-            } else {
-                resolve_path_identity(&path.path, index, bindings, None)
-            }
-        }
-        syn::Type::Reference(reference) => {
-            self_type_identity(&reference.elem, index, bindings, in_config_module)
-        }
-        _ => None,
-    }
+    resolve_type_identity(ty, index, bindings, None, current_module, in_config_module)
 }
 
 struct ConsumptionWalker<'a> {
     index: &'a TypeIndex,
-    config_types: &'a HashSet<String>,
     config_enum_names: &'a HashSet<String>,
     result: ProductionConsumption,
     scopes: Vec<HashMap<String, String>>,
     config_type_bindings: Vec<HashMap<String, String>>,
+    module_path: Vec<String>,
     self_type: Option<String>,
 }
 
 impl<'a> ConsumptionWalker<'a> {
-    fn new(
-        index: &'a TypeIndex,
-        config_types: &'a HashSet<String>,
-        config_enum_names: &'a HashSet<String>,
-    ) -> Self {
+    fn new(index: &'a TypeIndex, config_enum_names: &'a HashSet<String>) -> Self {
         Self {
             index,
-            config_types,
             config_enum_names,
             result: ProductionConsumption::default(),
             scopes: Vec::new(),
             config_type_bindings: Vec::new(),
+            module_path: Vec::new(),
             self_type: None,
         }
     }
@@ -1398,13 +1964,27 @@ impl<'a> ConsumptionWalker<'a> {
     fn resolve_type_name(&self, ty: &syn::Type) -> Option<String> {
         let empty = HashMap::new();
         let bindings = self.config_type_bindings.last().unwrap_or(&empty);
-        resolve_type_identity(ty, self.index, bindings, self.self_type.as_deref(), false)
+        resolve_type_identity(
+            ty,
+            self.index,
+            bindings,
+            self.self_type.as_deref(),
+            &self.module_path,
+            false,
+        )
     }
 
     fn resolve_path_type(&self, path: &syn::Path) -> Option<String> {
         let empty = HashMap::new();
         let bindings = self.config_type_bindings.last().unwrap_or(&empty);
-        resolve_path_identity(path, self.index, bindings, self.self_type.as_deref())
+        resolve_path_identity(
+            path,
+            self.index,
+            bindings,
+            self.self_type.as_deref(),
+            &self.module_path,
+            false,
+        )
     }
 
     fn record_enum_path(&mut self, path: &syn::Path) {
@@ -1413,23 +1993,30 @@ impl<'a> ConsumptionWalker<'a> {
             .iter()
             .map(|segment| segment.ident.to_string())
             .collect();
-        let Some(owner) = segments.len().checked_sub(2).and_then(|i| segments.get(i)) else {
-            return;
-        };
         let Some(variant) = segments.last() else {
             return;
         };
-        let qualified_config = segments[..segments.len().saturating_sub(2)]
+        let Some(owner_name) = segments.len().checked_sub(2).and_then(|i| segments.get(i)) else {
+            return;
+        };
+        let owner = if let Some(config_position) = segments[..segments.len().saturating_sub(2)]
             .iter()
-            .any(|segment| segment == "config")
-            && self.config_enum_names.contains(owner);
-        let owner = if qualified_config {
-            Some(owner.clone())
-        } else {
-            self.config_type_bindings
-                .last()
-                .and_then(|bindings| bindings.get(owner).cloned())
+            .position(|segment| segment == "config")
+        {
+            let module = &segments[config_position + 1..segments.len().saturating_sub(2)];
+            resolve_config_type_reference(self.index, module, owner_name)
                 .filter(|owner| self.config_enum_names.contains(owner))
+        } else {
+            let prefix = &segments[..segments.len().saturating_sub(2)];
+            let unqualified = prefix.is_empty() || (prefix.len() == 1 && prefix[0] == "self");
+            if unqualified {
+                self.config_type_bindings
+                    .last()
+                    .and_then(|bindings| bindings.get(owner_name).cloned())
+                    .filter(|owner| self.config_enum_names.contains(owner))
+            } else {
+                None
+            }
         };
         if let Some(owner) = owner {
             self.result.enum_variants.insert((owner, variant.clone()));
@@ -1686,7 +2273,27 @@ impl<'a> ConsumptionWalker<'a> {
                 if matches!(last.as_str(), "Some" | "Ok" | "Err") {
                     return call.args.first().and_then(|arg| self.expr_type(arg));
                 }
-                self.index.free_fn_returns.get(last).cloned()
+                let owner = module_owner("prod", &self.module_path);
+                if let Some(return_type) = self
+                    .index
+                    .free_fn_returns
+                    .get(&(owner, last.clone()))
+                    .cloned()
+                {
+                    return Some(return_type);
+                }
+                let mut matches = self
+                    .index
+                    .free_fn_returns
+                    .iter()
+                    .filter(|((_, name), _)| name == last)
+                    .map(|(_, return_type)| return_type.clone());
+                let first = matches.next();
+                if first.is_some() && matches.next().is_some() {
+                    None
+                } else {
+                    first
+                }
             }
             syn::Expr::Try(try_expr) => self.expr_type(&try_expr.expr),
             syn::Expr::Await(await_expr) => self.expr_type(&await_expr.base),
@@ -1833,11 +2440,13 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
         let bindings = item
             .content
             .as_ref()
-            .map(|(_, items)| collect_config_type_bindings(items, self.config_types))
+            .map(|(_, items)| collect_config_type_bindings(items, self.index))
             .unwrap_or_default();
+        self.module_path.push(item.ident.to_string());
         self.config_type_bindings.push(bindings);
         syn::visit::visit_item_mod(self, item);
         self.config_type_bindings.pop();
+        self.module_path.pop();
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
@@ -1847,7 +2456,13 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
         let previous = self.self_type.take();
         let empty = HashMap::new();
         let bindings = self.config_type_bindings.last().unwrap_or(&empty);
-        self.self_type = self_type_identity(&item.self_ty, self.index, bindings, false);
+        self.self_type = self_type_identity(
+            &item.self_ty,
+            self.index,
+            bindings,
+            &self.module_path,
+            false,
+        );
         syn::visit::visit_item_impl(self, item);
         self.self_type = previous;
     }
@@ -1885,7 +2500,7 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
             .unwrap_or_default();
         for statement in &item.stmts {
             if let syn::Stmt::Item(item) = statement {
-                apply_config_type_item(item, self.config_types, &mut type_bindings);
+                apply_config_type_item(item, self.index, &mut type_bindings);
             }
         }
         self.config_type_bindings.push(type_bindings);
@@ -2094,82 +2709,6 @@ fn pattern_binds_ident(pattern: &syn::Pat, target: &str) -> bool {
     }
 }
 
-fn collect_config_type_bindings(
-    items: &[syn::Item],
-    config_types: &HashSet<String>,
-) -> HashMap<String, String> {
-    let mut bindings = HashMap::new();
-    for item in items {
-        apply_config_type_item(item, config_types, &mut bindings);
-    }
-    bindings
-}
-
-fn apply_config_type_item(
-    item: &syn::Item,
-    config_types: &HashSet<String>,
-    bindings: &mut HashMap<String, String>,
-) {
-    if item_attributes(item).is_some_and(attrs_are_test_only) {
-        return;
-    }
-    match item {
-        syn::Item::Use(use_item) => {
-            collect_use_tree_bindings(&use_item.tree, &mut Vec::new(), config_types, bindings)
-        }
-        syn::Item::Enum(item) => {
-            bindings.remove(&item.ident.to_string());
-        }
-        syn::Item::Struct(item) => {
-            bindings.remove(&item.ident.to_string());
-        }
-        syn::Item::Type(item) => {
-            bindings.remove(&item.ident.to_string());
-        }
-        _ => {}
-    }
-}
-
-fn collect_use_tree_bindings(
-    tree: &syn::UseTree,
-    prefix: &mut Vec<String>,
-    config_types: &HashSet<String>,
-    bindings: &mut HashMap<String, String>,
-) {
-    match tree {
-        syn::UseTree::Path(path) => {
-            prefix.push(path.ident.to_string());
-            collect_use_tree_bindings(&path.tree, prefix, config_types, bindings);
-            prefix.pop();
-        }
-        syn::UseTree::Name(name) => {
-            let name = name.ident.to_string();
-            if prefix.iter().any(|segment| segment == "config") && config_types.contains(&name) {
-                bindings.insert(name.clone(), name);
-            }
-        }
-        syn::UseTree::Rename(rename) => {
-            let original = rename.ident.to_string();
-            if prefix.iter().any(|segment| segment == "config") && config_types.contains(&original)
-            {
-                bindings.insert(rename.rename.to_string(), original);
-            }
-        }
-        syn::UseTree::Glob(_) => {
-            if prefix.iter().any(|segment| segment == "config") {
-                for name in config_types {
-                    bindings.insert(name.clone(), name.clone());
-                }
-            }
-        }
-        syn::UseTree::Group(group) => {
-            for item in &group.items {
-                collect_use_tree_bindings(item, prefix, config_types, bindings);
-            }
-        }
-    }
-}
-
 fn flatten_tokens(tokens: TokenStream, out: &mut Vec<TokenTree>) {
     for token in tokens {
         match token {
@@ -2336,12 +2875,16 @@ fn production_source_files(root: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `(struct name, field name)` pairs for every public field of every public
-/// struct in a config module file.
+/// `(type identity, field name)` pairs for every public field of every public
+/// struct in a config module file. Identities include the module path so
+/// same-named types in different config modules stay distinct.
 fn config_fields(file: &str, content: &str) -> Vec<(String, String)> {
     let parsed = syn::parse_file(content)
         .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
-    let mut visitor = ConfigFieldVisitor::default();
+    let mut visitor = ConfigFieldVisitor {
+        module: config_module_path(file),
+        ..Default::default()
+    };
     visitor.visit_file(&parsed);
     visitor.fields
 }
@@ -2363,6 +2906,7 @@ fn derives_deserialize(attrs: &[Attribute]) -> bool {
 
 #[derive(Default)]
 struct ConfigFieldVisitor {
+    module: Vec<String>,
     current_struct: Option<String>,
     fields: Vec<(String, String)>,
 }
@@ -2372,8 +2916,11 @@ impl<'ast> Visit<'ast> for ConfigFieldVisitor {
         if item.ident == "tests" || attrs_are_test_only(&item.attrs) {
             return;
         }
-        self.current_struct = None;
+        let previous = self.current_struct.take();
+        self.module.push(item.ident.to_string());
         syn::visit::visit_item_mod(self, item);
+        self.module.pop();
+        self.current_struct = previous;
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
@@ -2382,7 +2929,11 @@ impl<'ast> Visit<'ast> for ConfigFieldVisitor {
         }
         if matches!(item.vis, syn::Visibility::Public(_)) && derives_deserialize(&item.attrs) {
             let previous = self.current_struct.take();
-            self.current_struct = Some(item.ident.to_string());
+            self.current_struct = Some(qualified_identity(
+                "config",
+                &self.module,
+                &item.ident.to_string(),
+            ));
             syn::visit::visit_item_struct(self, item);
             self.current_struct = previous;
         } else {
@@ -2392,29 +2943,33 @@ impl<'ast> Visit<'ast> for ConfigFieldVisitor {
 
     fn visit_field(&mut self, field: &'ast syn::Field) {
         if matches!(field.vis, syn::Visibility::Public(_)) && !attrs_are_test_only(&field.attrs) {
-            if let (Some(struct_name), Some(field_name)) =
+            if let (Some(struct_id), Some(field_name)) =
                 (&self.current_struct, field.ident.as_ref())
             {
                 self.fields
-                    .push((struct_name.clone(), field_name.to_string()));
+                    .push((struct_id.clone(), field_name.to_string()));
             }
         }
         syn::visit::visit_field(self, field);
     }
 }
 
-/// `(enum name, variant name)` pairs for every variant of every public enum
-/// in a config module file.
+/// `(enum identity, variant name)` pairs for every variant of every public
+/// enum in a config module file. Identities include the module path.
 fn config_enum_variants(file: &str, content: &str) -> Vec<(String, String)> {
     let parsed = syn::parse_file(content)
         .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
-    let mut visitor = ConfigEnumVisitor::default();
+    let mut visitor = ConfigEnumVisitor {
+        module: config_module_path(file),
+        ..Default::default()
+    };
     visitor.visit_file(&parsed);
     visitor.variants
 }
 
 #[derive(Default)]
 struct ConfigEnumVisitor {
+    module: Vec<String>,
     variants: Vec<(String, String)>,
 }
 
@@ -2423,7 +2978,9 @@ impl<'ast> Visit<'ast> for ConfigEnumVisitor {
         if item.ident == "tests" || attrs_are_test_only(&item.attrs) {
             return;
         }
+        self.module.push(item.ident.to_string());
         syn::visit::visit_item_mod(self, item);
+        self.module.pop();
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
@@ -2431,13 +2988,13 @@ impl<'ast> Visit<'ast> for ConfigEnumVisitor {
             return;
         }
         if matches!(item.vis, syn::Visibility::Public(_)) {
-            let enum_name = item.ident.to_string();
+            let enum_id = qualified_identity("config", &self.module, &item.ident.to_string());
             for variant in &item.variants {
                 if attrs_are_test_only(&variant.attrs) {
                     continue;
                 }
                 self.variants
-                    .push((enum_name.clone(), variant.ident.to_string()));
+                    .push((enum_id.clone(), variant.ident.to_string()));
             }
         }
         syn::visit::visit_item_enum(self, item);
