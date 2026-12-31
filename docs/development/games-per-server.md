@@ -1511,11 +1511,16 @@ per arm:
 The median fell by 411 bytes per connection (4.13%), and every candidate run
 is below every base run. With `--features core-runtimes`, the candidate
 measured 9,595 to 9,597 bytes per connection on the default runtime and 9,265
-to 9,269 on room cores. The plain-TCP ceiling fell from 11 KiB to 10 KiB.
-The `shared_queue_state_stays_small` unit test caps the test-build
-`SharedQueue` at 552 bytes; the candidate measures 528 bytes. No wire, API, or
-observable behavior changed. This is a local heap result, not a new t4g.micro
-capacity sweep.
+to 9,269 on room cores. The plain-TCP ceiling fell from 11 KiB to 10 KiB on
+Linux and Windows; macOS keeps an 11 KiB ceiling because its native
+synchronization state adds per-connection heap (10,269 bytes measured in the
+2026-12-31 scheduled run on `2fcaf063`). The
+`shared_queue_state_stays_small` unit test caps the test-build `SharedQueue`
+at 552 bytes on Linux and Windows and 608 bytes on macOS, where seven embedded
+`std::sync::Mutex` values are 8 bytes larger; the candidate measures 528 bytes
+on Linux (536 with all features) and the macOS all-feature run measured 592
+bytes. No wire, API, or observable behavior changed. This is a local heap
+result, not a new t4g.micro capacity sweep.
 
 The next finite #636 obligation compacted per-connection state and map values.
 `InMemoryDatabase.rooms` and `ReconnectionManager.pre_issued` store boxed
@@ -1539,8 +1544,10 @@ measured 9,285; 9,301; 9,324 bytes per connection on the default runtime and
 9,036; 9,021; 9,009 on room cores. All four `--all-features` footprint tests
 passed: plain 9,580, core runtime 9,236, close guard 9,140, and TLS
 13,160; 13,161; 13,180 bytes per connection. The unit guards cap
-`ClientConnection` at 480 bytes, `ConnectionCodecs` at 32, `ErrorReplyGate`
-at 32, `PingProbeState` at 32, and `PreIssuedCredential` at 72. Test-only
+`ClientConnection` at 480 bytes (488 on macOS, where its embedded
+`std::sync::Mutex` is 8 bytes larger), `ConnectionCodecs` at 32,
+`ErrorReplyGate` at 32, `PingProbeState` at 32, and `PreIssuedCredential` at
+72. Test-only
 connection manager helpers moved to the repository-only test module, and the
 clean published archive is 748,593 bytes under the 749,000-byte ceiling. No
 wire, API, or observable behavior changed. This is a local heap result, not a
