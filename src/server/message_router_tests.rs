@@ -79,7 +79,7 @@ async fn drain_until_routed_player_joined(
 
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
-async fn delayed_authenticate_is_rejected_with_warning_only() {
+async fn post_handshake_authenticate_is_refused_with_invalid_input() {
     let server = create_test_server().await;
     let (sender, mut receiver) = mpsc::channel(4);
     let addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
@@ -112,15 +112,23 @@ async fn delayed_authenticate_is_rejected_with_warning_only() {
         )
         .await;
 
-    match timeout(Duration::from_millis(100), receiver.recv()).await {
-        Err(_) => {}
-        Ok(Some(message)) => {
-            panic!("authenticate after registration should not send a response, got {message:?}")
-        }
-        Ok(None) => {
-            panic!("channel closed while checking authenticate-after-registration silence")
-        }
-    }
+    let response =
+        next_routed_test_message(&mut receiver, "post-handshake authenticate refusal").await;
+    assert!(
+        matches!(
+            response.as_ref(),
+            ServerMessage::Error {
+                error_code: Some(ErrorCode::InvalidInput),
+                ..
+            }
+        ),
+        "post-handshake Authenticate must return one INVALID_INPUT refusal, got {response:?}"
+    );
+    let trailing = receiver.try_recv();
+    assert!(
+        matches!(trailing, Err(mpsc::error::TryRecvError::Empty)),
+        "post-handshake Authenticate must return exactly one terminal reply"
+    );
 }
 
 #[tokio::test(start_paused = true)]

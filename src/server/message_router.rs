@@ -249,9 +249,22 @@ impl EnhancedGameServer {
                     // so a raw `%` field would let control characters forge
                     // this log line.
                     app_id = ?app_id,
-                    "Received Authenticate message after connection established - this should not happen. \
-                     App-ID negotiation must occur during the WebSocket handshake."
+                    "Received Authenticate message after connection established; \
+                     refusing it. Authenticate must be the first application message \
+                     on a connection."
                 );
+                self.send_router_refusal(
+                    player_id,
+                    ServerMessage::Error {
+                        message: "Authenticate must be the first application message on a \
+                                  connection"
+                            .to_string(),
+                        error_code: Some(crate::protocol::ErrorCode::InvalidInput),
+                    },
+                    source_lifecycle,
+                    None,
+                )
+                .await;
             }
             ClientMessage::JoinRoom {
                 game_name,

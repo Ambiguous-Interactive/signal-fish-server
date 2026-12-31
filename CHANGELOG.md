@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Dashboard history now records configured `active_connections` and `rooms_created` fields instead of falling back to `active_rooms` (#2220).
 - Error descriptions and the error-code reference now match all server emission causes, and reconnect storage faults report `STORAGE_ERROR` instead of `INTERNAL_ERROR` (#2237).
+- The public message router now answers a post-handshake `Authenticate` with one `INVALID_INPUT` error instead of silence (#2242).
 
 ## [0.18.0] - 2026-12-27
 
