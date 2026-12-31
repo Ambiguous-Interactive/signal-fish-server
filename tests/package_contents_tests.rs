@@ -10,7 +10,7 @@ mod common;
 
 use common::repo_root;
 
-const PUBLISHED_CRATE_MAX_BYTES: u64 = 750_000;
+const PUBLISHED_CRATE_MAX_BYTES: u64 = 749_000;
 
 /// Inline test modules that still ship inside `src/` files.
 ///

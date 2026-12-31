@@ -57,6 +57,7 @@ module = [
     "check_ci_config",
     "check_dependabot_config",
     "check_dockerfile_portability",
+    "check_github_release",
     "check_internal_links",
     "check_llm_example_files",
     "check_llm_file_sizes",
