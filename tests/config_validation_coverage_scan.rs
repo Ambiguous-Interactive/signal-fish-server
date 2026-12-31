@@ -28,24 +28,24 @@
 //!   counted as covered; the exemption list is the mechanism for fields with
 //!   no true guard, and the Z3 config-closure proof set (proof set J) checks
 //!   the admitted set's actual semantics.
-//! - Field consumption is member-access based (`.field`, struct-pattern
-//!   fields, and member access inside macro tokens). Type resolution is
-//!   syntactic, so an unrelated type with the same member name can still count
-//!   as consumption. Enum variants are matched by full path pair. Test-only
-//!   items, inline `mod tests`, and repository-only test modules are ignored.
-//!   The behavior controls and their tracked variant list cover every public
-//!   config enum.
+//! - Field consumption is member-access based and requires the access owner
+//!   type to match the config struct. Owner types come from a lightweight
+//!   syntactic resolver over parameters, fields, locals, calls, patterns, and
+//!   macro field chains; unresolved receiver chains do not count. Enum variants
+//!   are matched by full path pair. Test-only items, inline `mod tests`, and
+//!   repository-only test modules are ignored. The behavior controls and their
+//!   tracked variant list cover every public config enum.
 //! - Guard detection is name-based (`fn validate*`). Every such function in
 //!   `src/config/` is a real validation guard today; a future non-guard
 //!   `validate*` function that merely mentions a field would mask it here.
 //! - Repository-only test modules wired through `#[path = "..."]` behind a
 //!   test-only cfg are skipped, as is their inline `mod tests` tail.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{TokenStream, TokenTree};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -127,6 +127,24 @@ const EXEMPT_CONFIG_FIELDS: &[(&str, &str, &str)] = &[
     ),
     (
         "SdkCompatibilityConfig",
+        "enforce",
+        "read by SdkCompatibilityConfig::evaluate, which the handshake calls \
+         before accepting the SDK version",
+    ),
+    (
+        "SdkCompatibilityConfig",
+        "capabilities",
+        "read by SdkCompatibilityConfig::evaluate, which projects the \
+         configured capability hints into the handshake report",
+    ),
+    (
+        "SdkCompatibilityConfig",
+        "notes",
+        "read by SdkCompatibilityConfig::evaluate, which projects the \
+         configured platform notes into the handshake report",
+    ),
+    (
+        "SdkCompatibilityConfig",
         "minimum_versions",
         "read by SdkCompatibilityConfig::evaluate, which the handshake calls \
          before accepting the SDK version",
@@ -166,6 +184,12 @@ const EXEMPT_CONFIG_FIELDS: &[(&str, &str, &str)] = &[
         "protobuf",
         "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
          call for the protobuf payload cap",
+    ),
+    (
+        "ConnectTokenConfig",
+        "required",
+        "read by SecurityConfig::connect_token_required, which the server and \
+         handshake call for the global enforcement default",
     ),
     (
         "ConnectTokenConfig",
@@ -394,11 +418,14 @@ fn test_every_config_field_is_consumed_or_exempt_with_rationale() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let config_files = config_source_files(&root);
     let production_files = production_source_files(&root);
-    let consumption = production_consumption(&production_files);
+    let consumption = production_consumption(&config_files, &production_files);
     let mut violations = Vec::new();
     for (file, content) in &config_files {
         for (struct_name, field_name) in config_fields(file, content) {
-            if consumption.field_accesses.contains(&field_name) {
+            if consumption
+                .field_accesses
+                .contains(&(struct_name.clone(), field_name.clone()))
+            {
                 continue;
             }
             if EXEMPT_CONFIG_FIELDS
@@ -452,7 +479,7 @@ fn test_every_config_enum_variant_is_consumed_or_exempt_with_rationale() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let config_files = config_source_files(&root);
     let production_files = production_source_files(&root);
-    let consumption = production_consumption(&production_files);
+    let consumption = production_consumption(&config_files, &production_files);
     let mut violations = Vec::new();
     for (file, content) in &config_files {
         for (enum_name, variant_name) in config_enum_variants(file, content) {
@@ -543,6 +570,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let config_files = [(
         "src/config/fixture.rs".to_string(),
         r#"
+            #[derive(Deserialize)]
             pub struct UsedConfig {
                 pub used: bool,
                 pub ignored: bool,
@@ -567,9 +595,11 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let production_files = [(
         "src/server.rs".to_string(),
         r#"
-            fn production(config: &UsedConfig) {
+            pub struct Other { pub ignored: bool }
+            fn production(config: &UsedConfig, other: &Other) {
                 let ignored = true;
                 let _ = ignored;
+                let _ = other.ignored;
                 let _ = config.used;
                 let _ = format!("{}", config.macro_used);
                 let _ = Choice::Used;
@@ -599,11 +629,15 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
         "#
         .to_string(),
     )];
-    let consumption = production_consumption(&production_files);
+    let consumption = production_consumption(&config_files, &production_files);
     let unused_fields: Vec<(String, String)> = config_files
         .iter()
         .flat_map(|(file, content)| config_fields(file, content))
-        .filter(|(_, field)| !consumption.field_accesses.contains(field))
+        .filter(|(struct_name, field)| {
+            !consumption
+                .field_accesses
+                .contains(&(struct_name.clone(), field.clone()))
+        })
         .collect();
     let unused_variants: Vec<(String, String)> = config_files
         .iter()
@@ -949,29 +983,489 @@ fn collect_rust_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
 
 #[derive(Default)]
 struct ProductionConsumption {
-    field_accesses: BTreeSet<String>,
+    field_accesses: BTreeSet<(String, String)>,
     enum_variants: BTreeSet<(String, String)>,
 }
 
-impl ProductionConsumption {
-    fn record_member(&mut self, member: &syn::Member) {
-        if let syn::Member::Named(ident) = member {
-            self.field_accesses.insert(ident.to_string());
+#[derive(Default)]
+struct TypeIndex {
+    known_types: HashSet<String>,
+    struct_fields: HashMap<String, HashMap<String, Option<String>>>,
+    free_fn_returns: HashMap<String, String>,
+    method_returns: HashMap<(String, String), String>,
+}
+
+fn production_consumption(
+    config_files: &[(String, String)],
+    production_files: &[(String, String)],
+) -> ProductionConsumption {
+    let parsed_config: Vec<(String, syn::File)> = config_files
+        .iter()
+        .map(|(file, content)| {
+            let parsed = syn::parse_file(content)
+                .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
+            (file.clone(), parsed)
+        })
+        .collect();
+    let parsed_production: Vec<(String, syn::File)> = production_files
+        .iter()
+        .map(|(file, content)| {
+            let parsed = syn::parse_file(content)
+                .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
+            (file.clone(), parsed)
+        })
+        .collect();
+    let mut known_types = HashSet::new();
+    for (_, parsed) in parsed_config.iter().chain(parsed_production.iter()) {
+        collect_known_types(&parsed.items, &mut known_types);
+    }
+    let mut index = TypeIndex {
+        known_types,
+        ..TypeIndex::default()
+    };
+    for (_, parsed) in parsed_config.iter().chain(parsed_production.iter()) {
+        collect_type_definitions(&parsed.items, &mut index);
+    }
+    let mut walker = ConsumptionWalker::new(&index);
+    for (_, parsed) in &parsed_production {
+        walker.visit_file(parsed);
+    }
+    walker.result
+}
+
+fn collect_known_types(items: &[syn::Item], known_types: &mut HashSet<String>) {
+    for item in items {
+        match item {
+            syn::Item::Struct(item) if !attrs_are_test_only(&item.attrs) => {
+                known_types.insert(item.ident.to_string());
+            }
+            syn::Item::Enum(item) if !attrs_are_test_only(&item.attrs) => {
+                known_types.insert(item.ident.to_string());
+            }
+            syn::Item::Mod(module)
+                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            {
+                if let Some((_, items)) = &module.content {
+                    collect_known_types(items, known_types);
+                }
+            }
+            _ => {}
         }
     }
 }
 
-fn production_consumption(files: &[(String, String)]) -> ProductionConsumption {
-    let mut consumption = ProductionConsumption::default();
-    for (file, content) in files {
-        let parsed = syn::parse_file(content)
-            .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
-        consumption.visit_file(&parsed);
+fn collect_type_definitions(items: &[syn::Item], index: &mut TypeIndex) {
+    for item in items {
+        match item {
+            syn::Item::Struct(item) if !attrs_are_test_only(&item.attrs) => {
+                let struct_name = item.ident.to_string();
+                let fields = index.struct_fields.entry(struct_name).or_default();
+                for field in &item.fields {
+                    if attrs_are_test_only(&field.attrs) {
+                        continue;
+                    }
+                    let Some(field_name) = field.ident.as_ref() else {
+                        continue;
+                    };
+                    let field_type = named_type(&field.ty, &index.known_types);
+                    fields.entry(field_name.to_string()).or_insert(field_type);
+                }
+            }
+            syn::Item::Fn(item) if !attrs_are_test_only(&item.attrs) => {
+                if let Some(return_type) = return_type_name(&item.sig.output, &index.known_types) {
+                    index
+                        .free_fn_returns
+                        .entry(item.sig.ident.to_string())
+                        .or_insert(return_type);
+                }
+            }
+            syn::Item::Impl(item) if !attrs_are_test_only(&item.attrs) => {
+                let Some(self_type) = self_type_name(&item.self_ty) else {
+                    continue;
+                };
+                for impl_item in &item.items {
+                    let syn::ImplItem::Fn(function) = impl_item else {
+                        continue;
+                    };
+                    if attrs_are_test_only(&function.attrs) {
+                        continue;
+                    }
+                    if let Some(return_type) =
+                        return_type_name(&function.sig.output, &index.known_types)
+                    {
+                        index
+                            .method_returns
+                            .entry((self_type.clone(), function.sig.ident.to_string()))
+                            .or_insert(return_type);
+                    }
+                }
+            }
+            syn::Item::Mod(module)
+                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            {
+                if let Some((_, items)) = &module.content {
+                    collect_type_definitions(items, index);
+                }
+            }
+            _ => {}
+        }
     }
-    consumption
 }
 
-impl<'ast> Visit<'ast> for ProductionConsumption {
+fn return_type_name(output: &syn::ReturnType, known_types: &HashSet<String>) -> Option<String> {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return None;
+    };
+    named_type(ty, known_types)
+}
+
+fn self_type_name(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string()),
+        syn::Type::Reference(reference) => self_type_name(&reference.elem),
+        _ => None,
+    }
+}
+
+/// The first known struct or enum name named by a type, unwrapping references
+/// and container generics such as `Option<...>`, `Vec<...>`, and `Arc<...>`.
+fn named_type(ty: &syn::Type, known_types: &HashSet<String>) -> Option<String> {
+    match ty {
+        syn::Type::Path(path) => {
+            let segment = path.path.segments.last()?;
+            let name = segment.ident.to_string();
+            if known_types.contains(&name) {
+                return Some(name);
+            }
+            if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
+                for argument in &arguments.args {
+                    if let syn::GenericArgument::Type(ty) = argument {
+                        if let Some(found) = named_type(ty, known_types) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        syn::Type::Reference(ty) => named_type(&ty.elem, known_types),
+        syn::Type::Paren(ty) => named_type(&ty.elem, known_types),
+        syn::Type::Group(ty) => named_type(&ty.elem, known_types),
+        syn::Type::Ptr(ty) => named_type(&ty.elem, known_types),
+        syn::Type::Slice(ty) => named_type(&ty.elem, known_types),
+        syn::Type::Array(ty) => named_type(&ty.elem, known_types),
+        _ => None,
+    }
+}
+
+struct ConsumptionWalker<'a> {
+    index: &'a TypeIndex,
+    result: ProductionConsumption,
+    scopes: Vec<HashMap<String, String>>,
+    self_type: Option<String>,
+}
+
+impl<'a> ConsumptionWalker<'a> {
+    fn new(index: &'a TypeIndex) -> Self {
+        Self {
+            index,
+            result: ProductionConsumption::default(),
+            scopes: Vec::new(),
+            self_type: None,
+        }
+    }
+
+    fn lookup_variable(&self, name: &str) -> Option<String> {
+        if name == "self" {
+            return self.self_type.clone();
+        }
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    fn bind_pattern(&mut self, pattern: &syn::Pat, ty: Option<String>) {
+        match pattern {
+            syn::Pat::Ident(pattern) => {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(pattern.ident.to_string(), ty.clone().unwrap_or_default());
+                }
+                if let Some((_, subpattern)) = &pattern.subpat {
+                    self.bind_pattern(subpattern, ty);
+                }
+            }
+            syn::Pat::Reference(pattern) => self.bind_pattern(&pattern.pat, ty),
+            syn::Pat::Paren(pattern) => self.bind_pattern(&pattern.pat, ty),
+            syn::Pat::Tuple(pattern) => {
+                for element in &pattern.elems {
+                    self.bind_pattern(element, ty.clone());
+                }
+            }
+            syn::Pat::TupleStruct(pattern) => {
+                for element in &pattern.elems {
+                    self.bind_pattern(element, ty.clone());
+                }
+            }
+            syn::Pat::Slice(pattern) => {
+                for element in &pattern.elems {
+                    self.bind_pattern(element, ty.clone());
+                }
+            }
+            syn::Pat::Struct(pattern) => {
+                let struct_ty = pat_struct_type_name(pattern, &self.index.known_types)
+                    .filter(|name| self.index.known_types.contains(name))
+                    .or_else(|| ty.clone());
+                for field in &pattern.fields {
+                    let field_ty = match (&struct_ty, &field.member) {
+                        (Some(struct_ty), syn::Member::Named(member)) => self
+                            .index
+                            .struct_fields
+                            .get(struct_ty)
+                            .and_then(|fields| fields.get(&member.to_string()))
+                            .cloned()
+                            .flatten(),
+                        _ => None,
+                    };
+                    self.bind_pattern(&field.pat, field_ty.or_else(|| ty.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_field(&mut self, owner: &str, member: &syn::Member) {
+        let syn::Member::Named(name) = member else {
+            return;
+        };
+        let is_field = self
+            .index
+            .struct_fields
+            .get(owner)
+            .is_some_and(|fields| fields.contains_key(&name.to_string()));
+        if is_field {
+            self.result
+                .field_accesses
+                .insert((owner.to_string(), name.to_string()));
+        }
+    }
+
+    fn expr_type(&self, expr: &syn::Expr) -> Option<String> {
+        match expr {
+            syn::Expr::Path(path) if path.path.segments.len() == 1 => {
+                self.lookup_variable(&path.path.segments[0].ident.to_string())
+            }
+            syn::Expr::Field(field) => {
+                let owner = self.expr_type(&field.base)?;
+                let syn::Member::Named(name) = &field.member else {
+                    return None;
+                };
+                self.index
+                    .struct_fields
+                    .get(&owner)?
+                    .get(&name.to_string())?
+                    .clone()
+            }
+            syn::Expr::MethodCall(call) => {
+                let receiver_type = self.expr_type(&call.receiver);
+                let method = call.method.to_string();
+                if matches!(
+                    method.as_str(),
+                    "clone"
+                        | "as_ref"
+                        | "as_deref"
+                        | "as_mut"
+                        | "borrow"
+                        | "borrow_mut"
+                        | "unwrap"
+                        | "expect"
+                        | "iter"
+                        | "iter_mut"
+                        | "into_iter"
+                        | "enumerate"
+                        | "map"
+                        | "filter"
+                        | "filter_map"
+                        | "flat_map"
+                        | "any"
+                        | "all"
+                        | "find"
+                        | "find_map"
+                        | "for_each"
+                ) {
+                    return receiver_type;
+                }
+                let receiver_type = receiver_type?;
+                self.index
+                    .method_returns
+                    .get(&(receiver_type, method))
+                    .cloned()
+            }
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(path) = call.func.as_ref() else {
+                    return None;
+                };
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                let last = segments.last()?;
+                let second_last = segments
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|index| segments.get(index));
+                if (*last == "new" || *last == "clone")
+                    && second_last.is_some_and(|name| {
+                        matches!(
+                            name.as_str(),
+                            "Arc" | "Box" | "Rc" | "RefCell" | "Mutex" | "RwLock"
+                        )
+                    })
+                {
+                    return call.args.first().and_then(|arg| self.expr_type(arg));
+                }
+                if matches!(last.as_str(), "Some" | "Ok" | "Err") {
+                    return call.args.first().and_then(|arg| self.expr_type(arg));
+                }
+                self.index.free_fn_returns.get(last).cloned()
+            }
+            syn::Expr::Try(try_expr) => self.expr_type(&try_expr.expr),
+            syn::Expr::Await(await_expr) => self.expr_type(&await_expr.base),
+            syn::Expr::Paren(paren) => self.expr_type(&paren.expr),
+            syn::Expr::Group(group) => self.expr_type(&group.expr),
+            syn::Expr::Reference(reference) => self.expr_type(&reference.expr),
+            syn::Expr::Unary(unary) => self.expr_type(&unary.expr),
+            syn::Expr::Index(index) => self.expr_type(&index.expr),
+            syn::Expr::Struct(struct_expr) => struct_expr
+                .path
+                .segments
+                .last()
+                .map(|segment| segment.ident.to_string())
+                .filter(|name| self.index.known_types.contains(name)),
+            syn::Expr::Match(match_expr) => {
+                let scrutinee_type = self.expr_type(&match_expr.expr);
+                for arm in &match_expr.arms {
+                    if let syn::Expr::Path(path) = arm.body.as_ref() {
+                        if path.path.segments.len() == 1
+                            && pattern_binds_ident(
+                                &arm.pat,
+                                &path.path.segments[0].ident.to_string(),
+                            )
+                        {
+                            return scrutinee_type;
+                        }
+                    }
+                }
+                None
+            }
+            syn::Expr::Block(block) => {
+                block
+                    .block
+                    .stmts
+                    .last()
+                    .and_then(|statement| match statement {
+                        syn::Stmt::Expr(expr, _) => self.expr_type(expr),
+                        _ => None,
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    fn visit_closure_with_default(
+        &mut self,
+        closure: &syn::ExprClosure,
+        default_type: Option<String>,
+    ) {
+        self.scopes.push(HashMap::new());
+        for input in &closure.inputs {
+            match input {
+                syn::Pat::Type(typed) => {
+                    let ty = named_type(&typed.ty, &self.index.known_types)
+                        .or_else(|| default_type.clone());
+                    self.bind_pattern(&typed.pat, ty);
+                }
+                pattern => self.bind_pattern(pattern, default_type.clone()),
+            }
+        }
+        self.visit_expr(&closure.body);
+        self.scopes.pop();
+    }
+
+    fn record_macro_accesses(&mut self, tokens: TokenStream) {
+        let mut flat = Vec::new();
+        flatten_tokens(tokens, &mut flat);
+        for window in flat.windows(4) {
+            if let (
+                TokenTree::Ident(owner),
+                TokenTree::Punct(first_colon),
+                TokenTree::Punct(second_colon),
+                TokenTree::Ident(variant),
+            ) = (&window[0], &window[1], &window[2], &window[3])
+            {
+                if first_colon.as_char() == ':' && second_colon.as_char() == ':' {
+                    self.result
+                        .enum_variants
+                        .insert((owner.to_string(), variant.to_string()));
+                }
+            }
+        }
+        let mut index = 0;
+        while index < flat.len() {
+            let TokenTree::Ident(first) = &flat[index] else {
+                index += 1;
+                continue;
+            };
+            let mut chain = vec![first.to_string()];
+            let mut cursor = index.saturating_add(1);
+            while cursor.saturating_add(1) < flat.len() {
+                let (TokenTree::Punct(dot), TokenTree::Ident(next)) =
+                    (&flat[cursor], &flat[cursor + 1])
+                else {
+                    break;
+                };
+                if dot.as_char() != '.' {
+                    break;
+                }
+                chain.push(next.to_string());
+                cursor = cursor.saturating_add(2);
+            }
+            if chain.len() > 1 {
+                self.record_typed_chain(&chain);
+                index = cursor;
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn record_typed_chain(&mut self, chain: &[String]) {
+        let mut current_type = self.lookup_variable(&chain[0]);
+        for segment in &chain[1..] {
+            let Some(owner) = current_type else {
+                break;
+            };
+            let Some(field_type) = self
+                .index
+                .struct_fields
+                .get(&owner)
+                .and_then(|fields| fields.get(segment))
+            else {
+                break;
+            };
+            self.result.field_accesses.insert((owner, segment.clone()));
+            current_type = field_type.clone();
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         if item_attributes(item).is_some_and(attrs_are_test_only) {
             return;
@@ -984,11 +1478,45 @@ impl<'ast> Visit<'ast> for ProductionConsumption {
         syn::visit::visit_item(self, item);
     }
 
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        let previous = self.self_type.take();
+        self.self_type = self_type_name(&item.self_ty);
+        syn::visit::visit_item_impl(self, item);
+        self.self_type = previous;
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        let previous = self.self_type.take();
+        self.visit_function_body(&item.sig, &item.block);
+        self.self_type = previous;
+    }
+
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
         if impl_item_attributes(item).is_some_and(attrs_are_test_only) {
             return;
         }
         syn::visit::visit_impl_item(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        let self_type = self.self_type.clone();
+        self.visit_function_body(&item.sig, &item.block);
+        self.self_type = self_type;
+    }
+
+    fn visit_block(&mut self, item: &'ast syn::Block) {
+        self.scopes.push(HashMap::new());
+        syn::visit::visit_block(self, item);
+        self.scopes.pop();
     }
 
     fn visit_stmt(&mut self, item: &'ast syn::Stmt) {
@@ -1002,6 +1530,32 @@ impl<'ast> Visit<'ast> for ProductionConsumption {
             return;
         }
         syn::visit::visit_stmt(self, item);
+    }
+
+    fn visit_local(&mut self, item: &'ast syn::Local) {
+        if attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        if let Some(init) = &item.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        self.visit_pat(&item.pat);
+        let (explicit_type, binding_pattern) = match &item.pat {
+            syn::Pat::Type(typed) => (
+                named_type(&typed.ty, &self.index.known_types),
+                typed.pat.as_ref(),
+            ),
+            pattern => (None, pattern),
+        };
+        let inferred_type = item
+            .init
+            .as_ref()
+            .and_then(|init| self.expr_type(&init.expr));
+        let _ = explicit_type;
+        self.bind_pattern(binding_pattern, explicit_type.or(inferred_type));
     }
 
     fn visit_arm(&mut self, item: &'ast syn::Arm) {
@@ -1019,68 +1573,161 @@ impl<'ast> Visit<'ast> for ProductionConsumption {
     }
 
     fn visit_expr_field(&mut self, item: &'ast syn::ExprField) {
-        self.record_member(&item.member);
+        if let Some(owner) = self.expr_type(&item.base) {
+            self.record_field(&owner, &item.member);
+        }
         syn::visit::visit_expr_field(self, item);
     }
 
-    fn visit_field_pat(&mut self, item: &'ast syn::FieldPat) {
-        self.record_member(&item.member);
-        syn::visit::visit_field_pat(self, item);
+    fn visit_pat_struct(&mut self, item: &'ast syn::PatStruct) {
+        let owner = pat_struct_type_name(item, &self.index.known_types)
+            .filter(|name| self.index.known_types.contains(name))
+            .or_else(|| self.self_type.clone());
+        if let Some(owner) = owner {
+            for field in &item.fields {
+                self.record_field(&owner, &field.member);
+            }
+        }
+        syn::visit::visit_pat_struct(self, item);
+    }
+
+    fn visit_expr_method_call(&mut self, item: &'ast syn::ExprMethodCall) {
+        let receiver_type = self.expr_type(&item.receiver);
+        self.visit_expr(&item.receiver);
+        for argument in &item.args {
+            if let syn::Expr::Closure(closure) = argument {
+                self.visit_closure_with_default(closure, receiver_type.clone());
+            } else {
+                self.visit_expr(argument);
+            }
+        }
+    }
+
+    fn visit_expr_for_loop(&mut self, item: &'ast syn::ExprForLoop) {
+        let iterable_type = self.expr_type(&item.expr);
+        self.visit_expr(&item.expr);
+        self.scopes.push(HashMap::new());
+        self.visit_pat(&item.pat);
+        self.bind_pattern(&item.pat, iterable_type);
+        self.visit_block(&item.body);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_match(&mut self, item: &'ast syn::ExprMatch) {
+        let scrutinee_type = self.expr_type(&item.expr);
+        self.visit_expr(&item.expr);
+        for arm in &item.arms {
+            if attrs_are_test_only(&arm.attrs) {
+                continue;
+            }
+            self.scopes.push(HashMap::new());
+            self.visit_pat(&arm.pat);
+            self.bind_pattern(&arm.pat, scrutinee_type.clone());
+            self.visit_expr(&arm.body);
+            self.scopes.pop();
+        }
+    }
+
+    fn visit_expr_if(&mut self, item: &'ast syn::ExprIf) {
+        let let_binding = match item.cond.as_ref() {
+            syn::Expr::Let(binding) => {
+                let ty = self.expr_type(&binding.expr);
+                self.visit_expr(&binding.expr);
+                Some((binding.pat.as_ref(), ty))
+            }
+            condition => {
+                self.visit_expr(condition);
+                None
+            }
+        };
+        if let Some((pattern, ty)) = let_binding {
+            self.scopes.push(HashMap::new());
+            self.visit_pat(pattern);
+            self.bind_pattern(pattern, ty);
+            self.visit_block(&item.then_branch);
+            self.scopes.pop();
+        } else {
+            self.visit_block(&item.then_branch);
+        }
+        if let Some((_, else_branch)) = &item.else_branch {
+            self.visit_expr(else_branch);
+        }
+    }
+
+    fn visit_expr_closure(&mut self, item: &'ast syn::ExprClosure) {
+        self.visit_closure_with_default(item, None);
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
         let mut segments = path.segments.iter().rev();
         if let (Some(variant), Some(owner)) = (segments.next(), segments.next()) {
-            self.enum_variants
+            self.result
+                .enum_variants
                 .insert((owner.ident.to_string(), variant.ident.to_string()));
         }
         syn::visit::visit_path(self, path);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        collect_token_accesses(
-            mac.tokens.clone(),
-            &mut self.field_accesses,
-            &mut self.enum_variants,
-        );
+        self.record_macro_accesses(mac.tokens.clone());
         syn::visit::visit_macro(self, mac);
     }
 }
 
-fn collect_token_accesses(
-    tokens: TokenStream,
-    field_accesses: &mut BTreeSet<String>,
-    enum_variants: &mut BTreeSet<(String, String)>,
-) {
-    let mut flat = Vec::new();
-    flatten_tokens(tokens, &mut flat);
-    for (index, window) in flat.windows(2).enumerate() {
-        if let (TokenTree::Punct(dot), TokenTree::Ident(field)) = (&window[0], &window[1]) {
-            if dot.as_char() == '.' {
-                let call_group = matches!(
-                    flat.get(index.saturating_add(2)),
-                    Some(TokenTree::Group(group))
-                        if group.delimiter() == Delimiter::Parenthesis
-                );
-                if !call_group {
-                    field_accesses.insert(field.to_string());
-                }
-            }
+impl ConsumptionWalker<'_> {
+    fn visit_function_body(&mut self, signature: &syn::Signature, block: &syn::Block) {
+        self.scopes.push(HashMap::new());
+        for input in &signature.inputs {
+            let syn::FnArg::Typed(parameter) = input else {
+                continue;
+            };
+            let ty = named_type(&parameter.ty, &self.index.known_types);
+            self.bind_pattern(&parameter.pat, ty);
         }
+        self.visit_block(block);
+        self.scopes.pop();
     }
-    for window in flat.windows(4) {
-        if let (
-            TokenTree::Ident(owner),
-            TokenTree::Punct(first_colon),
-            TokenTree::Punct(second_colon),
-            TokenTree::Ident(variant),
-        ) = (&window[0], &window[1], &window[2], &window[3])
-        {
-            if first_colon.as_char() == ':' && second_colon.as_char() == ':' {
-                enum_variants.insert((owner.to_string(), variant.to_string()));
-            }
+}
+
+fn pattern_binds_ident(pattern: &syn::Pat, target: &str) -> bool {
+    match pattern {
+        syn::Pat::Ident(pattern) => {
+            pattern.ident == target
+                || pattern
+                    .subpat
+                    .as_ref()
+                    .is_some_and(|(_, subpat)| pattern_binds_ident(subpat, target))
         }
+        syn::Pat::Reference(pattern) => pattern_binds_ident(&pattern.pat, target),
+        syn::Pat::Paren(pattern) => pattern_binds_ident(&pattern.pat, target),
+        syn::Pat::Type(pattern) => pattern_binds_ident(&pattern.pat, target),
+        syn::Pat::Tuple(pattern) => pattern
+            .elems
+            .iter()
+            .any(|element| pattern_binds_ident(element, target)),
+        syn::Pat::TupleStruct(pattern) => pattern
+            .elems
+            .iter()
+            .any(|element| pattern_binds_ident(element, target)),
+        syn::Pat::Slice(pattern) => pattern
+            .elems
+            .iter()
+            .any(|element| pattern_binds_ident(element, target)),
+        syn::Pat::Struct(pattern) => pattern
+            .fields
+            .iter()
+            .any(|field| pattern_binds_ident(&field.pat, target)),
+        syn::Pat::Or(pattern) => pattern
+            .cases
+            .iter()
+            .any(|case| pattern_binds_ident(case, target)),
+        _ => false,
     }
+}
+
+fn pat_struct_type_name(pattern: &syn::PatStruct, known_types: &HashSet<String>) -> Option<String> {
+    let name = pattern.path.segments.last()?.ident.to_string();
+    (name == "Self" || known_types.contains(&name)).then_some(name)
 }
 
 fn flatten_tokens(tokens: TokenStream, out: &mut Vec<TokenTree>) {
@@ -1220,6 +1867,21 @@ fn config_fields(file: &str, content: &str) -> Vec<(String, String)> {
     visitor.fields
 }
 
+fn derives_deserialize(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attribute| {
+        if !attribute.path().is_ident("derive") {
+            return false;
+        }
+        let Meta::List(list) = &attribute.meta else {
+            return false;
+        };
+        list.tokens
+            .clone()
+            .into_iter()
+            .any(|token| matches!(token, TokenTree::Ident(ident) if ident == "Deserialize"))
+    })
+}
+
 #[derive(Default)]
 struct ConfigFieldVisitor {
     current_struct: Option<String>,
@@ -1239,7 +1901,7 @@ impl<'ast> Visit<'ast> for ConfigFieldVisitor {
         if attrs_are_test_only(&item.attrs) {
             return;
         }
-        if matches!(item.vis, syn::Visibility::Public(_)) {
+        if matches!(item.vis, syn::Visibility::Public(_)) && derives_deserialize(&item.attrs) {
             let previous = self.current_struct.take();
             self.current_struct = Some(item.ident.to_string());
             syn::visit::visit_item_struct(self, item);
