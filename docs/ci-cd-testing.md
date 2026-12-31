@@ -822,9 +822,9 @@ comment for update criteria.
 Miri runs on server library unit tests (`--lib`). This workflow excludes integration tests. Real networking and unsupported OS calls need separate runtime controls. Interpreting
 async unit tests does not qualify OS behavior.
 
-The workflow matrix partitions the library suite by module. Its current lane names and exclusions live in `.github/workflows/ci-safety.yml`. `scripts/run-miri-lane.py` lists the
-compiled tests, selects complete module paths, and runs exact test names. Each lane retains its selected-test manifest. The scope checks reject gaps and overlap; a passing lane
-covers only its selected tests and interpreted schedules.
+The workflow matrix partitions the library suite by module or exact test path. Its current lane names and exclusions live in `.github/workflows/ci-safety.yml`.
+`scripts/run-miri-lane.py` lists the compiled tests, selects complete module paths or exact test paths, and runs exact test names. Each lane retains its selected-test manifest.
+The scope checks reject gaps and overlap; a passing lane covers only its selected tests and interpreted schedules.
 
 ### Miri Lane Budget
 
@@ -852,6 +852,11 @@ limit.
 
 A test that is slow only because of its data size needs a smaller size under Miri: `if cfg!(miri) { .. } else { .. }`. Keep the full size in native runs, and keep each code path
 in the Miri size. Before issue #2142, two such tests used 2,242s and 1,318s, and the `protocol` lane was cancelled on 16 nights.
+
+Scheduled run 52884281787 on 2026-12-31 cancelled `session-policy` at the 45-minute job limit after 54 tests took 1,537s on a slower runner (about 2.4x the
+2026-12-24 lane). The quadratic `shared_mesh_projection_preserves_filtered_edges_for_every_roster_shape` probe now uses the `[0, 1, 2, 16]` roster sizes under Miri
+while native runs keep `[0, 1, 2, 16, 64, 255]`. The maintenance, departure-lifecycle, and start-publication tests moved to the disjoint
+`session-policy-maintenance` lane by exact test path, and the runner matches exact test paths as well as module prefixes.
 
 Do not put a wall-clock limit around interpreted work. A 5s limit in a relay test failed on most nights, because the interpreter needs 26s to 103s for that test.
 

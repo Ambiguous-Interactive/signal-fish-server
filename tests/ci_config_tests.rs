@@ -24891,6 +24891,43 @@ fn test_ci_safety_miri_lane_filters_cover_every_library_module() {
             .collect();
         assert_eq!(included, expected, "{name}: retain both heavy test owners");
     }
+    let maintenance = lanes
+        .iter()
+        .find(|lane| {
+            lane.as_mapping_get("name").and_then(Yaml::as_str) == Some("session-policy-maintenance")
+        })
+        .expect("session-policy-maintenance needs its own lane");
+    let maintenance_modules: Vec<&str> = maintenance
+        .as_mapping_get("modules")
+        .and_then(Yaml::as_str)
+        .expect("session-policy-maintenance needs exact test-path modules")
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        maintenance_modules.len(),
+        11,
+        "session-policy-maintenance keeps the measured heavy session-policy tests"
+    );
+    assert!(
+        maintenance_modules
+            .iter()
+            .all(|module| module.starts_with("server::session_policy_tests::")),
+        "session-policy-maintenance owns exact session-policy test paths"
+    );
+    let session_policy = lanes
+        .iter()
+        .find(|lane| lane.as_mapping_get("name").and_then(Yaml::as_str) == Some("session-policy"))
+        .expect("session-policy lane must remain");
+    let session_policy_exclusions: Vec<&str> = session_policy
+        .as_mapping_get("exclude_modules")
+        .and_then(Yaml::as_str)
+        .expect("session-policy must exclude the split test paths")
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        session_policy_exclusions, maintenance_modules,
+        "session-policy and session-policy-maintenance must stay disjoint"
+    );
 
     let lib_rs = read_file(&root.join("src/lib.rs"));
     let modules: Vec<String> = lib_rs

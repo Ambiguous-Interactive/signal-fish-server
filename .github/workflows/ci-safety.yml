@@ -27,7 +27,7 @@
 #   setting is independent of whether a workflow reports its own failure.
 #
 # Jobs:
-#   - miri: Twelve parallel lanes partition the compiled library test list.
+#   - miri: Fourteen parallel lanes partition the compiled library test list.
 #     Exact test paths prevent nested modules from duplicating expensive
 #     work in other lanes. Coordination, session policy, server, WebSocket,
 #     and the remaining modules have separate budgets.
@@ -157,8 +157,37 @@ jobs:
             modules: "server::game_data_tests server::message_coordinator_tests"
           - name: room-service
             modules: "server::room_service_tests"
+          # Run 52884281787 cancelled this lane at 45 minutes after 54 tests
+          # took 1,537s on a slower runner; run 51684700939 passed the same
+          # lane in 19m01s. Keep the maintenance, departure-lifecycle, and
+          # start-publication scenarios in their own disjoint lane.
           - name: session-policy
             modules: "server::session_policy_tests"
+            exclude_modules:
+              "server::session_policy_tests::canceled_departure_repair_retries_and_deleted_rooms_release_pending_state
+              server::session_policy_tests::concurrent_departure_repairs_publish_one_current_generation
+              server::session_policy_tests::departure_projection_observes_host_lifecycle_and_transport
+              server::session_policy_tests::maintenance_host_repair_retains_slow_storage_after_observer_ends
+              server::session_policy_tests::maintenance_host_repairs_bound_waits_and_preserve_other_rooms
+              server::session_policy_tests::maintenance_host_repairs_do_not_starve_rooms_beyond_the_worker_limit
+              server::session_policy_tests::maintenance_repair_worker_limit_is_exact
+              server::session_policy_tests::maintenance_repairs_real_routing_change_during_host_plan_reservation
+              server::session_policy_tests::maintenance_retries_failed_host_departure_without_another_membership_change
+              server::session_policy_tests::maintenance_retries_host_departure_while_room_gc_waits
+              server::session_policy_tests::start_publication_preserves_named_peers_and_endpoint_selection"
+          - name: session-policy-maintenance
+            modules:
+              "server::session_policy_tests::canceled_departure_repair_retries_and_deleted_rooms_release_pending_state
+              server::session_policy_tests::concurrent_departure_repairs_publish_one_current_generation
+              server::session_policy_tests::departure_projection_observes_host_lifecycle_and_transport
+              server::session_policy_tests::maintenance_host_repair_retains_slow_storage_after_observer_ends
+              server::session_policy_tests::maintenance_host_repairs_bound_waits_and_preserve_other_rooms
+              server::session_policy_tests::maintenance_host_repairs_do_not_starve_rooms_beyond_the_worker_limit
+              server::session_policy_tests::maintenance_repair_worker_limit_is_exact
+              server::session_policy_tests::maintenance_repairs_real_routing_change_during_host_plan_reservation
+              server::session_policy_tests::maintenance_retries_failed_host_departure_without_another_membership_change
+              server::session_policy_tests::maintenance_retries_host_departure_while_room_gc_waits
+              server::session_policy_tests::start_publication_preserves_named_peers_and_endpoint_selection"
           - name: ready-state
             modules: "server::ready_state_tests"
           - name: websocket

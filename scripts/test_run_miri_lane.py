@@ -138,6 +138,26 @@ class MiriLaneTests(unittest.TestCase):
         self.assertEqual(parent, names[1:])
         self.assertEqual(sorted(parent + dedicated), sorted(names))
 
+    def test_exact_test_paths_are_selectable_and_excludable(self):
+        names = [
+            "server::session_policy_tests::one",
+            "server::session_policy_tests::one_more",
+            "server::session_policy_tests::nested::two",
+            "server::session_policy_tests::three",
+        ]
+        exact = ["server::session_policy_tests::one"]
+        self.assertEqual(LANE.select_tests(names, exact), exact)
+        parent = LANE.select_tests(names, ["server::session_policy_tests"], exact)
+        self.assertEqual(
+            parent,
+            [
+                "server::session_policy_tests::one_more",
+                "server::session_policy_tests::nested::two",
+                "server::session_policy_tests::three",
+            ],
+        )
+        self.assertEqual(sorted(exact + parent), sorted(names))
+
     def test_excluding_all_tests_fails_closed(self):
         with self.assertRaises(ValueError):
             LANE.select_tests(["server::tests::one"], ["server"], ["server::tests"])
@@ -195,6 +215,30 @@ class MiriLaneTests(unittest.TestCase):
             "the analyzer must retain per-test elapsed time for lane attribution",
         )
         self.assertNotIn("--ignored", run.call_args_list[1].args[0])
+
+    @patch.object(LANE.subprocess, "run")
+    def test_exact_test_path_manifest_counts_selected_test(self, run):
+        run.side_effect = [
+            subprocess.CompletedProcess(
+                [],
+                0,
+                stdout="server::session_policy_tests::one: test\nserver::tests::two: test\n",
+            ),
+            subprocess.CompletedProcess([], 0),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "selected.json"
+            self.assertEqual(
+                LANE.run_lane(
+                    "pinned", ["server::session_policy_tests::one"], manifest
+                ),
+                0,
+            )
+            report = json.loads(manifest.read_text())
+            self.assertEqual(report["tests"], ["server::session_policy_tests::one"])
+            self.assertEqual(
+                report["module_counts"], {"server::session_policy_tests::one": 1}
+            )
 
     @patch.object(LANE.subprocess, "run")
     def test_qualified_exclusion_manifest_and_failure_exit_are_preserved(self, run):

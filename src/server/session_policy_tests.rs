@@ -6729,7 +6729,15 @@ fn shared_projection_preserves_star_order_endpoints_and_missing_recipients() {
 /// Preserve exact peer storage, edge order, and capability filtering (#1443).
 #[test]
 fn shared_mesh_projection_preserves_filtered_edges_for_every_roster_shape() {
-    for count in [0, 1, 2, 16, 64, 255] {
+    // This quadratic roster probe took 482.5s under Miri at the 255-seat size.
+    // Keep every shape and filtering path under Miri at the smaller sizes; the
+    // native suite keeps the full 64- and 255-seat probes.
+    let counts: &[u128] = if cfg!(miri) {
+        &[0, 1, 2, 16]
+    } else {
+        &[0, 1, 2, 16, 64, 255]
+    };
+    for &count in counts {
         for mixed in [false, true] {
             let members = (1..=count)
                 .map(|index| {
