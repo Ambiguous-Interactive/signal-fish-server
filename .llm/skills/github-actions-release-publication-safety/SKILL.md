@@ -54,7 +54,7 @@ already-published crate must remain recoverable without upload credentials.
 
 Registry lookups are readiness probes, not package source generation. Write
 response JSON, downloaded `.crate` archives, and similar data only to a
-`mktemp` directory under `$RUNNER_TEMP`, with an EXIT cleanup trap.
+temporary directory under `$RUNNER_TEMP`, and remove it on every exit path.
 
 Immediately before `cargo publish`, run:
 

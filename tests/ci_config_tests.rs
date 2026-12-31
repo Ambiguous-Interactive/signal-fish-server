@@ -7987,7 +7987,11 @@ fn test_release_publication_keeps_probes_outside_the_checkout() {
         .expect("publication-readiness must define the crates.io retry probe");
     let clean = extract_named_workflow_step(&publish, "Verify clean checkout before publication")
         .expect("publish must define a clean-checkout publication gate");
-    let crate_check = read_live_file(&root.join("scripts/check-crates-io-release.sh"));
+    let crate_check = format!(
+        "{}\n{}",
+        read_live_file(&root.join("scripts/check-crates-io-release.sh")),
+        read_live_file(&root.join("scripts/check_crates_io_release.py")),
+    );
     let clean_check = read_live_file(&root.join("scripts/check-clean-release-worktree.sh"));
 
     for required in [
@@ -8017,11 +8021,13 @@ fn test_release_publication_keeps_probes_outside_the_checkout() {
     );
 
     for required in [
-        "mktemp -d \"${RUNNER_TEMP}/crates-io-retry.XXXXXX\"",
-        "trap cleanup EXIT",
-        "response_file=\"${scratch_dir}/crate-version.json\"",
-        "crate_file=\"${scratch_dir}/signal-fish-server-${VERSION}.crate\"",
-        "--output \"$response_file\"",
+        "crates-io-retry.",
+        "dir=environment.runner_temp",
+        "scratch_dir / \"crate-version.json\"",
+        "scratch_dir / f\"signal-fish-server-{environment.version}.crate\"",
+        "str(response_file)",
+        "str(crate_file)",
+        "shutil.rmtree(scratch_dir, ignore_errors=True)",
     ] {
         assert!(
             crate_check.contains(required),
@@ -9025,7 +9031,11 @@ fn test_release_identity_fails_closed_across_artifacts() {
     let verifier = read_live_file(&root.join("scripts/verify-release-image.sh"));
     let resolver = read_live_file(&root.join("scripts/resolve-release-source.sh"));
     let tag_reconciler = read_live_file(&root.join("scripts/ensure-release-tag.sh"));
-    let crate_check = read_live_file(&root.join("scripts/check-crates-io-release.sh"));
+    let crate_check = format!(
+        "{}\n{}",
+        read_live_file(&root.join("scripts/check-crates-io-release.sh")),
+        read_live_file(&root.join("scripts/check_crates_io_release.py")),
+    );
     let release_check = format!(
         "{}\n{}",
         read_live_file(&root.join("scripts/check-github-release.sh")),
@@ -9267,6 +9277,58 @@ fn test_github_release_checker_uses_typed_python_and_explains_sparse_checkout() 
         ci_workflow
             .contains("python3 -m unittest discover -s scripts -p test_check_github_release.py"),
         "ci.yml quick-check must run the GitHub Release checker controls."
+    );
+}
+
+#[test]
+fn test_crates_io_release_checker_uses_typed_python_and_explains_sparse_checkout() {
+    let root = repo_root();
+    let wrapper_path = root.join("scripts/check-crates-io-release.sh");
+    let module_path = root.join("scripts/check_crates_io_release.py");
+    assert!(
+        wrapper_path.is_file(),
+        "scripts/check-crates-io-release.sh must remain the crates.io probe entrypoint."
+    );
+    assert!(
+        module_path.is_file(),
+        "scripts/check_crates_io_release.py must own the crates.io release checks."
+    );
+
+    let wrapper = read_live_file(&wrapper_path);
+    assert!(
+        wrapper.contains("check_crates_io_release.py"),
+        "scripts/check-crates-io-release.sh must delegate to its typed Python module."
+    );
+    assert!(
+        wrapper.contains("set -euo pipefail"),
+        "scripts/check-crates-io-release.sh must keep strict shell error handling."
+    );
+    assert!(
+        !wrapper.contains("jq ") && !wrapper.contains("sha256sum") && !wrapper.contains("tar -xOf"),
+        "scripts/check-crates-io-release.sh must not keep the old shell implementation."
+    );
+
+    let release = read_live_file(&root.join(".github/workflows/release.yml"));
+    let readiness = extract_workflow_job_block(&release, "publication-readiness")
+        .expect("release.yml must define publication-readiness");
+    let checkout = extract_named_workflow_step(&readiness, "Checkout publication tooling")
+        .expect("publication-readiness must check out publication tooling");
+    for tool_file in [
+        "scripts/check-crates-io-release.sh",
+        "scripts/check_crates_io_release.py",
+    ] {
+        assert!(
+            checkout.contains(tool_file),
+            "Publication tooling checkout must include `{tool_file}` so the wrapper can run its \
+             Python module.\nStep:\n{checkout}"
+        );
+    }
+
+    let ci_workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
+    assert!(
+        ci_workflow
+            .contains("python3 -m unittest discover -s scripts -p test_check_crates_io_release.py"),
+        "ci.yml quick-check must run the crates.io release checker controls."
     );
 }
 
@@ -37216,6 +37278,7 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
         "check-python",
         "check_advisories",
         "check_ci_config",
+        "check_crates_io_release",
         "check_dependabot_config",
         "check_dockerfile_portability",
         "check_github_release",
