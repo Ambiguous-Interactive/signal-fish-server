@@ -588,11 +588,15 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                     let _ = value.ignored;
                 }
             }
-            fn unreachable_private(config: &UsedConfig) {
-                if config.ignored {}
-            }
-            fn unreachable_enum() {
-                if let Choice::Ignored = Choice::Ignored {}
+            pub fn handle_field() {}
+            pub fn handle_enum() {}
+            mod dead {
+                fn handle_field(config: &UsedConfig) {
+                    if config.ignored {}
+                }
+                fn handle_enum() {
+                    if let Choice::Ignored = Choice::Ignored {}
+                }
             }
             pub fn production(config: &UsedConfig, other: &Other, configs: &[UsedConfig]) {
                 for mapped in configs.iter().map(|_| Other { ignored: false }) {
@@ -1180,34 +1184,44 @@ fn collect_rust_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
 }
 
 #[derive(Default)]
-struct CalledNameCollector {
-    names: HashSet<String>,
+struct CalledReferenceCollector {
+    call_paths: Vec<Vec<String>>,
+    method_names: HashSet<String>,
+    macro_identifiers: HashSet<String>,
 }
 
-impl<'ast> Visit<'ast> for CalledNameCollector {
+impl<'ast> Visit<'ast> for CalledReferenceCollector {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = call.func.as_ref() {
-            if let Some(segment) = path.path.segments.last() {
-                self.names.insert(segment.ident.to_string());
-            }
+            self.call_paths.push(
+                path.path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect(),
+            );
         }
         syn::visit::visit_expr_call(self, call);
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        self.names.insert(call.method.to_string());
+        self.method_names.insert(call.method.to_string());
         syn::visit::visit_expr_method_call(self, call);
     }
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-        if let Some(segment) = path.path.segments.last() {
-            self.names.insert(segment.ident.to_string());
-        }
+        self.call_paths.push(
+            path.path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect(),
+        );
         syn::visit::visit_expr_path(self, path);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        collect_token_identifiers(mac.tokens.clone(), &mut self.names);
+        collect_token_identifiers(mac.tokens.clone(), &mut self.macro_identifiers);
     }
 }
 
@@ -1224,25 +1238,36 @@ fn collect_token_identifiers(tokens: TokenStream, names: &mut HashSet<String>) {
 }
 
 struct FunctionDefinition {
+    key: String,
     name: String,
+    module: Vec<String>,
+    is_method: bool,
     root: bool,
-    references: HashSet<String>,
+    references: CalledReferenceCollector,
 }
 
-fn collect_function_definitions(items: &[syn::Item], definitions: &mut Vec<FunctionDefinition>) {
+fn collect_function_definitions(
+    items: &[syn::Item],
+    module: &mut Vec<String>,
+    definitions: &mut Vec<FunctionDefinition>,
+) {
     for item in items {
         if item_attributes(item).is_some_and(attrs_are_test_only) {
             continue;
         }
         match item {
             syn::Item::Fn(function) => {
-                let mut collector = CalledNameCollector::default();
+                let name = function.sig.ident.to_string();
+                let mut collector = CalledReferenceCollector::default();
                 collector.visit_block(&function.block);
                 definitions.push(FunctionDefinition {
-                    name: function.sig.ident.to_string(),
+                    key: qualified_identity("prod", module, &name),
+                    name,
+                    module: module.clone(),
+                    is_method: false,
                     root: !matches!(function.vis, syn::Visibility::Inherited)
                         || function.sig.ident == "main",
-                    references: collector.names,
+                    references: collector,
                 });
             }
             syn::Item::Impl(item_impl) => {
@@ -1253,21 +1278,27 @@ fn collect_function_definitions(items: &[syn::Item], definitions: &mut Vec<Funct
                     if attrs_are_test_only(&method.attrs) {
                         continue;
                     }
-                    let mut collector = CalledNameCollector::default();
+                    let name = method.sig.ident.to_string();
+                    let mut collector = CalledReferenceCollector::default();
                     collector.visit_block(&method.block);
                     definitions.push(FunctionDefinition {
-                        name: method.sig.ident.to_string(),
+                        key: qualified_identity("prod", module, &name),
+                        name,
+                        module: module.clone(),
+                        is_method: true,
                         root: item_impl.trait_.is_some()
                             || !matches!(method.vis, syn::Visibility::Inherited),
-                        references: collector.names,
+                        references: collector,
                     });
                 }
             }
-            syn::Item::Mod(module)
-                if module.ident != "tests" && !attrs_are_test_only(&module.attrs) =>
+            syn::Item::Mod(module_item)
+                if module_item.ident != "tests" && !attrs_are_test_only(&module_item.attrs) =>
             {
-                if let Some((_, items)) = &module.content {
-                    collect_function_definitions(items, definitions);
+                if let Some((_, items)) = &module_item.content {
+                    module.push(module_item.ident.to_string());
+                    collect_function_definitions(items, module, definitions);
+                    module.pop();
                 }
             }
             _ => {}
@@ -1275,33 +1306,137 @@ fn collect_function_definitions(items: &[syn::Item], definitions: &mut Vec<Funct
     }
 }
 
+fn production_call_candidates(current_module: &[String], path: &[String]) -> Vec<Vec<String>> {
+    let Some((name, prefix)) = path.split_last() else {
+        return Vec::new();
+    };
+    if prefix.iter().any(|segment| segment == "config") {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    if prefix.is_empty() {
+        candidates.push(current_module.to_vec());
+    } else if prefix[0] == "self" {
+        let mut module = current_module.to_vec();
+        module.extend_from_slice(&prefix[1..]);
+        candidates.push(module);
+    } else if prefix[0] == "super" {
+        let mut module = current_module.to_vec();
+        let mut cursor = 0;
+        while cursor < prefix.len() && prefix[cursor] == "super" {
+            module.pop();
+            cursor += 1;
+        }
+        module.extend_from_slice(&prefix[cursor..]);
+        candidates.push(module);
+    } else if prefix[0] == "crate" {
+        candidates.push(prefix[1..].to_vec());
+    } else {
+        let mut relative = current_module.to_vec();
+        relative.extend_from_slice(prefix);
+        candidates.push(relative);
+        candidates.push(prefix.to_vec());
+    }
+    let _ = name;
+    candidates
+}
+
+fn resolve_production_call_keys(
+    definition: &FunctionDefinition,
+    path: &[String],
+    defined_keys: &HashSet<String>,
+    method_keys: &HashSet<String>,
+) -> Vec<String> {
+    let Some((name, prefix)) = path.split_last() else {
+        return Vec::new();
+    };
+    let mut resolved = Vec::new();
+    for module in production_call_candidates(&definition.module, path) {
+        let key = qualified_identity("prod", &module, name);
+        if defined_keys.contains(&key) {
+            resolved.push(key);
+        }
+    }
+    if !prefix.is_empty() {
+        let same_module_key = qualified_identity("prod", &definition.module, name);
+        if method_keys.contains(&same_module_key) && !resolved.contains(&same_module_key) {
+            resolved.push(same_module_key);
+        }
+    }
+    if resolved.is_empty() && prefix.is_empty() {
+        let suffix = format!("::{name}");
+        let mut matches = defined_keys.iter().filter(|key| key.ends_with(&suffix));
+        if let Some(first) = matches.next() {
+            if matches.next().is_none() {
+                resolved.push(first.clone());
+            }
+        }
+    }
+    resolved
+}
+
 fn reachable_production_functions(parsed_production: &[(String, syn::File)]) -> HashSet<String> {
     let mut definitions = Vec::new();
-    for (_, parsed) in parsed_production {
-        collect_function_definitions(&parsed.items, &mut definitions);
+    for (file, parsed) in parsed_production {
+        let mut module = production_module_path(file);
+        collect_function_definitions(&parsed.items, &mut module, &mut definitions);
     }
-    let mut by_name: HashMap<String, Vec<&FunctionDefinition>> = HashMap::new();
+    let defined_keys: HashSet<String> = definitions
+        .iter()
+        .map(|definition| definition.key.clone())
+        .collect();
+    let method_keys: HashSet<String> = definitions
+        .iter()
+        .filter(|definition| definition.is_method)
+        .map(|definition| definition.key.clone())
+        .collect();
+    let mut definitions_by_key: HashMap<&str, &FunctionDefinition> = HashMap::new();
+    let mut method_keys_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     for definition in &definitions {
-        by_name
-            .entry(definition.name.clone())
-            .or_default()
-            .push(definition);
+        definitions_by_key.insert(definition.key.as_str(), definition);
+        if definition.is_method {
+            method_keys_by_name
+                .entry(definition.name.as_str())
+                .or_default()
+                .push(definition.key.as_str());
+        }
     }
     let mut reachable = HashSet::new();
     let mut pending = Vec::new();
     for definition in &definitions {
-        if definition.root && reachable.insert(definition.name.clone()) {
-            pending.push(definition.name.clone());
+        if definition.root && reachable.insert(definition.key.clone()) {
+            pending.push(definition.key.clone());
         }
     }
-    while let Some(name) = pending.pop() {
-        let Some(definitions) = by_name.get(&name) else {
+    while let Some(key) = pending.pop() {
+        let Some(definition) = definitions_by_key.get(key.as_str()) else {
             continue;
         };
-        for definition in definitions {
-            for reference in &definition.references {
-                if by_name.contains_key(reference) && reachable.insert(reference.clone()) {
-                    pending.push(reference.clone());
+        for path in &definition.references.call_paths {
+            for target in
+                resolve_production_call_keys(definition, path, &defined_keys, &method_keys)
+            {
+                if reachable.insert(target.clone()) {
+                    pending.push(target);
+                }
+            }
+        }
+        for name in &definition.references.macro_identifiers {
+            let path = vec![name.clone()];
+            for target in
+                resolve_production_call_keys(definition, &path, &defined_keys, &method_keys)
+            {
+                if reachable.insert(target.clone()) {
+                    pending.push(target);
+                }
+            }
+        }
+        for method_name in &definition.references.method_names {
+            if let Some(keys) = method_keys_by_name.get(method_name.as_str()) {
+                for method_key in keys {
+                    if reachable.insert((*method_key).to_string()) {
+                        pending.push((*method_key).to_string());
+                    }
                 }
             }
         }
@@ -2756,11 +2891,8 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if attrs_are_test_only(&item.attrs)
-            || !self
-                .reachable_functions
-                .contains(&item.sig.ident.to_string())
-        {
+        let key = qualified_identity("prod", &self.module_path, &item.sig.ident.to_string());
+        if attrs_are_test_only(&item.attrs) || !self.reachable_functions.contains(&key) {
             return;
         }
         let previous = self.self_type.take();
@@ -2776,11 +2908,8 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if attrs_are_test_only(&item.attrs)
-            || !self
-                .reachable_functions
-                .contains(&item.sig.ident.to_string())
-        {
+        let key = qualified_identity("prod", &self.module_path, &item.sig.ident.to_string());
+        if attrs_are_test_only(&item.attrs) || !self.reachable_functions.contains(&key) {
             return;
         }
         let self_type = self.self_type.clone();
