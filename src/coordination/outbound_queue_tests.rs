@@ -4,14 +4,21 @@ use super::*;
 
 /// #636: an idle connection's shared queue state stays small. The production
 /// `SharedQueue` was 784 bytes before the rare state became lazy or boxed; the
-/// test build adds test-only atomics and pause state, so its ceiling is 552.
+/// test build adds test-only atomics, pause state, and two mutexes. Linux
+/// measures 528 bytes by default and 536 with all features; Windows stays
+/// under the same 552-byte ceiling. The struct embeds seven `std::sync::Mutex`
+/// values (five direct, two inside Tokio `Notify`); each costs 8 extra bytes
+/// on macOS, where the all-feature test build measures 592 bytes. The ceiling
+/// keeps 24 bytes of layout slack above the measured size on each platform.
 #[test]
 fn shared_queue_state_stays_small() {
     let size = std::mem::size_of::<SharedQueue>();
     println!("SHARED_QUEUE_BYTES={size}");
+    let mutex_overhead = std::mem::size_of::<std::sync::Mutex<()>>().saturating_sub(8);
+    let ceiling = 552 + 7 * mutex_overhead;
     assert!(
-        size <= 552,
-        "SharedQueue grew to {size} bytes; keep rare queue state lazy or boxed"
+        size <= ceiling,
+        "SharedQueue grew to {size} bytes (ceiling {ceiling}); keep rare queue state lazy or boxed"
     );
 }
 

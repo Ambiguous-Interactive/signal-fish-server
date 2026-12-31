@@ -3515,9 +3515,15 @@ fn connection_state_uses_compact_codec_storage() {
         std::mem::size_of::<super::ConnectionCodecs>() <= 32,
         "connection codec state grew past 32 bytes"
     );
+    // Linux measures 472 bytes by default and 480 with all features; Windows
+    // stays under the same 480-byte ceiling. The embedded
+    // `std::sync::Mutex<ErrorReplyGate>` is 8 bytes larger on macOS, so its
+    // all-feature record measures 488 bytes.
+    let mutex_overhead = std::mem::size_of::<std::sync::Mutex<()>>().saturating_sub(8);
+    let ceiling = 480 + mutex_overhead;
     assert!(
-        std::mem::size_of::<super::ClientConnection>() <= 480,
-        "connection record grew past 480 bytes"
+        std::mem::size_of::<super::ClientConnection>() <= ceiling,
+        "connection record grew past {ceiling} bytes"
     );
 }
 

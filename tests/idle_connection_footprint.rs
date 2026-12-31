@@ -42,11 +42,15 @@ const MEASURED_CONNECTIONS: usize = 64;
 /// The supervisor, the send task and the receive task.
 const TASKS_PER_CONNECTION: usize = 3;
 /// Heap bytes per idle connection over plain TCP. This test measures about 9.3
-/// KiB locally: the maps grow in steps, and their shards depend on the CPU
-/// count. v0.16.3 held 77,059 bytes and five tasks; v0.18.0 held four tasks
-/// and about 11,683 bytes. The ceiling guards the 512-byte read buffer, the
-/// writer-owned Ping schedule, the boxed client and session map values, and the
-/// lazily allocated outbound queue state.
+/// KiB on Linux and 10.0 KiB on macOS: the maps grow in steps, their shards
+/// depend on the CPU count, and macOS native synchronization state allocates
+/// more heap per connection. v0.16.3 held 77,059 bytes and five tasks; v0.18.0
+/// held four tasks and about 11,683 bytes. The ceiling guards the 512-byte
+/// read buffer, the writer-owned Ping schedule, the boxed client and session
+/// map values, and the lazily allocated outbound queue state.
+#[cfg(target_os = "macos")]
+const HEAP_BYTES_PER_CONNECTION_CEILING: usize = 11 * 1024;
+#[cfg(not(target_os = "macos"))]
 const HEAP_BYTES_PER_CONNECTION_CEILING: usize = 10 * 1024;
 /// Heap bytes per idle connection over TLS with lean buffers. This test
 /// measures about 13.5 KiB with `tls` and 13.9 KiB with all features: the maps
