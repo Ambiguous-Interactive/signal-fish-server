@@ -9247,8 +9247,8 @@ fn test_github_release_checker_uses_typed_python_and_explains_sparse_checkout() 
     );
 
     let release = read_live_file(&root.join(".github/workflows/release.yml"));
-    let publish = extract_workflow_job_block(&release, "publish")
-        .expect("release.yml must define publish");
+    let publish =
+        extract_workflow_job_block(&release, "publish").expect("release.yml must define publish");
     let checkout = extract_named_workflow_step(&publish, "Checkout publication tooling")
         .expect("publish must check out publication tooling");
     for tool_file in [

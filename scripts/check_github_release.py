@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -182,7 +181,7 @@ def run_gh_api(
     gh_cli: str, arguments: list[str], *, include: bool
 ) -> subprocess.CompletedProcess[str] | None:
     """Run one gh api command, merging stderr when headers are requested."""
-    command = shlex.split(gh_cli) or ["gh"]
+    command = gh_cli.split() or ["gh"]
     try:
         if include:
             return subprocess.run(
