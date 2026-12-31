@@ -181,7 +181,9 @@ def run_gh_api(
     gh_cli: str, arguments: list[str], *, include: bool
 ) -> subprocess.CompletedProcess[str] | None:
     """Run one gh api command, merging stderr when headers are requested."""
-    command = gh_cli.split() or ["gh"]
+    command = gh_cli.split()
+    if not command:
+        return None
     try:
         if include:
             return subprocess.run(

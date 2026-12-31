@@ -325,6 +325,19 @@ class GitHubReleaseCheckTests(unittest.TestCase):
         )
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_whitespace_only_gh_cli_fails_closed_with_diagnostic(self) -> None:
+        result = self.run_checker(overrides={"GH_CLI": "   "})
+
+        self.assert_failure(
+            result,
+            exit_code=1,
+            diagnostic=(
+                f"ERROR: Could not verify whether GitHub Release {TAG} exists "
+                "(HTTP unknown)."
+            ),
+        )
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_validation_rejects_invalid_inputs(self) -> None:
         required_message = (
             "ERROR: Release tag, name, source revision, image digest, repository, "
