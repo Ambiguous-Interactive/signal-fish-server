@@ -569,7 +569,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                 let _ = value.ignored;
             }
             fn via_alias(config: &ConfigAlias) {
-                let _ = config.alias_used;
+                if config.alias_used {}
             }
             mod helper {
                 pub fn make() -> super::Other {
@@ -595,7 +595,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                 let ignored = true;
                 let _ = ignored;
                 let _ = other.ignored;
-                let _ = config.used;
+                if config.used {}
                 let _ = format!("{}", config.macro_used);
                 let _ = match () {
                     _ if config.guard_used => true,
@@ -605,7 +605,9 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                 let _ = stringify!(Choice::Ignored);
                 let _ = format!("{}", stringify!(config.ignored));
                 let _ = format!("{}", stringify!(Choice::Ignored));
-                let _ = Choice::Used;
+                let _ = config.ignored;
+                let _ = Choice::Ignored;
+                if let Choice::Used = Choice::Used {}
                 {
                     enum Choice { Used, Ignored }
                     let _ = Choice::Ignored;
@@ -730,8 +732,8 @@ fn test_same_named_config_types_in_different_modules_keep_distinct_consumption()
         r#"
             use crate::config::{Mode, Settings};
             fn uses(settings: &Settings) {
-                let _ = settings.enabled;
-                let _ = Mode::On;
+                if settings.enabled {}
+                if let Mode::On = Mode::On {}
             }
         "#
         .to_string(),
@@ -2663,6 +2665,11 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
         if attrs.is_some_and(attrs_are_test_only) {
             return;
         }
+        if let syn::Stmt::Expr(expr, Some(_)) = item {
+            if expression_is_pure_value_read(expr) {
+                return;
+            }
+        }
         syn::visit::visit_stmt(self, item);
     }
 
@@ -2671,7 +2678,11 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
             return;
         }
         if let Some(init) = &item.init {
-            self.visit_expr(&init.expr);
+            let discarded =
+                pattern_is_wildcard(&item.pat) && expression_is_pure_value_read(&init.expr);
+            if !discarded {
+                self.visit_expr(&init.expr);
+            }
             if let Some((_, diverge)) = &init.diverge {
                 self.visit_expr(diverge);
             }
@@ -2813,6 +2824,31 @@ impl ConsumptionWalker<'_> {
         }
         self.visit_block(block);
         self.scopes.pop();
+    }
+}
+
+fn pattern_is_wildcard(pattern: &syn::Pat) -> bool {
+    match pattern {
+        syn::Pat::Wild(_) => true,
+        syn::Pat::Type(pattern) => pattern_is_wildcard(&pattern.pat),
+        syn::Pat::Paren(pattern) => pattern_is_wildcard(&pattern.pat),
+        syn::Pat::Reference(pattern) => pattern_is_wildcard(&pattern.pat),
+        syn::Pat::Tuple(pattern) => pattern.elems.iter().all(pattern_is_wildcard),
+        _ => false,
+    }
+}
+
+fn expression_is_pure_value_read(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Path(_) => true,
+        syn::Expr::Field(field) => expression_is_pure_value_read(&field.base),
+        syn::Expr::Paren(paren) => expression_is_pure_value_read(&paren.expr),
+        syn::Expr::Group(group) => expression_is_pure_value_read(&group.expr),
+        syn::Expr::Reference(reference) => expression_is_pure_value_read(&reference.expr),
+        syn::Expr::Unary(unary) => expression_is_pure_value_read(&unary.expr),
+        syn::Expr::Tuple(tuple) => tuple.elems.iter().all(expression_is_pure_value_read),
+        syn::Expr::Array(array) => array.elems.iter().all(expression_is_pure_value_read),
+        _ => false,
     }
 }
 
