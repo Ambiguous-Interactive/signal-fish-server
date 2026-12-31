@@ -1365,7 +1365,7 @@ pub(super) fn project_outbound_frame(
         if !recipient.reads_codecs() && spectator_has_codec_profile(spectator) {
             let mut stripped = message.clone();
             if let ServerMessage::NewSpectatorJoined { spectator, .. } = &mut stripped {
-                strip_spectator_codec_profile(spectator);
+                spectator.clear_compact_profile();
             }
             return project_outbound_frame(
                 &stripped,
@@ -1617,8 +1617,7 @@ pub(super) fn project_outbound_frame(
         {
             let mut payload = payload.as_ref().clone();
             for player in &mut payload.current_players {
-                player.epoch = None;
-                player.seq = None;
+                player.clear_relay_stamp_fields();
             }
             serialize_text_frame(
                 &ServerMessage::SpectatorJoined(Box::new(payload)),
@@ -1896,13 +1895,6 @@ pub(crate) const fn spectator_has_codec_profile(spectator: &SpectatorInfo) -> bo
         || spectator.game_data_format.is_some()
 }
 
-/// Remove a spectator's room index and codec profile (#2057).
-pub(crate) fn strip_spectator_codec_profile(spectator: &mut SpectatorInfo) {
-    spectator.sender_index = None;
-    spectator.game_data_codecs = None;
-    spectator.game_data_format = None;
-}
-
 #[derive(Serialize)]
 struct BorrowedPlayerSnapshot<'a> {
     id: PlayerId,
@@ -2088,12 +2080,11 @@ fn roster_has_v2_only_snapshot_metadata(
 }
 
 fn strip_player_v2_only_snapshot_metadata(player: &mut PlayerInfo) {
-    player.connected_at = None;
-    player.connection_info = None;
+    player.clear_v2_only_snapshot_metadata();
 }
 
 fn strip_spectator_v2_only_snapshot_metadata(spectator: &mut SpectatorInfo) {
-    spectator.connected_at = None;
+    spectator.clear_v2_only_snapshot_metadata();
 }
 
 fn strip_roster_v2_only_snapshot_metadata(

@@ -1,11 +1,41 @@
 {
-  "base": "f5e508a8adc72ca9c700c2df63b3c7c33e791bdd",
-  "reason": "Add a dev-only allocation-tracking barrier before room cleanup so the close-time heap guard can pause all closing connections. Production builds and runtime behavior are unchanged.",
+  "base": "1ba6791373f0b8de043d735e4d7e1c7b73b3d61e",
+  "reason": "Centralize protocol profile field clearing in exhaustive PlayerInfo and SpectatorInfo helpers and complete the reconnect fuzz snapshot fields. Runtime behavior is unchanged.",
   "files": [
     {
-      "path": "src/server.rs",
-      "before": "6a8d6cad10ad3fa8c3c622e9ec8813712189dfbe",
-      "after": "e55a5af547c76e61c57a5b169f36a3e52cd3a2c6"
+      "path": "src/database/mod.rs",
+      "before": "baee8cc11cc43652b9779a62e07ed7f0a9703148",
+      "after": "d358c74476840e9bea6038927760143db2a1ec1f"
+    },
+    {
+      "path": "src/protocol/types.rs",
+      "before": "bcc7fcc18dcd9844f85ece23e25fc5f75cf641a5",
+      "after": "a164cf16d5ead7cd0a03d3645c76bfa4eed86362"
+    },
+    {
+      "path": "src/reconnection.rs",
+      "before": "70a0a205b23d6caf331b4511bb42fed59d9d5bb5",
+      "after": "950202bbcb1f97c4e60e5826bff72a1147cfd70d"
+    },
+    {
+      "path": "src/server/reconnection_service.rs",
+      "before": "a28e1c6c76de4fd02f5181f4b61bee37a0954a01",
+      "after": "228e9fcd24650956205b9046483da0884997884a"
+    },
+    {
+      "path": "src/websocket/mod.rs",
+      "before": "9f18a416a790426b4e64502aefbb03ff2e38aea1",
+      "after": "cd923c3bd9fcaf352d43c50ded55a127c84ba7fb"
+    },
+    {
+      "path": "src/websocket/sending.rs",
+      "before": "5bfe7fb81522c87b5556c8ac2090923867d423f3",
+      "after": "880badb6ded33374551a93c28c0e631405f5d950"
+    },
+    {
+      "path": "fuzz/fuzz_targets/fuzz_reconnect_tokens.rs",
+      "before": "d6cd47eb211d5ff07805265cd02e16a92ac72383",
+      "after": "843240619333bf7dce51509ec0f46efad1adcfe6"
     }
   ]
 }

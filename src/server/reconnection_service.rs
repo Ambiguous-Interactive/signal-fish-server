@@ -2047,14 +2047,12 @@ impl EnhancedGameServer {
                             for event in &mut missed_events.events {
                                 match event {
                                     ServerMessage::PlayerJoined { player } => {
-                                        player.epoch = None;
-                                        player.seq = None;
+                                        player.clear_relay_stamp_fields();
                                     }
                                     ServerMessage::PlayerReconnected { epoch, player, .. } => {
                                         *epoch = None;
                                         if let Some(player) = player {
-                                            player.epoch = None;
-                                            player.seq = None;
+                                            player.clear_relay_stamp_fields();
                                         }
                                     }
                                     ServerMessage::PlayerLeft {

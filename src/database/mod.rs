@@ -3581,7 +3581,7 @@ impl GameDatabase for InMemoryDatabase {
         };
         if player.connection_info.is_some() {
             let mut liveness = self.room_liveness_monotonic.write().await;
-            player.connection_info = None;
+            player.clear_connection_info();
             room.update_activity();
             liveness.insert(*room_id, RoomLiveness::Live(tokio::time::Instant::now()));
         }
