@@ -1,6 +1,20 @@
 use super::*;
 use crate::protocol::Topology;
 
+impl ClientLifecycle {
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn lock_attempt_count_for_test(&self) -> usize {
+        self.lock_attempts.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_lock_attempt_after_for_test(&self, previous: usize) {
+        while self.lock_attempt_count_for_test() <= previous {
+            self.lock_attempt_notify.notified().await;
+        }
+    }
+}
+
 impl ConnectionManager {
     #[cfg(all(test, signal_fish_repository_tests))]
     pub(super) async fn run_admission_pause_for_test(&self, client_addr: SocketAddr) {
@@ -11,6 +25,111 @@ impl ConnectionManager {
                 panic!("injected admission callback panic");
             }
         }
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_admission_for_test(
+        &self,
+        client_addr: SocketAddr,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.admission_pauses.insert(
+            client_addr,
+            (Arc::clone(&reached), Arc::clone(&release), false),
+        );
+        (reached, release)
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn fail_admission_for_test(
+        &self,
+        client_addr: SocketAddr,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let (reached, release) = self.pause_admission_for_test(client_addr);
+        self.admission_pauses.get_mut(&client_addr).unwrap().2 = true;
+        (reached, release)
+    }
+
+    /// Set the next compact sender index of `room_id`, for exhaustion tests.
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn set_next_sender_index_for_test(&self, room_id: RoomId, next: u64) {
+        self.sender_indexes.entry(room_id).or_default().next = next;
+    }
+
+    /// The number of owner entries `room_id` holds, for leak tests.
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn sender_index_owner_count(&self, room_id: &RoomId) -> usize {
+        self.sender_indexes
+            .get(room_id)
+            .map_or(0, |room| room.owners.len())
+    }
+
+    /// Advance the relay sequence and return the full relay stamp — the next
+    /// `seq` (protocol v3; first stamp is 1) together with the current
+    /// incarnation `epoch` — for `player_id`'s next relayed game-data message
+    /// in `expected_room`. Room membership and the counter advance are checked
+    /// under one entry lock, so concurrent leave/unregister cannot reset `seq`
+    /// and then leak a duplicate stamp into the old room. `None` cancels that
+    /// stale relay without consuming a sequence number.
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub fn next_relay_stamp_in_room(
+        &self,
+        player_id: &PlayerId,
+        expected_room: &RoomId,
+    ) -> Option<RelayStamp> {
+        self.advance_relay_stamp(player_id, expected_room, None, None)
+    }
+
+    /// Read a connection's current epoch in unit tests without advancing it.
+    /// Production metadata reads must use [`Self::current_relay_stamp_in_room`]
+    /// so an epoch cannot be projected across a concurrent room transition.
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub fn game_data_epoch(&self, player_id: &PlayerId) -> Option<u32> {
+        self.clients
+            .get(player_id)
+            .map(|client| client.game_data_epoch)
+    }
+
+    /// Force an incarnation bump in unit tests (simulates what a reconnect
+    /// reassignment does). Production epochs only move through join/reassign.
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub fn bump_game_data_epoch_for_test(&self, player_id: &PlayerId) {
+        if let Some(mut client) = self.clients.get_mut(player_id) {
+            client.game_data_epoch = client.game_data_epoch.saturating_add(1);
+        }
+    }
+
+    /// Current and prior membership generation for the player, for tests that
+    /// pin advance/rollback symmetry of the delivery state.
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn delivery_generation_for_test(
+        &self,
+        player_id: &PlayerId,
+    ) -> Option<(Uuid, Option<Uuid>)> {
+        self.clients.get(player_id).map(|client| {
+            (
+                client.membership_generation,
+                client.prior_membership_generation,
+            )
+        })
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub fn remove_client(&self, player_id: &PlayerId) -> Option<ClientConnection> {
+        // Test fixtures use this convenience to simulate a complete departure;
+        // honor the production ordering invariant by clearing membership (and
+        // therefore capturing/resetting its tail) before physical removal.
+        let _ = self.clear_room_assignment_guarded(player_id, None);
+        self.remove_client_for_unregistration(player_id, || false)
+            .map(|(connection, _)| connection)
     }
 }
 use crate::coordination::{
@@ -3390,6 +3509,18 @@ async fn protocol_is_preserved_across_reconnect() {
     assert!(manager.supports_transport(&new_pid, Transport::WebRtc));
 }
 
+#[test]
+fn connection_state_uses_compact_codec_storage() {
+    assert!(
+        std::mem::size_of::<super::ConnectionCodecs>() <= 32,
+        "connection codec state grew past 32 bytes"
+    );
+    assert!(
+        std::mem::size_of::<super::ClientConnection>() <= 480,
+        "connection record grew past 480 bytes"
+    );
+}
+
 /// D19: Multiple concurrent releases do not underflow the IP counter.
 ///
 /// Register 3 clients from the same IP.
@@ -3833,7 +3964,10 @@ fn a_new_incarnation_keeps_only_the_negotiated_codecs() {
     assert_eq!(fresh.negotiated, GameDataCodecSet::all());
     assert_eq!(fresh.stream, None);
     assert_eq!(fresh.spectator_index, None);
-    assert!(fresh.resync_relayed.is_empty());
+    assert!(fresh
+        .resync_relayed
+        .as_deref()
+        .is_none_or(|relayed| relayed.0.is_empty()));
 }
 
 /// #2057: a reset stamp stores the sender's stream; a follow-on frame then

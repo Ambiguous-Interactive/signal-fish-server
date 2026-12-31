@@ -1520,7 +1520,10 @@ struct CleanupEventEntry {
 
 /// Simple in-memory database for testing and single-instance deployments
 pub struct InMemoryDatabase {
-    rooms: std::sync::Arc<tokio::sync::RwLock<HashMap<RoomId, Room>>>,
+    /// Boxed so each table slot holds a pointer instead of the 448-byte
+    /// `Room` value; rooms outlive empty slot slack and per-connection memory
+    /// drops with the smaller table (#636).
+    rooms: std::sync::Arc<tokio::sync::RwLock<HashMap<RoomId, Box<Room>>>>,
     #[cfg(all(test, signal_fish_repository_tests))]
     fail_update_player_last_seen_once: std::sync::atomic::AtomicBool,
     #[cfg(all(test, signal_fish_repository_tests))]
@@ -1821,7 +1824,7 @@ impl InMemoryDatabase {
     #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) async fn hold_room_writes_for_test(
         &self,
-    ) -> tokio::sync::RwLockReadGuard<'_, HashMap<RoomId, Room>> {
+    ) -> tokio::sync::RwLockReadGuard<'_, HashMap<RoomId, Box<Room>>> {
         self.rooms.read().await
     }
 
@@ -1830,7 +1833,7 @@ impl InMemoryDatabase {
     #[cfg(signal_fish_repository_tests)]
     pub(crate) async fn hold_room_reads_for_test(
         &self,
-    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<RoomId, Room>> {
+    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<RoomId, Box<Room>>> {
         self.rooms.write().await
     }
 
@@ -2699,7 +2702,7 @@ impl InMemoryDatabase {
         // The join password rides the same insert: the room is born sealed,
         // so no admission can observe an unlocked row (issue #525).
         let mut application_counts = self.application_room_counts.write().await;
-        rooms.insert(room_id, room.clone());
+        rooms.insert(room_id, Box::new(room.clone()));
         application_counts.replace(None, application_id);
         room_codes.insert(game_name, room_code, room_id);
         liveness.insert(room_id, RoomLiveness::Live(tokio::time::Instant::now()));
@@ -2951,7 +2954,7 @@ impl GameDatabase for InMemoryDatabase {
         if let Some(room_id) = room_codes.get(game_name, room_code) {
             if let Some(room) = rooms.get(room_id) {
                 if !publication.contains_key(room_id) {
-                    return Ok(Some(room.clone()));
+                    return Ok(Some(room.as_ref().clone()));
                 }
             }
         }
@@ -2975,7 +2978,7 @@ impl GameDatabase for InMemoryDatabase {
         self.before_room_read_for_test().await?;
 
         let rooms = self.rooms.read().await;
-        Ok(rooms.get(room_id).cloned())
+        Ok(rooms.get(room_id).map(|room| room.as_ref().clone()))
     }
 
     /// Copy only the current code, including rooms pending publication.
@@ -3987,7 +3990,9 @@ impl GameDatabase for InMemoryDatabase {
     async fn transition_room_to_lobby(&self, room_id: &RoomId) -> Result<bool> {
         let mut rooms = self.rooms.write().await;
         let mut liveness = self.room_liveness_monotonic.write().await;
-        let changed = rooms.get_mut(room_id).is_some_and(Room::enter_lobby);
+        let changed = rooms
+            .get_mut(room_id)
+            .is_some_and(|room| room.enter_lobby());
         if changed {
             liveness.insert(*room_id, RoomLiveness::Live(tokio::time::Instant::now()));
         }

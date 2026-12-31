@@ -620,7 +620,7 @@ impl CloseReason {
 /// reasons that raced the drain.
 #[derive(Debug, Clone)]
 pub struct ConnectionCloseSignal {
-    tx: lite_watch::Sender<Option<ConnectionCloseRequest>>,
+    tx: lite_watch::Sender<Option<Box<ConnectionCloseRequest>>>,
     #[cfg(feature = "trace-validation")]
     trace: Option<Arc<crate::trace_validation::DeliveryTraceRecorder>>,
 }
@@ -721,8 +721,8 @@ impl ConnectionCloseSignal {
     fn request_close_inner(&self, reason: CloseReason, trace_lifecycle: bool) -> bool {
         #[cfg(not(feature = "trace-validation"))]
         let _ = trace_lifecycle;
-        self.tx.send_if_modified(
-            |current| match (current.map(|request| request.reason), reason) {
+        self.tx.send_if_modified(|current| {
+            match (current.as_deref().map(|request| request.reason), reason) {
                 (None, _) => {
                     // Record the lifecycle transition while the watch value is
                     // still exclusively borrowed. This preserves the same
@@ -749,10 +749,10 @@ impl ConnectionCloseSignal {
                             );
                         }
                     }
-                    *current = Some(ConnectionCloseRequest {
+                    *current = Some(Box::new(ConnectionCloseRequest {
                         reason,
                         requested_at: tokio::time::Instant::now(),
-                    });
+                    }));
                     true
                 }
                 (Some(CloseReason::Shutdown), _) => false,
@@ -765,14 +765,14 @@ impl ConnectionCloseSignal {
                             Some("shutdown-close-reason-upgrade"),
                         );
                     }
-                    if let Some(request) = current {
+                    if let Some(request) = current.as_deref_mut() {
                         request.reason = CloseReason::Shutdown;
                     }
                     true
                 }
                 (Some(_), _) => false,
-            },
-        )
+            }
+        })
     }
 
     #[cfg(feature = "trace-validation")]
@@ -852,11 +852,14 @@ impl ConnectionCloseSignal {
     /// consumer, teardown) requested for the transient socket must not cross
     /// the swap and kill the restored connection with a stale reason.
     pub fn requested_reason(&self) -> Option<CloseReason> {
-        self.tx.borrow().map(|request| request.reason)
+        self.tx.borrow().as_deref().map(|request| request.reason)
     }
 
     pub(crate) fn requested_at(&self) -> Option<tokio::time::Instant> {
-        self.tx.borrow().map(|request| request.requested_at)
+        self.tx
+            .borrow()
+            .as_deref()
+            .map(|request| request.requested_at)
     }
 
     /// Order a synchronous queue commit before any later socket close request.
@@ -883,10 +886,10 @@ impl ConnectionCloseSignal {
             #[cfg(feature = "trace-validation")]
             self.record_trace_grace_expired(delivery_id, initiated_close);
             if initiated_close {
-                *current = Some(ConnectionCloseRequest {
+                *current = Some(Box::new(ConnectionCloseRequest {
                     reason: CloseReason::SlowConsumer,
                     requested_at: tokio::time::Instant::now(),
-                });
+                }));
             }
             initiated_close
         })
@@ -897,7 +900,7 @@ impl ConnectionCloseSignal {
 /// tasks.
 #[derive(Debug, Clone)]
 pub struct ConnectionCloseListener {
-    rx: lite_watch::Receiver<Option<ConnectionCloseRequest>>,
+    rx: lite_watch::Receiver<Option<Box<ConnectionCloseRequest>>>,
 }
 
 impl ConnectionCloseListener {
@@ -934,7 +937,10 @@ impl ConnectionCloseListener {
     /// so that mutation testing covers it: cargo-mutants does not change a
     /// function that returns `impl Future`.
     fn mark_requested_reason_seen(&mut self) -> Option<CloseReason> {
-        self.rx.borrow_and_update().map(|request| request.reason)
+        self.rx
+            .borrow_and_update()
+            .as_deref()
+            .map(|request| request.reason)
     }
 
     /// Non-blocking peek at the requested close reason, if any.
@@ -945,7 +951,7 @@ impl ConnectionCloseListener {
     /// loop-ended arm and lose the reason — and with it the semantic close
     /// code. Terminal paths consult this before concluding "no reason".
     pub fn requested_reason(&self) -> Option<CloseReason> {
-        self.rx.borrow().map(|request| request.reason)
+        self.rx.borrow().as_deref().map(|request| request.reason)
     }
 }
 

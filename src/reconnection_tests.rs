@@ -6,6 +6,14 @@ use std::sync::Arc;
 use tokio::sync::{Barrier, Notify};
 
 #[test]
+fn pre_issued_credential_stays_compact() {
+    assert!(
+        std::mem::size_of::<PreIssuedCredential>() <= 72,
+        "pre-issued reconnection credential grew past 72 bytes"
+    );
+}
+
+#[test]
 fn reconnection_error_maps_each_variant_to_its_client_code() {
     // A bad/mismatched token is a token error; only an elapsed *window* is
     // expired. Guards the prior latent bug where the "token is invalid or

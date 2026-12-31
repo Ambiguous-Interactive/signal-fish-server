@@ -858,6 +858,14 @@ fn retry_after_display_rounds_a_live_subsecond_window_up() {
 }
 
 #[test]
+fn error_reply_gate_stays_compact() {
+    assert!(
+        std::mem::size_of::<ErrorReplyGate>() <= 32,
+        "error reply gate grew past 32 bytes"
+    );
+}
+
+#[test]
 fn error_reply_gate_charges_exactly_the_budget_per_window() {
     let mut gate = ErrorReplyGate::new(3, Duration::from_secs(60));
     let start = tokio::time::Instant::now();

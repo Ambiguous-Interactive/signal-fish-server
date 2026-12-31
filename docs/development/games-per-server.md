@@ -1517,6 +1517,35 @@ The `shared_queue_state_stays_small` unit test caps the test-build
 observable behavior changed. This is a local heap result, not a new t4g.micro
 capacity sweep.
 
+The next finite #636 obligation compacted per-connection state and map values.
+`InMemoryDatabase.rooms` and `ReconnectionManager.pre_issued` store boxed
+values, and pre-issued credentials keep only the fields used at disconnect.
+`ClientConnection` stores lazy codec state, a boxed reconnect identity, and a
+shared-budget error-reply gate; the close channel stores a boxed request and
+the active Ping probe is boxed. The connection record fell from 528 to 472
+bytes; `ConnectionCodecs` fell from 64 to 32; `ErrorReplyGate` fell from 48 to
+32; `PingProbeState` fell from 72 to 32; and `PreIssuedCredential` fell from
+104 to 72. The same tracked plain-TCP test ran five fresh default runs per arm
+on Linux aarch64, Rust 1.94.0, with the system allocator:
+
+| Arm | Runs (bytes per connection) | Median |
+| --- | --- | ---: |
+| Base `b5e0e8d8` | 9,538; 9,577; 9,550; 9,568; 9,556 | 9,556 |
+| Candidate | 9,264; 9,255; 9,257; 9,267; 9,272 | 9,264 |
+
+The median fell by 292 bytes per connection (3.06%), and every candidate run
+is below every base run. With `--features core-runtimes`, the candidate
+measured 9,285; 9,301; 9,324 bytes per connection on the default runtime and
+9,036; 9,021; 9,009 on room cores. All four `--all-features` footprint tests
+passed: plain 9,580, core runtime 9,236, close guard 9,140, and TLS
+13,160; 13,161; 13,180 bytes per connection. The unit guards cap
+`ClientConnection` at 480 bytes, `ConnectionCodecs` at 32, `ErrorReplyGate`
+at 32, `PingProbeState` at 32, and `PreIssuedCredential` at 72. Test-only
+connection manager helpers moved to the repository-only test module, and the
+clean published archive is 748,593 bytes under the 749,000-byte ceiling. No
+wire, API, or observable behavior changed. This is a local heap result, not a
+new t4g.micro capacity sweep.
+
 The same test also guards idle TLS connections when the `tls` feature is
 enabled. The TLS trial opens 16 warmup connections (8 two-player rooms) and 64
 measured connections (32 two-player rooms) through the production TLS

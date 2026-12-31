@@ -318,7 +318,7 @@ async fn dashboard_storage_collection_profile() {
                 true,
                 "relay".into(),
             );
-            rooms.insert(room.id, room);
+            rooms.insert(room.id, Box::new(room));
         }
     }
     let expected = database.get_room_metrics_snapshot().await.unwrap();

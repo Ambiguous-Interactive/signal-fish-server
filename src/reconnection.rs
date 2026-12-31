@@ -406,7 +406,9 @@ impl ReconnectionRecord {
 
 #[derive(Debug, Clone)]
 struct PreIssuedCredential {
-    token: ReconnectionToken,
+    token: String,
+    room_id: RoomId,
+    created_at: Timestamp,
     identity: Option<Arc<str>>,
 }
 
@@ -557,7 +559,8 @@ pub struct ReconnectionManager {
     /// entry per currently-joined player; consumed by
     /// [`Self::register_disconnection`], discarded on voluntary leave /
     /// roomless teardown, and overwritten (rotated) by the next join.
-    pre_issued: RwLock<HashMap<PlayerId, PreIssuedCredential>>,
+    /// Boxed so the map holds pointers instead of 104-byte inline values (#636).
+    pre_issued: RwLock<HashMap<PlayerId, Box<PreIssuedCredential>>>,
     /// Reconnection window in seconds
     reconnection_window: u64,
     /// Event buffer size per room
@@ -688,10 +691,15 @@ impl ReconnectionManager {
             self.reconnection_window,
         );
         let token_string = token.token.clone();
-        self.pre_issued
-            .write()
-            .await
-            .insert(player_id, PreIssuedCredential { token, identity });
+        self.pre_issued.write().await.insert(
+            player_id,
+            Box::new(PreIssuedCredential {
+                token: token.token,
+                room_id: token.room_id,
+                created_at: token.created_at,
+                identity,
+            }),
+        );
         self.metrics.increment_reconnection_tokens_issued();
         token_string
     }
@@ -970,14 +978,19 @@ impl ReconnectionManager {
                 false,
             ),
             None => match pre_issued {
-                Some(pre_issued) if pre_issued.token.room_id == room_id => {
-                    let credential_identity = pre_issued.identity;
+                Some(pre_issued) if pre_issued.room_id == room_id => {
+                    let PreIssuedCredential {
+                        token,
+                        created_at,
+                        identity: credential_identity,
+                        ..
+                    } = *pre_issued;
                     (
                         ReconnectionToken {
-                            token: pre_issued.token.token,
+                            token,
                             player_id,
                             room_id,
-                            created_at: pre_issued.token.created_at,
+                            created_at,
                             expires_at: expiration_from_unsigned(now, self.reconnection_window),
                         },
                         credential_identity,

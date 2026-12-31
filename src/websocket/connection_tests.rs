@@ -1139,6 +1139,14 @@ fn ping_probe_state_distinguishes_skip_pong_activity_and_timeout() {
 /// probe is active. Activity without an active probe updates the state
 /// silently; activity during a probe still wakes the waiter.
 #[test]
+fn ping_probe_state_active_probe_is_boxed() {
+    assert!(
+        std::mem::size_of::<PingProbeState>() <= 32,
+        "idle ping probe state grew past 32 bytes"
+    );
+}
+
+#[test]
 fn probe_activity_wakes_the_writer_only_during_a_probe() {
     let (state, mut updates) = lite_watch::channel(PingProbeState::default());
     let at = Instant::now();
@@ -1149,10 +1157,12 @@ fn probe_activity_wakes_the_writer_only_during_a_probe() {
     assert!(!updates.has_changed().unwrap(), "inbound end, no probe");
     record_outbound_probe_activity(&state, at);
     assert!(!updates.has_changed().unwrap(), "outbound, no probe");
-    let seen = *updates.borrow_and_update();
-    assert_eq!(seen.inbound_generation, 1, "the silent update is kept");
-    assert_eq!(seen.outbound_generation, 1, "the silent update is kept");
-    assert!(!seen.inbound_processing, "the silent update is kept");
+    {
+        let seen = updates.borrow_and_update();
+        assert_eq!(seen.inbound_generation, 1, "the silent update is kept");
+        assert_eq!(seen.outbound_generation, 1, "the silent update is kept");
+        assert!(!seen.inbound_processing, "the silent update is kept");
+    }
 
     assert_eq!(begin_ping_probe(&state, 1, 7, at), Ok(()));
     updates.borrow_and_update();
