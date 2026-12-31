@@ -24894,8 +24894,7 @@ fn test_ci_safety_miri_lane_filters_cover_every_library_module() {
     let maintenance = lanes
         .iter()
         .find(|lane| {
-            lane.as_mapping_get("name").and_then(Yaml::as_str)
-                == Some("session-policy-maintenance")
+            lane.as_mapping_get("name").and_then(Yaml::as_str) == Some("session-policy-maintenance")
         })
         .expect("session-policy-maintenance needs its own lane");
     let maintenance_modules: Vec<&str> = maintenance
@@ -24917,9 +24916,7 @@ fn test_ci_safety_miri_lane_filters_cover_every_library_module() {
     );
     let session_policy = lanes
         .iter()
-        .find(|lane| {
-            lane.as_mapping_get("name").and_then(Yaml::as_str) == Some("session-policy")
-        })
+        .find(|lane| lane.as_mapping_get("name").and_then(Yaml::as_str) == Some("session-policy"))
         .expect("session-policy lane must remain");
     let session_policy_exclusions: Vec<&str> = session_policy
         .as_mapping_get("exclude_modules")
