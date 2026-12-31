@@ -142,6 +142,24 @@ const EXEMPT_CONFIG_FIELDS: &[(&str, &str, &str)] = &[
          or invalid file fails startup",
     ),
     (
+        "GameDataBytesLimits",
+        "message_pack",
+        "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
+         call for the MessagePack payload cap",
+    ),
+    (
+        "GameDataBytesLimits",
+        "rkyv",
+        "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
+         call for the rkyv payload cap",
+    ),
+    (
+        "GameDataBytesLimits",
+        "protobuf",
+        "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
+         call for the protobuf payload cap",
+    ),
+    (
         "ConnectTokenConfig",
         "public_key_path",
         "resolved by config::loader into public_key; a missing or invalid \
@@ -457,8 +475,23 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let config_files = [(
         "src/config/fixture.rs".to_string(),
         r#"
-            pub struct UsedConfig { pub used: bool, pub ignored: bool }
-            pub enum Choice { Used, Ignored }
+            pub struct UsedConfig {
+                pub used: bool,
+                pub ignored: bool,
+                cache: bool,
+                #[cfg(test)]
+                pub test_only_field: bool,
+            }
+            pub enum Choice {
+                Used,
+                Ignored,
+                #[cfg(test)]
+                TestOnlyVariant,
+            }
+            #[cfg(test)]
+            pub struct TestFixture { pub unused: bool }
+            #[cfg(test)]
+            pub enum TestChoice { Hidden }
         "#
         .to_string(),
     )];
@@ -468,7 +501,21 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
             fn production(config: &UsedConfig) {
                 let _ = config.used;
                 let _ = Choice::Used;
+                #[cfg(test)]
+                let _ = config.ignored;
+                #[cfg(test)]
+                let _ = Choice::Ignored;
                 // Choice::Ignored in a comment is not consumption.
+            }
+            #[test]
+            fn standalone_test(config: &UsedConfig) {
+                let _ = config.ignored;
+                let _ = Choice::Ignored;
+            }
+            #[tokio::test]
+            async fn async_test(config: &UsedConfig) {
+                let _ = config.ignored;
+                let _ = Choice::Ignored;
             }
             #[cfg(test)]
             mod tests {
@@ -864,6 +911,33 @@ impl<'ast> Visit<'ast> for ProductionConsumption {
         syn::visit::visit_impl_item(self, item);
     }
 
+    fn visit_stmt(&mut self, item: &'ast syn::Stmt) {
+        let attrs = match item {
+            syn::Stmt::Local(local) => Some(local.attrs.as_slice()),
+            syn::Stmt::Item(item) => item_attributes(item),
+            syn::Stmt::Expr(expr, _) => expr_attributes(expr),
+            syn::Stmt::Macro(item) => Some(item.attrs.as_slice()),
+        };
+        if attrs.is_some_and(attrs_are_test_only) {
+            return;
+        }
+        syn::visit::visit_stmt(self, item);
+    }
+
+    fn visit_arm(&mut self, item: &'ast syn::Arm) {
+        if attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        syn::visit::visit_arm(self, item);
+    }
+
+    fn visit_expr(&mut self, item: &'ast syn::Expr) {
+        if expr_attributes(item).is_some_and(attrs_are_test_only) {
+            return;
+        }
+        syn::visit::visit_expr(self, item);
+    }
+
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
         self.identifiers.insert(ident.to_string());
     }
@@ -954,8 +1028,63 @@ fn impl_item_attributes(item: &syn::ImplItem) -> Option<&[Attribute]> {
     })
 }
 
+fn expr_attributes(expr: &syn::Expr) -> Option<&[Attribute]> {
+    Some(match expr {
+        syn::Expr::Array(item) => &item.attrs,
+        syn::Expr::Assign(item) => &item.attrs,
+        syn::Expr::Async(item) => &item.attrs,
+        syn::Expr::Await(item) => &item.attrs,
+        syn::Expr::Binary(item) => &item.attrs,
+        syn::Expr::Block(item) => &item.attrs,
+        syn::Expr::Break(item) => &item.attrs,
+        syn::Expr::Call(item) => &item.attrs,
+        syn::Expr::Cast(item) => &item.attrs,
+        syn::Expr::Closure(item) => &item.attrs,
+        syn::Expr::Const(item) => &item.attrs,
+        syn::Expr::Continue(item) => &item.attrs,
+        syn::Expr::Field(item) => &item.attrs,
+        syn::Expr::ForLoop(item) => &item.attrs,
+        syn::Expr::Group(item) => &item.attrs,
+        syn::Expr::If(item) => &item.attrs,
+        syn::Expr::Index(item) => &item.attrs,
+        syn::Expr::Infer(item) => &item.attrs,
+        syn::Expr::Let(item) => &item.attrs,
+        syn::Expr::Lit(item) => &item.attrs,
+        syn::Expr::Loop(item) => &item.attrs,
+        syn::Expr::Macro(item) => &item.attrs,
+        syn::Expr::Match(item) => &item.attrs,
+        syn::Expr::MethodCall(item) => &item.attrs,
+        syn::Expr::Paren(item) => &item.attrs,
+        syn::Expr::Path(item) => &item.attrs,
+        syn::Expr::Range(item) => &item.attrs,
+        syn::Expr::RawAddr(item) => &item.attrs,
+        syn::Expr::Reference(item) => &item.attrs,
+        syn::Expr::Repeat(item) => &item.attrs,
+        syn::Expr::Return(item) => &item.attrs,
+        syn::Expr::Struct(item) => &item.attrs,
+        syn::Expr::Try(item) => &item.attrs,
+        syn::Expr::TryBlock(item) => &item.attrs,
+        syn::Expr::Tuple(item) => &item.attrs,
+        syn::Expr::Unary(item) => &item.attrs,
+        syn::Expr::Unsafe(item) => &item.attrs,
+        syn::Expr::While(item) => &item.attrs,
+        syn::Expr::Yield(item) => &item.attrs,
+        _ => return None,
+    })
+}
+
 fn attrs_are_test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(attribute_is_test_only_cfg)
+    attrs.iter().any(|attribute| {
+        attribute_is_test_only_cfg(attribute) || attribute_is_test_marker(attribute)
+    })
+}
+
+fn attribute_is_test_marker(attribute: &Attribute) -> bool {
+    attribute
+        .path()
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "test")
 }
 
 fn config_source_files(root: &Path) -> Vec<(String, String)> {
@@ -1012,6 +1141,9 @@ impl<'ast> Visit<'ast> for ConfigFieldVisitor {
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if attrs_are_test_only(&item.attrs) {
+            return;
+        }
         if matches!(item.vis, syn::Visibility::Public(_)) {
             let previous = self.current_struct.take();
             self.current_struct = Some(item.ident.to_string());
@@ -1023,10 +1155,13 @@ impl<'ast> Visit<'ast> for ConfigFieldVisitor {
     }
 
     fn visit_field(&mut self, field: &'ast syn::Field) {
-        if let (Some(struct_name), Some(field_name)) = (&self.current_struct, field.ident.as_ref())
-        {
-            self.fields
-                .push((struct_name.clone(), field_name.to_string()));
+        if matches!(field.vis, syn::Visibility::Public(_)) && !attrs_are_test_only(&field.attrs) {
+            if let (Some(struct_name), Some(field_name)) =
+                (&self.current_struct, field.ident.as_ref())
+            {
+                self.fields
+                    .push((struct_name.clone(), field_name.to_string()));
+            }
         }
         syn::visit::visit_field(self, field);
     }
@@ -1056,9 +1191,15 @@ impl<'ast> Visit<'ast> for ConfigEnumVisitor {
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if attrs_are_test_only(&item.attrs) {
+            return;
+        }
         if matches!(item.vis, syn::Visibility::Public(_)) {
             let enum_name = item.ident.to_string();
             for variant in &item.variants {
+                if attrs_are_test_only(&variant.attrs) {
+                    continue;
+                }
                 self.variants
                     .push((enum_name.clone(), variant.ident.to_string()));
             }

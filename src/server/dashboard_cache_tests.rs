@@ -169,20 +169,38 @@ async fn selected_connection_and_room_history_fields_are_recorded() {
 #[tokio::test(start_paused = true)]
 async fn every_history_field_projects_only_its_selected_value() {
     let cases = [
-        (DashboardHistoryField::ActiveRooms, "active_rooms"),
-        (DashboardHistoryField::RoomsByGame, "rooms_by_game"),
+        (
+            DashboardHistoryField::ActiveRooms,
+            "active_rooms",
+            serde_json::json!(3),
+        ),
+        (
+            DashboardHistoryField::RoomsByGame,
+            "rooms_by_game",
+            serde_json::json!({"game": 3}),
+        ),
         (
             DashboardHistoryField::PlayerPercentiles,
             "player_percentiles",
+            serde_json::json!({"p50": 2.0}),
         ),
-        (DashboardHistoryField::GamePercentiles, "game_percentiles"),
+        (
+            DashboardHistoryField::GamePercentiles,
+            "game_percentiles",
+            serde_json::json!({"game": {"p95": 4.0}}),
+        ),
         (
             DashboardHistoryField::ActiveConnections,
             "active_connections",
+            serde_json::json!(2),
         ),
-        (DashboardHistoryField::RoomsCreated, "rooms_created"),
+        (
+            DashboardHistoryField::RoomsCreated,
+            "rooms_created",
+            serde_json::json!(1),
+        ),
     ];
-    for (field, expected_key) in cases {
+    for (field, expected_key, expected_value) in cases {
         let metrics = Arc::new(crate::metrics::ServerMetrics::new());
         metrics.increment_connections();
         metrics.increment_connections();
@@ -205,9 +223,9 @@ async fn every_history_field_projects_only_its_selected_value() {
             keys, expected,
             "{field:?} must project exactly {expected_key} and fetched_at"
         );
-        assert!(
-            !object[expected_key].is_null(),
-            "{field:?} must record its sampled value"
+        assert_eq!(
+            object[expected_key], expected_value,
+            "{field:?} must project its sampled value"
         );
     }
 }
