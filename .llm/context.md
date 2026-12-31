@@ -144,20 +144,19 @@ inspect credential-bearing config files, including `.env.local`.
 
 ### Writing Style for User-Facing Text (Required)
 
-Discuss security topics only when the user requests them. Focus routine updates
-on gameplay, correctness, usability, performance, and delivery. Continue required checks.
+Discuss security topics only when the user requests them; focus routine updates
+on gameplay, correctness, usability, performance, and delivery and keep required checks.
 
-Write all user-facing text in Simplified Technical English (STE): short, simple, direct, and extremely brief.
-This includes PRs, issues, commits, reviews, docs, CHANGELOG entries, and operator logs.
-Use active voice and name the actor. Use one idea per sentence and common words.
-Do not use idioms, jokes, marketing language, or hype.
+Write all user-facing text in Simplified Technical English (STE) with active voice,
+one idea per sentence, and common words; this covers PRs, issues, commits, reviews,
+docs, CHANGELOG entries, and operator logs. No idioms, jokes, marketing, or hype.
 
-PR descriptions follow `.github/pull_request_template.md` (short Why/What
-shape): 1 "why" sentence, 2-4 one-line "what" bullets; detail belongs in
-the linked issue. Answer "why", "what", and "how" in a FEW SHORT SENTENCES
-total — never coverage notes or narratives. CHANGELOG entries: ONE sentence
-(TWO maximum), mechanics out. The audience includes non-native English
-readers, operators under pressure, and automated tools.
+PR descriptions follow `.github/pull_request_template.md`: 1 "why" sentence, 2-4
+one-line "what" bullets, the required before/after table, and the runtime and
+allocated-bytes table ([Show PR Changes](skills/show-pr-changes/SKILL.md)); detail
+belongs in the linked issue. CHANGELOG entries: ONE sentence (TWO maximum), mechanics
+out. The audience includes non-native English readers, operators under pressure, and
+automated tools.
 
 ### Hook Reliability Rules (Required)
 

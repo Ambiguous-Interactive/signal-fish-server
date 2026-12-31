@@ -255,6 +255,7 @@ Any run above 1000ms must be investigated before handoff.
 
 ## PR Checklist
 
+- [ ] PR description includes the required before/after table and runtime and allocated-bytes table
 - [ ] `cargo fmt` — no formatting issues
 - [ ] `cargo clippy --all-targets --all-features` — zero warnings
 - [ ] Scoped tests pass locally; required hosted tests pass on the current head
