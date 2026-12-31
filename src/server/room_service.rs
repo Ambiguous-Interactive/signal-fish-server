@@ -2418,8 +2418,8 @@ impl EnhancedGameServer {
         // applies in both modes; only the hard context requirement is
         // allowlist-specific. A context-less open-policy connection — one
         // that never authenticated — keeps the legacy unowned-room behavior.
-        let client_app_context = if self.config.app_id_allowlist_enabled {
-            match self.client_app_context(player_id) {
+        let client_app_policy = if self.config.app_id_allowlist_enabled {
+            match self.client_app_policy(player_id) {
                 Some(app_context) => Some(app_context),
                 None => {
                     return Err(anyhow::anyhow!(
@@ -2429,9 +2429,9 @@ impl EnhancedGameServer {
                 }
             }
         } else {
-            self.client_app_context(player_id)
+            self.client_app_policy(player_id)
         };
-        let client_app_id = client_app_context.as_ref().map(|app| app.id);
+        let client_app_id = client_app_policy.as_ref().map(|app| app.id);
 
         // Global lock order is room-code -> application-cap -> game-cap ->
         // server-cap. Every release happens in reverse order. Existing-room
@@ -2552,7 +2552,7 @@ impl EnhancedGameServer {
                 {
                     Err(anyhow::anyhow!(reason).into())
                 } else {
-                    let effective_max_players = client_app_context
+                    let effective_max_players = client_app_policy
                         .as_ref()
                         .and_then(|app| app.max_players_per_room)
                         .map_or(room.max_players, |app_limit| {
@@ -2596,7 +2596,7 @@ impl EnhancedGameServer {
                         if let Some(app_id) = client_app_id {
                             if claimed_application {
                                 if let Some(app_limit) =
-                                    client_app_context.as_ref().and_then(|app| app.max_rooms)
+                                    client_app_policy.as_ref().and_then(|app| app.max_rooms)
                                 {
                                     match self
                                         .acquire_application_room_cap_lock(app_id, app_limit, None)
@@ -2733,7 +2733,7 @@ impl EnhancedGameServer {
                 if self.is_draining() {
                     Err(JoinRoomError::ServerDraining)
                 } else {
-                    if let Some(app_limit) = client_app_context
+                    if let Some(app_limit) = client_app_policy
                         .as_ref()
                         .and_then(|app| app.max_players_per_room)
                         .filter(|limit| max_players > *limit)
@@ -2750,7 +2750,7 @@ impl EnhancedGameServer {
                     let creation_result = async {
                         if let (Some(app_id), Some(app_limit)) = (
                             client_app_id,
-                            client_app_context.as_ref().and_then(|app| app.max_rooms),
+                            client_app_policy.as_ref().and_then(|app| app.max_rooms),
                         ) {
                             application_cap_lock = Some(
                                 self.acquire_application_room_cap_lock(app_id, app_limit, source_close)

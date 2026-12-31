@@ -177,9 +177,9 @@ pub struct AllowedAppsReload {
 /// running against the old snapshot and a resolution after the swap sees the
 /// new one — no resolution observes a half-applied set (issue #522).
 pub struct AppIdAllowlist {
-    /// Snapshot of the configured applications: public app ID to its
+    /// Snapshot of the configured applications: public app ID to its shared
     /// accounting and quota context.
-    apps: RwLock<Arc<HashMap<String, AppContext>>>,
+    apps: RwLock<Arc<HashMap<String, Arc<AppContext>>>>,
     /// Sliding-window rate limiter holding both the application-wide windows
     /// and the per-(app, source) share windows (see [`source_rate_limit`]).
     rate_limiter: Arc<InMemoryRateLimiter>,
@@ -220,10 +220,10 @@ impl AppIdAllowlist {
     /// gate startup would have refused.
     fn app_map_from_entries(
         entries: Vec<AppRegistrationEntry>,
-    ) -> Result<(HashMap<String, AppContext>, bool), AuthError> {
+    ) -> Result<(HashMap<String, Arc<AppContext>>, bool), AuthError> {
         let has_rate_limited_app = entries.iter().any(|e| e.rate_limit_per_minute.is_some());
 
-        let mut apps = HashMap::with_capacity(entries.len());
+        let mut apps: HashMap<String, Arc<AppContext>> = HashMap::with_capacity(entries.len());
         for (index, entry) in entries.into_iter().enumerate() {
             // Fail fast on entries the resolution gate could never accept:
             // otherwise one misconfigured ID silently fails every handshake
@@ -258,7 +258,7 @@ impl AppIdAllowlist {
                     per_day: per_minute.saturating_mul(60).saturating_mul(24),
                 },
             };
-            if apps.insert(entry.app_id, info).is_some() {
+            if apps.insert(entry.app_id, Arc::new(info)).is_some() {
                 return Err(AuthError::DuplicateAppId);
             }
         }
@@ -416,6 +416,31 @@ impl AppIdAllowlist {
         source: IpAddr,
         now: Instant,
     ) -> Result<AppContext, AuthError> {
+        Ok(self
+            .resolve_app_id_at_shared(app_id, source, now)
+            .await?
+            .to_app_context())
+    }
+
+    /// Resolve one connection's application identity without cloning the
+    /// configured [`AppContext`] (#636). The returned value is stored compactly
+    /// by the connection manager and materializes an owned context only for
+    /// the public API.
+    pub(crate) async fn resolve_app_id_for_connection(
+        &self,
+        app_id: &str,
+        source: IpAddr,
+    ) -> Result<ResolvedAppContext, AuthError> {
+        self.resolve_app_id_at_shared(app_id, source, Instant::now())
+            .await
+    }
+
+    async fn resolve_app_id_at_shared(
+        &self,
+        app_id: &str,
+        source: IpAddr,
+        now: Instant,
+    ) -> Result<ResolvedAppContext, AuthError> {
         // Vet before any policy path (including the open-policy early return):
         // both modes feed the ID into logs and derived keys, so neither may
         // admit a string that forges log lines or unboundedly bloats them.
@@ -424,7 +449,9 @@ impl AppIdAllowlist {
         }
 
         if !self.enforce {
-            return Ok(self.default_app_context(app_id));
+            return Ok(ResolvedAppContext::Default {
+                id: open_policy_app_uuid(app_id),
+            });
         }
 
         // Snapshot the configured set: the resolution below runs against one
@@ -443,7 +470,7 @@ impl AppIdAllowlist {
             self.enforce_rate_limits_at(app_id, source, limit, now)?;
         }
 
-        Ok(info.clone())
+        Ok(ResolvedAppContext::Configured(Arc::clone(info)))
     }
 
     /// Enforce the configured per-minute budget and source share atomically.
@@ -470,48 +497,133 @@ impl AppIdAllowlist {
         }
         outcome
     }
+}
 
-    /// Build a default context for use when allowlist enforcement is disabled.
-    ///
-    /// Open-policy application identity is a client-chosen, unauthenticated
-    /// label, so the UUID is always derived from the label under an
-    /// open-policy-only namespace (issue #518): it does not equal a configured
-    /// application's UUID (derived from the bare app ID), and a client cannot
-    /// claim another application's identity by sending that application's UUID
-    /// as its `app_id`. The derivation stays deterministic, so one label keeps
-    /// one UUID across handshakes and restarts — metrics attribution and
-    /// same-application room membership remain stable.
-    ///
-    /// Open-mode application identity scopes room admission (issue #520):
-    /// rooms are stamped with the creator's application and owned rooms admit
-    /// only same-application members. The label remains unauthenticated, so
-    /// this boundary must not be treated as unspoofable: any client can still
-    /// join a room by sending the same label. Deployment tenancy guarantees
-    /// require allowlist enforcement (or the credential-auth story of issue
-    /// #517).
-    fn default_app_context(&self, app_id: &str) -> AppContext {
-        let id = open_policy_app_uuid(app_id);
-        AppContext {
-            id,
-            name: "default".to_string(),
-            organization: None,
-            max_rooms: None,
-            max_players_per_room: None,
-            rate_limit_per_minute: None,
-            // Open-mode identity is a client-chosen label (see below), so it
-            // can never carry a per-app relay budget override (issue #530):
-            // a spoofable context must not be able to raise or lower the
-            // server-wide budget. The same holds for a per-app
-            // tenant-credential requirement (issue #574): an open-mode label
-            // resolves no registry entry, so it can only inherit the
-            // server-global `security.connect_token.required` default.
-            max_relay_bytes: None,
-            require_connect_token: None,
-            rate_limits: RateLimits {
-                per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
-                per_hour: DEFAULT_RATE_LIMIT_PER_HOUR,
-                per_day: DEFAULT_RATE_LIMIT_PER_DAY,
-            },
+fn default_rate_limits() -> RateLimits {
+    RateLimits {
+        per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
+        per_hour: DEFAULT_RATE_LIMIT_PER_HOUR,
+        per_day: DEFAULT_RATE_LIMIT_PER_DAY,
+    }
+}
+
+/// Build the default context for use when allowlist enforcement is disabled.
+///
+/// Open-policy application identity is a client-chosen, unauthenticated label,
+/// so the UUID is always derived from the label under an open-policy-only
+/// namespace (issue #518): it does not equal a configured application's UUID
+/// (derived from the bare app ID), and a client cannot claim another
+/// application's identity by sending that application's UUID as its `app_id`.
+/// The derivation stays deterministic, so one label keeps one UUID across
+/// handshakes and restarts — metrics attribution and same-application room
+/// membership remain stable.
+///
+/// Open-mode application identity scopes room admission (issue #520): rooms are
+/// stamped with the creator's application and owned rooms admit only
+/// same-application members. The label remains unauthenticated, so this
+/// boundary must not be treated as unspoofable: any client can still join a
+/// room by sending the same label. Deployment tenancy guarantees require
+/// allowlist enforcement (or the credential-auth story of issue #517).
+fn open_default_app_context(id: Uuid) -> AppContext {
+    AppContext {
+        id,
+        name: "default".to_string(),
+        organization: None,
+        max_rooms: None,
+        max_players_per_room: None,
+        rate_limit_per_minute: None,
+        // Open-mode identity is a client-chosen label (see below), so it
+        // can never carry a per-app relay budget override (issue #530):
+        // a spoofable context must not be able to raise or lower the
+        // server-wide budget. The same holds for a per-app
+        // tenant-credential requirement (issue #574): an open-mode label
+        // resolves no registry entry, so it can only inherit the
+        // server-global `security.connect_token.required` default.
+        max_relay_bytes: None,
+        require_connect_token: None,
+        rate_limits: default_rate_limits(),
+    }
+}
+
+/// A resolved application identity for one connection (#636).
+///
+/// An open-policy default context carries only its derived UUID, while a
+/// configured allowlist entry shares the snapshot's [`Arc<AppContext>`]. This
+/// avoids reserving the full context inline in every connection record.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedAppContext {
+    Default { id: Uuid },
+    Configured(Arc<AppContext>),
+}
+
+impl ResolvedAppContext {
+    pub(crate) fn id(&self) -> Uuid {
+        match self {
+            Self::Default { id } => *id,
+            Self::Configured(context) => context.id,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Default { .. } => "default",
+            Self::Configured(context) => &context.name,
+        }
+    }
+
+    pub(crate) fn organization(&self) -> Option<&str> {
+        match self {
+            Self::Default { .. } => None,
+            Self::Configured(context) => context.organization.as_deref(),
+        }
+    }
+
+    pub(crate) fn rate_limits(&self) -> RateLimits {
+        match self {
+            Self::Default { .. } => default_rate_limits(),
+            Self::Configured(context) => context.rate_limits.clone(),
+        }
+    }
+
+    pub(crate) fn require_connect_token(&self) -> Option<bool> {
+        match self {
+            Self::Default { .. } => None,
+            Self::Configured(context) => context.require_connect_token,
+        }
+    }
+
+    pub(crate) fn max_rooms(&self) -> Option<u32> {
+        match self {
+            Self::Default { .. } => None,
+            Self::Configured(context) => context.max_rooms,
+        }
+    }
+
+    pub(crate) fn max_players_per_room(&self) -> Option<u8> {
+        match self {
+            Self::Default { .. } => None,
+            Self::Configured(context) => context.max_players_per_room,
+        }
+    }
+
+    pub(crate) fn max_relay_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Default { .. } => None,
+            Self::Configured(context) => context.max_relay_bytes,
+        }
+    }
+
+    pub(crate) fn configured_context(&self) -> Option<&AppContext> {
+        match self {
+            Self::Default { .. } => None,
+            Self::Configured(context) => Some(context.as_ref()),
+        }
+    }
+
+    pub(crate) fn to_app_context(&self) -> AppContext {
+        match self {
+            Self::Default { id } => open_default_app_context(*id),
+            Self::Configured(context) => context.as_ref().clone(),
         }
     }
 }

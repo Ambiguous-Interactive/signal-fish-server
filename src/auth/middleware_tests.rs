@@ -50,6 +50,50 @@ async fn disabled_middleware_always_succeeds() {
     assert_eq!(info.name, "default");
 }
 
+#[tokio::test]
+async fn connection_resolution_shares_configured_contexts_and_compacts_open_defaults() {
+    let mw = AppIdAllowlist::new(sample_entries()).expect("unique app IDs");
+    let first = mw
+        .resolve_app_id_for_connection("game-2", LOCALHOST)
+        .await
+        .expect("configured app resolves");
+    let second = mw
+        .resolve_app_id_for_connection("game-2", LOCALHOST)
+        .await
+        .expect("configured app resolves");
+    match (first, second) {
+        (ResolvedAppContext::Configured(first), ResolvedAppContext::Configured(second)) => {
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "connection resolutions share the snapshot context"
+            );
+        }
+        _ => panic!("configured apps must resolve as shared contexts"),
+    }
+
+    let open = AppIdAllowlist::disabled();
+    let compact = open
+        .resolve_app_id_for_connection("anything", LOCALHOST)
+        .await
+        .expect("open policy accepts any log-safe ID");
+    assert!(
+        matches!(compact, ResolvedAppContext::Default { .. }),
+        "open-policy contexts stay compact"
+    );
+    let materialized = compact.to_app_context();
+    let public = open
+        .resolve_app_id("anything", LOCALHOST)
+        .await
+        .expect("open policy accepts any log-safe ID");
+    assert_eq!(materialized.id, public.id);
+    assert_eq!(materialized.name, public.name);
+    assert_eq!(
+        materialized.rate_limits.per_minute,
+        public.rate_limits.per_minute
+    );
+    assert_eq!(materialized.max_relay_bytes, public.max_relay_bytes);
+}
+
 /// The per-app relay budget override (#530) resolves from the allowlist
 /// entry into the connection's [`AppContext`]; an entry without an
 /// override — and every open-policy context — resolves with `None` so

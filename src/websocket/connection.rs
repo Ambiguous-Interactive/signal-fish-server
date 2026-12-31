@@ -351,12 +351,13 @@ struct ActivePingProbe {
     evidence: Option<PingProbeEvidence>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct PingProbeState {
     inbound_generation: u64,
     outbound_generation: u64,
     inbound_processing: bool,
-    active: Option<ActivePingProbe>,
+    /// Allocated only while a Ping probe is waiting for its answer (#636).
+    active: Option<Box<ActivePingProbe>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,7 +400,7 @@ impl PingLoop {
             return None;
         }
         let probe_states = state.subscribe();
-        let initial = *probe_states.borrow();
+        let initial = probe_states.borrow().clone();
         let timer = crate::deadline::after(Instant::now(), Duration::from_secs(interval_secs))
             .map(|deadline| Box::pin(tokio::time::sleep_until(deadline)));
         Some(Box::new(Self {
@@ -457,7 +458,7 @@ impl PingLoop {
 }
 
 fn active_ping_probe_nonce(state: &lite_watch::Sender<PingProbeState>) -> Option<u64> {
-    state.borrow().active.map(|probe| probe.nonce)
+    state.borrow().active.as_deref().map(|probe| probe.nonce)
 }
 
 fn resolve_active_ping_probe(
@@ -676,11 +677,17 @@ async fn run_ping_tick(
 ) -> bool {
     let interval_secs = server.config().websocket_config.server_ping_interval_secs;
     ping.advance_tick(interval_secs);
-    let current_state = *ping.probe_states.borrow_and_update();
-    if current_state.inbound_processing || current_state.inbound_generation != ping.consumed_inbound
-    {
-        ping.consumed_inbound = current_state.inbound_generation;
-        ping.consumed_outbound = current_state.outbound_generation;
+    let (inbound_processing, inbound_generation, outbound_generation) = {
+        let current_state = ping.probe_states.borrow_and_update();
+        (
+            current_state.inbound_processing,
+            current_state.inbound_generation,
+            current_state.outbound_generation,
+        )
+    };
+    if inbound_processing || inbound_generation != ping.consumed_inbound {
+        ping.consumed_inbound = inbound_generation;
+        ping.consumed_outbound = outbound_generation;
         server
             .metrics()
             .increment_websocket_ping_probes_skipped_activity();
@@ -1032,11 +1039,11 @@ fn begin_ping_probe(
             && !current.inbound_processing
             && current.active.is_none()
         {
-            current.active = Some(ActivePingProbe {
+            current.active = Some(Box::new(ActivePingProbe {
                 nonce,
                 started_at,
                 evidence: None,
-            });
+            }));
             result = Ok(());
         } else {
             result = Err(current.inbound_generation);
@@ -1132,7 +1139,11 @@ fn try_record_matching_pong(
 
 fn clear_ping_probe(state: &lite_watch::Sender<PingProbeState>, nonce: u64) {
     state.send_if_modified(|current| {
-        if current.active.is_some_and(|active| active.nonce == nonce) {
+        if current
+            .active
+            .as_deref()
+            .is_some_and(|active| active.nonce == nonce)
+        {
             current.active = None;
             true
         } else {
@@ -1149,7 +1160,7 @@ fn resolve_ping_probe(
 ) -> Option<PingProbeResolution> {
     let mut resolution = None;
     state.send_if_modified(|current| {
-        let Some(active) = current.active else {
+        let Some(active) = current.active.as_deref() else {
             return false;
         };
         if active.nonce != nonce {
@@ -2978,7 +2989,7 @@ async fn handle_socket_supervised(
                                     // apply).
                                     match server_clone
                                         .app_id_allowlist
-                                        .resolve_app_id(&app_id, addr.ip())
+                                        .resolve_app_id_for_connection(&app_id, addr.ip())
                                         .await
                                     {
                                         Ok(info) => {
@@ -2997,7 +3008,7 @@ async fn handle_socket_supervised(
                                             // (`app_handshake_complete` is only
                                             // committed on full success).
                                             let token_required = info
-                                                .require_connect_token
+                                                .require_connect_token()
                                                 .unwrap_or_else(|| server_clone.connect_token_required());
                                             if let Some(token) = connect_token.as_deref() {
                                                 if let Err(error) =
@@ -3161,9 +3172,13 @@ async fn handle_socket_supervised(
 
                                             app_handshake_complete = true;
                                             authenticate_processed = true;
-                                            server_clone
-                                                .set_client_app_context(&active_player_id, info.clone());
-                                            server_clone.apply_app_bandwidth_policy(&info);
+                                            server_clone.set_client_resolved_app_context(
+                                                &active_player_id,
+                                                info.clone(),
+                                            );
+                                            if let Some(context) = info.configured_context() {
+                                                server_clone.apply_app_bandwidth_policy(context);
+                                            }
                                             let supported_formats = server_clone
                                                 .protocol_config()
                                                 .supported_game_data_formats();
@@ -3301,7 +3316,7 @@ async fn handle_socket_supervised(
 
                                             tracing::info!(
                                                 %active_player_id,
-                                                app_name = %info.name,
+                                                app_name = %info.name(),
                                                 app_id = %app_id,
                                                 ?sdk_version,
                                                 ?platform,
@@ -3312,13 +3327,16 @@ async fn handle_socket_supervised(
                                             );
 
                                             // Send success response
+                                            let app_rate_limits = info.rate_limits();
                                             let auth_response = ServerMessage::Authenticated {
-                                                app_name: info.name.clone(),
-                                                organization: info.organization.clone(),
+                                                app_name: info.name().to_string(),
+                                                organization: info
+                                                    .organization()
+                                                    .map(str::to_string),
                                                 rate_limits: RateLimitInfo {
-                                                    per_minute: info.rate_limits.per_minute,
-                                                    per_hour: info.rate_limits.per_hour,
-                                                    per_day: info.rate_limits.per_day,
+                                                    per_minute: app_rate_limits.per_minute,
+                                                    per_hour: app_rate_limits.per_hour,
+                                                    per_day: app_rate_limits.per_day,
                                                 },
                                             };
 

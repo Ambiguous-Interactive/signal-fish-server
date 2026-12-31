@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The Ping schedule now shares the writer and the WebSocket read buffer starts at 512 B, which uses less idle memory; stalled writes still close at the Pong timeout (#636).
 - Idle connections use about 811 bytes less heap in the 64-connection footprint test because connection and session records are boxed (#636).
 - Idle connections use about 411 bytes less heap in the 64-connection footprint test because rare outbound queue state allocates lazily (#636).
+- Idle connections use about 384 bytes less heap in the 64-connection footprint test because room, credential, and connection state are stored compactly (#636).
 
 ### Fixed
 

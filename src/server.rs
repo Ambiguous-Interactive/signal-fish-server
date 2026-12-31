@@ -1,3 +1,4 @@
+use crate::auth::middleware::ResolvedAppContext;
 use crate::auth::AppContext;
 use crate::config::AppRegistrationEntry;
 use crate::coordination::{
@@ -99,7 +100,7 @@ mod spectator_service;
 
 use connection_manager::ConnectionManager;
 pub(crate) use connection_manager::{
-    ClientLifecycle, NegotiatedProtocol, OutboundQueueSample, TransportStatusUpdate,
+    AppPolicy, ClientLifecycle, NegotiatedProtocol, OutboundQueueSample, TransportStatusUpdate,
 };
 pub(crate) use game_data::AddressedTarget;
 pub(crate) use signaling::canonical_json_len;
@@ -1621,9 +1622,24 @@ impl EnhancedGameServer {
             .set_app_context(player_id, app_context);
     }
 
+    /// Attach the resolved application identity without cloning a full context (#636).
+    pub(crate) fn set_client_resolved_app_context(
+        &self,
+        player_id: &PlayerId,
+        app_context: ResolvedAppContext,
+    ) {
+        self.connection_manager
+            .set_resolved_app_context(player_id, app_context);
+    }
+
     /// Fetch the public app-ID context for a connected client, if known.
     pub fn client_app_context(&self, player_id: &PlayerId) -> Option<AppContext> {
         self.connection_manager.app_context(player_id)
+    }
+
+    /// Read only the application quota fields room admission and reconnection use.
+    pub(crate) fn client_app_policy(&self, player_id: &PlayerId) -> Option<AppPolicy> {
+        self.connection_manager.app_policy(player_id)
     }
 
     /// Atomically replace the configured application allowlist (issue #522).

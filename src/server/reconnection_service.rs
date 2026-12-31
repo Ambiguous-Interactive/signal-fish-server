@@ -1420,8 +1420,8 @@ impl EnhancedGameServer {
         // non-enumerating outcome as a missing room so an app cannot probe
         // another app's room through reconnect. Allowlist mode additionally
         // hard-requires the application context the handshake guarantees.
-        let reconnect_app_context = self.client_app_context(current_player_id);
-        let client_app_id = reconnect_app_context.as_ref().map(|app| app.id);
+        let reconnect_app_policy = self.client_app_policy(current_player_id);
+        let client_app_id = reconnect_app_policy.as_ref().map(|app| app.id);
         if (self.config.app_id_allowlist_enabled && client_app_id.is_none())
             || room
                 .application_id
@@ -1441,10 +1441,10 @@ impl EnhancedGameServer {
         if let Some(owner) = room.application_id {
             self.cache_room_application(room_id, owner);
         }
-        let reconnect_app_id = reconnect_app_context.as_ref().map(|app| app.id);
+        let reconnect_app_id = reconnect_app_policy.as_ref().map(|app| app.id);
 
         if !room.players.contains_key(reconnect_player_id) {
-            let effective_max_players = reconnect_app_context
+            let effective_max_players = reconnect_app_policy
                 .as_ref()
                 .and_then(|app| app.max_players_per_room)
                 .map_or(room.max_players, |app_limit| {

@@ -2,26 +2,26 @@
 
 use uuid::Uuid;
 
-use crate::session_capability::{NegotiatedProtocol, Topology, Transport};
+use crate::session_capability::{ProtocolCapabilities, Topology, Transport};
 use crate::session_member::SessionMember;
 
 /// Whether this profile can receive ICE before the room finalizes.
 /// Configuration lookup and the current room state are supplied by the caller.
-pub(crate) fn ice_pregather_eligible(
+pub(crate) fn ice_pregather_eligible<P: ProtocolCapabilities>(
     enable_pregather: bool,
     enable_webrtc: bool,
     desired: Topology,
     finalized: bool,
-    recipient: &NegotiatedProtocol,
+    recipient: &P,
 ) -> bool {
     enable_pregather
         && enable_webrtc
         && desired != Topology::Relay
         && !finalized
-        && recipient.version >= 3
-        && recipient.transports.contains(&Transport::WebRtc)
-        && (recipient.topologies.contains(&desired)
-            || (desired == Topology::Mesh && recipient.topologies.contains(&Topology::Host)))
+        && recipient.protocol_version() >= 3
+        && recipient.negotiated_transport(Transport::WebRtc)
+        && (recipient.negotiated_topology(desired)
+            || (desired == Topology::Mesh && recipient.negotiated_topology(Topology::Host)))
 }
 
 /// The sticky per-room session decision recorded when a room finalizes to a
@@ -176,13 +176,13 @@ pub(crate) fn resolve_membership_plan<'a>(
 ///
 /// Relay-floored rooms store no sticky plan (`emit_session_plan` removes the
 /// entry), so they never reach this check: the universal floor admits anyone.
-pub(crate) fn joiner_supports_sticky_plan(
-    protocol: &NegotiatedProtocol,
+pub(crate) fn joiner_supports_sticky_plan<P: ProtocolCapabilities>(
+    protocol: &P,
     stored: &ActiveSessionPlan,
 ) -> bool {
-    protocol.version >= 3
-        && protocol.topologies.contains(&stored.topology)
-        && protocol.transports.contains(&stored.transport)
+    protocol.protocol_version() >= 3
+        && protocol.negotiated_topology(stored.topology)
+        && protocol.negotiated_transport(stored.transport)
 }
 
 #[cfg(all(test, signal_fish_repository_tests))]

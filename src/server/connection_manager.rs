@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::auth::middleware::ResolvedAppContext;
 use crate::auth::AppContext;
 use crate::coordination::{
     ClientDeliveryHandle, CloseReason, ConnectionCloseSignal, DeliverySender, MessageCoordinator,
@@ -26,12 +27,175 @@ use crate::metrics::{RateLimitRejection, ServerMetrics};
 use crate::protocol::compact::{
     CompactCodecRelay, CompactCodecSection, GameDataCodec, GameDataCodecSet,
 };
-use crate::protocol::{ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage, Transport};
+use crate::protocol::{
+    ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage, Topology, Transport,
+};
 use crate::rate_limit::ErrorReplyGate;
+use crate::session_capability::{ProtocolCapabilities, SessionCapabilities};
 
 use super::RegisterClientError;
 
 pub(crate) use crate::session_capability::{NegotiatedProtocol, TransportStatusUpdate};
+
+/// Ordered transports in a fixed inline buffer (#636). The negotiated list has
+/// at most the three enum variants, so a connection needs no separate `Vec`.
+#[derive(Debug, Clone, Copy)]
+struct StoredTransports {
+    items: [Transport; 3],
+    len: u8,
+}
+
+impl Default for StoredTransports {
+    fn default() -> Self {
+        Self {
+            items: [Transport::Relay; 3],
+            len: 1,
+        }
+    }
+}
+
+impl StoredTransports {
+    fn from_slice(transports: &[Transport]) -> Self {
+        let mut items = [Transport::Relay; 3];
+        let mut len = 0usize;
+        for transport in transports.iter().copied().take(3) {
+            let Some(slot) = items.get_mut(len) else {
+                break;
+            };
+            *slot = transport;
+            len = len.saturating_add(1);
+        }
+        Self {
+            items,
+            len: u8::try_from(len).unwrap_or(3),
+        }
+    }
+
+    fn as_slice(&self) -> &[Transport] {
+        self.items.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    fn contains(&self, transport: &Transport) -> bool {
+        self.as_slice().contains(transport)
+    }
+
+    fn to_vec(self) -> Vec<Transport> {
+        self.as_slice().to_vec()
+    }
+}
+
+/// Ordered topologies in a fixed inline buffer (#636).
+#[derive(Debug, Clone, Copy)]
+struct StoredTopologies {
+    items: [Topology; 3],
+    len: u8,
+}
+
+impl Default for StoredTopologies {
+    fn default() -> Self {
+        Self {
+            items: [Topology::Relay; 3],
+            len: 1,
+        }
+    }
+}
+
+impl StoredTopologies {
+    fn from_slice(topologies: &[Topology]) -> Self {
+        let mut items = [Topology::Relay; 3];
+        let mut len = 0usize;
+        for topology in topologies.iter().copied().take(3) {
+            let Some(slot) = items.get_mut(len) else {
+                break;
+            };
+            *slot = topology;
+            len = len.saturating_add(1);
+        }
+        Self {
+            items,
+            len: u8::try_from(len).unwrap_or(3),
+        }
+    }
+
+    fn as_slice(&self) -> &[Topology] {
+        self.items.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    fn contains(&self, topology: &Topology) -> bool {
+        self.as_slice().contains(topology)
+    }
+
+    fn to_vec(self) -> Vec<Topology> {
+        self.as_slice().to_vec()
+    }
+}
+
+/// Compact connection-stored capability snapshot (#636): 12 bytes instead of
+/// the 56-byte owned lists. The full [`NegotiatedProtocol`] shape stays at the
+/// public/internal boundaries.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoredProtocol {
+    pub(crate) version: u16,
+    transports: StoredTransports,
+    topologies: StoredTopologies,
+}
+
+impl Default for StoredProtocol {
+    fn default() -> Self {
+        let default = NegotiatedProtocol::default();
+        Self::from_negotiated(&default)
+    }
+}
+
+impl StoredProtocol {
+    fn from_negotiated(protocol: &NegotiatedProtocol) -> Self {
+        Self {
+            version: protocol.version,
+            transports: StoredTransports::from_slice(&protocol.transports),
+            topologies: StoredTopologies::from_slice(&protocol.topologies),
+        }
+    }
+
+    fn to_negotiated(self) -> NegotiatedProtocol {
+        NegotiatedProtocol {
+            version: self.version,
+            transports: self.transports.to_vec(),
+            topologies: self.topologies.to_vec(),
+        }
+    }
+}
+
+impl ProtocolCapabilities for StoredProtocol {
+    fn protocol_version(&self) -> u16 {
+        self.version
+    }
+
+    fn negotiated_transport(&self, transport: Transport) -> bool {
+        self.transports.contains(&transport)
+    }
+
+    fn negotiated_topology(&self, topology: Topology) -> bool {
+        self.topologies.contains(&topology)
+    }
+}
+
+impl From<&StoredProtocol> for SessionCapabilities {
+    fn from(protocol: &StoredProtocol) -> Self {
+        crate::session_capability::project_capabilities(
+            protocol.version,
+            protocol.transports.as_slice(),
+            protocol.topologies.as_slice(),
+        )
+    }
+}
+
+/// Application quota fields needed by room admission and reconnection (#636).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AppPolicy {
+    pub id: Uuid,
+    pub max_rooms: Option<u32>,
+    pub max_players_per_room: Option<u8>,
+}
 
 #[derive(Debug)]
 pub(crate) struct ClientConnection {
@@ -56,12 +220,12 @@ pub(crate) struct ClientConnection {
     pub assignment_gate: Arc<tokio::sync::Mutex<()>>,
     pub client_addr: SocketAddr,
     pub game_data_format: GameDataEncoding,
-    pub app_context: Option<AppContext>,
+    pub app_context: Option<ResolvedAppContext>,
     /// Authenticated identity that newly issued reconnect credentials must
     /// retain. Present only for certificate-bound token-binding sessions.
     pub reconnection_identity: Option<Arc<str>>,
     /// Protocol version + transport/topology capabilities negotiated at auth.
-    pub protocol: NegotiatedProtocol,
+    pub protocol: StoredProtocol,
     /// Whether this physical connection explicitly negotiated correlated room
     /// operation envelopes. Preserved across a successful reconnect identity
     /// swap because the WebSocket connection itself survives that swap.
@@ -177,7 +341,7 @@ impl RoomAssignmentSnapshot {
             game_data_epoch: client.game_data_epoch,
             game_data_sender_index: client.game_data_sender_index,
             codec_stream: client.codecs.stream,
-            spectator_index: client.codecs.spectator_index,
+            spectator_index: client.codecs.spectator_index.as_deref().copied(),
             membership_generation: client.membership_generation,
             prior_membership_generation: client.prior_membership_generation,
             pending_room_assignment: client.pending_room_assignment,
@@ -667,15 +831,19 @@ struct ConnectionCodecs {
     stream: Option<CodecStream>,
     /// The room and member index of the current spectator incarnation. A
     /// spectator join takes the next value of the room's sender-index counter.
-    spectator_index: Option<(RoomId, u32)>,
+    /// Boxed so a seated connection does not reserve the tuple inline (#636).
+    spectator_index: Option<Box<(RoomId, u32)>>,
     /// When this connection last had a resync request relayed to each sender
     /// index of each room (#2057). The room is part of the key: a connection
     /// that changes rooms keeps this list, and an index of another room names
     /// another sender. Entries older than [`CODEC_RESYNC_INTERVAL`] are
     /// pruned at each request, so the list holds at most the senders asked
-    /// in the last second.
-    resync_relayed: Vec<(CodecResyncTarget, Instant)>,
+    /// in the last second. Allocated on the first relayed request (#636).
+    resync_relayed: Option<Box<ResyncRelayed>>,
 }
+
+#[derive(Debug, Default)]
+struct ResyncRelayed(Vec<(CodecResyncTarget, Instant)>);
 
 impl ConnectionCodecs {
     /// The state of a new incarnation on the same physical connection.
@@ -1053,7 +1221,7 @@ impl ConnectionManager {
             game_data_format: GameDataEncoding::Json,
             app_context: None,
             reconnection_identity: None,
-            protocol: NegotiatedProtocol::default(),
+            protocol: StoredProtocol::default(),
             room_operation_ids: false,
             addressed_binary: false,
             addressed_receipt: 0,
@@ -1211,7 +1379,7 @@ impl ConnectionManager {
             game_data_format: GameDataEncoding::Json,
             app_context: None,
             reconnection_identity: None,
-            protocol: NegotiatedProtocol::default(),
+            protocol: StoredProtocol::default(),
             room_operation_ids: false,
             addressed_binary: false,
             addressed_receipt: 0,
@@ -1502,7 +1670,7 @@ impl ConnectionManager {
             let mut room = self.sender_indexes.entry(room_id).or_default();
             Self::take_room_index(&mut room, room_id, *player_id)?
         };
-        client.codecs.spectator_index = Some((room_id, index));
+        client.codecs.spectator_index = Some(Box::new((room_id, index)));
         client.sender.record_member_index(index);
         Some(index)
     }
@@ -1515,7 +1683,7 @@ impl ConnectionManager {
             return (client.game_data_epoch != 0 && client.pending_room_assignment.is_none())
                 .then_some((room_id, client.game_data_sender_index));
         }
-        client.codecs.spectator_index
+        client.codecs.spectator_index.as_deref().copied()
     }
 
     /// The spectator index of `player_id` in `room_id` (#2057).
@@ -1528,6 +1696,8 @@ impl ConnectionManager {
             .get(player_id)?
             .codecs
             .spectator_index
+            .as_deref()
+            .copied()
             .and_then(|(room, index)| (room == *room_id).then_some(index))
     }
 
@@ -1644,7 +1814,11 @@ impl ConnectionManager {
         let Some(mut client) = self.clients.get_mut(requester) else {
             return false;
         };
-        admit_codec_resync_at(&mut client.codecs.resync_relayed, (room_id, target), now)
+        let relayed = client
+            .codecs
+            .resync_relayed
+            .get_or_insert_with(|| Box::new(ResyncRelayed::default()));
+        admit_codec_resync_at(&mut relayed.0, (room_id, target), now)
     }
 
     /// Forget a retired incarnation's owner entry, when it still names
@@ -1718,7 +1892,7 @@ impl ConnectionManager {
         client.game_data_epoch = prepared.previous.game_data_epoch;
         client.game_data_sender_index = prepared.previous.game_data_sender_index;
         client.codecs.stream = prepared.previous.codec_stream;
-        client.codecs.spectator_index = prepared.previous.spectator_index;
+        client.codecs.spectator_index = prepared.previous.spectator_index.map(Box::new);
         client.membership_generation = prepared.previous.membership_generation;
         client.prior_membership_generation = prepared.previous.prior_membership_generation;
         client.pending_room_assignment = prepared.previous.pending_room_assignment;
@@ -1817,7 +1991,7 @@ impl ConnectionManager {
     pub fn set_protocol(&self, player_id: &PlayerId, protocol: NegotiatedProtocol) {
         if let Some(mut connection) = self.clients.get_mut(player_id) {
             connection.sender.set_protocol_version(protocol.version);
-            connection.protocol = protocol;
+            connection.protocol = StoredProtocol::from_negotiated(&protocol);
         }
     }
 
@@ -1978,7 +2152,7 @@ impl ConnectionManager {
     pub fn protocol(&self, player_id: &PlayerId) -> NegotiatedProtocol {
         self.clients
             .get(player_id)
-            .map(|conn| conn.protocol.clone())
+            .map(|conn| conn.protocol.to_negotiated())
             .unwrap_or_default()
     }
 
@@ -1986,7 +2160,7 @@ impl ConnectionManager {
     pub(super) fn project_protocol<R>(
         &self,
         player_id: &PlayerId,
-        project: impl FnOnce(&NegotiatedProtocol) -> R,
+        project: impl FnOnce(&StoredProtocol) -> R,
     ) -> Option<R> {
         self.clients
             .get(player_id)
@@ -2079,15 +2253,40 @@ impl ConnectionManager {
     }
 
     pub fn set_app_context(&self, player_id: &PlayerId, app_context: AppContext) {
+        self.set_resolved_app_context(
+            player_id,
+            ResolvedAppContext::Configured(Arc::new(app_context)),
+        );
+    }
+
+    pub(crate) fn set_resolved_app_context(
+        &self,
+        player_id: &PlayerId,
+        app_context: ResolvedAppContext,
+    ) {
         if let Some(mut connection) = self.clients.get_mut(player_id) {
             connection.app_context = Some(app_context);
         }
     }
 
     pub fn app_context(&self, player_id: &PlayerId) -> Option<AppContext> {
-        self.clients
-            .get(player_id)
-            .and_then(|conn| conn.app_context.clone())
+        self.clients.get(player_id).and_then(|conn| {
+            conn.app_context
+                .as_ref()
+                .map(ResolvedAppContext::to_app_context)
+        })
+    }
+
+    /// Project only the application fields that room admission and
+    /// reconnection read, without materializing a full [`AppContext`] (#636).
+    pub(crate) fn app_policy(&self, player_id: &PlayerId) -> Option<AppPolicy> {
+        self.clients.get(player_id).and_then(|conn| {
+            conn.app_context.as_ref().map(|context| AppPolicy {
+                id: context.id(),
+                max_rooms: context.max_rooms(),
+                max_players_per_room: context.max_players_per_room(),
+            })
+        })
     }
 
     /// Read the sender's relay-relevant allowlist policy without cloning the
@@ -2101,8 +2300,8 @@ impl ConnectionManager {
             conn.app_context
                 .as_ref()
                 .map(|ctx| crate::rate_limit::AppRelayPolicy {
-                    app_id: ctx.id,
-                    max_relay_bytes: ctx.max_relay_bytes,
+                    app_id: ctx.id(),
+                    max_relay_bytes: ctx.max_relay_bytes(),
                 })
         })
     }
@@ -2126,7 +2325,7 @@ impl ConnectionManager {
     pub fn app_id(&self, player_id: &PlayerId) -> Option<Uuid> {
         self.clients
             .get(player_id)
-            .and_then(|connection| connection.app_context.as_ref().map(|context| context.id))
+            .and_then(|connection| connection.app_context.as_ref().map(ResolvedAppContext::id))
     }
 
     /// Capture the terminal relay watermark and clear membership under one
