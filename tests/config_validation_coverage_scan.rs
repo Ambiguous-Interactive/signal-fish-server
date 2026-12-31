@@ -603,6 +603,8 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                 };
                 let _ = stringify!(config.ignored);
                 let _ = stringify!(Choice::Ignored);
+                let _ = format!("{}", stringify!(config.ignored));
+                let _ = format!("{}", stringify!(Choice::Ignored));
                 let _ = Choice::Used;
                 {
                     enum Choice { Used, Ignored }
@@ -2475,7 +2477,30 @@ impl<'a> ConsumptionWalker<'a> {
 
     fn record_macro_accesses(&mut self, tokens: TokenStream) {
         let mut flat = Vec::new();
-        flatten_tokens(tokens, &mut flat);
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut token_index = 0;
+        while token_index < trees.len() {
+            if token_index + 2 < trees.len() {
+                if let (TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(group)) = (
+                    &trees[token_index],
+                    &trees[token_index + 1],
+                    &trees[token_index + 2],
+                ) {
+                    if bang.as_char() == '!' {
+                        if macro_name_evaluates_arguments(&name.to_string()) {
+                            self.record_macro_accesses(group.stream());
+                        }
+                        token_index += 3;
+                        continue;
+                    }
+                }
+            }
+            match &trees[token_index] {
+                TokenTree::Group(group) => self.record_macro_accesses(group.stream()),
+                other => flat.push(other.clone()),
+            }
+            token_index += 1;
+        }
         for window in flat.windows(4) {
             if let (
                 TokenTree::Ident(owner),
@@ -2827,21 +2852,15 @@ fn pattern_binds_ident(pattern: &syn::Pat, target: &str) -> bool {
     }
 }
 
-fn flatten_tokens(tokens: TokenStream, out: &mut Vec<TokenTree>) {
-    for token in tokens {
-        match token {
-            TokenTree::Group(group) => flatten_tokens(group.stream(), out),
-            other => out.push(other),
-        }
-    }
+fn macro_evaluates_arguments(path: &syn::Path) -> bool {
+    path.segments
+        .last()
+        .is_some_and(|segment| macro_name_evaluates_arguments(&segment.ident.to_string()))
 }
 
-fn macro_evaluates_arguments(path: &syn::Path) -> bool {
-    let Some(segment) = path.segments.last() else {
-        return false;
-    };
+fn macro_name_evaluates_arguments(name: &str) -> bool {
     matches!(
-        segment.ident.to_string().as_str(),
+        name,
         "format"
             | "format_args"
             | "write"
