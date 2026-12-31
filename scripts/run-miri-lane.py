@@ -18,6 +18,11 @@ def valid_module_path(module):
     )
 
 
+def matches_filter(name, path):
+    """Match a test path or a descendant path at a module segment boundary."""
+    return name == path or name.startswith(path + "::")
+
+
 def listed_tests(output):
     """Read libtest records without treating its summary as a test name."""
     names = [
@@ -36,7 +41,7 @@ def listed_tests(output):
 
 
 def select_tests(names, modules, exclude_modules=()):
-    """Match qualified module prefixes at segment boundaries, then subtract exclusions."""
+    """Match qualified module or exact test paths, then subtract exclusions."""
     if not modules or len(modules) != len(set(modules)):
         raise ValueError("Miri modules must be nonempty and unique")
     if len(exclude_modules) != len(set(exclude_modules)):
@@ -51,8 +56,8 @@ def select_tests(names, modules, exclude_modules=()):
     selected = [
         name
         for name in names
-        if any(name.startswith(module + "::") for module in modules)
-        and not any(name.startswith(module + "::") for module in exclude_modules)
+        if any(matches_filter(name, module) for module in modules)
+        and not any(matches_filter(name, module) for module in exclude_modules)
     ]
     if not selected:
         raise ValueError("Miri lane selects no listed tests")
@@ -81,7 +86,7 @@ def run_lane(toolchain, modules, manifest, exclude_modules=()):
                 "selected_count": len(selected),
                 "tests": selected,
                 "module_counts": {
-                    module: sum(name.startswith(module + "::") for name in selected)
+                    module: sum(matches_filter(name, module) for name in selected)
                     for module in modules
                 },
             },
