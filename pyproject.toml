@@ -55,6 +55,7 @@ module = [
     "check-python",
     "check_advisories",
     "check_ci_config",
+    "check_crates_io_release",
     "check_dependabot_config",
     "check_dockerfile_portability",
     "check_github_release",

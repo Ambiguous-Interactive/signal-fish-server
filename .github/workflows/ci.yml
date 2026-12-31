@@ -175,6 +175,8 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_check_callgrind_ceilings.py
       - name: Check Dependabot config checker controls
         run: python3 -m unittest discover -s scripts -p test_check_dependabot_config.py
+      - name: Check crates.io release checker controls
+        run: python3 -m unittest discover -s scripts -p test_check_crates_io_release.py
       - name: Check GitHub Release checker controls
         run: python3 -m unittest discover -s scripts -p test_check_github_release.py
       - name: Check advisory checker controls
