@@ -519,6 +519,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                 pub ignored: bool,
                 pub macro_used: bool,
                 pub guard_used: bool,
+                pub alias_used: bool,
                 cache: bool,
                 #[cfg(test)]
                 pub test_only_field: bool,
@@ -539,6 +540,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let production_files = [(
         "src/server.rs".to_string(),
         r#"
+            use crate::config::UsedConfig as ConfigAlias;
             use crate::config::{Choice, UsedConfig};
             pub struct Other { pub ignored: bool }
             mod unrelated {
@@ -553,6 +555,12 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
                 fn reads(value: &UsedConfig) {
                     let _ = value.ignored;
                 }
+            }
+            fn qualified_other(value: &other::UsedConfig) {
+                let _ = value.ignored;
+            }
+            fn via_alias(config: &ConfigAlias) {
+                let _ = config.alias_used;
             }
             fn production(config: &UsedConfig, other: &Other, configs: &[UsedConfig]) {
                 for mapped in configs.iter().map(|_| Other { ignored: false }) {
@@ -1104,15 +1112,22 @@ fn resolve_path_identity(
     if qualified_config {
         return Some(format!("config::{name}"));
     }
-    if let Some(actual) = bindings.get(&name) {
-        if index.config_types.contains(actual) {
-            return Some(format!("config::{actual}"));
+    let unqualified = segments.len() == 1
+        || segments
+            .first()
+            .is_some_and(|segment| segment.ident == "self")
+            && segments.len() == 2;
+    if unqualified {
+        if let Some(actual) = bindings.get(&name) {
+            if index.config_types.contains(actual) {
+                return Some(format!("config::{actual}"));
+            }
         }
     }
     if index.production_types.contains(&name) {
         return Some(format!("prod::{name}"));
     }
-    if index.config_types.contains(&name) {
+    if unqualified && index.config_types.contains(&name) {
         return Some(format!("config::{name}"));
     }
     None
@@ -2081,18 +2096,18 @@ fn pattern_binds_ident(pattern: &syn::Pat, target: &str) -> bool {
 
 fn collect_config_type_bindings(
     items: &[syn::Item],
-    config_enum_names: &HashSet<String>,
+    config_types: &HashSet<String>,
 ) -> HashMap<String, String> {
     let mut bindings = HashMap::new();
     for item in items {
-        apply_config_type_item(item, config_enum_names, &mut bindings);
+        apply_config_type_item(item, config_types, &mut bindings);
     }
     bindings
 }
 
 fn apply_config_type_item(
     item: &syn::Item,
-    config_enum_names: &HashSet<String>,
+    config_types: &HashSet<String>,
     bindings: &mut HashMap<String, String>,
 ) {
     if item_attributes(item).is_some_and(attrs_are_test_only) {
@@ -2100,9 +2115,15 @@ fn apply_config_type_item(
     }
     match item {
         syn::Item::Use(use_item) => {
-            collect_use_tree_bindings(&use_item.tree, &mut Vec::new(), config_enum_names, bindings)
+            collect_use_tree_bindings(&use_item.tree, &mut Vec::new(), config_types, bindings)
         }
         syn::Item::Enum(item) => {
+            bindings.remove(&item.ident.to_string());
+        }
+        syn::Item::Struct(item) => {
+            bindings.remove(&item.ident.to_string());
+        }
+        syn::Item::Type(item) => {
             bindings.remove(&item.ident.to_string());
         }
         _ => {}
@@ -2112,40 +2133,38 @@ fn apply_config_type_item(
 fn collect_use_tree_bindings(
     tree: &syn::UseTree,
     prefix: &mut Vec<String>,
-    config_enum_names: &HashSet<String>,
+    config_types: &HashSet<String>,
     bindings: &mut HashMap<String, String>,
 ) {
     match tree {
         syn::UseTree::Path(path) => {
             prefix.push(path.ident.to_string());
-            collect_use_tree_bindings(&path.tree, prefix, config_enum_names, bindings);
+            collect_use_tree_bindings(&path.tree, prefix, config_types, bindings);
             prefix.pop();
         }
         syn::UseTree::Name(name) => {
             let name = name.ident.to_string();
-            if prefix.iter().any(|segment| segment == "config") && config_enum_names.contains(&name)
-            {
+            if prefix.iter().any(|segment| segment == "config") && config_types.contains(&name) {
                 bindings.insert(name.clone(), name);
             }
         }
         syn::UseTree::Rename(rename) => {
             let original = rename.ident.to_string();
-            if prefix.iter().any(|segment| segment == "config")
-                && config_enum_names.contains(&original)
+            if prefix.iter().any(|segment| segment == "config") && config_types.contains(&original)
             {
                 bindings.insert(rename.rename.to_string(), original);
             }
         }
         syn::UseTree::Glob(_) => {
             if prefix.iter().any(|segment| segment == "config") {
-                for name in config_enum_names {
+                for name in config_types {
                     bindings.insert(name.clone(), name.clone());
                 }
             }
         }
         syn::UseTree::Group(group) => {
             for item in &group.items {
-                collect_use_tree_bindings(item, prefix, config_enum_names, bindings);
+                collect_use_tree_bindings(item, prefix, config_types, bindings);
             }
         }
     }
