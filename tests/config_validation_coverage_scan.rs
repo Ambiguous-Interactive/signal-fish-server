@@ -32,9 +32,10 @@
 //!   type to match the config struct. Owner types come from a lightweight
 //!   syntactic resolver over parameters, fields, locals, calls, patterns, and
 //!   macro field chains; unresolved receiver chains do not count. Enum variants
-//!   are matched by full path pair. Test-only items, inline `mod tests`, and
-//!   repository-only test modules are ignored. The behavior controls and their
-//!   tracked variant list cover every public config enum.
+//!   are resolved through config-module imports or qualified config paths.
+//!   Test-only items, inline `mod tests`, and repository-only test modules are
+//!   ignored. The behavioral control test records each variant it actually
+//!   exercises and fails if any public config enum variant is missing.
 //! - Guard detection is name-based (`fn validate*`). Every such function in
 //!   `src/config/` is a real validation guard today; a future non-guard
 //!   `validate*` function that merely mentions a field would mask it here.
@@ -259,38 +260,6 @@ const EXEMPT_CONFIG_ENUM_VARIANTS: &[(&str, &str, &str)] = &[
         "VersionTooLow",
         "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
-];
-
-/// Public config enum variants that have a behavioral control in
-/// `test_config_enum_variants_have_behavioral_controls` or the dashboard
-/// projection control. A new enum or variant fails the scan until it is added
-/// here and covered by a behavioral check.
-const BEHAVIORALLY_CONTROLLED_CONFIG_ENUM_VARIANTS: &[(&str, &str)] = &[
-    ("DashboardHistoryField", "ActiveRooms"),
-    ("DashboardHistoryField", "RoomsByGame"),
-    ("DashboardHistoryField", "PlayerPercentiles"),
-    ("DashboardHistoryField", "GamePercentiles"),
-    ("DashboardHistoryField", "ActiveConnections"),
-    ("DashboardHistoryField", "RoomsCreated"),
-    ("LogLevel", "Trace"),
-    ("LogLevel", "Debug"),
-    ("LogLevel", "Info"),
-    ("LogLevel", "Warn"),
-    ("LogLevel", "Error"),
-    ("LogFormat", "Json"),
-    ("LogFormat", "Text"),
-    ("ClientIpSource", "CloudfrontViewerAddress"),
-    ("ClientIpSource", "XForwardedFor"),
-    ("TlsCryptoProvider", "Ring"),
-    ("TlsCryptoProvider", "AwsLcRs"),
-    ("ClientAuthMode", "None"),
-    ("ClientAuthMode", "Optional"),
-    ("ClientAuthMode", "Require"),
-    ("SdkCompatibilityError", "PlatformMissing"),
-    ("SdkCompatibilityError", "VersionMissing"),
-    ("SdkCompatibilityError", "PlatformUnknown"),
-    ("SdkCompatibilityError", "VersionInvalid"),
-    ("SdkCompatibilityError", "VersionTooLow"),
 ];
 
 #[test]
@@ -538,34 +507,6 @@ fn test_config_enum_variant_exemptions_name_real_variants_with_rationale() {
 }
 
 #[test]
-fn test_every_config_enum_variant_has_a_behavioral_control() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let discovered: BTreeSet<(String, String)> = config_source_files(&root)
-        .iter()
-        .flat_map(|(file, content)| config_enum_variants(file, content))
-        .collect();
-    let controlled: BTreeSet<(String, String)> = BEHAVIORALLY_CONTROLLED_CONFIG_ENUM_VARIANTS
-        .iter()
-        .map(|(enum_name, variant_name)| (enum_name.to_string(), variant_name.to_string()))
-        .collect();
-    assert_eq!(
-        controlled.len(),
-        BEHAVIORALLY_CONTROLLED_CONFIG_ENUM_VARIANTS.len(),
-        "behavioral control list must not contain duplicate enum variants"
-    );
-    let uncovered: Vec<_> = discovered.difference(&controlled).cloned().collect();
-    let stale: Vec<_> = controlled.difference(&discovered).cloned().collect();
-    assert!(
-        uncovered.is_empty(),
-        "Every public config enum variant needs a tracked behavioral control:\n{uncovered:?}"
-    );
-    assert!(
-        stale.is_empty(),
-        "Behavioral control list names variants that are not public config variants:\n{stale:?}"
-    );
-}
-
-#[test]
 fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let config_files = [(
         "src/config/fixture.rs".to_string(),
@@ -595,7 +536,15 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let production_files = [(
         "src/server.rs".to_string(),
         r#"
+            use crate::config::Choice;
             pub struct Other { pub ignored: bool }
+            mod unrelated {
+                enum Choice { Used, Ignored }
+                fn uses() {
+                    let _ = Choice::Used;
+                    let _ = Choice::Ignored;
+                }
+            }
             fn production(config: &UsedConfig, other: &Other) {
                 let ignored = true;
                 let _ = ignored;
@@ -664,6 +613,7 @@ fn test_config_enum_variants_have_behavioral_controls() {
     };
     use std::collections::HashMap;
 
+    let mut exercised = BTreeSet::new();
     let levels = [
         ("trace", LogLevel::Trace),
         ("debug", LogLevel::Debug),
@@ -678,6 +628,7 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(variant.as_str(), wire);
         assert_eq!(variant.to_string(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+        exercised.insert(("LogLevel".to_string(), format!("{variant:?}")));
     }
     assert_eq!(
         serde_json::from_str::<LogLevel>(r#""warning""#).unwrap(),
@@ -695,6 +646,7 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(parsed, variant);
         assert_eq!(variant.as_str(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+        exercised.insert(("LogFormat".to_string(), format!("{variant:?}")));
     }
 
     let auth_modes = [
@@ -709,6 +661,7 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(variant.as_str(), wire);
         assert_eq!(variant.to_string(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+        exercised.insert(("ClientAuthMode".to_string(), format!("{variant:?}")));
     }
 
     let providers = [
@@ -721,6 +674,7 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(parsed, variant);
         assert_eq!(variant.as_str(), wire);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+        exercised.insert(("TlsCryptoProvider".to_string(), format!("{variant:?}")));
     }
 
     let sources = [
@@ -735,6 +689,7 @@ fn test_config_enum_variants_have_behavioral_controls() {
             serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
         assert_eq!(parsed, variant);
         assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+        exercised.insert(("ClientIpSource".to_string(), format!("{variant:?}")));
     }
 
     let history_fields = [
@@ -757,7 +712,8 @@ fn test_config_enum_variants_have_behavioral_controls() {
         assert_eq!(parsed, variant);
         assert_eq!(variant.as_str(), wire);
         assert_eq!(variant.to_string(), wire);
-        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+        assert_eq!(serde_json::to_value(&variant).unwrap(), wire);
+        exercised.insert(("DashboardHistoryField".to_string(), format!("{variant:?}")));
     }
 
     let compatibility = SdkCompatibilityConfig {
@@ -766,31 +722,68 @@ fn test_config_enum_variants_have_behavioral_controls() {
         recommended_versions: HashMap::from([("unity".to_string(), "2.0.0".to_string())]),
         ..SdkCompatibilityConfig::default()
     };
-    assert!(matches!(
-        compatibility.evaluate(None, None),
-        Err(SdkCompatibilityError::PlatformMissing)
-    ));
-    assert!(matches!(
-        compatibility.evaluate(Some("godot"), None),
-        Err(SdkCompatibilityError::PlatformUnknown { .. })
-    ));
-    assert!(matches!(
-        compatibility.evaluate(Some("unity"), None),
-        Err(SdkCompatibilityError::VersionMissing { .. })
-    ));
-    assert!(matches!(
-        compatibility.evaluate(Some("unity"), Some("not-a-version")),
-        Err(SdkCompatibilityError::VersionInvalid { .. })
-    ));
-    assert!(matches!(
-        compatibility.evaluate(Some("unity"), Some("0.9.0")),
-        Err(SdkCompatibilityError::VersionTooLow { .. })
-    ));
+    let mut record_sdk_error = |error: SdkCompatibilityError, expected: &str| {
+        let actual = match error {
+            SdkCompatibilityError::PlatformMissing => "PlatformMissing",
+            SdkCompatibilityError::VersionMissing { .. } => "VersionMissing",
+            SdkCompatibilityError::PlatformUnknown { .. } => "PlatformUnknown",
+            SdkCompatibilityError::VersionInvalid { .. } => "VersionInvalid",
+            SdkCompatibilityError::VersionTooLow { .. } => "VersionTooLow",
+        };
+        assert_eq!(actual, expected);
+        exercised.insert(("SdkCompatibilityError".to_string(), actual.to_string()));
+    };
+    record_sdk_error(
+        compatibility
+            .evaluate(None, None)
+            .expect_err("missing platform"),
+        "PlatformMissing",
+    );
+    record_sdk_error(
+        compatibility
+            .evaluate(Some("godot"), None)
+            .expect_err("unknown platform"),
+        "PlatformUnknown",
+    );
+    record_sdk_error(
+        compatibility
+            .evaluate(Some("unity"), None)
+            .expect_err("missing version"),
+        "VersionMissing",
+    );
+    record_sdk_error(
+        compatibility
+            .evaluate(Some("unity"), Some("not-a-version"))
+            .expect_err("invalid version"),
+        "VersionInvalid",
+    );
+    record_sdk_error(
+        compatibility
+            .evaluate(Some("unity"), Some("0.9.0"))
+            .expect_err("too low version"),
+        "VersionTooLow",
+    );
     let report = compatibility
         .evaluate(Some("unity"), Some("1.5.0"))
         .expect("a version within the minimum is accepted");
     assert_eq!(report.minimum_version.as_deref(), Some("1.0.0"));
     assert_eq!(report.recommended_version.as_deref(), Some("2.0.0"));
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let discovered: BTreeSet<(String, String)> = config_source_files(&root)
+        .iter()
+        .flat_map(|(file, content)| config_enum_variants(file, content))
+        .collect();
+    let missing: Vec<_> = discovered.difference(&exercised).cloned().collect();
+    let stale: Vec<_> = exercised.difference(&discovered).cloned().collect();
+    assert!(
+        missing.is_empty(),
+        "Every public config enum variant needs an exercised behavioral control:\n{missing:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "Behavioral controls name variants that are not public config variants:\n{stale:?}"
+    );
 }
 
 #[test]
@@ -1026,9 +1019,20 @@ fn production_consumption(
     for (_, parsed) in parsed_config.iter().chain(parsed_production.iter()) {
         collect_type_definitions(&parsed.items, &mut index);
     }
-    let mut walker = ConsumptionWalker::new(&index);
+    let config_enum_names: HashSet<String> = config_files
+        .iter()
+        .flat_map(|(file, content)| {
+            config_enum_variants(file, content)
+                .into_iter()
+                .map(|(enum_name, _)| enum_name)
+        })
+        .collect();
+    let mut walker = ConsumptionWalker::new(&index, &config_enum_names);
     for (_, parsed) in &parsed_production {
+        let bindings = collect_config_enum_bindings(&parsed.items, &config_enum_names);
+        walker.enum_bindings.push(bindings);
         walker.visit_file(parsed);
+        walker.enum_bindings.pop();
     }
     walker.result
 }
@@ -1164,18 +1168,62 @@ fn named_type(ty: &syn::Type, known_types: &HashSet<String>) -> Option<String> {
 
 struct ConsumptionWalker<'a> {
     index: &'a TypeIndex,
+    config_enum_names: &'a HashSet<String>,
     result: ProductionConsumption,
     scopes: Vec<HashMap<String, String>>,
+    enum_bindings: Vec<HashMap<String, String>>,
     self_type: Option<String>,
 }
 
 impl<'a> ConsumptionWalker<'a> {
-    fn new(index: &'a TypeIndex) -> Self {
+    fn new(index: &'a TypeIndex, config_enum_names: &'a HashSet<String>) -> Self {
         Self {
             index,
+            config_enum_names,
             result: ProductionConsumption::default(),
             scopes: Vec::new(),
+            enum_bindings: Vec::new(),
             self_type: None,
+        }
+    }
+
+    fn record_enum_path(&mut self, path: &syn::Path) {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let Some(owner) = segments.len().checked_sub(2).and_then(|i| segments.get(i)) else {
+            return;
+        };
+        let Some(variant) = segments.last() else {
+            return;
+        };
+        let qualified_config = segments[..segments.len().saturating_sub(2)]
+            .iter()
+            .any(|segment| segment == "config")
+            && self.config_enum_names.contains(owner);
+        let owner = if qualified_config {
+            Some(owner.clone())
+        } else {
+            self.enum_bindings
+                .last()
+                .and_then(|bindings| bindings.get(owner).cloned())
+        };
+        if let Some(owner) = owner {
+            self.result.enum_variants.insert((owner, variant.clone()));
+        }
+    }
+
+    fn record_macro_enum(&mut self, owner: &str, variant: &str) {
+        if let Some(actual) = self
+            .enum_bindings
+            .last()
+            .and_then(|bindings| bindings.get(owner).cloned())
+        {
+            self.result
+                .enum_variants
+                .insert((actual, variant.to_string()));
         }
     }
 
@@ -1410,9 +1458,7 @@ impl<'a> ConsumptionWalker<'a> {
             ) = (&window[0], &window[1], &window[2], &window[3])
             {
                 if first_colon.as_char() == ':' && second_colon.as_char() == ':' {
-                    self.result
-                        .enum_variants
-                        .insert((owner.to_string(), variant.to_string()));
+                    self.record_macro_enum(&owner.to_string(), &variant.to_string());
                 }
             }
         }
@@ -1476,6 +1522,20 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
             }
         }
         syn::visit::visit_item(self, item);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if item.ident == "tests" || attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        let bindings = item
+            .content
+            .as_ref()
+            .map(|(_, items)| collect_config_enum_bindings(items, self.config_enum_names))
+            .unwrap_or_default();
+        self.enum_bindings.push(bindings);
+        syn::visit::visit_item_mod(self, item);
+        self.enum_bindings.pop();
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
@@ -1659,12 +1719,7 @@ impl<'ast> Visit<'ast> for ConsumptionWalker<'_> {
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        let mut segments = path.segments.iter().rev();
-        if let (Some(variant), Some(owner)) = (segments.next(), segments.next()) {
-            self.result
-                .enum_variants
-                .insert((owner.ident.to_string(), variant.ident.to_string()));
-        }
+        self.record_enum_path(path);
         syn::visit::visit_path(self, path);
     }
 
@@ -1722,6 +1777,73 @@ fn pattern_binds_ident(pattern: &syn::Pat, target: &str) -> bool {
             .iter()
             .any(|case| pattern_binds_ident(case, target)),
         _ => false,
+    }
+}
+
+fn collect_config_enum_bindings(
+    items: &[syn::Item],
+    config_enum_names: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut bindings = HashMap::new();
+    for item in items {
+        if item_attributes(item).is_some_and(attrs_are_test_only) {
+            continue;
+        }
+        match item {
+            syn::Item::Use(use_item) => collect_use_tree_bindings(
+                &use_item.tree,
+                &mut Vec::new(),
+                config_enum_names,
+                &mut bindings,
+            ),
+            syn::Item::Enum(item) => {
+                bindings.remove(&item.ident.to_string());
+            }
+            _ => {}
+        }
+    }
+    bindings
+}
+
+fn collect_use_tree_bindings(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    config_enum_names: &HashSet<String>,
+    bindings: &mut HashMap<String, String>,
+) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            collect_use_tree_bindings(&path.tree, prefix, config_enum_names, bindings);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => {
+            let name = name.ident.to_string();
+            if prefix.iter().any(|segment| segment == "config") && config_enum_names.contains(&name)
+            {
+                bindings.insert(name.clone(), name);
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            let original = rename.ident.to_string();
+            if prefix.iter().any(|segment| segment == "config")
+                && config_enum_names.contains(&original)
+            {
+                bindings.insert(rename.rename.to_string(), original);
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            if prefix.iter().any(|segment| segment == "config") {
+                for name in config_enum_names {
+                    bindings.insert(name.clone(), name.clone());
+                }
+            }
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_tree_bindings(item, prefix, config_enum_names, bindings);
+            }
+        }
     }
 }
 
