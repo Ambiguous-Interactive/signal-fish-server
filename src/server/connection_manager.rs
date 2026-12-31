@@ -27,167 +27,12 @@ use crate::metrics::{RateLimitRejection, ServerMetrics};
 use crate::protocol::compact::{
     CompactCodecRelay, CompactCodecSection, GameDataCodec, GameDataCodecSet,
 };
-use crate::protocol::{
-    ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage, Topology, Transport,
-};
-use crate::rate_limit::ErrorReplyGate;
-use crate::session_capability::{ProtocolCapabilities, SessionCapabilities};
+use crate::protocol::{ErrorCode, GameDataEncoding, PlayerId, RoomId, ServerMessage, Transport};
+use crate::rate_limit::{ErrorReplyBudget, ErrorReplyGate};
 
 use super::RegisterClientError;
 
 pub(crate) use crate::session_capability::{NegotiatedProtocol, TransportStatusUpdate};
-
-/// Ordered transports in a fixed inline buffer (#636). The negotiated list has
-/// at most the three enum variants, so a connection needs no separate `Vec`.
-#[derive(Debug, Clone, Copy)]
-struct StoredTransports {
-    items: [Transport; 3],
-    len: u8,
-}
-
-impl Default for StoredTransports {
-    fn default() -> Self {
-        Self {
-            items: [Transport::Relay; 3],
-            len: 1,
-        }
-    }
-}
-
-impl StoredTransports {
-    fn from_slice(transports: &[Transport]) -> Self {
-        let mut items = [Transport::Relay; 3];
-        let mut len = 0usize;
-        for transport in transports.iter().copied().take(3) {
-            let Some(slot) = items.get_mut(len) else {
-                break;
-            };
-            *slot = transport;
-            len = len.saturating_add(1);
-        }
-        Self {
-            items,
-            len: u8::try_from(len).unwrap_or(3),
-        }
-    }
-
-    fn as_slice(&self) -> &[Transport] {
-        self.items.get(..usize::from(self.len)).unwrap_or(&[])
-    }
-
-    fn contains(&self, transport: &Transport) -> bool {
-        self.as_slice().contains(transport)
-    }
-
-    fn to_vec(self) -> Vec<Transport> {
-        self.as_slice().to_vec()
-    }
-}
-
-/// Ordered topologies in a fixed inline buffer (#636).
-#[derive(Debug, Clone, Copy)]
-struct StoredTopologies {
-    items: [Topology; 3],
-    len: u8,
-}
-
-impl Default for StoredTopologies {
-    fn default() -> Self {
-        Self {
-            items: [Topology::Relay; 3],
-            len: 1,
-        }
-    }
-}
-
-impl StoredTopologies {
-    fn from_slice(topologies: &[Topology]) -> Self {
-        let mut items = [Topology::Relay; 3];
-        let mut len = 0usize;
-        for topology in topologies.iter().copied().take(3) {
-            let Some(slot) = items.get_mut(len) else {
-                break;
-            };
-            *slot = topology;
-            len = len.saturating_add(1);
-        }
-        Self {
-            items,
-            len: u8::try_from(len).unwrap_or(3),
-        }
-    }
-
-    fn as_slice(&self) -> &[Topology] {
-        self.items.get(..usize::from(self.len)).unwrap_or(&[])
-    }
-
-    fn contains(&self, topology: &Topology) -> bool {
-        self.as_slice().contains(topology)
-    }
-
-    fn to_vec(self) -> Vec<Topology> {
-        self.as_slice().to_vec()
-    }
-}
-
-/// Compact connection-stored capability snapshot (#636): 12 bytes instead of
-/// the 56-byte owned lists. The full [`NegotiatedProtocol`] shape stays at the
-/// public/internal boundaries.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StoredProtocol {
-    pub(crate) version: u16,
-    transports: StoredTransports,
-    topologies: StoredTopologies,
-}
-
-impl Default for StoredProtocol {
-    fn default() -> Self {
-        let default = NegotiatedProtocol::default();
-        Self::from_negotiated(&default)
-    }
-}
-
-impl StoredProtocol {
-    fn from_negotiated(protocol: &NegotiatedProtocol) -> Self {
-        Self {
-            version: protocol.version,
-            transports: StoredTransports::from_slice(&protocol.transports),
-            topologies: StoredTopologies::from_slice(&protocol.topologies),
-        }
-    }
-
-    fn to_negotiated(self) -> NegotiatedProtocol {
-        NegotiatedProtocol {
-            version: self.version,
-            transports: self.transports.to_vec(),
-            topologies: self.topologies.to_vec(),
-        }
-    }
-}
-
-impl ProtocolCapabilities for StoredProtocol {
-    fn protocol_version(&self) -> u16 {
-        self.version
-    }
-
-    fn negotiated_transport(&self, transport: Transport) -> bool {
-        self.transports.contains(&transport)
-    }
-
-    fn negotiated_topology(&self, topology: Topology) -> bool {
-        self.topologies.contains(&topology)
-    }
-}
-
-impl From<&StoredProtocol> for SessionCapabilities {
-    fn from(protocol: &StoredProtocol) -> Self {
-        crate::session_capability::project_capabilities(
-            protocol.version,
-            protocol.transports.as_slice(),
-            protocol.topologies.as_slice(),
-        )
-    }
-}
 
 /// Application quota fields needed by room admission and reconnection (#636).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,9 +68,9 @@ pub(crate) struct ClientConnection {
     pub app_context: Option<ResolvedAppContext>,
     /// Authenticated identity that newly issued reconnect credentials must
     /// retain. Present only for certificate-bound token-binding sessions.
-    pub reconnection_identity: Option<Arc<str>>,
+    pub reconnection_identity: Option<Box<Arc<str>>>,
     /// Protocol version + transport/topology capabilities negotiated at auth.
-    pub protocol: StoredProtocol,
+    pub protocol: NegotiatedProtocol,
     /// Whether this physical connection explicitly negotiated correlated room
     /// operation envelopes. Preserved across a successful reconnect identity
     /// swap because the WebSocket connection itself survives that swap.
@@ -814,7 +659,7 @@ pub(crate) struct ConnectionManager {
     track_delivery_stats: bool,
     /// Per-connection inbound error-reply budget the registration arms every
     /// gate with: `(max_inbound_error_replies, time_window)`.
-    error_reply_budget: (u32, tokio::time::Duration),
+    error_reply_budget: Arc<ErrorReplyBudget>,
     /// Compact sender indexes per room (#2049). Maintenance removes the entry
     /// of a room that storage no longer holds.
     sender_indexes: DashMap<RoomId, RoomSenderIndexes>,
@@ -1105,7 +950,10 @@ impl ConnectionManager {
             admission_pauses: DashMap::new(),
             max_connections_per_ip,
             track_delivery_stats,
-            error_reply_budget,
+            error_reply_budget: Arc::new(ErrorReplyBudget::new(
+                error_reply_budget.0,
+                error_reply_budget.1,
+            )),
             sender_indexes: DashMap::new(),
         }
     }
@@ -1221,7 +1069,7 @@ impl ConnectionManager {
             game_data_format: GameDataEncoding::Json,
             app_context: None,
             reconnection_identity: None,
-            protocol: StoredProtocol::default(),
+            protocol: NegotiatedProtocol::default(),
             room_operation_ids: false,
             addressed_binary: false,
             addressed_receipt: 0,
@@ -1379,7 +1227,7 @@ impl ConnectionManager {
             game_data_format: GameDataEncoding::Json,
             app_context: None,
             reconnection_identity: None,
-            protocol: StoredProtocol::default(),
+            protocol: NegotiatedProtocol::default(),
             room_operation_ids: false,
             addressed_binary: false,
             addressed_receipt: 0,
@@ -1991,7 +1839,7 @@ impl ConnectionManager {
     pub fn set_protocol(&self, player_id: &PlayerId, protocol: NegotiatedProtocol) {
         if let Some(mut connection) = self.clients.get_mut(player_id) {
             connection.sender.set_protocol_version(protocol.version);
-            connection.protocol = StoredProtocol::from_negotiated(&protocol);
+            connection.protocol = protocol;
         }
     }
 
@@ -2152,7 +2000,7 @@ impl ConnectionManager {
     pub fn protocol(&self, player_id: &PlayerId) -> NegotiatedProtocol {
         self.clients
             .get(player_id)
-            .map(|conn| conn.protocol.to_negotiated())
+            .map(|conn| conn.protocol.clone())
             .unwrap_or_default()
     }
 
@@ -2160,7 +2008,7 @@ impl ConnectionManager {
     pub(super) fn project_protocol<R>(
         &self,
         player_id: &PlayerId,
-        project: impl FnOnce(&StoredProtocol) -> R,
+        project: impl FnOnce(&NegotiatedProtocol) -> R,
     ) -> Option<R> {
         self.clients
             .get(player_id)
@@ -2312,14 +2160,14 @@ impl ConnectionManager {
         identity: Option<Arc<str>>,
     ) {
         if let Some(mut connection) = self.clients.get_mut(player_id) {
-            connection.reconnection_identity = identity;
+            connection.reconnection_identity = identity.map(Box::new);
         }
     }
 
     pub(crate) fn reconnection_identity(&self, player_id: &PlayerId) -> Option<Arc<str>> {
         self.clients
             .get(player_id)
-            .and_then(|connection| connection.reconnection_identity.clone())
+            .and_then(|connection| connection.reconnection_identity.as_deref().cloned())
     }
 
     pub fn app_id(&self, player_id: &PlayerId) -> Option<Uuid> {
@@ -2943,8 +2791,7 @@ impl ConnectionManager {
 
     /// Arm a fresh per-connection error-reply gate from the configured budget.
     fn new_error_reply_gate(&self) -> ErrorReplyGate {
-        let (limit, window) = self.error_reply_budget;
-        ErrorReplyGate::new(limit, window)
+        ErrorReplyGate::from_budget(Arc::clone(&self.error_reply_budget))
     }
 
     /// Charge one polite per-frame reply — a refusal or failure envelope of

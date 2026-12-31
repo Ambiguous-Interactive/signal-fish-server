@@ -28,7 +28,6 @@ use crate::protocol::{
     room_state::Room, ErrorCode, LobbyState, PlayerId, PlayerInfo, RoomId, ServerMessage,
     SessionGeneration, Transport,
 };
-use crate::session_capability::ProtocolCapabilities;
 
 use super::messaging::send_error_to_player_on_socket;
 use super::session_policy::membership_session_decision;
@@ -943,7 +942,7 @@ impl EnhancedGameServer {
     pub(crate) fn supports_webrtc_signaling(&self, player_id: &PlayerId) -> bool {
         self.connection_manager
             .project_protocol(player_id, |protocol| {
-                protocol.protocol_version() >= 3 && protocol.negotiated_transport(Transport::WebRtc)
+                protocol.version >= 3 && protocol.transports.contains(&Transport::WebRtc)
             })
             .unwrap_or(false)
     }

@@ -885,6 +885,19 @@ pub struct PlayerRateStats {
     pub time_until_reset: Duration,
 }
 
+/// Shared fixed-window limits for a connection's error-reply gates (#636).
+#[derive(Debug)]
+pub(crate) struct ErrorReplyBudget {
+    limit: u32,
+    window: Duration,
+}
+
+impl ErrorReplyBudget {
+    pub(crate) fn new(limit: u32, window: Duration) -> Self {
+        Self { limit, window }
+    }
+}
+
 /// Per-connection inbound error-reply budget (issue #518).
 ///
 /// One fixed-window gate per WebSocket connection, charged for every polite
@@ -902,8 +915,7 @@ pub struct PlayerRateStats {
 /// refuser cannot multiply it.
 #[derive(Debug)]
 pub struct ErrorReplyGate {
-    limit: u32,
-    window: Duration,
+    budget: Arc<ErrorReplyBudget>,
     window_start: Instant,
     charged: u32,
     exhaustion_reported: bool,
@@ -911,9 +923,12 @@ pub struct ErrorReplyGate {
 
 impl ErrorReplyGate {
     pub fn new(limit: u32, window: Duration) -> Self {
+        Self::from_budget(Arc::new(ErrorReplyBudget::new(limit, window)))
+    }
+
+    pub(crate) fn from_budget(budget: Arc<ErrorReplyBudget>) -> Self {
         Self {
-            limit,
-            window,
+            budget,
             window_start: Instant::now(),
             charged: 0,
             exhaustion_reported: false,
@@ -923,15 +938,15 @@ impl ErrorReplyGate {
     /// Charge one polite error reply. `false` means the fixed window is
     /// exhausted and the connection must close instead of replying.
     pub fn charge(&mut self, now: Instant) -> bool {
-        if self.limit == 0 {
+        if self.budget.limit == 0 {
             return false;
         }
-        if now.duration_since(self.window_start) >= self.window {
+        if now.duration_since(self.window_start) >= self.budget.window {
             self.window_start = now;
             self.charged = 0;
             self.exhaustion_reported = false;
         }
-        if self.charged >= self.limit {
+        if self.charged >= self.budget.limit {
             return false;
         }
         // The `charged >= limit` guard above bounds this increment, so

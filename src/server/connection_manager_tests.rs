@@ -3391,59 +3391,19 @@ async fn protocol_is_preserved_across_reconnect() {
 }
 
 #[test]
-fn connection_state_uses_compact_protocol_and_codec_storage() {
-    assert!(
-        std::mem::size_of::<super::StoredProtocol>() <= 12,
-        "compact protocol storage grew past 12 bytes"
-    );
+fn connection_state_uses_compact_codec_and_application_storage() {
     assert!(
         std::mem::size_of::<super::ConnectionCodecs>() <= 32,
         "connection codec state grew past 32 bytes"
     );
     assert!(
-        std::mem::size_of::<super::ClientConnection>() <= 384,
-        "connection record grew past 384 bytes"
+        std::mem::size_of::<super::ClientConnection>() <= 400,
+        "connection record grew past 400 bytes"
     );
     assert!(
         std::mem::size_of::<crate::auth::middleware::ResolvedAppContext>() <= 24,
         "resolved application context grew past 24 bytes"
     );
-}
-
-#[tokio::test]
-async fn stored_protocol_preserves_order_and_empty_lists() {
-    let manager = make_manager(4);
-    let addr: SocketAddr = "127.0.0.1:7103".parse().unwrap();
-    let (tx, _rx) = channel();
-    let pid = manager
-        .register_client(tx, ConnectionCloseSignal::detached(), addr, Uuid::new_v4())
-        .await
-        .expect("register");
-
-    let cases = [
-        NegotiatedProtocol {
-            version: 2,
-            transports: vec![Transport::Relay],
-            topologies: vec![],
-        },
-        NegotiatedProtocol {
-            version: 3,
-            transports: vec![Transport::WebRtc, Transport::Direct, Transport::Relay],
-            topologies: vec![Topology::Mesh, Topology::Host, Topology::Relay],
-        },
-        NegotiatedProtocol {
-            version: 3,
-            transports: vec![Transport::Direct, Transport::Relay],
-            topologies: vec![Topology::Host, Topology::Relay],
-        },
-    ];
-    for expected in cases {
-        manager.set_protocol(&pid, expected.clone());
-        let stored = manager.protocol(&pid);
-        assert_eq!(stored.version, expected.version);
-        assert_eq!(stored.transports, expected.transports);
-        assert_eq!(stored.topologies, expected.topologies);
-    }
 }
 
 /// D19: Multiple concurrent releases do not underflow the IP counter.

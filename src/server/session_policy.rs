@@ -53,12 +53,11 @@ use crate::protocol::{
     LobbyState, PlayerId, PlayerInfo, Room, RoomId, RoomOperationId, RoomOperationResult,
     ServerMessage, SessionGeneration, SessionPeer, SessionPlanPayload, Topology, Transport,
 };
-use crate::session_capability::ProtocolCapabilities;
 
 use super::connection_manager::ConnectionManager;
 use super::roster_retry::RosterRetry;
 use super::signaling::sorted_routed_player_ids;
-use super::{ClientLifecycle, EnhancedGameServer};
+use super::{ClientLifecycle, EnhancedGameServer, NegotiatedProtocol};
 
 pub(crate) use crate::session_admission::{joiner_supports_sticky_plan, ActiveSessionPlan};
 
@@ -257,11 +256,11 @@ pub(crate) fn desired_topology_for(game_name: &str, cfg: &SessionConfig) -> Topo
 ///   Host for a Host ceiling, or Mesh or Host for a Mesh ceiling. A host-only
 ///   client can use the Host/WebRTC fallback of a mesh-preferring game.
 #[must_use]
-pub(crate) fn ice_pregather_eligible<P: ProtocolCapabilities>(
+pub(crate) fn ice_pregather_eligible(
     cfg: &SessionConfig,
     game_name: &str,
     lobby_state: &LobbyState,
-    recipient: &P,
+    recipient: &NegotiatedProtocol,
 ) -> bool {
     crate::session_admission::ice_pregather_eligible(
         cfg.enable_ice_pregather,

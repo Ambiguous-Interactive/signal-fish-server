@@ -1,5 +1,4 @@
 use super::*;
-use crate::server::NegotiatedProtocol;
 
 #[test]
 fn pregather_covers_every_executable_webrtc_fallback() {

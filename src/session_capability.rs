@@ -63,28 +63,6 @@ impl Default for NegotiatedProtocol {
     }
 }
 
-/// Capability queries shared by the full negotiation snapshot and the compact
-/// connection-stored form (#636).
-pub(crate) trait ProtocolCapabilities {
-    fn protocol_version(&self) -> u16;
-    fn negotiated_transport(&self, transport: Transport) -> bool;
-    fn negotiated_topology(&self, topology: Topology) -> bool;
-}
-
-impl ProtocolCapabilities for NegotiatedProtocol {
-    fn protocol_version(&self) -> u16 {
-        self.version
-    }
-
-    fn negotiated_transport(&self, transport: Transport) -> bool {
-        self.transports.contains(&transport)
-    }
-
-    fn negotiated_topology(&self, topology: Topology) -> bool {
-        self.topologies.contains(&topology)
-    }
-}
-
 /// Resolve the negotiated transport/topology capability sets for a connection.
 ///
 /// Relay is the universal floor, so it is always present in both sets. A
@@ -146,17 +124,17 @@ pub(crate) enum TransportStatusUpdate {
 
 /// Validate a report and update only the current membership's transport state.
 /// The caller owns the connection lookup and holds its mutation guard.
-pub(crate) fn update_transport_status<P: ProtocolCapabilities>(
-    protocol: &P,
+pub(crate) fn update_transport_status(
+    protocol: &NegotiatedProtocol,
     membership_generation: Uuid,
     transport_status: &mut Option<(Uuid, Transport, bool)>,
     transport: Transport,
     connected: bool,
 ) -> TransportStatusUpdate {
-    if protocol.protocol_version() < 3 {
+    if protocol.version < 3 {
         return TransportStatusUpdate::UnsupportedProtocolVersion;
     }
-    if !protocol.negotiated_transport(transport) {
+    if !protocol.transports.contains(&transport) {
         return TransportStatusUpdate::UnsupportedTransport;
     }
     let duplicate = match *transport_status {
