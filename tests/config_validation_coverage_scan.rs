@@ -28,11 +28,13 @@
 //!   counted as covered; the exemption list is the mechanism for fields with
 //!   no true guard, and the Z3 config-closure proof set (proof set J) checks
 //!   the admitted set's actual semantics.
-//! - Consumption is identifier-based for fields and path-pair-based for enum
-//!   variants. It ignores test-only items, inline `mod tests`, and
-//!   repository-only test modules. A shared field name or an unrelated use of
-//!   the same pair can still count as consumption; the behavior controls for
-//!   each enum variant keep that gap covered.
+//! - Field consumption is member-access based (`.field`, struct-pattern
+//!   fields, and member access inside macro tokens). Type resolution is
+//!   syntactic, so an unrelated type with the same member name can still count
+//!   as consumption. Enum variants are matched by full path pair. Test-only
+//!   items, inline `mod tests`, and repository-only test modules are ignored.
+//!   The behavior controls and their tracked variant list cover every public
+//!   config enum.
 //! - Guard detection is name-based (`fn validate*`). Every such function in
 //!   `src/config/` is a real validation guard today; a future non-guard
 //!   `validate*` function that merely mentions a field would mask it here.
@@ -43,7 +45,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -143,6 +145,12 @@ const EXEMPT_CONFIG_FIELDS: &[(&str, &str, &str)] = &[
     ),
     (
         "GameDataBytesLimits",
+        "json",
+        "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
+         call for the JSON payload cap",
+    ),
+    (
+        "GameDataBytesLimits",
         "message_pack",
         "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
          call for the MessagePack payload cap",
@@ -227,6 +235,38 @@ const EXEMPT_CONFIG_ENUM_VARIANTS: &[(&str, &str, &str)] = &[
         "VersionTooLow",
         "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
+];
+
+/// Public config enum variants that have a behavioral control in
+/// `test_config_enum_variants_have_behavioral_controls` or the dashboard
+/// projection control. A new enum or variant fails the scan until it is added
+/// here and covered by a behavioral check.
+const BEHAVIORALLY_CONTROLLED_CONFIG_ENUM_VARIANTS: &[(&str, &str)] = &[
+    ("DashboardHistoryField", "ActiveRooms"),
+    ("DashboardHistoryField", "RoomsByGame"),
+    ("DashboardHistoryField", "PlayerPercentiles"),
+    ("DashboardHistoryField", "GamePercentiles"),
+    ("DashboardHistoryField", "ActiveConnections"),
+    ("DashboardHistoryField", "RoomsCreated"),
+    ("LogLevel", "Trace"),
+    ("LogLevel", "Debug"),
+    ("LogLevel", "Info"),
+    ("LogLevel", "Warn"),
+    ("LogLevel", "Error"),
+    ("LogFormat", "Json"),
+    ("LogFormat", "Text"),
+    ("ClientIpSource", "CloudfrontViewerAddress"),
+    ("ClientIpSource", "XForwardedFor"),
+    ("TlsCryptoProvider", "Ring"),
+    ("TlsCryptoProvider", "AwsLcRs"),
+    ("ClientAuthMode", "None"),
+    ("ClientAuthMode", "Optional"),
+    ("ClientAuthMode", "Require"),
+    ("SdkCompatibilityError", "PlatformMissing"),
+    ("SdkCompatibilityError", "VersionMissing"),
+    ("SdkCompatibilityError", "PlatformUnknown"),
+    ("SdkCompatibilityError", "VersionInvalid"),
+    ("SdkCompatibilityError", "VersionTooLow"),
 ];
 
 #[test]
@@ -358,7 +398,7 @@ fn test_every_config_field_is_consumed_or_exempt_with_rationale() {
     let mut violations = Vec::new();
     for (file, content) in &config_files {
         for (struct_name, field_name) in config_fields(file, content) {
-            if consumption.identifiers.contains(&field_name) {
+            if consumption.field_accesses.contains(&field_name) {
                 continue;
             }
             if EXEMPT_CONFIG_FIELDS
@@ -471,6 +511,34 @@ fn test_config_enum_variant_exemptions_name_real_variants_with_rationale() {
 }
 
 #[test]
+fn test_every_config_enum_variant_has_a_behavioral_control() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let discovered: BTreeSet<(String, String)> = config_source_files(&root)
+        .iter()
+        .flat_map(|(file, content)| config_enum_variants(file, content))
+        .collect();
+    let controlled: BTreeSet<(String, String)> = BEHAVIORALLY_CONTROLLED_CONFIG_ENUM_VARIANTS
+        .iter()
+        .map(|(enum_name, variant_name)| (enum_name.to_string(), variant_name.to_string()))
+        .collect();
+    assert_eq!(
+        controlled.len(),
+        BEHAVIORALLY_CONTROLLED_CONFIG_ENUM_VARIANTS.len(),
+        "behavioral control list must not contain duplicate enum variants"
+    );
+    let uncovered: Vec<_> = discovered.difference(&controlled).cloned().collect();
+    let stale: Vec<_> = controlled.difference(&discovered).cloned().collect();
+    assert!(
+        uncovered.is_empty(),
+        "Every public config enum variant needs a tracked behavioral control:\n{uncovered:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "Behavioral control list names variants that are not public config variants:\n{stale:?}"
+    );
+}
+
+#[test]
 fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let config_files = [(
         "src/config/fixture.rs".to_string(),
@@ -478,6 +546,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
             pub struct UsedConfig {
                 pub used: bool,
                 pub ignored: bool,
+                pub macro_used: bool,
                 cache: bool,
                 #[cfg(test)]
                 pub test_only_field: bool,
@@ -499,7 +568,10 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
         "src/server.rs".to_string(),
         r#"
             fn production(config: &UsedConfig) {
+                let ignored = true;
+                let _ = ignored;
                 let _ = config.used;
+                let _ = format!("{}", config.macro_used);
                 let _ = Choice::Used;
                 #[cfg(test)]
                 let _ = config.ignored;
@@ -531,7 +603,7 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
     let unused_fields: Vec<(String, String)> = config_files
         .iter()
         .flat_map(|(file, content)| config_fields(file, content))
-        .filter(|(_, field)| !consumption.identifiers.contains(field))
+        .filter(|(_, field)| !consumption.field_accesses.contains(field))
         .collect();
     let unused_variants: Vec<(String, String)> = config_files
         .iter()
@@ -877,8 +949,16 @@ fn collect_rust_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
 
 #[derive(Default)]
 struct ProductionConsumption {
-    identifiers: BTreeSet<String>,
+    field_accesses: BTreeSet<String>,
     enum_variants: BTreeSet<(String, String)>,
+}
+
+impl ProductionConsumption {
+    fn record_member(&mut self, member: &syn::Member) {
+        if let syn::Member::Named(ident) = member {
+            self.field_accesses.insert(ident.to_string());
+        }
+    }
 }
 
 fn production_consumption(files: &[(String, String)]) -> ProductionConsumption {
@@ -938,8 +1018,14 @@ impl<'ast> Visit<'ast> for ProductionConsumption {
         syn::visit::visit_expr(self, item);
     }
 
-    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-        self.identifiers.insert(ident.to_string());
+    fn visit_expr_field(&mut self, item: &'ast syn::ExprField) {
+        self.record_member(&item.member);
+        syn::visit::visit_expr_field(self, item);
+    }
+
+    fn visit_field_pat(&mut self, item: &'ast syn::FieldPat) {
+        self.record_member(&item.member);
+        syn::visit::visit_field_pat(self, item);
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
@@ -952,25 +1038,34 @@ impl<'ast> Visit<'ast> for ProductionConsumption {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        collect_token_identifiers(
+        collect_token_accesses(
             mac.tokens.clone(),
-            &mut self.identifiers,
+            &mut self.field_accesses,
             &mut self.enum_variants,
         );
         syn::visit::visit_macro(self, mac);
     }
 }
 
-fn collect_token_identifiers(
+fn collect_token_accesses(
     tokens: TokenStream,
-    identifiers: &mut BTreeSet<String>,
+    field_accesses: &mut BTreeSet<String>,
     enum_variants: &mut BTreeSet<(String, String)>,
 ) {
     let mut flat = Vec::new();
     flatten_tokens(tokens, &mut flat);
-    for token in &flat {
-        if let TokenTree::Ident(ident) = token {
-            identifiers.insert(ident.to_string());
+    for (index, window) in flat.windows(2).enumerate() {
+        if let (TokenTree::Punct(dot), TokenTree::Ident(field)) = (&window[0], &window[1]) {
+            if dot.as_char() == '.' {
+                let call_group = matches!(
+                    flat.get(index.saturating_add(2)),
+                    Some(TokenTree::Group(group))
+                        if group.delimiter() == Delimiter::Parenthesis
+                );
+                if !call_group {
+                    field_accesses.insert(field.to_string());
+                }
+            }
         }
     }
     for window in flat.windows(4) {
