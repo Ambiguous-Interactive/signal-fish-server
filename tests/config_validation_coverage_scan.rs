@@ -14,6 +14,12 @@
 //! rationale, in [`EXEMPT_NUMERIC_FIELDS`]**. Adding a numeric config field
 //! without deciding its validation story fails the scan.
 //!
+//! A second scan covers consumption: **every public field of a config struct
+//! and every variant of a config enum must be referenced by production code
+//! outside `src/config/` or appear, with a recorded rationale, in
+//! [`EXEMPT_CONFIG_FIELDS`] or [`EXEMPT_CONFIG_ENUM_VARIANTS`]**. An accepted
+//! setting that only parses, defaults, or validates is not a runtime effect.
+//!
 //! Soundness scope (deliberate over-approximations, kept for simplicity):
 //! - "Referenced by a guard" is approximated by identifier collection: ALL
 //!   identifiers in `validation.rs` (its `mod tests` is skipped) and all
@@ -22,15 +28,22 @@
 //!   counted as covered; the exemption list is the mechanism for fields with
 //!   no true guard, and the Z3 config-closure proof set (proof set J) checks
 //!   the admitted set's actual semantics.
+//! - Consumption is identifier-based for fields and path-pair-based for enum
+//!   variants. It ignores test-only items, inline `mod tests`, and
+//!   repository-only test modules. A shared field name or an unrelated use of
+//!   the same pair can still count as consumption; the behavior controls for
+//!   each enum variant keep that gap covered.
 //! - Guard detection is name-based (`fn validate*`). Every such function in
 //!   `src/config/` is a real validation guard today; a future non-guard
 //!   `validate*` function that merely mentions a field would mask it here.
 //! - Repository-only test modules wired through `#[path = "..."]` behind a
 //!   test-only cfg are skipped, as is their inline `mod tests` tail.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use proc_macro2::{TokenStream, TokenTree};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -78,6 +91,123 @@ const EXEMPT_NUMERIC_FIELDS: &[(&str, &str)] = &[
     (
         "dashboard_cache_history_window_secs",
         "clamped to a >=1s floor at the consumption site (server.rs `.max(1)`)",
+    ),
+];
+
+/// Public config fields that have no reference outside `src/config/` but do
+/// have a recorded production effect or an explicit reserved status. Every
+/// entry must name a real public config field, and the rationale must be
+/// non-empty.
+const EXEMPT_CONFIG_FIELDS: &[(&str, &str, &str)] = &[
+    (
+        "CoordinationConfig",
+        "membership_snapshot_interval_secs",
+        "reserved for a future membership-snapshot backend and currently \
+         unconsumed (CoordinationConfig field doc)",
+    ),
+    (
+        "ProtocolConfig",
+        "enable_message_pack_game_data",
+        "read by ProtocolConfig::supported_game_data_formats, which the \
+         handshake calls before admitting MessagePack",
+    ),
+    (
+        "ProtocolConfig",
+        "enable_rkyv_game_data",
+        "read by ProtocolConfig::supported_game_data_formats, which the \
+         handshake calls before negotiating opaque rkyv frames",
+    ),
+    (
+        "ProtocolConfig",
+        "enable_protobuf_game_data",
+        "read by ProtocolConfig::supported_game_data_formats, which the \
+         handshake calls before negotiating opaque protobuf frames",
+    ),
+    (
+        "SdkCompatibilityConfig",
+        "minimum_versions",
+        "read by SdkCompatibilityConfig::evaluate, which the handshake calls \
+         before accepting the SDK version",
+    ),
+    (
+        "SdkCompatibilityConfig",
+        "recommended_versions",
+        "read by SdkCompatibilityConfig::evaluate, which projects the \
+         recommended SDK version into the handshake report",
+    ),
+    (
+        "SecurityConfig",
+        "app_auth_path",
+        "resolved by config::loader into the runtime app registry; a missing \
+         or invalid file fails startup",
+    ),
+    (
+        "ConnectTokenConfig",
+        "public_key_path",
+        "resolved by config::loader into public_key; a missing or invalid \
+         file fails startup",
+    ),
+];
+
+/// Public config enum variants that have no path reference outside
+/// `src/config/` but are consumed by an exhaustive local match or a typed
+/// branch. Every entry must name a real variant of a public config enum.
+const EXEMPT_CONFIG_ENUM_VARIANTS: &[(&str, &str, &str)] = &[
+    (
+        "LogLevel",
+        "Trace",
+        "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
+    ),
+    (
+        "LogLevel",
+        "Debug",
+        "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
+    ),
+    (
+        "LogLevel",
+        "Info",
+        "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
+    ),
+    (
+        "LogLevel",
+        "Warn",
+        "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
+    ),
+    (
+        "LogLevel",
+        "Error",
+        "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
+    ),
+    (
+        "ClientAuthMode",
+        "Require",
+        "strict verifier branch selected by the non-None, non-Optional path in \
+         security::tls and pinned by tls_provider_construction",
+    ),
+    (
+        "SdkCompatibilityError",
+        "PlatformMissing",
+        "constructed and returned by SdkCompatibilityConfig::evaluate",
+    ),
+    (
+        "SdkCompatibilityError",
+        "VersionMissing",
+        "constructed and returned by SdkCompatibilityConfig::evaluate",
+    ),
+    (
+        "SdkCompatibilityError",
+        "PlatformUnknown",
+        "constructed and returned by SdkCompatibilityConfig::evaluate",
+    ),
+    (
+        "SdkCompatibilityError",
+        "VersionInvalid",
+        "constructed and returned by SdkCompatibilityConfig::evaluate",
+    ),
+    (
+        "SdkCompatibilityError",
+        "VersionTooLow",
+        "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
 ];
 
@@ -199,6 +329,315 @@ fn test_detector_flags_unvalidated_numeric_fields_only() {
         vec!["config_bad.rs: BetaConfig.window".to_string()],
         "the detector must flag exactly the field with no validate* reference"
     );
+}
+
+#[test]
+fn test_every_config_field_is_consumed_or_exempt_with_rationale() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let config_files = config_source_files(&root);
+    let production_files = production_source_files(&root);
+    let consumption = production_consumption(&production_files);
+    let mut violations = Vec::new();
+    for (file, content) in &config_files {
+        for (struct_name, field_name) in config_fields(file, content) {
+            if consumption.identifiers.contains(&field_name) {
+                continue;
+            }
+            if EXEMPT_CONFIG_FIELDS
+                .iter()
+                .any(|(exempt_struct, exempt_field, _)| {
+                    *exempt_struct == struct_name && *exempt_field == field_name
+                })
+            {
+                continue;
+            }
+            violations.push(format!(
+                "{file}: `{struct_name}.{field_name}` is parsed configuration but has no \
+                 production consumption reference outside src/config — give it a runtime \
+                 effect or add it to EXEMPT_CONFIG_FIELDS with a recorded rationale"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Every public config field must have a production consumption reference or a \
+         recorded exemption:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn test_config_field_exemptions_name_real_fields_with_rationale() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fields: BTreeSet<(String, String)> = config_source_files(&root)
+        .iter()
+        .flat_map(|(file, content)| config_fields(file, content))
+        .collect();
+    let mut stale = Vec::new();
+    for (struct_name, field_name, rationale) in EXEMPT_CONFIG_FIELDS {
+        assert!(
+            !rationale.trim().is_empty(),
+            "EXEMPT_CONFIG_FIELDS entry {struct_name}.{field_name} needs a rationale"
+        );
+        if !fields.contains(&(struct_name.to_string(), field_name.to_string())) {
+            stale.push(format!("{struct_name}.{field_name}"));
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "EXEMPT_CONFIG_FIELDS lists fields that are not public config fields: {stale:?}"
+    );
+}
+
+#[test]
+fn test_every_config_enum_variant_is_consumed_or_exempt_with_rationale() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let config_files = config_source_files(&root);
+    let production_files = production_source_files(&root);
+    let consumption = production_consumption(&production_files);
+    let mut violations = Vec::new();
+    for (file, content) in &config_files {
+        for (enum_name, variant_name) in config_enum_variants(file, content) {
+            if consumption
+                .enum_variants
+                .contains(&(enum_name.clone(), variant_name.clone()))
+            {
+                continue;
+            }
+            if EXEMPT_CONFIG_ENUM_VARIANTS
+                .iter()
+                .any(|(exempt_enum, exempt_variant, _)| {
+                    *exempt_enum == enum_name && *exempt_variant == variant_name
+                })
+            {
+                continue;
+            }
+            violations.push(format!(
+                "{file}: `{enum_name}::{variant_name}` is an accepted config enum variant but \
+                 has no production consumption reference outside src/config — give it a \
+                 runtime effect or add it to EXEMPT_CONFIG_ENUM_VARIANTS with a recorded \
+                 rationale"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Every public config enum variant must have a production consumption reference or a \
+         recorded exemption:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn test_config_enum_variant_exemptions_name_real_variants_with_rationale() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let variants: BTreeSet<(String, String)> = config_source_files(&root)
+        .iter()
+        .flat_map(|(file, content)| config_enum_variants(file, content))
+        .collect();
+    let mut stale = Vec::new();
+    for (enum_name, variant_name, rationale) in EXEMPT_CONFIG_ENUM_VARIANTS {
+        assert!(
+            !rationale.trim().is_empty(),
+            "EXEMPT_CONFIG_ENUM_VARIANTS entry {enum_name}::{variant_name} needs a rationale"
+        );
+        if !variants.contains(&(enum_name.to_string(), variant_name.to_string())) {
+            stale.push(format!("{enum_name}::{variant_name}"));
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "EXEMPT_CONFIG_ENUM_VARIANTS lists variants that are not public config variants: \
+         {stale:?}"
+    );
+}
+
+#[test]
+fn test_detector_flags_unused_config_fields_and_enum_variants() {
+    let config_files = [(
+        "src/config/fixture.rs".to_string(),
+        r#"
+            pub struct UsedConfig { pub used: bool, pub ignored: bool }
+            pub enum Choice { Used, Ignored }
+        "#
+        .to_string(),
+    )];
+    let production_files = [(
+        "src/server.rs".to_string(),
+        r#"
+            fn production(config: &UsedConfig) {
+                let _ = config.used;
+                let _ = Choice::Used;
+                // Choice::Ignored in a comment is not consumption.
+            }
+            #[cfg(test)]
+            mod tests {
+                fn test_only(config: &UsedConfig) {
+                    let _ = config.ignored;
+                    let _ = Choice::Ignored;
+                }
+            }
+        "#
+        .to_string(),
+    )];
+    let consumption = production_consumption(&production_files);
+    let unused_fields: Vec<(String, String)> = config_files
+        .iter()
+        .flat_map(|(file, content)| config_fields(file, content))
+        .filter(|(_, field)| !consumption.identifiers.contains(field))
+        .collect();
+    let unused_variants: Vec<(String, String)> = config_files
+        .iter()
+        .flat_map(|(file, content)| config_enum_variants(file, content))
+        .filter(|variant| !consumption.enum_variants.contains(variant))
+        .collect();
+    assert_eq!(
+        unused_fields,
+        vec![("UsedConfig".to_string(), "ignored".to_string())],
+        "the detector must flag the field with no production consumption reference"
+    );
+    assert_eq!(
+        unused_variants,
+        vec![("Choice".to_string(), "Ignored".to_string())],
+        "the detector must flag the variant with no production consumption reference"
+    );
+}
+
+#[test]
+fn test_config_enum_variants_have_behavioral_controls() {
+    use signal_fish_server::config::{
+        ClientAuthMode, ClientIpSource, DashboardHistoryField, LogFormat, LogLevel,
+        SdkCompatibilityConfig, SdkCompatibilityError, TlsCryptoProvider,
+    };
+    use std::collections::HashMap;
+
+    let levels = [
+        ("trace", LogLevel::Trace),
+        ("debug", LogLevel::Debug),
+        ("info", LogLevel::Info),
+        ("warn", LogLevel::Warn),
+        ("error", LogLevel::Error),
+    ];
+    for (wire, variant) in levels {
+        let parsed: LogLevel =
+            serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+        assert_eq!(parsed, variant);
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(variant.to_string(), wire);
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+    }
+    assert_eq!(
+        serde_json::from_str::<LogLevel>(r#""warning""#).unwrap(),
+        LogLevel::Warn
+    );
+    assert_eq!(
+        serde_json::from_str::<LogLevel>(r#""err""#).unwrap(),
+        LogLevel::Error
+    );
+
+    let formats = [("json", LogFormat::Json), ("text", LogFormat::Text)];
+    for (wire, variant) in formats {
+        let parsed: LogFormat =
+            serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+        assert_eq!(parsed, variant);
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+    }
+
+    let auth_modes = [
+        ("none", ClientAuthMode::None),
+        ("optional", ClientAuthMode::Optional),
+        ("require", ClientAuthMode::Require),
+    ];
+    for (wire, variant) in auth_modes {
+        let parsed: ClientAuthMode =
+            serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+        assert_eq!(parsed, variant);
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(variant.to_string(), wire);
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+    }
+
+    let providers = [
+        ("ring", TlsCryptoProvider::Ring),
+        ("aws-lc-rs", TlsCryptoProvider::AwsLcRs),
+    ];
+    for (wire, variant) in providers {
+        let parsed: TlsCryptoProvider =
+            serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+        assert_eq!(parsed, variant);
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+    }
+
+    let sources = [
+        (
+            "cloudfront-viewer-address",
+            ClientIpSource::CloudfrontViewerAddress,
+        ),
+        ("x-forwarded-for", ClientIpSource::XForwardedFor),
+    ];
+    for (wire, variant) in sources {
+        let parsed: ClientIpSource =
+            serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+        assert_eq!(parsed, variant);
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+    }
+
+    let history_fields = [
+        ("active_rooms", DashboardHistoryField::ActiveRooms),
+        ("rooms_by_game", DashboardHistoryField::RoomsByGame),
+        (
+            "player_percentiles",
+            DashboardHistoryField::PlayerPercentiles,
+        ),
+        ("game_percentiles", DashboardHistoryField::GamePercentiles),
+        (
+            "active_connections",
+            DashboardHistoryField::ActiveConnections,
+        ),
+        ("rooms_created", DashboardHistoryField::RoomsCreated),
+    ];
+    for (wire, variant) in history_fields {
+        let parsed: DashboardHistoryField =
+            serde_json::from_value(serde_json::Value::String(wire.to_string())).unwrap();
+        assert_eq!(parsed, variant);
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(variant.to_string(), wire);
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+    }
+
+    let compatibility = SdkCompatibilityConfig {
+        enforce: true,
+        minimum_versions: HashMap::from([("unity".to_string(), "1.0.0".to_string())]),
+        recommended_versions: HashMap::from([("unity".to_string(), "2.0.0".to_string())]),
+        ..SdkCompatibilityConfig::default()
+    };
+    assert!(matches!(
+        compatibility.evaluate(None, None),
+        Err(SdkCompatibilityError::PlatformMissing)
+    ));
+    assert!(matches!(
+        compatibility.evaluate(Some("godot"), None),
+        Err(SdkCompatibilityError::PlatformUnknown { .. })
+    ));
+    assert!(matches!(
+        compatibility.evaluate(Some("unity"), None),
+        Err(SdkCompatibilityError::VersionMissing { .. })
+    ));
+    assert!(matches!(
+        compatibility.evaluate(Some("unity"), Some("not-a-version")),
+        Err(SdkCompatibilityError::VersionInvalid { .. })
+    ));
+    assert!(matches!(
+        compatibility.evaluate(Some("unity"), Some("0.9.0")),
+        Err(SdkCompatibilityError::VersionTooLow { .. })
+    ));
+    let report = compatibility
+        .evaluate(Some("unity"), Some("1.5.0"))
+        .expect("a version within the minimum is accepted");
+    assert_eq!(report.minimum_version.as_deref(), Some("1.0.0"));
+    assert_eq!(report.recommended_version.as_deref(), Some("2.0.0"));
 }
 
 #[test]
@@ -373,6 +812,7 @@ fn rust_source_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn collect_rust_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let test_modules = repository_only_test_module_paths(dir);
     for entry in fs::read_dir(dir)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", dir.display()))
     {
@@ -381,70 +821,305 @@ fn collect_rust_source_files(dir: &Path, files: &mut Vec<PathBuf>) {
         if path.is_dir() {
             collect_rust_source_files(&path, files);
         } else if path.extension().is_some_and(|extension| extension == "rs")
-            && !is_repository_only_test_module(&path)
+            && !test_modules.contains(&path)
         {
             files.push(path);
         }
     }
 }
 
-/// True only when a sibling module declares this file through `#[path = "..."]`
-/// under a test-only cfg. Test-like file names alone are not enough.
-fn is_repository_only_test_module(path: &Path) -> bool {
-    let Some(directory) = path.parent() else {
-        return false;
-    };
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir(directory) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let candidate = entry.path();
-        if candidate
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("rs")
-            || candidate == path
-        {
-            continue;
+#[derive(Default)]
+struct ProductionConsumption {
+    identifiers: BTreeSet<String>,
+    enum_variants: BTreeSet<(String, String)>,
+}
+
+fn production_consumption(files: &[(String, String)]) -> ProductionConsumption {
+    let mut consumption = ProductionConsumption::default();
+    for (file, content) in files {
+        let parsed = syn::parse_file(content)
+            .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
+        consumption.visit_file(&parsed);
+    }
+    consumption
+}
+
+impl<'ast> Visit<'ast> for ProductionConsumption {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if item_attributes(item).is_some_and(attrs_are_test_only) {
+            return;
         }
-        let Ok(content) = fs::read_to_string(&candidate) else {
+        if let syn::Item::Mod(module) = item {
+            if module.ident == "tests" {
+                return;
+            }
+        }
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if impl_item_attributes(item).is_some_and(attrs_are_test_only) {
+            return;
+        }
+        syn::visit::visit_impl_item(self, item);
+    }
+
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.identifiers.insert(ident.to_string());
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let mut segments = path.segments.iter().rev();
+        if let (Some(variant), Some(owner)) = (segments.next(), segments.next()) {
+            self.enum_variants
+                .insert((owner.ident.to_string(), variant.ident.to_string()));
+        }
+        syn::visit::visit_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        collect_token_identifiers(
+            mac.tokens.clone(),
+            &mut self.identifiers,
+            &mut self.enum_variants,
+        );
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+fn collect_token_identifiers(
+    tokens: TokenStream,
+    identifiers: &mut BTreeSet<String>,
+    enum_variants: &mut BTreeSet<(String, String)>,
+) {
+    let mut flat = Vec::new();
+    flatten_tokens(tokens, &mut flat);
+    for token in &flat {
+        if let TokenTree::Ident(ident) = token {
+            identifiers.insert(ident.to_string());
+        }
+    }
+    for window in flat.windows(4) {
+        if let (
+            TokenTree::Ident(owner),
+            TokenTree::Punct(first_colon),
+            TokenTree::Punct(second_colon),
+            TokenTree::Ident(variant),
+        ) = (&window[0], &window[1], &window[2], &window[3])
+        {
+            if first_colon.as_char() == ':' && second_colon.as_char() == ':' {
+                enum_variants.insert((owner.to_string(), variant.to_string()));
+            }
+        }
+    }
+}
+
+fn flatten_tokens(tokens: TokenStream, out: &mut Vec<TokenTree>) {
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) => flatten_tokens(group.stream(), out),
+            other => out.push(other),
+        }
+    }
+}
+
+fn item_attributes(item: &syn::Item) -> Option<&[Attribute]> {
+    Some(match item {
+        syn::Item::Const(item) => &item.attrs,
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::ExternCrate(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::ForeignMod(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Macro(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Static(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Trait(item) => &item.attrs,
+        syn::Item::TraitAlias(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        syn::Item::Union(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        _ => return None,
+    })
+}
+
+fn impl_item_attributes(item: &syn::ImplItem) -> Option<&[Attribute]> {
+    Some(match item {
+        syn::ImplItem::Const(item) => &item.attrs,
+        syn::ImplItem::Fn(item) => &item.attrs,
+        syn::ImplItem::Macro(item) => &item.attrs,
+        syn::ImplItem::Type(item) => &item.attrs,
+        _ => return None,
+    })
+}
+
+fn attrs_are_test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(attribute_is_test_only_cfg)
+}
+
+fn config_source_files(root: &Path) -> Vec<(String, String)> {
+    let config_dir = root.join("src").join("config");
+    rust_source_files(&config_dir)
+        .into_iter()
+        .map(|path| {
+            let display = relative_path_for_display(root, &path);
+            let content = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {display}: {error}"));
+            (display, content)
+        })
+        .collect()
+}
+
+fn production_source_files(root: &Path) -> Vec<(String, String)> {
+    let source_dir = root.join("src");
+    let config_dir = source_dir.join("config");
+    rust_source_files(&source_dir)
+        .into_iter()
+        .filter(|path| !path.starts_with(&config_dir))
+        .map(|path| {
+            let display = relative_path_for_display(root, &path);
+            let content = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {display}: {error}"));
+            (display, content)
+        })
+        .collect()
+}
+
+/// `(struct name, field name)` pairs for every public field of every public
+/// struct in a config module file.
+fn config_fields(file: &str, content: &str) -> Vec<(String, String)> {
+    let parsed = syn::parse_file(content)
+        .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
+    let mut visitor = ConfigFieldVisitor::default();
+    visitor.visit_file(&parsed);
+    visitor.fields
+}
+
+#[derive(Default)]
+struct ConfigFieldVisitor {
+    current_struct: Option<String>,
+    fields: Vec<(String, String)>,
+}
+
+impl<'ast> Visit<'ast> for ConfigFieldVisitor {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if item.ident == "tests" || attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        self.current_struct = None;
+        syn::visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            let previous = self.current_struct.take();
+            self.current_struct = Some(item.ident.to_string());
+            syn::visit::visit_item_struct(self, item);
+            self.current_struct = previous;
+        } else {
+            syn::visit::visit_item_struct(self, item);
+        }
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if let (Some(struct_name), Some(field_name)) = (&self.current_struct, field.ident.as_ref())
+        {
+            self.fields
+                .push((struct_name.clone(), field_name.to_string()));
+        }
+        syn::visit::visit_field(self, field);
+    }
+}
+
+/// `(enum name, variant name)` pairs for every variant of every public enum
+/// in a config module file.
+fn config_enum_variants(file: &str, content: &str) -> Vec<(String, String)> {
+    let parsed = syn::parse_file(content)
+        .unwrap_or_else(|error| panic!("failed to parse {file} as Rust syntax: {error}"));
+    let mut visitor = ConfigEnumVisitor::default();
+    visitor.visit_file(&parsed);
+    visitor.variants
+}
+
+#[derive(Default)]
+struct ConfigEnumVisitor {
+    variants: Vec<(String, String)>,
+}
+
+impl<'ast> Visit<'ast> for ConfigEnumVisitor {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if item.ident == "tests" || attrs_are_test_only(&item.attrs) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            let enum_name = item.ident.to_string();
+            for variant in &item.variants {
+                self.variants
+                    .push((enum_name.clone(), variant.ident.to_string()));
+            }
+        }
+        syn::visit::visit_item_enum(self, item);
+    }
+}
+
+/// Files declared by a sibling module through `#[path = "..."]` under a
+/// test-only cfg. Test-like file names alone are not enough.
+fn repository_only_test_module_paths(directory: &Path) -> BTreeSet<PathBuf> {
+    let mut declared = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(directory) else {
+        return declared;
+    };
+    let candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .collect();
+    let sibling_names: BTreeSet<&std::ffi::OsStr> = candidates
+        .iter()
+        .filter_map(|path| path.file_name())
+        .collect();
+    for candidate in &candidates {
+        let Ok(content) = fs::read_to_string(candidate) else {
             continue;
         };
         let Ok(parsed) = syn::parse_file(&content) else {
             continue;
         };
-        let declares_test_module = parsed.items.iter().any(|item| {
+        for item in &parsed.items {
             let syn::Item::Mod(module) = item else {
-                return false;
+                continue;
             };
             if module.content.is_some() || !module.attrs.iter().any(attribute_is_test_only_cfg) {
-                return false;
+                continue;
             }
-            module.attrs.iter().any(|attribute| {
-                attribute.path().is_ident("path")
-                    && matches!(
-                        &attribute.meta,
-                        Meta::NameValue(name_value)
-                            if matches!(
-                                &name_value.value,
-                                syn::Expr::Lit(expression)
-                                    if matches!(
-                                        &expression.lit,
-                                        syn::Lit::Str(literal)
-                                            if literal.value() == file_name
-                                    )
-                            )
-                    )
-            })
-        });
-        if declares_test_module {
-            return true;
+            let module_path = module.attrs.iter().find_map(|attribute| {
+                if !attribute.path().is_ident("path") {
+                    return None;
+                }
+                match &attribute.meta {
+                    Meta::NameValue(name_value) => match &name_value.value {
+                        syn::Expr::Lit(expression) => match &expression.lit {
+                            syn::Lit::Str(literal) => Some(literal.value()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            });
+            if let Some(module_path) = module_path {
+                if sibling_names.contains(std::ffi::OsStr::new(&module_path)) {
+                    declared.insert(directory.join(module_path));
+                }
+            }
         }
     }
-    false
+    declared
 }
 
 fn attribute_is_test_only_cfg(attribute: &Attribute) -> bool {
