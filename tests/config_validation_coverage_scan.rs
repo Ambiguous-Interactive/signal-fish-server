@@ -100,102 +100,102 @@ const EXEMPT_NUMERIC_FIELDS: &[(&str, &str)] = &[
 ];
 
 /// Public config fields that have no reference outside `src/config/` but do
-/// have a recorded production effect or an explicit reserved status. Every
-/// entry must name a real public config field, and the rationale must be
-/// non-empty.
+/// have a recorded production effect or an explicit reserved status. Entries
+/// use the module-qualified type identity, must name a real public
+/// config field, and must have a non-empty rationale.
 const EXEMPT_CONFIG_FIELDS: &[(&str, &str, &str)] = &[
     (
-        "CoordinationConfig",
+        "config::coordination::CoordinationConfig",
         "membership_snapshot_interval_secs",
         "reserved for a future membership-snapshot backend and currently \
          unconsumed (CoordinationConfig field doc)",
     ),
     (
-        "ProtocolConfig",
+        "config::protocol::ProtocolConfig",
         "enable_message_pack_game_data",
         "read by ProtocolConfig::supported_game_data_formats, which the \
          handshake calls before admitting MessagePack",
     ),
     (
-        "ProtocolConfig",
+        "config::protocol::ProtocolConfig",
         "enable_rkyv_game_data",
         "read by ProtocolConfig::supported_game_data_formats, which the \
          handshake calls before negotiating opaque rkyv frames",
     ),
     (
-        "ProtocolConfig",
+        "config::protocol::ProtocolConfig",
         "enable_protobuf_game_data",
         "read by ProtocolConfig::supported_game_data_formats, which the \
          handshake calls before negotiating opaque protobuf frames",
     ),
     (
-        "SdkCompatibilityConfig",
+        "config::protocol::SdkCompatibilityConfig",
         "enforce",
         "read by SdkCompatibilityConfig::evaluate, which the handshake calls \
          before accepting the SDK version",
     ),
     (
-        "SdkCompatibilityConfig",
+        "config::protocol::SdkCompatibilityConfig",
         "capabilities",
         "read by SdkCompatibilityConfig::evaluate, which projects the \
          configured capability hints into the handshake report",
     ),
     (
-        "SdkCompatibilityConfig",
+        "config::protocol::SdkCompatibilityConfig",
         "notes",
         "read by SdkCompatibilityConfig::evaluate, which projects the \
          configured platform notes into the handshake report",
     ),
     (
-        "SdkCompatibilityConfig",
+        "config::protocol::SdkCompatibilityConfig",
         "minimum_versions",
         "read by SdkCompatibilityConfig::evaluate, which the handshake calls \
          before accepting the SDK version",
     ),
     (
-        "SdkCompatibilityConfig",
+        "config::protocol::SdkCompatibilityConfig",
         "recommended_versions",
         "read by SdkCompatibilityConfig::evaluate, which projects the \
          recommended SDK version into the handshake report",
     ),
     (
-        "SecurityConfig",
+        "config::security::SecurityConfig",
         "app_auth_path",
         "resolved by config::loader into the runtime app registry; a missing \
          or invalid file fails startup",
     ),
     (
-        "GameDataBytesLimits",
+        "config::security::GameDataBytesLimits",
         "json",
         "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
          call for the JSON payload cap",
     ),
     (
-        "GameDataBytesLimits",
+        "config::security::GameDataBytesLimits",
         "message_pack",
         "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
          call for the MessagePack payload cap",
     ),
     (
-        "GameDataBytesLimits",
+        "config::security::GameDataBytesLimits",
         "rkyv",
         "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
          call for the rkyv payload cap",
     ),
     (
-        "GameDataBytesLimits",
+        "config::security::GameDataBytesLimits",
         "protobuf",
         "read by GameDataBytesLimits::effective_cap, which the game-data lanes \
          call for the protobuf payload cap",
     ),
     (
-        "ConnectTokenConfig",
+        "config::security::ConnectTokenConfig",
         "required",
         "read by SecurityConfig::connect_token_required, which the server and \
          handshake call for the global enforcement default",
     ),
     (
-        "ConnectTokenConfig",
+        "config::security::ConnectTokenConfig",
         "public_key_path",
         "resolved by config::loader into public_key; a missing or invalid \
          file fails startup",
@@ -204,65 +204,82 @@ const EXEMPT_CONFIG_FIELDS: &[(&str, &str, &str)] = &[
 
 /// Public config enum variants that have no path reference outside
 /// `src/config/` but are consumed by an exhaustive local match or a typed
-/// branch. Every entry must name a real variant of a public config enum.
+/// branch. Entries use the module-qualified enum identity and must name a real
+/// variant of a public config enum.
 const EXEMPT_CONFIG_ENUM_VARIANTS: &[(&str, &str, &str)] = &[
     (
-        "LogLevel",
+        "config::logging::LogLevel",
         "Trace",
         "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
     ),
     (
-        "LogLevel",
+        "config::logging::LogLevel",
         "Debug",
         "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
     ),
     (
-        "LogLevel",
+        "config::logging::LogLevel",
         "Info",
         "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
     ),
     (
-        "LogLevel",
+        "config::logging::LogLevel",
         "Warn",
         "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
     ),
     (
-        "LogLevel",
+        "config::logging::LogLevel",
         "Error",
         "projected by the exhaustive LogLevel::as_str match consumed in logging.rs",
     ),
     (
-        "ClientAuthMode",
+        "config::security::ClientAuthMode",
         "Require",
         "strict verifier branch selected by the non-None, non-Optional path in \
          security::tls and pinned by tls_provider_construction",
     ),
     (
-        "SdkCompatibilityError",
+        "config::protocol::SdkCompatibilityError",
         "PlatformMissing",
         "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
     (
-        "SdkCompatibilityError",
+        "config::protocol::SdkCompatibilityError",
         "VersionMissing",
         "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
     (
-        "SdkCompatibilityError",
+        "config::protocol::SdkCompatibilityError",
         "PlatformUnknown",
         "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
     (
-        "SdkCompatibilityError",
+        "config::protocol::SdkCompatibilityError",
         "VersionInvalid",
         "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
     (
-        "SdkCompatibilityError",
+        "config::protocol::SdkCompatibilityError",
         "VersionTooLow",
         "constructed and returned by SdkCompatibilityConfig::evaluate",
     ),
 ];
+
+fn is_exempt_config_field(identity: &str, field: &str) -> bool {
+    EXEMPT_CONFIG_FIELDS
+        .iter()
+        .any(|(exempt_identity, exempt_field, _)| {
+            *exempt_identity == identity && *exempt_field == field
+        })
+}
+
+fn is_exempt_config_enum_variant(identity: &str, variant: &str) -> bool {
+    EXEMPT_CONFIG_ENUM_VARIANTS
+        .iter()
+        .any(|(exempt_identity, exempt_variant, _)| {
+            *exempt_identity == identity && *exempt_variant == variant
+        })
+}
 
 #[test]
 fn test_every_numeric_config_field_is_validated_or_exempt_with_rationale() {
@@ -400,12 +417,7 @@ fn test_every_config_field_is_consumed_or_exempt_with_rationale() {
                 continue;
             }
             let struct_name = type_name_from_identity(&struct_id);
-            if EXEMPT_CONFIG_FIELDS
-                .iter()
-                .any(|(exempt_struct, exempt_field, _)| {
-                    *exempt_struct == struct_name && *exempt_field == field_name
-                })
-            {
+            if is_exempt_config_field(&struct_id, &field_name) {
                 continue;
             }
             violations.push(format!(
@@ -428,20 +440,16 @@ fn test_config_field_exemptions_name_real_fields_with_rationale() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fields: BTreeSet<(String, String)> = config_source_files(&root)
         .iter()
-        .flat_map(|(file, content)| {
-            config_fields(file, content)
-                .into_iter()
-                .map(|(identity, field)| (type_name_from_identity(&identity).to_string(), field))
-        })
+        .flat_map(|(file, content)| config_fields(file, content))
         .collect();
     let mut stale = Vec::new();
-    for (struct_name, field_name, rationale) in EXEMPT_CONFIG_FIELDS {
+    for (struct_id, field_name, rationale) in EXEMPT_CONFIG_FIELDS {
         assert!(
             !rationale.trim().is_empty(),
-            "EXEMPT_CONFIG_FIELDS entry {struct_name}.{field_name} needs a rationale"
+            "EXEMPT_CONFIG_FIELDS entry {struct_id}.{field_name} needs a rationale"
         );
-        if !fields.contains(&(struct_name.to_string(), field_name.to_string())) {
-            stale.push(format!("{struct_name}.{field_name}"));
+        if !fields.contains(&(struct_id.to_string(), field_name.to_string())) {
+            stale.push(format!("{struct_id}.{field_name}"));
         }
     }
     assert!(
@@ -466,12 +474,7 @@ fn test_every_config_enum_variant_is_consumed_or_exempt_with_rationale() {
                 continue;
             }
             let enum_name = type_name_from_identity(&enum_id);
-            if EXEMPT_CONFIG_ENUM_VARIANTS
-                .iter()
-                .any(|(exempt_enum, exempt_variant, _)| {
-                    *exempt_enum == enum_name && *exempt_variant == variant_name
-                })
-            {
+            if is_exempt_config_enum_variant(&enum_id, &variant_name) {
                 continue;
             }
             violations.push(format!(
@@ -495,22 +498,16 @@ fn test_config_enum_variant_exemptions_name_real_variants_with_rationale() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let variants: BTreeSet<(String, String)> = config_source_files(&root)
         .iter()
-        .flat_map(|(file, content)| {
-            config_enum_variants(file, content)
-                .into_iter()
-                .map(|(identity, variant)| {
-                    (type_name_from_identity(&identity).to_string(), variant)
-                })
-        })
+        .flat_map(|(file, content)| config_enum_variants(file, content))
         .collect();
     let mut stale = Vec::new();
-    for (enum_name, variant_name, rationale) in EXEMPT_CONFIG_ENUM_VARIANTS {
+    for (enum_id, variant_name, rationale) in EXEMPT_CONFIG_ENUM_VARIANTS {
         assert!(
             !rationale.trim().is_empty(),
-            "EXEMPT_CONFIG_ENUM_VARIANTS entry {enum_name}::{variant_name} needs a rationale"
+            "EXEMPT_CONFIG_ENUM_VARIANTS entry {enum_id}::{variant_name} needs a rationale"
         );
-        if !variants.contains(&(enum_name.to_string(), variant_name.to_string())) {
-            stale.push(format!("{enum_name}::{variant_name}"));
+        if !variants.contains(&(enum_id.to_string(), variant_name.to_string())) {
+            stale.push(format!("{enum_id}::{variant_name}"));
         }
     }
     assert!(
@@ -648,6 +645,26 @@ fn test_detector_flags_unused_config_fields_and_enum_variants() {
         vec![("config::fixture::Choice".to_string(), "Ignored".to_string())],
         "the detector must flag the variant with no production consumption reference"
     );
+}
+
+#[test]
+fn test_config_exemptions_match_module_qualified_identity() {
+    assert!(is_exempt_config_field(
+        "config::coordination::CoordinationConfig",
+        "membership_snapshot_interval_secs"
+    ));
+    assert!(!is_exempt_config_field(
+        "config::other::CoordinationConfig",
+        "membership_snapshot_interval_secs"
+    ));
+    assert!(is_exempt_config_enum_variant(
+        "config::logging::LogLevel",
+        "Info"
+    ));
+    assert!(!is_exempt_config_enum_variant(
+        "config::other::LogLevel",
+        "Info"
+    ));
 }
 
 #[test]
