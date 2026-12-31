@@ -196,41 +196,6 @@ impl DeliveryMessage {
         }
     }
 
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn shares_message_arc_with(&self, expected: &Arc<ServerMessage>) -> bool {
-        match &self.storage {
-            DeliveryMessageStorage::Separate { message, .. } => Arc::ptr_eq(message, expected),
-            DeliveryMessageStorage::Coowned(_) => false,
-        }
-    }
-
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(crate) fn shares_relay_carrier_with(&self, expected: &Self) -> bool {
-        match (&self.storage, &expected.storage) {
-            (DeliveryMessageStorage::Coowned(left), DeliveryMessageStorage::Coowned(right)) => {
-                Arc::ptr_eq(left, right)
-            }
-            (
-                DeliveryMessageStorage::Separate {
-                    message: left_message,
-                    relay_frame_cache: left_cache,
-                },
-                DeliveryMessageStorage::Separate {
-                    message: right_message,
-                    relay_frame_cache: right_cache,
-                },
-            ) => {
-                Arc::ptr_eq(left_message, right_message)
-                    && matches!(
-                        (left_cache, right_cache),
-                        (Some(left), Some(right)) if Arc::ptr_eq(left, right)
-                    )
-            }
-            _ => false,
-        }
-    }
-
     pub(crate) fn relay_frame_cache(&self) -> Option<&RelayFrameCache> {
         match &self.storage {
             DeliveryMessageStorage::Separate {
@@ -452,25 +417,6 @@ impl QueuedOutbound {
             ServerMessage::GameDataBinary { encoding, .. } => *encoding == recipient_format,
             _ => false,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_control(message: Arc<ServerMessage>) -> Self {
-        Self {
-            payload: OutboundPayload::Message(message),
-            delivery_class: None,
-            metadata: None,
-            enqueued_at: Instant::now(),
-            generation: 0,
-            transition_barrier: false,
-        }
-    }
-}
-
-#[cfg(test)]
-impl From<Arc<ServerMessage>> for QueuedOutbound {
-    fn from(message: Arc<ServerMessage>) -> Self {
-        Self::test_control(message)
     }
 }
 
@@ -1490,42 +1436,6 @@ impl OutboundSender {
     pub fn clone_operations_for_allocation_benchmark(&self) -> usize {
         self.shared.state().sender_clone_operations
     }
-
-    /// Resident item count and oldest enqueue instant across every lane,
-    /// read in one pass under the shared state lock — the connection's
-    /// sender-half view for the scrape-time queue-depth/age gauges.
-    /// Observability only; never a deadline input.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(crate) fn depth_and_oldest(&self) -> (usize, Option<Instant>) {
-        self.shared.depth_and_oldest()
-    }
-
-    /// Park this sender until the next receive finds the queue empty on its
-    /// first try; the receive drops it before it registers a waiter (#1941).
-    #[cfg(all(test, signal_fish_repository_tests))]
-    fn drop_before_item_waiter_for_test(self) {
-        let shared = Arc::clone(&self.shared);
-        *shared
-            .drop_before_item_waiter
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(self);
-    }
-
-    /// Observe the next scrape before it waits for queue state.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(crate) fn sample_started_for_test(&self, started: std::sync::mpsc::Sender<()>) {
-        *self.shared.sample_started.lock().unwrap() = Some(started);
-    }
-
-    /// Keep queue state held while a test drives independent registry work.
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(crate) fn with_state_locked_for_test(&self, action: impl FnOnce()) {
-        let _state = self.shared.state();
-        action();
-    }
 }
 
 impl Drop for OutboundSender {
@@ -1717,11 +1627,6 @@ impl OutboundSender {
         state.accepting() && scope_matches(&state, generation, Some(room_id))
     }
 
-    #[cfg(test)]
-    pub fn is_closed(&self) -> bool {
-        !self.shared.state().accepting()
-    }
-
     pub fn try_enqueue_control(
         &self,
         message: Arc<ServerMessage>,
@@ -1806,14 +1711,6 @@ impl OutboundSender {
             }
             notified.as_mut().await;
         }
-    }
-
-    #[cfg(test)]
-    pub fn try_enqueue_data(
-        &self,
-        data: OutboundData,
-    ) -> Result<EnqueueOutcome, TryEnqueueError<OutboundData>> {
-        self.try_enqueue_data_inner(data, None, None)
     }
 
     pub fn try_enqueue_data_scoped(
@@ -2236,16 +2133,6 @@ impl OutboundSender {
         }
     }
 
-    #[cfg(test)]
-    pub fn try_reserve_control(&self) -> Result<OutboundPermit, ReserveError> {
-        let lane = if self.shared.v3() {
-            Lane::Control
-        } else {
-            Lane::Legacy
-        };
-        self.try_reserve(lane, None)
-    }
-
     pub fn try_reserve_control_scoped(
         &self,
         generation: u64,
@@ -2374,24 +2261,6 @@ impl OutboundSender {
         Err(TryEnqueueError::AccountabilityUnavailable(data))
     }
 
-    /// Queue a counter-only report with the current cumulative snapshot.
-    /// Dequeue only raises that snapshot to the prior wire watermark, keeping
-    /// reports monotonic without attributing later queue activity to this one.
-    #[cfg(test)]
-    pub fn try_enqueue_report_snapshot(&self) -> Result<EnqueueOutcome, ReserveError> {
-        let mut state = self.shared.state();
-        if !state.accepting() {
-            return Err(ReserveError::Closed);
-        }
-        if !self.shared.has_capacity(&state, Lane::Control) {
-            return Err(ReserveError::Full(self.full_witness(Lane::Control)));
-        }
-        enqueue_delivery_report(&mut state, Vec::new());
-        drop(state);
-        self.shared.wake_receiver();
-        Ok(EnqueueOutcome::ENQUEUED)
-    }
-
     /// Atomically queue periodic delivery advisories while keeping a trailing
     /// report available for future exact gaps. An appendable same-generation
     /// report is refreshed in place; otherwise one control slot is reserved for
@@ -2465,14 +2334,6 @@ pub struct OutboundPermit {
 }
 
 impl OutboundPermit {
-    #[cfg(test)]
-    pub fn send_control(
-        mut self,
-        message: Arc<ServerMessage>,
-    ) -> Result<EnqueueOutcome, Arc<ServerMessage>> {
-        self.send_control_inner(message, None)
-    }
-
     pub fn send_control_scoped(
         mut self,
         message: Arc<ServerMessage>,
@@ -2598,17 +2459,6 @@ impl Drop for ReportWriteGuard<'_> {
 }
 
 impl OutboundReceiver {
-    /// A sender used only by an explicitly armed socket writer test gate.
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn sender_for_test(&self) -> OutboundSender {
-        let mut state = self.shared.state();
-        state.sender_count = state.sender_count.saturating_add(1);
-        drop(state);
-        OutboundSender {
-            shared: Arc::clone(&self.shared),
-        }
-    }
-
     pub(crate) fn begin_report_write(&self) -> ReportWriteGuard<'_> {
         ReportWriteGuard {
             receiver: self,
@@ -2988,19 +2838,6 @@ impl OutboundReceiver {
     #[cfg(any(test, feature = "allocation-tracking"))]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Oldest timestamp still resident in any queue lane. The control lane is
-    /// not timestamp-FIFO because fresh control is inserted ahead of a trailing
-    /// causal delivery report, so inspect every resident item rather than only
-    /// each lane's front. Reliable-lane age (among the writer's per-class
-    /// deadline policies) drives the slow-consumer sojourn close; a parked
-    /// report's age stays observability only — its own write expires by write
-    /// progress, not queue age. Test-only: the production scrape reads the
-    /// same walk through the connection's sender half.
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn oldest_enqueued_at(&self) -> Option<Instant> {
-        self.shared.state().depth_and_oldest().1
     }
 
     /// Oldest reliable item still resident in any queue lane.
@@ -3390,101 +3227,6 @@ fn transition_target(message: &ServerMessage) -> Option<Option<RoomId>> {
     }
 }
 
-#[cfg(all(test, signal_fish_repository_tests))]
-pub(super) fn correlated_transition_cases(
-) -> Vec<(&'static str, Arc<ServerMessage>, Option<RoomId>)> {
-    let operation_id = uuid::Uuid::from_u128(1);
-    let room_id = RoomId::from_u128(2);
-    let player_id = PlayerId::from_u128(3);
-    let correlated = |result| {
-        Arc::new(ServerMessage::RoomOperationResult {
-            operation_id,
-            result: Box::new(result),
-        })
-    };
-
-    vec![
-        (
-            "correlated room join",
-            correlated(crate::protocol::RoomOperationResult::RoomJoined(Box::new(
-                crate::protocol::RoomJoinedPayload {
-                    room_id,
-                    room_code: "ABC123".to_string(),
-                    player_id,
-                    game_name: "game".to_string(),
-                    max_players: 4,
-                    supports_authority: true,
-                    current_players: Vec::new(),
-                    is_authority: true,
-                    lobby_state: crate::protocol::LobbyState::Lobby,
-                    ready_players: Vec::new(),
-                    relay_type: "matchbox".to_string(),
-                    current_spectators: Vec::new(),
-                    ice_servers: Vec::new(),
-                    reconnection_token: None,
-                },
-            ))),
-            Some(room_id),
-        ),
-        (
-            "correlated room leave",
-            correlated(crate::protocol::RoomOperationResult::RoomLeft),
-            None,
-        ),
-        (
-            "correlated reconnect",
-            correlated(crate::protocol::RoomOperationResult::Reconnected(Box::new(
-                crate::protocol::ReconnectedPayload {
-                    room_id,
-                    room_code: "ABC123".to_string(),
-                    player_id,
-                    game_name: "game".to_string(),
-                    max_players: 4,
-                    supports_authority: true,
-                    current_players: Vec::new(),
-                    is_authority: true,
-                    lobby_state: crate::protocol::LobbyState::Lobby,
-                    ready_players: Vec::new(),
-                    relay_type: "matchbox".to_string(),
-                    current_spectators: Vec::new(),
-                    ice_servers: Vec::new(),
-                    missed_events: Vec::new(),
-                    replay: None,
-                    sender_watermarks: Vec::new(),
-                    reconnection_token: None,
-                },
-            ))),
-            Some(room_id),
-        ),
-        (
-            "correlated spectator join",
-            correlated(crate::protocol::RoomOperationResult::SpectatorJoined(
-                Box::new(crate::protocol::SpectatorJoinedPayload {
-                    room_id,
-                    room_code: "ABC123".to_string(),
-                    spectator_id: player_id,
-                    game_name: "game".to_string(),
-                    current_players: Vec::new(),
-                    current_spectators: Vec::new(),
-                    lobby_state: crate::protocol::LobbyState::Lobby,
-                    reason: Some(crate::protocol::SpectatorStateChangeReason::Joined),
-                }),
-            )),
-            Some(room_id),
-        ),
-        (
-            "correlated spectator leave",
-            correlated(crate::protocol::RoomOperationResult::SpectatorLeft {
-                room_id: Some(room_id),
-                room_code: Some("ABC123".to_string()),
-                reason: Some(crate::protocol::SpectatorStateChangeReason::VoluntaryLeave),
-                current_spectators: Vec::new(),
-            }),
-            None,
-        ),
-    ]
-}
-
 pub(super) fn is_data_message(message: &ServerMessage) -> bool {
     message.text_game_data().is_some()
         || matches!(
@@ -3789,3 +3531,6 @@ fn increment_unsupported(counters: &mut DeliveryCountersByClass, class: Delivery
 #[cfg(all(test, signal_fish_repository_tests))]
 #[path = "outbound_queue_tests.rs"]
 mod tests;
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) use tests::correlated_transition_cases;
