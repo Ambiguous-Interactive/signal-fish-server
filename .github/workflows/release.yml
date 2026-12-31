@@ -282,6 +282,7 @@ jobs:
           sparse-checkout: |
             scripts/check-clean-release-worktree.sh
             scripts/check-github-release.sh
+            scripts/check_github_release.py
             scripts/read-toml-string.sh
             scripts/read_toml_string.py
           sparse-checkout-cone-mode: false

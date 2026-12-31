@@ -9026,7 +9026,11 @@ fn test_release_identity_fails_closed_across_artifacts() {
     let resolver = read_live_file(&root.join("scripts/resolve-release-source.sh"));
     let tag_reconciler = read_live_file(&root.join("scripts/ensure-release-tag.sh"));
     let crate_check = read_live_file(&root.join("scripts/check-crates-io-release.sh"));
-    let release_check = read_live_file(&root.join("scripts/check-github-release.sh"));
+    let release_check = format!(
+        "{}\n{}",
+        read_live_file(&root.join("scripts/check-github-release.sh")),
+        read_live_file(&root.join("scripts/check_github_release.py")),
+    );
     let publish =
         extract_workflow_job_block(&release, "publish").expect("release.yml must define publish");
     let create_release = extract_named_workflow_step(&publish, "Create GitHub Release")
@@ -9212,6 +9216,58 @@ fn test_release_identity_fails_closed_across_artifacts() {
             "Binary asset recovery must revalidate `{required}` before uploading.\nStep:\n{validate_binary_release}"
         );
     }
+}
+
+#[test]
+fn test_github_release_checker_uses_typed_python_and_explains_sparse_checkout() {
+    let root = repo_root();
+    let wrapper_path = root.join("scripts/check-github-release.sh");
+    let module_path = root.join("scripts/check_github_release.py");
+    assert!(
+        wrapper_path.is_file(),
+        "scripts/check-github-release.sh must remain the release helper entrypoint."
+    );
+    assert!(
+        module_path.is_file(),
+        "scripts/check_github_release.py must own the released GitHub Release checks."
+    );
+
+    let wrapper = read_live_file(&wrapper_path);
+    assert!(
+        wrapper.contains("check_github_release.py"),
+        "scripts/check-github-release.sh must delegate to its typed Python module."
+    );
+    assert!(
+        wrapper.contains("set -euo pipefail"),
+        "scripts/check-github-release.sh must keep strict shell error handling."
+    );
+    assert!(
+        !wrapper.contains("jq "),
+        "scripts/check-github-release.sh must not keep the old jq implementation."
+    );
+
+    let release = read_live_file(&root.join(".github/workflows/release.yml"));
+    let publish = extract_workflow_job_block(&release, "publish")
+        .expect("release.yml must define publish");
+    let checkout = extract_named_workflow_step(&publish, "Checkout publication tooling")
+        .expect("publish must check out publication tooling");
+    for tool_file in [
+        "scripts/check-github-release.sh",
+        "scripts/check_github_release.py",
+    ] {
+        assert!(
+            checkout.contains(tool_file),
+            "Publication tooling checkout must include `{tool_file}` so the wrapper can run its \
+             Python module.\nStep:\n{checkout}"
+        );
+    }
+
+    let ci_workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
+    assert!(
+        ci_workflow
+            .contains("python3 -m unittest discover -s scripts -p test_check_github_release.py"),
+        "ci.yml quick-check must run the GitHub Release checker controls."
+    );
 }
 
 #[test]
@@ -37125,6 +37181,7 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
         "check_ci_config",
         "check_dependabot_config",
         "check_dockerfile_portability",
+        "check_github_release",
         "check_internal_links",
         "check_llm_example_files",
         "check_llm_file_sizes",
