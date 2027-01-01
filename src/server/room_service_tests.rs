@@ -21126,7 +21126,7 @@ async fn delayed_kick_refusal_cannot_reach_a_restored_authority() {
     let mut fixture = setup_joined_pair_with_reconnection().await;
     let authority = fixture.leaver;
     let operation_id = crate::protocol::RoomOperationId::new_v4();
-    let pause = super::moderation::arm_kick_refusal_pause(authority);
+    let pause = super::moderation_tests::arm_kick_refusal_pause(authority);
     let caller = tokio::spawn({
         let server = Arc::clone(&fixture.server);
         async move {
