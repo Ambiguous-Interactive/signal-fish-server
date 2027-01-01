@@ -3602,7 +3602,7 @@ impl InMemoryDatabase {
         self.release_authority_request_commit.notify_one();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(super) async fn pause_after_authority_request_commit_for_test(&self) {
         if self
             .pause_authority_request_after_commit
