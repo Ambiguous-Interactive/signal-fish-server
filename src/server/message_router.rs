@@ -795,7 +795,7 @@ impl EnhancedGameServer {
             return;
         }
         if let Err(error) = self
-            .send_ordered_socket_refusal(*player_id, close, guard, message)
+            .send_ordered_socket_refusal(*player_id, close, guard, message, true)
             .await
         {
             tracing::error!(%player_id, %error, "Router refusal failed");

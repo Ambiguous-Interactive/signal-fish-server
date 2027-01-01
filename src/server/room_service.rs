@@ -516,7 +516,7 @@ impl EnhancedGameServer {
                 return;
             };
             let lock_lifecycle = Arc::clone(&lifecycle).lock_owned();
-            let (source_close, _lifecycle_guard) = if socket_dispatched {
+            let (source_close, mut lifecycle_guard) = if socket_dispatched {
                 let Some(close) = server
                     .connection_manager
                     .close_signal_for_lifecycle(&player_id, &lifecycle)
@@ -529,9 +529,9 @@ impl EnhancedGameServer {
                 if close.requested_reason().is_some() {
                     return;
                 }
-                (Some(close), guard)
+                (Some(close), Some(guard))
             } else {
-                (None, lock_lifecycle.await)
+                (None, Some(lock_lifecycle.await))
             };
             if lifecycle.player_id() != player_id
                 || !server
@@ -552,6 +552,7 @@ impl EnhancedGameServer {
                 join_only,
                 operation_id,
                 source_close.as_ref(),
+                &mut lifecycle_guard,
                 terminal_response_committed_in_task,
                 lifecycle_finalized_in_task,
                 panic_recovery_in_task,
@@ -645,6 +646,7 @@ impl EnhancedGameServer {
         join_only: Option<bool>,
         operation_id: Option<crate::protocol::RoomOperationId>,
         source_close: Option<&ConnectionCloseSignal>,
+        lifecycle_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
         terminal_response_committed: Arc<AtomicBool>,
         lifecycle_finalized: Arc<AtomicBool>,
         panic_recovery: Arc<std::sync::Mutex<JoinPanicRecovery>>,
@@ -710,6 +712,8 @@ impl EnhancedGameServer {
                     rate_limit_error.to_string(),
                     Some(crate::protocol::ErrorCode::RateLimitExceeded),
                     operation_id,
+                    source_close,
+                    lifecycle_guard,
                 )
                 .await
             {
@@ -728,6 +732,8 @@ impl EnhancedGameServer {
                     reason,
                     Some(crate::protocol::ErrorCode::InvalidGameName),
                     operation_id,
+                    source_close,
+                    lifecycle_guard,
                 )
                 .await;
             return;
@@ -742,6 +748,8 @@ impl EnhancedGameServer {
                     reason,
                     Some(crate::protocol::ErrorCode::InvalidPlayerName),
                     operation_id,
+                    source_close,
+                    lifecycle_guard,
                 )
                 .await;
             return;
@@ -757,6 +765,8 @@ impl EnhancedGameServer {
                     reason,
                     Some(crate::protocol::ErrorCode::InvalidMaxPlayers),
                     operation_id,
+                    source_close,
+                    lifecycle_guard,
                 )
                 .await;
             return;
@@ -773,6 +783,8 @@ impl EnhancedGameServer {
                     "join_only requires an explicit room_code".to_string(),
                     Some(crate::protocol::ErrorCode::InvalidInput),
                     operation_id,
+                    source_close,
+                    lifecycle_guard,
                 )
                 .await;
             return;
@@ -793,6 +805,8 @@ impl EnhancedGameServer {
                         ),
                         Some(crate::protocol::ErrorCode::InvalidInput),
                         operation_id,
+                        source_close,
+                        lifecycle_guard,
                     )
                     .await;
                 return;
@@ -817,6 +831,8 @@ impl EnhancedGameServer {
                     },
                     Some(crate::protocol::ErrorCode::AlreadyInRoom),
                     operation_id,
+                    source_close,
+                    lifecycle_guard,
                 )
                 .await;
             return;
@@ -833,6 +849,8 @@ impl EnhancedGameServer {
                             reason,
                             Some(crate::protocol::ErrorCode::InvalidRoomCode),
                             operation_id,
+                            source_close,
+                            lifecycle_guard,
                         )
                         .await;
                     return;
@@ -904,6 +922,8 @@ impl EnhancedGameServer {
                                         .to_string(),
                                     Some(crate::protocol::ErrorCode::RoomFull),
                                     operation_id,
+                                    source_close,
+                                    lifecycle_guard,
                                 )
                                 .await;
                         }
@@ -1334,7 +1354,14 @@ impl EnhancedGameServer {
                 };
                 let reason = error.to_string();
                 let _ = self
-                    .send_join_failure_to_player(player_id, reason, Some(error_code), operation_id)
+                    .send_join_failure_to_player(
+                        player_id,
+                        reason,
+                        Some(error_code),
+                        operation_id,
+                        source_close,
+                        lifecycle_guard,
+                    )
                     .await;
             }
         }
@@ -1545,29 +1572,24 @@ impl EnhancedGameServer {
         player_id: &PlayerId,
         operation_id: Option<crate::protocol::RoomOperationId>,
         source_close: Option<&ConnectionCloseSignal>,
+        lifecycle_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
         message: &str,
         error_code: ErrorCode,
     ) {
         if source_close.is_some_and(|close| close.requested_reason().is_some()) {
             return;
         }
-        if let Some(operation_id) = operation_id {
-            let _ = self
-                .send_room_operation_failure_to_player(
-                    player_id,
-                    operation_id,
-                    message,
-                    Some(error_code),
-                )
-                .await;
-        } else if let Some(close) = source_close {
-            self.send_error_to_player_on_socket(player_id, close, message.to_string(), error_code)
-                .await;
+        let message = if let Some(operation_id) = operation_id {
+            ServerMessage::room_operation_failed(operation_id, message, Some(error_code))
         } else {
-            let _ = self
-                .send_error_to_player(player_id, message.to_string(), Some(error_code))
-                .await;
-        }
+            ServerMessage::Error {
+                message: message.to_string(),
+                error_code: Some(error_code),
+            }
+        };
+        let _ = self
+            .send_refusal_to_source(player_id, source_close, lifecycle_guard, message)
+            .await;
     }
 
     async fn leave_room_owned(
@@ -1595,7 +1617,7 @@ impl EnhancedGameServer {
             return;
         };
         let lock_lifecycle = Arc::clone(&lifecycle).lock_owned();
-        let (source_close, _lifecycle_guard) = if socket_dispatched {
+        let (source_close, lifecycle_guard) = if socket_dispatched {
             let Some(close) = self
                 .connection_manager
                 .close_signal_for_lifecycle(player_id, &lifecycle)
@@ -1605,9 +1627,9 @@ impl EnhancedGameServer {
             let Some(guard) = close.while_open(lock_lifecycle).await else {
                 return;
             };
-            (Some(close), guard)
+            (Some(close), Some(guard))
         } else {
-            (None, lock_lifecycle.await)
+            (None, Some(lock_lifecycle.await))
         };
         let effective_player_id = lifecycle.player_id();
         if effective_player_id != *player_id
@@ -1625,6 +1647,7 @@ impl EnhancedGameServer {
             None,
             LeaveRoomAdmission::Acquire(source_close.as_ref()),
             socket_dispatched,
+            lifecycle_guard,
         )
         .await;
     }
@@ -1644,6 +1667,7 @@ impl EnhancedGameServer {
             None,
             LeaveRoomAdmission::Acquire(None),
             false,
+            None,
         )
         .await;
     }
@@ -1663,6 +1687,7 @@ impl EnhancedGameServer {
             None,
             LeaveRoomAdmission::Held(room_id, room_event_guard),
             false,
+            None,
         )
         .await;
     }
@@ -1681,6 +1706,7 @@ impl EnhancedGameServer {
             Some(departure),
             LeaveRoomAdmission::Acquire(None),
             false,
+            None,
         )
         .await;
     }
@@ -1704,6 +1730,7 @@ impl EnhancedGameServer {
         departure: Option<Arc<UnregisterDeparture>>,
         admission: LeaveRoomAdmission<'_>,
         refresh_activity_on_accept: bool,
+        mut lifecycle_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) {
         let refresh_source_close = match &admission {
             LeaveRoomAdmission::Acquire(close) => *close,
@@ -1728,6 +1755,7 @@ impl EnhancedGameServer {
                             player_id,
                             operation_id,
                             source_close,
+                            &mut lifecycle_guard,
                             "Not currently in a room",
                             crate::protocol::ErrorCode::NotInRoom,
                         )
@@ -1802,6 +1830,7 @@ impl EnhancedGameServer {
                         player_id,
                         operation_id,
                         refresh_source_close,
+                        &mut lifecycle_guard,
                         "Failed to leave room",
                         crate::protocol::ErrorCode::StorageError,
                     )
@@ -1931,11 +1960,15 @@ impl EnhancedGameServer {
                 drop(room_event_guard);
                 if let Some(operation_id) = operation_id {
                     let _ = self
-                        .send_room_operation_failure_to_player(
+                        .send_refusal_to_source(
                             player_id,
-                            operation_id,
-                            "Room departure could not be finalized",
-                            Some(crate::protocol::ErrorCode::StorageError),
+                            refresh_source_close,
+                            &mut lifecycle_guard,
+                            ServerMessage::room_operation_failed(
+                                operation_id,
+                                "Room departure could not be finalized",
+                                Some(crate::protocol::ErrorCode::StorageError),
+                            ),
                         )
                         .await;
                 }
@@ -1946,11 +1979,15 @@ impl EnhancedGameServer {
                 drop(room_event_guard);
                 if let Some(operation_id) = operation_id {
                     let _ = self
-                        .send_room_operation_failure_to_player(
+                        .send_refusal_to_source(
                             player_id,
-                            operation_id,
-                            "Room departure could not be finalized",
-                            Some(crate::protocol::ErrorCode::StorageError),
+                            refresh_source_close,
+                            &mut lifecycle_guard,
+                            ServerMessage::room_operation_failed(
+                                operation_id,
+                                "Room departure could not be finalized",
+                                Some(crate::protocol::ErrorCode::StorageError),
+                            ),
                         )
                         .await;
                 }

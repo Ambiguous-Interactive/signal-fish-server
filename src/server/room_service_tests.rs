@@ -21731,6 +21731,193 @@ async fn a_new_baseline_lists_a_seated_player_whose_route_was_pruned() {
     }
 }
 
+fn refused_membership_message(
+    correlated: bool,
+    leave: bool,
+    operation_id: crate::protocol::RoomOperationId,
+) -> crate::protocol::ClientMessage {
+    use crate::protocol::{ClientMessage, RoomOperationRequest};
+
+    match (correlated, leave) {
+        (false, false) => ClientMessage::JoinRoom {
+            game_name: String::new(),
+            room_code: Some("CLOSE1".into()),
+            player_name: "Source".into(),
+            max_players: Some(4),
+            supports_authority: Some(true),
+            relay_transport: None,
+            password: None,
+            join_only: None,
+        },
+        (true, false) => ClientMessage::RoomOperation {
+            operation_id,
+            operation: Box::new(RoomOperationRequest::JoinRoom {
+                game_name: String::new(),
+                room_code: Some("CLOSE1".into()),
+                player_name: "Source".into(),
+                max_players: Some(4),
+                supports_authority: Some(true),
+                relay_transport: None,
+                password: None,
+                join_only: None,
+            }),
+        },
+        (false, true) => ClientMessage::LeaveRoom,
+        (true, true) => ClientMessage::RoomOperation {
+            operation_id,
+            operation: Box::new(RoomOperationRequest::LeaveRoom),
+        },
+    }
+}
+
+fn enable_membership_refusal_protocol(
+    server: &EnhancedGameServer,
+    source: &PlayerId,
+    correlated: bool,
+    leave: bool,
+) {
+    if correlated || leave {
+        server.set_client_protocol(
+            source,
+            NegotiatedProtocol {
+                version: 3,
+                transports: vec![crate::protocol::Transport::Relay],
+                topologies: vec![crate::protocol::Topology::Relay],
+            },
+        );
+        server.set_client_room_operation_ids(source, true);
+    }
+}
+
+/// #826: a refused room join or leave must release its source when close wins
+/// the reply wait.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_releases_a_refused_membership_reply_wait() {
+    use crate::protocol::RoomOperationId;
+
+    for (correlated, leave) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("correlated={correlated} leave={leave}");
+        let server = create_test_server().await;
+        let (source, mut replies) =
+            register_client(&server, "127.0.0.1:48901".parse().unwrap()).await;
+        enable_membership_refusal_protocol(&server, &source, correlated, leave);
+        let lifecycle = server.client_lifecycle(&source).unwrap();
+        drop(lifecycle.lock().await);
+        let capacity = replies.max_capacity();
+        for _ in 0..capacity {
+            server
+                .message_coordinator
+                .send_to_player(&source, Arc::new(ServerMessage::Pong))
+                .await
+                .expect("fill reply queue");
+        }
+        let backpressure = &server.metrics.websocket_backpressure_events;
+        let before = backpressure.load(Ordering::Acquire);
+        let dropped = &server.metrics.websocket_messages_dropped;
+        let dropped_before = dropped.load(Ordering::Acquire);
+        let message = refused_membership_message(correlated, leave, RoomOperationId::new_v4());
+        let mut dispatch = Box::pin(server.handle_client_message(&source, message));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        timeout(Duration::from_secs(1), async {
+            while backpressure.load(Ordering::Acquire) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: refusal must reach the full reply queue"));
+        assert!(server
+            .connection_manager
+            .request_close_for(&source, CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), &mut dispatch)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases dispatch while the queue is full"));
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases lifecycle while the queue is full"));
+        let queued = drain_queued_messages(&mut replies);
+        timeout(Duration::from_secs(1), async {
+            while dropped.load(Ordering::Acquire) == dropped_before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: refused delivery finishes after close"));
+        let late = drain_queued_messages(&mut replies);
+        assert_eq!(
+            queued.len(),
+            capacity,
+            "{case}: source keeps only its earlier queued frames"
+        );
+        assert!(
+            queued
+                .iter()
+                .all(|message| matches!(message.as_ref(), ServerMessage::Pong)),
+            "{case}: a closed source must receive no stale refusal"
+        );
+        assert!(
+            late.is_empty(),
+            "{case}: no refusal arrives after capacity frees: {late:?}"
+        );
+    }
+}
+
+/// #826: a refused room join or leave waiting for routing must release its
+/// source on close.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_releases_a_refused_membership_route_wait() {
+    use crate::protocol::RoomOperationId;
+
+    for (correlated, leave) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("correlated={correlated} leave={leave}");
+        let coordinator = Arc::new(InMemoryMessageCoordinator::new());
+        let server = create_test_server_with_message_coordinator_and_lock(
+            ServerConfig::default(),
+            coordinator.clone(),
+            Arc::new(InMemoryDistributedLock::new()),
+            Arc::new(InMemoryDatabase::new()),
+        )
+        .await;
+        let (source, mut replies) =
+            register_client(&server, "127.0.0.1:48902".parse().unwrap()).await;
+        enable_membership_refusal_protocol(&server, &source, correlated, leave);
+        let lifecycle = server.client_lifecycle(&source).unwrap();
+        drop(lifecycle.lock().await);
+        let routes = coordinator.local_clients.write().await;
+        let message = refused_membership_message(correlated, leave, RoomOperationId::new_v4());
+        let mut dispatch = Box::pin(server.handle_client_message(&source, message));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        timeout(
+            Duration::from_millis(50),
+            coordinator.socket_reply_route_wait.notified(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: refusal must reach route lookup"));
+        assert!(server
+            .connection_manager
+            .request_close_for(&source, CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), &mut dispatch)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases dispatch while routing is held"));
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases lifecycle while routing is held"));
+        timeout(
+            Duration::from_millis(10),
+            coordinator.socket_reply_route_wait.notified(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: canceled route reply finishes after close"));
+        drop(routes);
+        let queued = drain_queued_messages(&mut replies);
+        assert!(
+            queued.is_empty(),
+            "{case}: a closed source must receive no stale refusal: {queued:?}"
+        );
+    }
+}
+
 /// #2167: a join whose publication fails keeps its opening event as the
 /// reconnect record. That event names the codecs of the dead connection. The
 /// next reconnect stores the record, and no client without
