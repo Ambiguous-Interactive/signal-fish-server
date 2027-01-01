@@ -369,8 +369,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Add attributed opaque relay probes for v2 and mixed v2/v3 reference-client runs (#678).
 - Add browser reference-client MessagePack relay support for protocol v2 and v3 (#678).
 - Find a published live room by application, game, and room code beyond the session-list limit (#992).
-- Report reference-client peer and channel state at P2P timeouts, incomplete gameplay exchange timeouts, and before failed links are removed, including bounded browser state
-  history and SDP, ICE, and DTLS progress plus native and browser receipt admission counts and browser SCTP error details (#853, #889, #1019).
+- Report peer/channel state at P2P/gameplay timeouts and before failed links retire with bounded browser history, SDP, ICE, DTLS, admission, and SCTP details (#853, #889, #1019).
 
 ### Changed
 
@@ -383,11 +382,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reduce allocations when selecting a session host and publishing session peer lists (#636).
 - Reduce server latency metric memory and keep routine timing updates free of allocations (#1285, #636).
 - Reduce room-event copies when no player needs reconnect replay (#636, #1277).
-- **Breaking:** Native reference-client consumers must set `channel_profile` in settings literals and handle binary channel events, the receive-rejection `failure` field,
-  channel-close observations, and generation fields on connection, channel-open, and received-message output events.
+- **Breaking:** Native reference clients must set `channel_profile` and handle binary channel events, receive-rejection `failure`, channel closes, and generation fields.
 - Bound active-session response storage and reduce room percentile query memory and dashboard-history sizing work (#636).
-- Reduce capacity-run send preparation, receipt collection, analysis work, replay allocations, churn index size, and retained stream, recipient, sender-identity, sparse-latency,
-  and unused record storage (#636, #775).
+- Reduce capacity-run send, receipt, analysis, replay, churn-index, and retained stream, recipient, identity, latency, and record storage (#636, #775).
 - Add clock anchors to capacity generator lag reports (#1009).
 - Add native SCTP, transport, and actual channel settings to gameplay diagnostics, with bounded waits and explicit partial results on busy links (#1240, #1244, #1287).
 - Reduce native gameplay send allocations by reserving the required fragment count (#636).
@@ -421,8 +418,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** Rust library callers using `EncryptionError::Base64Decode` must use base64 0.23.
 - **Breaking:** Opaque reference-client sends now include an application sender header; upgrade both probe clients (#678).
 - **Breaking:** Native MessagePack runs now encode valid payloads and emit decoded receipt values instead of base64 wrappers (#678).
-- Refresh running Direct session plans immediately when the host changes or loses its endpoint (#947). **Breaking:** Rust library callers must use `handle_provide_connection_info`
-  through `Arc<EnhancedGameServer>`.
+- **Breaking:** Library callers must use `handle_provide_connection_info` through `Arc<EnhancedGameServer>` and Direct session plans refresh on host change or endpoint loss (#947).
 
 ### Fixed
 
@@ -547,8 +543,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** Keep old signaling from disrupting reference-client peer retries; upgrade both retry-enabled endpoints together (#1022).
 - Stop retired browser reference-client signals from reaching replacement peer links (#1015).
 - Let browser reference-client pair retries recover from stalled negotiation before the connection deadline (#1013).
-- Keep browser reference-client relay traffic and other peers moving during stalled negotiation, and prevent false run failures and false fallback reports at the run deadline
-  (#1011).
+- Keep browser reference-client relay traffic and peers moving during stalled negotiation, and prevent false run failures and false fallback reports at the run deadline (#1011).
 - Discard native reference-client deferred connections when peers leave or session plans remove them (#1010).
 - Keep native reference-client relay sessions responsive when data-channel exchange sends fail or stall across peers (#1000, #1002, #1003, #1025).
 - Keep browser crippled-ICE runs on relay fallback when peer SDP includes ICE candidates (#999).
