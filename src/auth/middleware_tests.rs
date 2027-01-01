@@ -769,3 +769,50 @@ async fn concurrent_handshakes_conserve_the_app_ceiling_and_count_every_rejectio
         "the app window must hold exactly the admitted stamps"
     );
 }
+
+fn assert_same_context(left: &AppContext, right: &AppContext) {
+    assert_eq!(left.id, right.id);
+    assert_eq!(left.name, right.name);
+    assert_eq!(left.organization, right.organization);
+    assert_eq!(left.max_rooms, right.max_rooms);
+    assert_eq!(left.max_players_per_room, right.max_players_per_room);
+    assert_eq!(left.rate_limit_per_minute, right.rate_limit_per_minute);
+    assert_eq!(left.max_relay_bytes, right.max_relay_bytes);
+    assert_eq!(left.require_connect_token, right.require_connect_token);
+    assert_eq!(left.rate_limits.per_minute, right.rate_limits.per_minute);
+    assert_eq!(left.rate_limits.per_hour, right.rate_limits.per_hour);
+    assert_eq!(left.rate_limits.per_day, right.rate_limits.per_day);
+}
+
+#[test]
+fn resolved_app_context_stays_compact() {
+    assert!(
+        std::mem::size_of::<ResolvedAppContext>() <= 24,
+        "resolved app context grew past 24 bytes"
+    );
+}
+
+#[tokio::test]
+async fn compact_resolution_matches_public_context_for_open_and_allowlist() {
+    let open = AppIdAllowlist::disabled();
+    let compact = open
+        .resolve_app_id_compact("open-room", LOCALHOST)
+        .await
+        .expect("open policy resolves");
+    assert!(matches!(compact, ResolvedAppContext::Open { .. }));
+    assert_same_context(
+        &compact.to_app_context(),
+        &open.resolve_app_id("open-room", LOCALHOST).await.unwrap(),
+    );
+
+    let mw = AppIdAllowlist::new(sample_entries()).expect("unique app IDs");
+    let compact = mw
+        .resolve_app_id_compact("game-2", LOCALHOST)
+        .await
+        .expect("allowlisted app resolves");
+    assert!(matches!(compact, ResolvedAppContext::Shared(_)));
+    assert_same_context(
+        &compact.to_app_context(),
+        &mw.resolve_app_id("game-2", LOCALHOST).await.unwrap(),
+    );
+}

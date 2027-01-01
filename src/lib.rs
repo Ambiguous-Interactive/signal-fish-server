@@ -16,6 +16,13 @@
 //! Zero external dependencies — no database, no cloud services.
 //! Just run the binary and connect via WebSocket.
 
+/// Shard count for connection- and room-scoped bookkeeping maps (#636).
+///
+/// DashMap's default scales with the CPU count and allocates a minimum hash
+/// table for every populated shard. A bounded count keeps that per-shard
+/// overhead small while retaining concurrent access for these maps.
+pub(crate) const CONNECTION_MAP_SHARD_AMOUNT: usize = 16;
+
 /// Public app-ID allowlist and per-label rate limiting.
 pub mod auth;
 

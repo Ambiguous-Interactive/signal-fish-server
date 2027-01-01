@@ -914,7 +914,7 @@ impl EnhancedGameServer {
         reconnect_player_id: &PlayerId,
         room_id: &RoomId,
         auth_token: &str,
-        effective_player_id: Arc<tokio::sync::RwLock<PlayerId>>,
+        effective_player_id: Option<Arc<tokio::sync::RwLock<PlayerId>>>,
         operation_id: Option<crate::protocol::RoomOperationId>,
         source_lifecycle: Arc<ClientLifecycle>,
     ) -> bool {
@@ -923,7 +923,7 @@ impl EnhancedGameServer {
             *reconnect_player_id,
             *room_id,
             auth_token.to_string(),
-            Some(effective_player_id),
+            effective_player_id,
             operation_id,
             Some(source_lifecycle),
         )

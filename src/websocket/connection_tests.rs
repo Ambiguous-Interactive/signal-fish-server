@@ -10,6 +10,131 @@ use std::sync::atomic::AtomicBool;
 use std::task::Context;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMessage};
 
+#[cfg(all(test, signal_fish_repository_tests))]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SocketFailureKind {
+    SupervisorPanic,
+    SupervisorReconnected,
+    SupervisorBeforeTasks,
+    ReaderAbort,
+    WriterAbort,
+    StatsAbort,
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) struct SocketFailureInjection {
+    pub(super) kind: SocketFailureKind,
+    pub(super) player_id: std::sync::Mutex<Option<PlayerId>>,
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) static SOCKET_FAILURE_INJECTIONS: std::sync::LazyLock<
+    dashmap::DashMap<String, Arc<SocketFailureInjection>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) static RECEIVE_OWNERSHIP_PAUSES: std::sync::LazyLock<
+    dashmap::DashMap<PlayerId, Arc<ReceiveOwnershipPause>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) struct ReceiveOwnershipPause {
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    finished: tokio::sync::Notify,
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) struct ReceiveFrameCompletion(pub(super) Arc<ReceiveOwnershipPause>);
+
+#[cfg(all(test, signal_fish_repository_tests))]
+impl Drop for ReceiveFrameCompletion {
+    fn drop(&mut self) {
+        self.0.finished.notify_one();
+    }
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+fn arm_receive_ownership_pause(player_id: PlayerId) -> Arc<ReceiveOwnershipPause> {
+    let pause = Arc::new(ReceiveOwnershipPause {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        finished: tokio::sync::Notify::new(),
+    });
+    RECEIVE_OWNERSHIP_PAUSES.insert(player_id, Arc::clone(&pause));
+    pause
+}
+
+/// A connection's tasks that live as long as the connection (#2019).
+#[cfg(all(test, signal_fish_repository_tests))]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LongLivedTask {
+    Supervisor,
+    Send,
+    Receive,
+}
+
+/// The size of each long-lived task's future, recorded where it is spawned,
+/// for each connection by its request id. One test process can run several
+/// connections at once, and two of them can have the same peer address, so a
+/// test reads only the sizes of its own connection's request id.
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<
+    dashmap::DashMap<String, [usize; 3]>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Takes the request id by value: a borrowed copy in the supervisor would
+/// stay in its future's state, and the test would measure a larger future.
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) fn record_long_lived_task_future<F>(
+    request_id: String,
+    task: LongLivedTask,
+    future: &F,
+) {
+    let mut sizes = LONG_LIVED_TASK_FUTURE_BYTES.entry(request_id).or_default();
+    let size = &mut sizes[task as usize];
+    *size = (*size).max(std::mem::size_of_val(future));
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) static WRITER_SELECTION_PAUSES: std::sync::LazyLock<
+    dashmap::DashMap<PlayerId, Arc<WriterSelectionPause>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+#[cfg(all(test, signal_fish_repository_tests))]
+pub(super) struct WriterSelectionPause {
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    pub(super) queue: std::sync::Mutex<Option<outbound_queue::OutboundSender>>,
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+struct WriterSelectionPauseRegistration {
+    player_id: PlayerId,
+    pause: Arc<WriterSelectionPause>,
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+impl Drop for WriterSelectionPauseRegistration {
+    fn drop(&mut self) {
+        WRITER_SELECTION_PAUSES.remove(&self.player_id);
+        self.pause.release.notify_one();
+    }
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+fn arm_writer_selection_pause(player_id: PlayerId) -> WriterSelectionPauseRegistration {
+    let pause = Arc::new(WriterSelectionPause {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        queue: std::sync::Mutex::new(None),
+    });
+    WRITER_SELECTION_PAUSES.insert(player_id, Arc::clone(&pause));
+    WriterSelectionPauseRegistration { player_id, pause }
+}
+
 #[tokio::test(start_paused = true)]
 async fn peer_close_reader_bounds_silence_and_does_not_restart_on_data() {
     let budget = CLOSE_WRITE_TIMEOUT.saturating_mul(REGISTERED_SHUTDOWN_CLOSE_WRITE_STEPS);
@@ -1229,7 +1354,7 @@ async fn stalled_write_cannot_delay_pong_timeout_close() {
         started_at + Duration::from_secs(5),
     )));
     let (close_signal, _listener) = ConnectionCloseSignal::channel();
-    let player_id = Arc::new(RwLock::new(PlayerId::new_v4()));
+    let player_id = ClientLifecycle::for_test(PlayerId::new_v4());
     let (result, ()) = tokio::join!(
         write_with_pong_watch(
             Box::pin(std::future::pending::<()>()),
@@ -1261,7 +1386,7 @@ async fn probe_activity_during_a_write_keeps_the_write_and_clears_the_probe() {
         started_at + Duration::from_secs(5),
     )));
     let (close_signal, _listener) = ConnectionCloseSignal::channel();
-    let player_id = Arc::new(RwLock::new(PlayerId::new_v4()));
+    let player_id = ClientLifecycle::for_test(PlayerId::new_v4());
     let release = Arc::new(tokio::sync::Notify::new());
     let write_release = Arc::clone(&release);
     let write = Box::pin(async move {
@@ -2949,12 +3074,13 @@ async fn live_select_once(
     close_signal: &ConnectionCloseSignal,
 ) -> Result<(), QueueWriteError> {
     let (probe_state, _probe_updates) = lite_watch::channel(PingProbeState::default());
+    let lifecycle = ClientLifecycle::for_test(PlayerId::from_u128(9));
     write_live_selection(
         &mut pair.server_sink,
         batcher,
         rx,
         selected,
-        &RwLock::new(PlayerId::from_u128(9)),
+        &lifecycle,
         server,
         close_signal,
         &probe_state,
@@ -5479,12 +5605,13 @@ async fn run_priority_control_socket_case(
             }
             .expect("receive resident data")
             .expect("resident data exists");
+            let lifecycle = ClientLifecycle::for_test(player_id);
             write_live_selection(
                 &mut pair.server_sink,
                 &mut batcher,
                 &mut rx,
                 selected,
-                &RwLock::new(player_id),
+                &lifecycle,
                 &server,
                 &close_signal,
                 &probe_state,
