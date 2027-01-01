@@ -2416,6 +2416,19 @@ impl MessageCoordinator for DrainTriggerCoordinator {
             self.player_left_broadcast_started.notify_one();
             self.resume_player_left_broadcast.notified().await;
         }
+        if matches!(
+            message.as_ref(),
+            ServerMessage::AuthorityChanged {
+                authority_player: Some(_),
+                ..
+            }
+        ) && self
+            .pause_next_transfer_announcement
+            .swap(false, Ordering::AcqRel)
+        {
+            self.transfer_announcement_started.notify_one();
+            self.resume_transfer_announcement.notified().await;
+        }
         if *drain.borrow() || !should_send() {
             return Ok(false);
         }
