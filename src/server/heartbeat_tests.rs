@@ -1442,6 +1442,252 @@ async fn accepted_text_frames_refresh_client_and_room_liveness() {
 
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
+async fn accepted_spectator_leave_refreshes_client_and_room_liveness() {
+    let server = create_test_server_with_config(liveness_server_config()).await;
+    let (_host, mut host_receiver, room_id) =
+        register_room_liveness_client(&server, 45_080, "spectator-leave-liveness", "SPLV01").await;
+    let (spectator_sender, mut spectator_receiver) = mpsc::channel(16);
+    let spectator = server
+        .connection_manager
+        .register_client(
+            spectator_sender,
+            crate::coordination::ConnectionCloseSignal::detached(),
+            "127.0.0.1:45081".parse().unwrap(),
+            server.instance_id,
+        )
+        .await
+        .expect("spectator registration");
+    let database = server
+        .database
+        .as_any()
+        .downcast_ref::<InMemoryDatabase>()
+        .expect("test server uses in-memory storage");
+    database
+        .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+        .await;
+    let room_activity_before_join = server
+        .database
+        .get_room_by_id(&room_id)
+        .await
+        .expect("room lookup")
+        .expect("room exists")
+        .last_activity;
+    advance(Duration::from_millis(25)).await;
+    assert!(
+        server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5))
+            .contains(&spectator),
+        "spectator should be stale before the accepted JoinAsSpectator"
+    );
+    let updates_before_join = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+    server
+        .handle_client_message(
+            &spectator,
+            ClientMessage::JoinAsSpectator {
+                game_name: "spectator-leave-liveness".into(),
+                room_code: "SPLV01".into(),
+                spectator_name: "Watcher".into(),
+                password: None,
+            },
+        )
+        .await;
+    let joined = timeout(Duration::from_secs(1), spectator_receiver.recv())
+        .await
+        .expect("spectator join reply arrives")
+        .expect("spectator reply channel remains open");
+    assert!(
+        matches!(joined.as_ref(), ServerMessage::SpectatorJoined(_)),
+        "expected SpectatorJoined, got {joined:?}"
+    );
+    assert_eq!(
+        server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+        updates_before_join + 1,
+        "accepted JoinAsSpectator refreshes last_seen"
+    );
+    assert!(
+        !server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5))
+            .contains(&spectator),
+        "accepted JoinAsSpectator refreshes client activity"
+    );
+    let room_activity_after_join = server
+        .database
+        .get_room_by_id(&room_id)
+        .await
+        .expect("room lookup")
+        .expect("room exists")
+        .last_activity;
+    assert!(
+        room_activity_after_join > room_activity_before_join,
+        "accepted JoinAsSpectator refreshes room activity"
+    );
+    drain_liveness_messages(&mut host_receiver);
+    drain_liveness_messages(&mut spectator_receiver);
+
+    database
+        .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+        .await;
+    let room_activity_before = server
+        .database
+        .get_room_by_id(&room_id)
+        .await
+        .expect("room lookup")
+        .expect("room exists")
+        .last_activity;
+    advance(Duration::from_millis(25)).await;
+    assert!(
+        server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5))
+            .contains(&spectator),
+        "spectator should be stale before the accepted LeaveSpectator"
+    );
+    let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+
+    server
+        .handle_client_message(&spectator, ClientMessage::LeaveSpectator)
+        .await;
+    let left = timeout(Duration::from_secs(1), spectator_receiver.recv())
+        .await
+        .expect("spectator leave reply arrives")
+        .expect("spectator reply channel remains open");
+    assert!(
+        matches!(left.as_ref(), ServerMessage::SpectatorLeft { .. }),
+        "expected SpectatorLeft, got {left:?}"
+    );
+
+    assert_eq!(
+        server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+        updates_before + 1,
+        "accepted LeaveSpectator refreshes last_seen"
+    );
+    assert!(
+        !server
+            .connection_manager
+            .collect_expired_clients(StdDuration::from_millis(5))
+            .contains(&spectator),
+        "accepted LeaveSpectator refreshes client activity"
+    );
+    let room_activity_after = server
+        .database
+        .get_room_by_id(&room_id)
+        .await
+        .expect("room lookup")
+        .expect("room exists")
+        .last_activity;
+    assert!(
+        room_activity_after > room_activity_before,
+        "accepted LeaveSpectator refreshes the departed room's activity"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn accepted_authority_and_start_game_refresh_client_and_room_liveness() {
+    for (index, case) in ["authority-request", "start-game"].into_iter().enumerate() {
+        let server = create_test_server_with_config(liveness_server_config()).await;
+        let code = format!("AUTH{index:02}");
+        let port = 45_082 + u16::try_from(index).unwrap();
+        let (player, mut receiver, room_id) = if case == "authority-request" {
+            register_room_liveness_client(&server, port, case, &code).await
+        } else {
+            let (player, mut receiver, room_id) =
+                register_and_join_liveness_client(&server, port, case, &code, "Host").await;
+            server
+                .handle_client_message(&player, ClientMessage::PlayerReady)
+                .await;
+            let ready = timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .expect("ready reply arrives")
+                .expect("ready reply channel remains open");
+            assert!(
+                matches!(ready.as_ref(), ServerMessage::LobbyStateChanged { .. }),
+                "{case}: expected LobbyStateChanged, got {ready:?}"
+            );
+            drain_liveness_messages(&mut receiver);
+            (player, receiver, room_id)
+        };
+        let database = server
+            .database
+            .as_any()
+            .downcast_ref::<InMemoryDatabase>()
+            .expect("test server uses in-memory storage");
+        database
+            .backdate_room_activity_for_test(&room_id, jiff::SignedDuration::from_mins(5))
+            .await;
+        let room_activity_before = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        advance(Duration::from_millis(25)).await;
+        assert!(
+            server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5))
+                .contains(&player),
+            "{case}: client should be stale before the accepted frame"
+        );
+        let updates_before = server.metrics.heartbeat_updates.load(Ordering::Relaxed);
+
+        let message = if case == "authority-request" {
+            ClientMessage::AuthorityRequest {
+                become_authority: false,
+            }
+        } else {
+            ClientMessage::StartGame
+        };
+        server.handle_client_message(&player, message).await;
+        let response = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("accepted frame reply arrives")
+            .expect("reply channel remains open");
+        if case == "authority-request" {
+            assert!(
+                matches!(
+                    response.as_ref(),
+                    ServerMessage::AuthorityResponse { granted: true, .. }
+                ),
+                "{case}: expected granted AuthorityResponse, got {response:?}"
+            );
+        } else {
+            assert!(
+                matches!(response.as_ref(), ServerMessage::GameStarting { .. }),
+                "{case}: expected GameStarting, got {response:?}"
+            );
+        }
+        assert_eq!(
+            server.metrics.heartbeat_updates.load(Ordering::Relaxed),
+            updates_before + 1,
+            "{case}: accepted frame refreshes last_seen"
+        );
+        assert!(
+            !server
+                .connection_manager
+                .collect_expired_clients(StdDuration::from_millis(5))
+                .contains(&player),
+            "{case}: accepted frame refreshes client activity"
+        );
+        let room_activity_after = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .expect("room lookup")
+            .expect("room exists")
+            .last_activity;
+        assert!(
+            room_activity_after > room_activity_before,
+            "{case}: accepted frame refreshes room activity"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
 async fn accepted_join_refreshes_before_peer_publication_waits() {
     let server = create_test_server_with_config(liveness_server_config()).await;
     let (peer_sender, mut peer_receiver) = mpsc::channel(4);
