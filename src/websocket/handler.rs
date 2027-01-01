@@ -232,7 +232,7 @@ async fn websocket_handler_with_default(
     Extension(origin_policy): Extension<OriginPolicy>,
     default_protocol_version: u16,
 ) -> Response {
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id = uuid::Uuid::new_v4();
     let probe_attempt_id = probe_attempt_id(&headers).map(str::to_owned);
     let probe_attempt_id_ref = probe_attempt_id.as_deref();
     server.metrics().increment_websocket_upgrade_attempts();
@@ -241,7 +241,7 @@ async fn websocket_handler_with_default(
         return finish_upgrade_response(
             &server,
             addr,
-            &request_id,
+            request_id,
             probe_attempt_id_ref,
             UpgradeOutcome::RejectedOrigin,
             (StatusCode::FORBIDDEN, "WebSocket Origin is not allowed").into_response(),
@@ -252,7 +252,7 @@ async fn websocket_handler_with_default(
         finish_upgrade_response(
             &server,
             addr,
-            &request_id,
+            request_id,
             probe_attempt_id_ref,
             UpgradeOutcome::RejectedDraining,
             (StatusCode::SERVICE_UNAVAILABLE, "server is draining").into_response(),
@@ -268,7 +268,7 @@ async fn websocket_handler_with_default(
         return finish_upgrade_response(
             &server,
             addr,
-            &request_id,
+            request_id,
             probe_attempt_id_ref,
             UpgradeOutcome::RejectedTokenBindingOffer,
             (
@@ -301,7 +301,7 @@ async fn websocket_handler_with_default(
             return finish_upgrade_response(
                 &server,
                 addr,
-                &request_id,
+                request_id,
                 probe_attempt_id_ref,
                 outcome,
                 response,
@@ -336,9 +336,9 @@ async fn websocket_handler_with_default(
         return reject_draining();
     };
     let failure_server = Arc::clone(&server);
-    let failure_request_id = request_id.clone();
+    let failure_request_id = request_id;
     let failure_probe_attempt_id = probe_attempt_id.clone();
-    let socket_request_id = request_id.clone();
+    let socket_request_id = super::connection::SocketRequestId::from(request_id);
     let response = upgrade
         .on_failed_upgrade(move |error| {
             // The 101 + correlation headers were already sent, but the socket
@@ -373,7 +373,7 @@ async fn websocket_handler_with_default(
     finish_upgrade_response(
         &server,
         addr,
-        &request_id,
+        request_id,
         probe_attempt_id.as_deref(),
         UpgradeOutcome::Accepted,
         response,
@@ -396,7 +396,7 @@ fn negotiation_outcome_for(status: StatusCode) -> UpgradeOutcome {
 fn finish_upgrade_response(
     server: &EnhancedGameServer,
     addr: SocketAddr,
-    request_id: &str,
+    request_id: impl std::fmt::Display,
     probe_attempt_id: Option<&str>,
     outcome: UpgradeOutcome,
     mut response: Response,
@@ -405,7 +405,8 @@ fn finish_upgrade_response(
         .metrics()
         .record_websocket_upgrade_outcome(outcome.metric());
 
-    if let Ok(request_id) = HeaderValue::from_str(request_id) {
+    let request_id = request_id.to_string();
+    if let Ok(request_id) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(
             HeaderName::from_static(WEBSOCKET_REQUEST_ID_HEADER),
             request_id,
@@ -437,7 +438,7 @@ fn finish_upgrade_response(
         server.upgrade_rejection_log().record(
             addr.ip(),
             outcome.header_value(),
-            request_id,
+            &request_id,
             probe_attempt_id,
             response.status().as_u16(),
         );

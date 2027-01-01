@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Idle connections use about 411 bytes less heap in the 64-connection footprint test because rare outbound queue state allocates lazily (#636).
 - Idle connections use about 292 bytes less heap in the 64-connection footprint test because room, credential, and connection state are stored compactly (#636).
 - Idle connections use about 324 bytes less heap in the 64-connection footprint test because app context, lifecycle, and connection-map state are compact (#636).
+- Idle connections use about 227 bytes less heap in the 64-connection footprint test because request, credential, timeout, and lifecycle state are stored compactly (#636).
 - The published crate excludes test-only connection manager helpers, which reduces the download size (#2000).
 
 ### Fixed

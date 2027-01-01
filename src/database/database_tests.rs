@@ -3658,3 +3658,318 @@ impl InMemoryDatabase {
             .insert(*room_id, RoomLiveness::Live(tokio::time::Instant::now()));
     }
 }
+
+impl InMemoryDatabase {
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn fail_get_room_players_for_test(&self, fail: bool) {
+        self.fail_get_room_players
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn fail_get_room_by_id_for_test(&self, fail: bool) {
+        self.fail_get_room_by_id
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn fail_get_application_room_count_for_test(&self, fail: bool) {
+        self.fail_get_application_room_count
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn fail_clear_room_application_id_for_test(&self, fail: bool) {
+        self.fail_clear_room_application_id
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn fail_set_room_application_id_for_test(&self, fail: bool) {
+        self.fail_set_room_application_id
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn pause_next_get_application_room_count_for_test(&self) {
+        self.get_application_room_count_calls
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.pause_get_application_room_count
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) async fn wait_for_paused_get_application_room_count_for_test(&self) {
+        self.get_application_room_count_reached.notified().await;
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn release_paused_get_application_room_count_for_test(&self) {
+        self.release_get_application_room_count.notify_one();
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn get_application_room_count_calls_for_test(&self) -> u32 {
+        self.get_application_room_count_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_get_total_room_count_for_test(&self) {
+        self.pause_get_total_room_count
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_paused_get_total_room_count_for_test(&self) {
+        self.get_total_room_count_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_paused_get_total_room_count_for_test(&self) {
+        self.release_get_total_room_count.notify_one();
+    }
+
+    /// Rotation-stall determinism gate: used only by repository-only test
+    /// modules (`moderation_tests`), so it is gated out of packaged builds
+    /// together with them.
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_update_room_code_for_test(&self) {
+        self.pause_update_room_code
+            .store(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_after_update_room_code_commit_for_test(&self) {
+        self.pause_update_room_code
+            .store(2, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_paused_update_room_code_for_test(&self) {
+        self.update_room_code_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_paused_update_room_code_for_test(&self) {
+        self.release_update_room_code.notify_one();
+    }
+
+    /// Count narrow host snapshots separately from full selection snapshots.
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn session_host_snapshot_reads_for_test(&self) -> u32 {
+        self.session_host_snapshot_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Observe requests that copy Direct metadata, including unused projections.
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn session_direct_projection_reads_for_test(&self) -> u32 {
+        self.session_direct_projection_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn reset_get_room_by_id_calls_for_test(&self) {
+        self.get_room_by_id_calls
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn get_room_by_id_calls_for_test(&self) -> u32 {
+        self.get_room_by_id_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_get_room_by_id_for_test(&self) {
+        self.pause_get_room_by_id
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_add_player_for_test(&self) {
+        self.pause_add_player_to_room
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_get_room_players_for_test(&self) {
+        // The arming is process-global: the next `get_room_players` call
+        // from ANY task consumes it. Deterministic use requires a test with
+        // no concurrent `get_room_players` callers (joins, ready toggles,
+        // and finalize paths read membership through the room coordinator).
+        self.pause_get_room_players
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_paused_get_room_players_for_test(&self) {
+        self.get_room_players_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_paused_get_room_players_for_test(&self) {
+        self.release_get_room_players.notify_one();
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_paused_add_player_for_test(&self) {
+        self.add_player_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_paused_add_player_for_test(&self) {
+        self.release_add_player.notify_one();
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) async fn wait_for_paused_get_room_by_id_for_test(&self) {
+        self.get_room_by_id_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_paused_get_room_by_id_for_test(&self) {
+        self.release_get_room_by_id.notify_one();
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn fail_remove_player_from_room_for_test(&self, fail: bool) {
+        self.fail_remove_player_from_room
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_removed_player_for_test(&self) {
+        self.pause_removed_player
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_removed_player_for_test(&self) {
+        self.removed_player_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_removed_player_for_test(&self) {
+        self.release_removed_player.notify_one();
+    }
+
+    /// Arms the one-shot "delete the room at the next membership write"
+    /// injection (see the `delete_room_during_add_once` field doc).
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn delete_room_during_next_add_for_test(&self) {
+        self.delete_room_during_add_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn fail_update_player_name_for_test(&self, fail: bool) {
+        self.fail_update_player_name
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn miss_next_update_player_name_for_test(&self) {
+        self.miss_update_player_name_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn fail_next_set_room_max_spectators_for_test(&self) {
+        self.fail_set_room_max_spectators_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn panic_next_set_room_max_spectators_for_test(&self) {
+        self.panic_set_room_max_spectators_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn panic_next_update_player_name_for_test(&self) {
+        self.panic_update_player_name_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn panic_after_next_pending_insert_for_test(&self) {
+        self.panic_after_pending_insert_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn fail_next_delete_room_for_test(&self) {
+        self.fail_delete_room_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Arms the one-shot storage-failure injection for the next
+    /// `add_player_to_room` call (see the `fail_add_player_to_room_once`
+    /// field doc).
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn fail_next_add_player_to_room_for_test(&self) {
+        self.fail_add_player_to_room_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Arms the one-shot storage-failure injection for the next
+    /// `request_room_authority` call (see the `fail_request_room_authority_once`
+    /// field doc).
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn fail_next_request_room_authority_for_test(&self) {
+        self.fail_request_room_authority_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_publish_room_for_test(&self) {
+        self.pause_publish_room_once
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_paused_publish_room_for_test(&self) {
+        self.publish_room_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_paused_publish_room_for_test(&self) {
+        self.release_publish_room.notify_one();
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn pause_next_update_player_connection_info_for_test(&self) {
+        self.pause_update_player_connection_info_once
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) async fn wait_for_update_player_connection_info_for_test(&self) {
+        self.update_player_connection_info_reached.notified().await;
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn release_update_player_connection_info_for_test(&self) {
+        self.release_update_player_connection_info.notify_one();
+    }
+
+    #[cfg(test)]
+    #[cfg(signal_fish_repository_tests)]
+    pub(crate) fn fail_remove_spectator_from_room_for_test(&self, fail: bool) {
+        self.fail_remove_spectator_from_room
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+}

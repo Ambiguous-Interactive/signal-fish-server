@@ -3515,6 +3515,12 @@ async fn protocol_is_preserved_across_reconnect() {
 }
 
 #[test]
+fn idle_lifecycle_keeps_transport_report_lock_lazy() {
+    let lifecycle = ClientLifecycle::for_test(PlayerId::from_u128(1));
+    assert!(lifecycle.transport_reports.get().is_none());
+}
+
+#[test]
 fn connection_state_uses_compact_codec_storage() {
     assert!(
         std::mem::size_of::<super::ConnectionCodecs>() <= 32,

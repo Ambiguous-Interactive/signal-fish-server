@@ -1583,6 +1583,33 @@ to the repository-only test module, so the clean published archive is 748,782
 bytes under the 749,000-byte ceiling. No wire, API, or observable behavior
 changed. This is a local heap result, not a new t4g.micro capacity sweep.
 
+The sixth finite #636 obligation compacted the remaining near-idle connection
+state. The receive task stores the request UUID instead of a formatted string,
+derives its configuration timeouts on demand, reads the lifecycle player id
+directly, and records only an armed flag for its inbound timer, so its task cell
+fell from 768 to 640 bytes. Pre-issued reconnect credentials store a UUID
+instead of a token string (64 bytes, down from 72), and the transport-report
+mutex allocates only when first used (`ClientLifecycle` fell from 128 to 104
+bytes). Database
+test-only hooks moved to the repository-only test module, so the clean archive
+is 747,962 bytes under the 749,000-byte ceiling. No wire, API, or observable
+behavior changed.
+
+The tracked plain-TCP test ran five fresh runs per arm on Linux aarch64, Rust
+1.94.0, with the system allocator:
+
+| Arm | Runs (bytes per connection) | Median |
+| --- | --- | ---: |
+| Base `2a7ea69f` | 8,939; 8,927; 8,947; 8,943; 8,950 | 8,943 |
+| Candidate | 8,712; 8,718; 8,708; 8,716; 8,721 | 8,716 |
+
+The median fell by 227 bytes per connection (2.54%), and every candidate run
+is below every base run. All four `--all-features` footprint tests passed:
+plain 8,918, core runtime 8,628, close guard 8,484, and TLS
+12,481; 12,494; 12,493 bytes per connection. The plain-TCP ceiling fell from
+9,728 to 9,216 bytes on Linux and Windows and from 10,752 to 10,496 bytes on
+macOS. This is a local heap result, not a new t4g.micro capacity sweep.
+
 The same test also guards idle TLS connections when the `tls` feature is
 enabled. The TLS trial opens 16 warmup connections (8 two-player rooms) and 64
 measured connections (32 two-player rooms) through the production TLS

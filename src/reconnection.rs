@@ -406,7 +406,7 @@ impl ReconnectionRecord {
 
 #[derive(Debug, Clone)]
 struct PreIssuedCredential {
-    token: String,
+    token: Uuid,
     room_id: RoomId,
     created_at: Timestamp,
     identity: Option<Arc<str>>,
@@ -680,18 +680,15 @@ impl ReconnectionManager {
         room_id: RoomId,
         identity: Option<Arc<str>>,
     ) -> String {
-        let token = ReconnectionToken::new_with_unsigned_window(
-            player_id,
-            room_id,
-            self.reconnection_window,
-        );
-        let token_string = token.token.clone();
+        let token = Uuid::new_v4();
+        let token_string = token.to_string();
+        let created_at = Timestamp::now();
         self.pre_issued.write().await.insert(
             player_id,
             Box::new(PreIssuedCredential {
-                token: token.token,
-                room_id: token.room_id,
-                created_at: token.created_at,
+                token,
+                room_id,
+                created_at,
                 identity,
             }),
         );
@@ -982,7 +979,7 @@ impl ReconnectionManager {
                     } = *pre_issued;
                     (
                         ReconnectionToken {
-                            token,
+                            token: token.to_string(),
                             player_id,
                             room_id,
                             created_at,
