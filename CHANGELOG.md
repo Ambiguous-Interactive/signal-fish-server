@@ -369,7 +369,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Add attributed opaque relay probes for v2 and mixed v2/v3 reference-client runs (#678).
 - Add browser reference-client MessagePack relay support for protocol v2 and v3 (#678).
 - Find a published live room by application, game, and room code beyond the session-list limit (#992).
-- Report peer/channel state at P2P/gameplay timeouts and before failed links retire with bounded browser history, SDP, ICE, DTLS, admission, and SCTP details (#853, #889, #1019).
+- Report peer/channel state at P2P and incomplete gameplay exchange timeouts and before failed links retire, with browser history, SDP/ICE/DTLS and SCTP errors (#853, #889, #1019).
 
 ### Changed
 
@@ -384,7 +384,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reduce room-event copies when no player needs reconnect replay (#636, #1277).
 - **Breaking:** Native reference clients must set `channel_profile` and handle binary channel events, receive-rejection `failure`, channel closes, and generation fields.
 - Bound active-session response storage and reduce room percentile query memory and dashboard-history sizing work (#636).
-- Reduce capacity-run send, receipt, analysis, replay, churn-index, and retained stream, recipient, identity, latency, and record storage (#636, #775).
+- Reduce capacity-run send, receipt, analysis, replay, churn-index, and retained stream, recipient, sender-identity, sparse-latency, and unused record storage (#636, #775).
 - Add clock anchors to capacity generator lag reports (#1009).
 - Add native SCTP, transport, and actual channel settings to gameplay diagnostics, with bounded waits and explicit partial results on busy links (#1240, #1244, #1287).
 - Reduce native gameplay send allocations by reserving the required fragment count (#636).
