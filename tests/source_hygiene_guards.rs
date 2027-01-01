@@ -453,7 +453,7 @@ const LIVENESS_REFRESH_CALLS: &[&str] = &[
 #[rustfmt::skip]
 const PINNED_LIVENESS_REFRESH_SITES: &[(&str, &str, &str, &str, usize)] = &[
     ("src/server.rs", "record_client_activity", "s0/e1", "record_ping", 1),
-    ("src/server/authority.rs", "handle_authority_request_from_lifecycle", "s12/s3/arm1/s1/if-else/if-then/s0/e2", "refresh_while_open", 1),
+    ("src/server/authority.rs", "handle_authority_request_from_lifecycle", "s12/s2/arm1/s1/if-else/if-then/s0/e2", "refresh_while_open", 1),
     ("src/server/game_data.rs", "handle_game_data_binary_with_lifecycle", "s8/if-else/s0/e8", "refresh_client_activity", 1),
     ("src/server/game_data.rs", "handle_game_data_binary_with_lifecycle", "s8/if-then/s4/e8", "refresh_client_activity", 1),
     ("src/server/game_data.rs", "handle_game_data_from_lifecycle", "s11/if-else/s0/e8", "refresh_client_activity", 1),

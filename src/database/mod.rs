@@ -1670,11 +1670,11 @@ pub struct InMemoryDatabase {
     add_player_reached: tokio::sync::Notify,
     #[cfg(all(test, signal_fish_repository_tests))]
     release_add_player: tokio::sync::Notify,
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     pause_authority_request_after_commit: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     authority_request_commit_reached: tokio::sync::Notify,
-    #[cfg(test)]
+    #[cfg(all(test, signal_fish_repository_tests))]
     release_authority_request_commit: tokio::sync::Notify,
     #[cfg(test)]
     get_room_players_calls: std::sync::atomic::AtomicU32,
@@ -2006,11 +2006,11 @@ impl InMemoryDatabase {
             add_player_reached: tokio::sync::Notify::new(),
             #[cfg(all(test, signal_fish_repository_tests))]
             release_add_player: tokio::sync::Notify::new(),
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             pause_authority_request_after_commit: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             authority_request_commit_reached: tokio::sync::Notify::new(),
-            #[cfg(test)]
+            #[cfg(all(test, signal_fish_repository_tests))]
             release_authority_request_commit: tokio::sync::Notify::new(),
             #[cfg(test)]
             get_room_players_calls: std::sync::atomic::AtomicU32::new(0),
@@ -2362,80 +2362,6 @@ impl InMemoryDatabase {
     pub(crate) fn fail_remove_spectator_from_room_for_test(&self, fail: bool) {
         self.fail_remove_spectator_from_room
             .store(fail, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn pause_authority_request_after_commit_for_test(&self) {
-        self.pause_authority_request_after_commit
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) async fn wait_for_authority_request_commit_for_test(&self) {
-        self.authority_request_commit_reached.notified().await;
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) fn release_authority_request_commit_for_test(&self) {
-        self.pause_authority_request_after_commit
-            .store(false, std::sync::atomic::Ordering::Release);
-        self.release_authority_request_commit.notify_one();
-    }
-
-    #[cfg(test)]
-    async fn pause_after_authority_request_commit_for_test(&self) {
-        if self
-            .pause_authority_request_after_commit
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            self.authority_request_commit_reached.notify_one();
-            self.release_authority_request_commit.notified().await;
-        }
-    }
-
-    #[cfg(test)]
-    #[cfg(signal_fish_repository_tests)]
-    pub(crate) fn get_room_players_calls_for_test(&self) -> u32 {
-        self.get_room_players_calls
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) async fn backdate_room_activity_for_test(
-        &self,
-        room_id: &RoomId,
-        age: jiff::SignedDuration,
-    ) {
-        let mut rooms = self.rooms.write().await;
-        let room = rooms.get_mut(room_id).expect("room exists");
-        room.last_activity = jiff::Timestamp::now() - age;
-        // Emulate GENUINE inactivity: both the wall-clock observability record
-        // and the monotonic GC stamp move together, exactly as they would if no
-        // activity had occurred for `age`. The emulated idle duration is stored
-        // directly rather than subtracted from the clock, which would panic on
-        // hosts whose monotonic epoch is younger than `age` (fresh CI virtual
-        // machines).
-        self.room_liveness_monotonic.write().await.insert(
-            *room_id,
-            RoomLiveness::AgedFor(
-                std::time::Duration::try_from(age).expect("test ages are positive"),
-            ),
-        );
-    }
-
-    /// Move only the monotonic GC liveness stamp forward to "now", leaving the
-    /// wall-clock `last_activity` untouched.
-    ///
-    /// Test-only emulation of a wall-clock step: production activity keeps both
-    /// stamps in lockstep, so this one-sided refresh reproduces the exact state
-    /// in which an NTP correction or host resume has made every wall timestamp
-    /// look stale while members are monotonic-fresh.
-    #[cfg(all(test, signal_fish_repository_tests))]
-    pub(crate) async fn refresh_room_monotonic_liveness_for_test(&self, room_id: &RoomId) {
-        self.room_liveness_monotonic
-            .write()
-            .await
-            .insert(*room_id, RoomLiveness::Live(tokio::time::Instant::now()));
     }
 }
 
@@ -3410,7 +3336,7 @@ impl GameDatabase for InMemoryDatabase {
         if changed == Some(true) {
             liveness.insert(*room_id, RoomLiveness::Live(tokio::time::Instant::now()));
         }
-        #[cfg(test)]
+        #[cfg(all(test, signal_fish_repository_tests))]
         {
             drop(liveness);
             drop(rooms);
@@ -3460,7 +3386,7 @@ impl GameDatabase for InMemoryDatabase {
 
                 drop(liveness);
                 drop(rooms);
-                #[cfg(test)]
+                #[cfg(all(test, signal_fish_repository_tests))]
                 self.pause_after_authority_request_commit_for_test().await;
                 Ok(AuthorityOutcome::Granted)
             } else {
@@ -3478,7 +3404,7 @@ impl GameDatabase for InMemoryDatabase {
 
                 drop(liveness);
                 drop(rooms);
-                #[cfg(test)]
+                #[cfg(all(test, signal_fish_repository_tests))]
                 self.pause_after_authority_request_commit_for_test().await;
                 Ok(AuthorityOutcome::Granted)
             }

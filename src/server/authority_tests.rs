@@ -375,3 +375,289 @@ async fn check_authority_admission(become_authority: bool, action: AuthorityAdmi
         );
     }
 }
+
+async fn authority_refusal_test_server(
+    roomless: bool,
+) -> (
+    Arc<EnhancedGameServer>,
+    Arc<InMemoryMessageCoordinator>,
+    crate::protocol::PlayerId,
+    mpsc::Receiver<Arc<ServerMessage>>,
+    Arc<crate::server::ClientLifecycle>,
+) {
+    let coordinator = Arc::new(InMemoryMessageCoordinator::new());
+    let database = Arc::new(InMemoryDatabase::new());
+    let server = super::room_service_tests::create_test_server_with_message_coordinator_and_lock(
+        ServerConfig::default(),
+        coordinator.clone(),
+        Arc::new(InMemoryDistributedLock::new()),
+        database,
+    )
+    .await;
+    let (source, mut replies, _close_listener) =
+        register_client_with_close_listener(&server, "127.0.0.1:48280".parse().unwrap()).await;
+    let lifecycle = server.client_lifecycle(&source).expect("source lifecycle");
+    // Let the registration handoff release the admission lifecycle guard.
+    drop(lifecycle.lock().await);
+    if !roomless {
+        server
+            .handle_join_room(
+                &source,
+                "authority-refusal-close".into(),
+                Some("AUTH06".into()),
+                "Source".into(),
+                Some(2),
+                Some(false),
+                None,
+                None,
+                None,
+            )
+            .await;
+        let joined = timeout(Duration::from_secs(1), replies.recv())
+            .await
+            .expect("join reply arrives")
+            .expect("channel open");
+        assert!(
+            matches!(joined.as_ref(), ServerMessage::RoomJoined(_)),
+            "{joined:?}"
+        );
+        drain_receiver(&mut replies);
+    }
+    (server, coordinator, source, replies, lifecycle)
+}
+
+/// #826: A roomless or denied authority refusal must release the source
+/// lifecycle on close while its reply waits for queue capacity.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn authority_refusal_releases_closing_socket_while_reply_queue_is_full() {
+    for roomless in [true, false] {
+        let (server, coordinator, source, mut replies, lifecycle) =
+            authority_refusal_test_server(roomless).await;
+        for _ in 0..replies.max_capacity() {
+            coordinator
+                .send_to_player(&source, Arc::new(ServerMessage::Pong))
+                .await
+                .expect("fill reply queue");
+        }
+        let backpressure = &coordinator.metrics.websocket_backpressure_events;
+        let before = backpressure.load(std::sync::atomic::Ordering::Acquire);
+        let mut dispatch = Box::pin(server.handle_client_message_from_lifecycle(
+            &source,
+            ClientMessage::AuthorityRequest {
+                become_authority: true,
+            },
+            Arc::clone(&lifecycle),
+        ));
+        assert!(futures_util::poll!(dispatch.as_mut()).is_pending());
+        timeout(Duration::from_secs(1), async {
+            while backpressure.load(std::sync::atomic::Ordering::Acquire) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("authority refusal must reach the full reply queue");
+
+        let mut teardown = Box::pin(lifecycle.lock());
+        assert!(futures_util::poll!(teardown.as_mut()).is_pending());
+        assert!(server
+            .connection_manager
+            .request_close_for(&source, CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), dispatch)
+            .await
+            .expect("close must release authority dispatch before the reply can proceed");
+        drop(
+            timeout(Duration::from_millis(10), teardown)
+                .await
+                .expect("close must release the lifecycle before the reply can proceed"),
+        );
+        let mut received = drain_receiver(&mut replies);
+        tokio::task::yield_now().await;
+        received.extend(drain_receiver(&mut replies));
+        assert!(
+            !received
+                .iter()
+                .any(|message| matches!(message.as_ref(), ServerMessage::AuthorityResponse { .. })),
+            "a closed source must receive no stale authority refusal"
+        );
+        replies.close();
+    }
+}
+
+/// #826: A roomless authority refusal must release the source lifecycle on
+/// close while its reply waits for the routing map.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn authority_refusal_releases_closing_socket_while_routes_are_held() {
+    let (server, coordinator, source, mut replies, lifecycle) =
+        authority_refusal_test_server(true).await;
+    let routes = coordinator.local_clients.write().await;
+    let mut dispatch = Box::pin(server.handle_client_message_from_lifecycle(
+        &source,
+        ClientMessage::AuthorityRequest {
+            become_authority: true,
+        },
+        Arc::clone(&lifecycle),
+    ));
+    assert!(futures_util::poll!(dispatch.as_mut()).is_pending());
+    // The fixed path announces its route wait; a raw route wait times out.
+    let _ = timeout(
+        Duration::from_millis(50),
+        coordinator.socket_reply_route_wait.notified(),
+    )
+    .await;
+    let mut teardown = Box::pin(lifecycle.lock());
+    assert!(futures_util::poll!(teardown.as_mut()).is_pending());
+    assert!(server
+        .connection_manager
+        .request_close_for(&source, CloseReason::ActivityTimeout));
+    timeout(Duration::from_millis(10), dispatch)
+        .await
+        .expect("close must release authority dispatch while routing is held");
+    drop(
+        timeout(Duration::from_millis(10), teardown)
+            .await
+            .expect("close must release the lifecycle while routing is held"),
+    );
+    drop(routes);
+    tokio::task::yield_now().await;
+    let mut received = drain_receiver(&mut replies);
+    tokio::task::yield_now().await;
+    received.extend(drain_receiver(&mut replies));
+    assert!(
+        !received
+            .iter()
+            .any(|message| matches!(message.as_ref(), ServerMessage::AuthorityResponse { .. })),
+        "a closed source must receive no stale authority refusal"
+    );
+    replies.close();
+}
+
+/// #826: A granted authority change must not wait on the closed source's full
+/// reply queue while peers still receive the role change.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn granted_authority_change_skips_closed_source_after_commit() {
+    use crate::database::GameDatabase;
+
+    let coordinator = Arc::new(InMemoryMessageCoordinator::new());
+    let database_store = Arc::new(InMemoryDatabase::new());
+    let database: Arc<dyn GameDatabase> = database_store.clone();
+    let server = super::room_service_tests::create_test_server_with_message_coordinator_and_lock(
+        ServerConfig::default(),
+        coordinator.clone(),
+        Arc::new(InMemoryDistributedLock::new()),
+        database.clone(),
+    )
+    .await;
+    let (source, mut source_rx, _) =
+        register_client_with_close_listener(&server, "127.0.0.1:48281".parse().unwrap()).await;
+    let (peer, mut peer_rx, _) =
+        register_client_with_close_listener(&server, "127.0.0.1:48282".parse().unwrap()).await;
+    let source_lifecycle = server.client_lifecycle(&source).expect("source lifecycle");
+    drop(source_lifecycle.lock().await);
+    for (player, name) in [(source, "Source"), (peer, "Peer")] {
+        server
+            .handle_join_room(
+                &player,
+                "authority-grant-close".into(),
+                Some("AUTH07".into()),
+                name.into(),
+                Some(4),
+                Some(true),
+                None,
+                None,
+                None,
+            )
+            .await;
+        let receiver = if player == source {
+            &mut source_rx
+        } else {
+            &mut peer_rx
+        };
+        let joined = timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("join reply arrives")
+            .expect("channel open");
+        assert!(matches!(joined.as_ref(), ServerMessage::RoomJoined(_)));
+    }
+    server.handle_authority_request(&source, false).await;
+    drain_receiver(&mut source_rx);
+    drain_receiver(&mut peer_rx);
+
+    database_store.pause_authority_request_after_commit_for_test();
+    let mut dispatch = Box::pin(server.handle_client_message_from_lifecycle(
+        &source,
+        ClientMessage::AuthorityRequest {
+            become_authority: true,
+        },
+        Arc::clone(&source_lifecycle),
+    ));
+    assert!(futures_util::poll!(dispatch.as_mut()).is_pending());
+    timeout(
+        Duration::from_secs(1),
+        database_store.wait_for_authority_request_commit_for_test(),
+    )
+    .await
+    .expect("authority request reaches durable commit");
+    let backpressure = &coordinator.metrics.websocket_backpressure_events;
+    let before = backpressure.load(std::sync::atomic::Ordering::Acquire);
+    for _ in 0..source_rx.max_capacity() {
+        coordinator
+            .send_to_player(&source, Arc::new(ServerMessage::Pong))
+            .await
+            .expect("fill source reply queue");
+    }
+    database_store.release_authority_request_commit_for_test();
+    timeout(Duration::from_secs(1), async {
+        while backpressure.load(std::sync::atomic::Ordering::Acquire) == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("granted response must reach the full source queue");
+    assert!(server
+        .connection_manager
+        .request_close_for(&source, CloseReason::ActivityTimeout));
+    timeout(Duration::from_millis(10), dispatch)
+        .await
+        .expect("close must release granted authority publication");
+    let mut teardown = Box::pin(source_lifecycle.lock());
+    assert!(futures_util::poll!(teardown.as_mut()).is_ready());
+
+    let peer_message = timeout(Duration::from_secs(1), peer_rx.recv())
+        .await
+        .expect("peer receives the role change")
+        .expect("peer channel open");
+    assert!(
+        matches!(
+            peer_message.as_ref(),
+            ServerMessage::AuthorityChanged {
+                authority_player: Some(authority),
+                ..
+            } if *authority == source
+        ),
+        "{peer_message:?}"
+    );
+    let mut source_messages = drain_receiver(&mut source_rx);
+    tokio::task::yield_now().await;
+    source_messages.extend(drain_receiver(&mut source_rx));
+    assert!(
+        !source_messages.iter().any(|message| matches!(
+            message.as_ref(),
+            ServerMessage::AuthorityResponse { .. } | ServerMessage::AuthorityChanged { .. }
+        )),
+        "a closed source must receive no authority result or role change"
+    );
+    assert_eq!(
+        database_store
+            .get_room_by_id(&server.get_client_room(&peer).await.expect("peer room"))
+            .await
+            .expect("read room")
+            .expect("room exists")
+            .authority_player,
+        Some(source)
+    );
+    source_rx.close();
+    peer_rx.close();
+}
