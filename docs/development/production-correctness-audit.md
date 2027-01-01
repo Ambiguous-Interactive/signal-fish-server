@@ -20559,20 +20559,28 @@ same test covers roomless refusal and joined policy denial. The route-held
 control failed on base in Nextest `5a33a221-7f49-4797-89d6-bd44a1d4f1a5` at
 `close must release authority dispatch while routing is held`.
 
-The fix adds one close-aware authority response helper. The roomless and
-failure refusals charge the reply budget only while open, send through
+The fix adds close-aware authority response helpers. The roomless and failure
+refusals charge the reply budget only while open, send through
 `send_to_player_on_socket`, and release the lifecycle on close before dropping
 a parked reply. Socket-dispatched coordinator responses bind the source close
 signal to denial delivery and the granted-result reply, so close cancels a
-route or queue wait and no stale response reaches the closed socket. The open
-socket still receives one ordered `AuthorityResponse`, and committed authority
-changes still publish their replayable `AuthorityChanged` event.
+route or queue wait and no stale response reaches the closed socket. For a
+socket-dispatched grant, the source receives its `AuthorityChanged` through
+the same close-aware path while the replay-recorded broadcast reaches only
+the other members. Close during response or change delivery therefore releases
+teardown, the peer still receives the role change, and an open source still
+receives the ordered response and change. Existing test-only database hooks
+moved to the repository-only database test module to keep the packaged archive
+under its ceiling.
 
-Green on the final head: the new full-queue control covers roomless refusal
-and joined denial; the held-route control covers a roomless refusal. All
-authority, room-coordinator, and message-router tests pass in Nextest
-`9aa50472-55b0-4dc2-9471-712709e3422e` (89 tested). The packaged crate archive
-is 748,966 bytes, under the 749,000-byte ceiling. Local formatting and strict
-all-target all-feature Clippy pass. These are paused-clock and in-memory
-checks, not live-socket or external-client qualification. The wider A01–A22
-ledger and historical failures remain open. #826 stays open.
+Green on the final head: the full-queue control covers roomless refusal and
+joined denial; the held-route control covers a roomless refusal; the
+granted-change control fills the source queue, closes the source while the
+granted response is waiting, and still delivers `AuthorityChanged` to its peer.
+All authority, room-coordinator, and message-router tests pass in Nextest
+`098e09d3-807d-49c9-b098-1c602dc4d2d8` (155 tested), and the denial allocation control passes in Nextest
+`8da6d1d5-6aa4-49ce-8d4b-411beb8f5b65`. The packaged crate archive is 748,785 bytes, under the
+749,000-byte ceiling. Local formatting and strict all-target all-feature Clippy
+pass. These are paused-clock and in-memory checks, not live-socket or
+external-client qualification. The wider A01–A22 ledger and historical failures
+remain open. #826 stays open.
