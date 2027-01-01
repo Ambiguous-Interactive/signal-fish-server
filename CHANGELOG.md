@@ -205,7 +205,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reduce server work for gameplay relays that finish after routing contention (#636).
 - **Breaking:** Add an `OrderingBlocked` outcome to the public relay handoff enums for custom server integrations (#1605).
 - **Breaking:** Require storage adapters to implement `lease_room_readiness` and return `bool` from `transition_room_to_lobby`.
-- **Breaking:** Require custom coordinators to implement `lease_room_routes` for ready toggles and authority transfers, and `lease_room_member_route` for peer metadata writes.
+- **Breaking:** Custom routing coordinators for known routes must override fenced `lease_room_routes` for ready/authority changes and `lease_room_member_route` for metadata writes.
 - Reduce server work when checking reliable delivery deadlines across mixed and lossy gameplay backlogs (#1540).
 - Reduce game-start memory use by copying only the elected Direct host address and required player names (#636).
 - **Breaking:** Add `EngineEvent::PairReady`, `ChannelSendComplete`, and `RemoteCandidateComplete` for pending work; exhaustive matches must handle them (#1510, #1512, #1516).
@@ -293,7 +293,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Preserve router refusal replies and command order when an embedding caller is canceled (#1637).
 - Keep native graceful shutdown registered until its final control replay is handed off (#1145).
 - Preserve relay refusal replies and command order when an embedding caller is canceled (#1635).
-- Preserve Ping replies and control refusals, and keep authority replies, ready changes, and game-start plans in source order after caller cancellation (#1628, #1630, #1633).
+- Preserve Ping replies and control refusals, and keep authority replies, ready changes, and game-start plans ordered after a server caller cancellation (#1628, #1630, #1633).
 - Preserve room-setting results and source order after a server library caller cancels its wait (#1626).
 - Keep live P2P signaling moving while refused room-setting replies wait on a slow requester (#1625).
 - Keep healthy P2P signaling moving while a failed leave waits for its error reply (#1621).
@@ -305,7 +305,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Keep authority transfers and reconnect roles consistent when a peer disconnects (#1602, #1603).
 - Complete admitted player kicks and room-code changes after caller cancellation, and keep kick replies on the original connection (#1598, #1599).
 - Keep a busy player removal from delaying removals in unrelated matches (#1600).
-- Recover exact live P2P departures through cleanup failures and queued leaves, share teardown, and keep closing sockets out of rooms and off restored routes (#1594, #1595, #1596).
+- Recover live P2P departures through cleanup failures and queued leaves; share teardown; keep closing sockets out of new rooms and off restored peer routes (#1594, #1595, #1596).
 - Retry delayed authority notifications after maintenance publication fails (#1592).
 - Preserve P2P reconnect retries and authority updates, complete pending room cleanup after recovery fails, and keep a reserved seat available when reconnection fails (#1590).
 - Keep failed P2P joins retryable and reclaim rooms after initial publication or storage rollback fails (#1591).
@@ -319,7 +319,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Retry P2P host replacement on schedule while unrelated room cleanup waits (#1573).
 - Keep live room operations available when cleanup waits for reconnect state (#1574).
 - Finish native TURN gathering when the initial allocation fails so peer setup can continue to fallback (#1575).
-- Keep live P2P host recovery and reconnects moving during slow cleanup or storage, and reclaim abandoned rooms independently through shutdown drain (#1566, #1567, #1568).
+- Keep live P2P host recovery and reconnects moving during slow room cleanup or storage, and reclaim abandoned rooms independently through shutdown drain (#1566, #1567, #1568).
 - Keep live peer recovery moving when busy rooms delay seat removal, reconnect expiry, or deleted-room teardown, including slow seat removals and room reads (#1561, #1562, #1563).
 - Keep live P2P lobby entry on a stable roster and avoid false lobby events after room removal or game start (#1557, #1558).
 - Keep delayed inbound traffic from refreshing activity for a changed connection (#1559).
@@ -334,7 +334,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Keep blocking native sends within whole-message buffer capacity and allow one oversized message on an empty channel (#1538).
 - Retry failed P2P host replacement during room maintenance without waiting for another player action (#1539).
 - Keep queue metrics waits from blocking connection liveness updates (#1541).
-- Keep queued native P2P gameplay active during established SDP work, retain bounded diagnostics, and resolve rejected-SDP fallback promptly (#1525, #1527, #1531, #1532, #1533).
+- Keep queued native P2P gameplay during established SDP work, retain bounded transport diagnostics, and resolve rejected-SDP fallback promptly (#1525, #1527, #1531, #1532, #1533).
 - Avoid false or stalled browser P2P fallback when channel-open events wait behind output (#1526).
 - Keep established native gameplay available during pending SDP and avoid rebuilding links with queued readiness (#1521, #1522).
 - Send browser P2P offers and answers before ICE, and keep held ICE from blocking unrelated input (#1520).
