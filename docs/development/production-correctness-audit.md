@@ -800,6 +800,31 @@ queue histories. It does not cover TCP delivery, storage failures, all
 schedules, or all A08 membership operations. No new defect is claimed;
 A08 and campaign #826 remain incomplete.
 
+### A01/A04/A22 — Protocol profile field-completeness guard
+
+Existing #2241 owns this bounded structural slice. Base:
+`1ba6791373f0b8de043d735e4d7e1c7b73b3d61e`; Linux ARM64, Rust 1.94.0.
+No runtime defect was reproduced. Profile clearing was copied as direct field
+assignments in `reconnection.rs`, `reconnection_service.rs`, `sending.rs`, and
+`database/mod.rs`, and the reconnect fuzz `PlayerInfoSnapshot` omitted
+`sender_index`, `game_data_codecs`, and `game_data_format`. A new profile field
+could be missed in one copy.
+
+The protocol types now own exhaustive-destructured clearing helpers for the
+connection fields, compact profile, relay stamp fields, v2-only snapshot
+metadata, and legacy connection info. The source-policy guard
+`protocol_profile_fields_clear_only_through_types_helpers` scans production
+`src/` files and rejects direct `field = None` assignments outside
+`src/protocol/types.rs`. On base it reported 17 assignments in four files; the
+refactor replaces them and the guard passes. Full-field clearing controls check
+each helper's exact preserved and cleared fields. The fuzz reconnect snapshot
+now tracks every `PlayerInfo` field and exhaustively destructures both
+`PlayerInfo` and `DisconnectedPlayer` in its reference conversion.
+These are field-list and source-policy controls, not a full state-matrix proof.
+Shared constructors, snapshot capture and rollback, join/repair/replay matrix
+cases, and direct struct-literal rules remain open in #2241 and the wider #826
+ledger.
+
 ## Initial findings
 
 ### F01 — A canceled write does not fence every close path

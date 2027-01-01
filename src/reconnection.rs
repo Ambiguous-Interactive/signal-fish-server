@@ -483,13 +483,8 @@ pub struct MissedEvents {
 /// recipient stay the same.
 fn strip_compact_sender_indexes(message: &mut ServerMessage) {
     // The codec profiles (#2057) go the same way as the sender indexes.
-    let strip_player = |player: &mut crate::protocol::PlayerInfo| {
-        player.sender_index = None;
-        player.game_data_codecs = None;
-        player.game_data_format = None;
-    };
     match message {
-        ServerMessage::PlayerJoined { player } => strip_player(player),
+        ServerMessage::PlayerJoined { player } => player.clear_compact_profile(),
         ServerMessage::PlayerReconnected {
             sender_index,
             player,
@@ -497,11 +492,11 @@ fn strip_compact_sender_indexes(message: &mut ServerMessage) {
         } => {
             *sender_index = None;
             if let Some(player) = player {
-                strip_player(player);
+                player.clear_compact_profile();
             }
         }
         ServerMessage::NewSpectatorJoined { spectator, .. } => {
-            crate::websocket::strip_spectator_codec_profile(spectator);
+            spectator.clear_compact_profile();
         }
         _ => {}
     }
@@ -1051,7 +1046,7 @@ impl ReconnectionManager {
         // publication registers its wire snapshot, which also names the old
         // connection's epoch and codecs.
         if let Some(info) = player_info.as_mut() {
-            info.connection_info = None;
+            info.clear_connection_info();
             info.clear_connection_fields();
         }
 

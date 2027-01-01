@@ -373,7 +373,73 @@ impl PlayerInfo {
         self.game_data_codecs = None;
         self.game_data_format = None;
     }
+
+    /// Clear the compact sender index and codec profile.
+    pub(crate) fn clear_compact_profile(&mut self) {
+        self.sender_index = None;
+        self.game_data_codecs = None;
+        self.game_data_format = None;
+    }
+
+    /// Clear the relay incarnation stamps for a pre-v3 projection.
+    pub(crate) fn clear_relay_stamp_fields(&mut self) {
+        self.epoch = None;
+        self.seq = None;
+    }
+
+    /// Clear metadata carried only by the frozen v2 snapshot.
+    pub(crate) fn clear_v2_only_snapshot_metadata(&mut self) {
+        self.connected_at = None;
+        self.connection_info = None;
+    }
+
+    /// Clear the legacy peer connection metadata only.
+    pub(crate) fn clear_connection_info(&mut self) {
+        self.connection_info = None;
+    }
 }
+
+impl SpectatorInfo {
+    /// Clear the compact sender index and codec profile.
+    pub(crate) fn clear_compact_profile(&mut self) {
+        self.sender_index = None;
+        self.game_data_codecs = None;
+        self.game_data_format = None;
+    }
+
+    /// Clear metadata carried only by the frozen v2 snapshot.
+    pub(crate) fn clear_v2_only_snapshot_metadata(&mut self) {
+        self.connected_at = None;
+    }
+}
+
+// A new field must be classified in the clearing helpers above.
+const _: fn(&PlayerInfo) = |info| {
+    let PlayerInfo {
+        id: _,
+        name: _,
+        is_authority: _,
+        is_ready: _,
+        connected_at: _,
+        connection_info: _,
+        epoch: _,
+        seq: _,
+        sender_index: _,
+        game_data_codecs: _,
+        game_data_format: _,
+        region_id: _,
+    } = info;
+};
+const _: fn(&SpectatorInfo) = |spectator| {
+    let SpectatorInfo {
+        id: _,
+        name: _,
+        connected_at: _,
+        sender_index: _,
+        game_data_codecs: _,
+        game_data_format: _,
+    } = spectator;
+};
 
 /// Information about a spectator watching a room
 #[derive(Debug, Clone, Serialize, Deserialize)]

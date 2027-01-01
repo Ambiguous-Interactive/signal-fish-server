@@ -43,7 +43,7 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
-use syn::{Attribute, Expr, ExprCall, Item, ItemUse, Meta, Token, UseTree};
+use syn::{Attribute, Expr, ExprCall, Item, ItemUse, Member, Meta, Token, UseTree};
 
 // ---------------------------------------------------------------------------
 // Guard 1 — integration tests must not hardcode a ws:// endpoint
@@ -267,6 +267,163 @@ fn room_baseline_payloads_use_shared_snapshot_projection() {
     assert!(
         violations.is_empty(),
         "Room baselines must use the shared projection in `{OWNER_FILE}`:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Protocol profile fields are cleared only by the shared `PlayerInfo` and
+/// `SpectatorInfo` helpers.
+///
+/// The clearing sets are exhaustive-destructured in `src/protocol/types.rs`,
+/// so a new profile field fails to compile until classified. A direct
+/// `field = None` elsewhere would bypass that guard and let a new field stay
+/// in a replayed or stored snapshot.
+const CLEARED_PROFILE_FIELDS: [&str; 7] = [
+    "epoch",
+    "seq",
+    "sender_index",
+    "game_data_codecs",
+    "game_data_format",
+    "connected_at",
+    "connection_info",
+];
+
+struct DirectProfileClearVisitor<'a> {
+    file: &'a str,
+    allow_owner_helpers: bool,
+    impl_name: Option<String>,
+    method_name: Option<String>,
+    violations: Vec<String>,
+}
+
+impl DirectProfileClearVisitor<'_> {
+    fn is_allowed_owner_helper(&self) -> bool {
+        self.allow_owner_helpers
+            && matches!(
+                self.impl_name.as_deref(),
+                Some("PlayerInfo" | "SpectatorInfo")
+            )
+            && matches!(
+                self.method_name.as_deref(),
+                Some(
+                    "clear_connection_fields"
+                        | "clear_compact_profile"
+                        | "clear_relay_stamp_fields"
+                        | "clear_v2_only_snapshot_metadata"
+                        | "clear_connection_info"
+                )
+            )
+    }
+}
+
+impl<'ast> Visit<'ast> for DirectProfileClearVisitor<'_> {
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        let previous_impl = self.impl_name.take();
+        let previous_method = self.method_name.take();
+        self.impl_name = match node.self_ty.as_ref() {
+            syn::Type::Path(path) => path
+                .path
+                .segments
+                .last()
+                .map(|segment| segment.ident.to_string()),
+            _ => None,
+        };
+        syn::visit::visit_item_impl(self, node);
+        self.impl_name = previous_impl;
+        self.method_name = previous_method;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let previous_method = self.method_name.take();
+        self.method_name = Some(node.sig.ident.to_string());
+        syn::visit::visit_impl_item_fn(self, node);
+        self.method_name = previous_method;
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        let previous_impl = self.impl_name.take();
+        let previous_method = self.method_name.take();
+        self.method_name = Some(node.sig.ident.to_string());
+        syn::visit::visit_item_fn(self, node);
+        self.impl_name = previous_impl;
+        self.method_name = previous_method;
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if !self.is_allowed_owner_helper() {
+            if let Some(field) = assignment_field_target(node.left.as_ref()) {
+                if let Member::Named(member) = &field.member {
+                    let name = member.to_string();
+                    if CLEARED_PROFILE_FIELDS.contains(&name.as_str())
+                        && is_none_path(node.right.as_ref())
+                    {
+                        self.violations.push(format!(
+                            "  {}:{}: direct `.{name} = None`",
+                            self.file,
+                            line_for_span(node.left.span())
+                        ));
+                    }
+                }
+            }
+        }
+        syn::visit::visit_expr_assign(self, node);
+    }
+}
+
+fn assignment_field_target(mut expression: &Expr) -> Option<&syn::ExprField> {
+    loop {
+        match expression {
+            Expr::Field(field) => return Some(field),
+            Expr::Paren(paren) => expression = paren.expr.as_ref(),
+            Expr::Group(group) => expression = group.expr.as_ref(),
+            _ => return None,
+        }
+    }
+}
+
+fn is_none_path(expression: &Expr) -> bool {
+    matches!(
+        expression,
+        Expr::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "None")
+    )
+}
+
+#[test]
+fn protocol_profile_fields_clear_only_through_types_helpers() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_files(&root.join("src"), "rs", &mut files);
+
+    const OWNER_FILE: &str = "src/protocol/types.rs";
+    let mut violations = Vec::new();
+
+    for file in &files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_repository_test_module(&relative) {
+            continue;
+        }
+        let source = read_file(file);
+        let parsed = syn::parse_file(&source)
+            .unwrap_or_else(|error| panic!("failed to parse Rust source {relative}: {error}"));
+        let mut visitor = DirectProfileClearVisitor {
+            file: &relative,
+            allow_owner_helpers: relative == OWNER_FILE,
+            impl_name: None,
+            method_name: None,
+            violations: Vec::new(),
+        };
+        visitor.visit_file(&parsed);
+        violations.extend(visitor.violations);
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Clear protocol profile fields only through `PlayerInfo`/`SpectatorInfo` helpers in \
+         `{OWNER_FILE}`:\n{}",
         violations.join("\n")
     );
 }
@@ -1207,5 +1364,66 @@ mod repository_tests {
             direct_decoder_hits("src/example.rs", fixture).is_empty(),
             "test-only modules and comments must not be flagged"
         );
+    }
+
+    #[test]
+    fn profile_field_clear_visitor_handles_multiline_and_ignores_comments() {
+        let fixture = r#"
+// player.epoch = None in a comment is not an assignment.
+fn clear(player: &mut PlayerInfo) {
+    player
+        .epoch
+        = None;
+    player.game_data_format = Some(GameDataEncoding::MessagePack);
+    (player.seq) = Option::None;
+    player.sender_index = Option::<u32>::None;
+}
+"#;
+        let parsed = syn::parse_file(fixture).expect("fixture parses");
+        let mut visitor = DirectProfileClearVisitor {
+            file: "src/example.rs",
+            allow_owner_helpers: false,
+            impl_name: None,
+            method_name: None,
+            violations: Vec::new(),
+        };
+        visitor.visit_file(&parsed);
+        assert_eq!(visitor.violations.len(), 3, "{:?}", visitor.violations);
+        assert!(visitor.violations[0].contains(".epoch = None"));
+        assert!(visitor.violations[1].contains(".seq = None"));
+        assert!(visitor.violations[2].contains(".sender_index = None"));
+    }
+
+    #[test]
+    fn profile_field_clear_visitor_allows_only_owner_helpers_in_types_file() {
+        let fixture = r#"
+impl PlayerInfo {
+    fn clear_connection_fields(&mut self) {
+        self.epoch = None;
+    }
+
+    fn other(&mut self) {
+        self.seq = None;
+    }
+}
+
+impl Other {
+    fn clear_connection_fields(&mut self) {
+        self.sender_index = None;
+    }
+}
+"#;
+        let parsed = syn::parse_file(fixture).expect("fixture parses");
+        let mut visitor = DirectProfileClearVisitor {
+            file: "src/protocol/types.rs",
+            allow_owner_helpers: true,
+            impl_name: None,
+            method_name: None,
+            violations: Vec::new(),
+        };
+        visitor.visit_file(&parsed);
+        assert_eq!(visitor.violations.len(), 2, "{:?}", visitor.violations);
+        assert!(visitor.violations[0].contains(".seq = None"));
+        assert!(visitor.violations[1].contains(".sender_index = None"));
     }
 }

@@ -36,7 +36,8 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use signal_fish_server::metrics::ServerMetrics;
-use signal_fish_server::protocol::{PlayerInfo, ServerMessage};
+use signal_fish_server::protocol::compact::GameDataCodecSet;
+use signal_fish_server::protocol::{GameDataEncoding, PlayerInfo, ServerMessage};
 use signal_fish_server::reconnection::{
     ClaimedReconnection, DisconnectedPlayer, ReconnectionError, ReconnectionManager,
 };
@@ -142,24 +143,41 @@ struct PlayerInfoSnapshot {
     has_connection_info: bool,
     epoch: Option<u32>,
     seq: Option<u64>,
+    sender_index: Option<u32>,
+    game_data_codecs: Option<GameDataCodecSet>,
+    game_data_format: Option<GameDataEncoding>,
     region_id: String,
 }
 
 impl From<&PlayerInfo> for PlayerInfoSnapshot {
     fn from(info: &PlayerInfo) -> Self {
+        let PlayerInfo {
+            id,
+            name,
+            is_authority,
+            is_ready,
+            connected_at,
+            connection_info,
+            epoch,
+            seq,
+            sender_index,
+            game_data_codecs,
+            game_data_format,
+            region_id,
+        } = info;
         Self {
-            id: info.id,
-            name: info.name.clone(),
-            is_authority: info.is_authority,
-            is_ready: info.is_ready,
-            connected_at_micros: info
-                .connected_at
-                .unwrap_or_default()
-                .as_microsecond(),
-            has_connection_info: info.connection_info.is_some(),
-            epoch: info.epoch,
-            seq: info.seq,
-            region_id: info.region_id.clone(),
+            id: *id,
+            name: name.clone(),
+            is_authority: *is_authority,
+            is_ready: *is_ready,
+            connected_at_micros: connected_at.unwrap_or_default().as_microsecond(),
+            has_connection_info: connection_info.is_some(),
+            epoch: *epoch,
+            seq: *seq,
+            sender_index: *sender_index,
+            game_data_codecs: *game_data_codecs,
+            game_data_format: *game_data_format,
+            region_id: region_id.clone(),
         }
     }
 }
@@ -171,20 +189,40 @@ impl PlayerInfoSnapshot {
         snapshot.has_connection_info = false;
         snapshot.epoch = None;
         snapshot.seq = None;
+        snapshot.sender_index = None;
+        snapshot.game_data_codecs = None;
+        snapshot.game_data_format = None;
         snapshot
     }
 }
 
 impl From<&DisconnectedPlayer> for PendingSnapshot {
     fn from(player: &DisconnectedPlayer) -> Self {
+        let DisconnectedPlayer {
+            player_id: _,
+            room_id: _,
+            disconnected_at,
+            token,
+            last_sequence,
+            was_authority,
+            player_info,
+            last_epoch,
+        } = player;
+        let signal_fish_server::reconnection::ReconnectionToken {
+            token: _,
+            player_id: _,
+            room_id: _,
+            created_at,
+            expires_at,
+        } = token;
         Self {
-            disconnected_at_micros: player.disconnected_at.as_microsecond(),
-            token_created_at_micros: player.token.created_at.as_microsecond(),
-            token_expires_at_micros: player.token.expires_at.as_microsecond(),
-            last_sequence: player.last_sequence,
-            last_epoch: player.last_epoch,
-            was_authority: player.was_authority,
-            player_info: player.player_info.as_ref().map(PlayerInfoSnapshot::from),
+            disconnected_at_micros: disconnected_at.as_microsecond(),
+            token_created_at_micros: created_at.as_microsecond(),
+            token_expires_at_micros: expires_at.as_microsecond(),
+            last_sequence: *last_sequence,
+            last_epoch: *last_epoch,
+            was_authority: *was_authority,
+            player_info: player_info.as_ref().map(PlayerInfoSnapshot::from),
         }
     }
 }

@@ -39,9 +39,7 @@ mod upgrade_rejection_log;
 
 #[cfg(all(feature = "core-runtimes", unix))]
 pub(crate) use core_home::{ConnectionHome, CoreRuntimes, RoomHome, RoomRole};
-pub(crate) use sending::{
-    project_reconnect_payload_for_v3, strip_spectator_codec_profile, RelayFrameCache,
-};
+pub(crate) use sending::{project_reconnect_payload_for_v3, RelayFrameCache};
 pub use socket_io::CountingIo;
 pub(crate) use socket_io::{SocketIoSample, ACCEPTED_SOCKET_IO};
 

@@ -265,6 +265,99 @@ fn peer_connection_info_from_players_preserves_member_order() {
     assert!(peers.iter().all(|peer| peer.relay_type == "matchbox"));
 }
 
+fn fully_populated_player() -> PlayerInfo {
+    PlayerInfo {
+        id: PlayerId::from_u128(0x1234),
+        name: "Player".to_string(),
+        is_authority: true,
+        is_ready: true,
+        connected_at: Some(Timestamp::new(1_700_000_000, 123).unwrap()),
+        connection_info: Some(Box::new(ConnectionInfo::Direct {
+            host: "192.0.2.10".to_string(),
+            port: 7_777,
+        })),
+        epoch: Some(3),
+        seq: Some(9),
+        sender_index: Some(5),
+        game_data_codecs: Some(crate::protocol::compact::GameDataCodecSet::all()),
+        game_data_format: Some(GameDataEncoding::MessagePack),
+        region_id: "region-a".to_string(),
+    }
+}
+
+fn fully_populated_spectator() -> SpectatorInfo {
+    SpectatorInfo {
+        id: PlayerId::from_u128(0x5678),
+        name: "Spectator".to_string(),
+        connected_at: Some(Timestamp::new(1_700_000_001, 456).unwrap()),
+        sender_index: Some(7),
+        game_data_codecs: Some(crate::protocol::compact::GameDataCodecSet::all()),
+        game_data_format: Some(GameDataEncoding::MessagePack),
+    }
+}
+
+#[test]
+fn player_profile_helpers_clear_exact_field_sets() {
+    let base = fully_populated_player();
+
+    let mut connection = base.clone();
+    connection.clear_connection_fields();
+    let mut expected = base.clone();
+    expected.epoch = None;
+    expected.seq = None;
+    expected.sender_index = None;
+    expected.game_data_codecs = None;
+    expected.game_data_format = None;
+    assert_eq!(format!("{connection:?}"), format!("{expected:?}"));
+
+    let mut compact = base.clone();
+    compact.clear_compact_profile();
+    let mut expected = base.clone();
+    expected.sender_index = None;
+    expected.game_data_codecs = None;
+    expected.game_data_format = None;
+    assert_eq!(format!("{compact:?}"), format!("{expected:?}"));
+
+    let mut relay_stamp = base.clone();
+    relay_stamp.clear_relay_stamp_fields();
+    let mut expected = base.clone();
+    expected.epoch = None;
+    expected.seq = None;
+    assert_eq!(format!("{relay_stamp:?}"), format!("{expected:?}"));
+
+    let mut snapshot_metadata = base.clone();
+    snapshot_metadata.clear_v2_only_snapshot_metadata();
+    let mut expected = base.clone();
+    expected.connected_at = None;
+    expected.connection_info = None;
+    assert_eq!(format!("{snapshot_metadata:?}"), format!("{expected:?}"));
+
+    let mut connection_info = base.clone();
+    connection_info.clear_connection_info();
+    let mut expected = base;
+    expected.connection_info = None;
+    assert_eq!(format!("{connection_info:?}"), format!("{expected:?}"));
+}
+
+#[test]
+fn spectator_profile_helpers_clear_exact_field_sets() {
+    let base = fully_populated_spectator();
+
+    let mut compact = base.clone();
+    compact.clear_compact_profile();
+    let mut expected = base.clone();
+    expected.sender_index = None;
+    expected.game_data_codecs = None;
+    expected.game_data_format = None;
+    assert_eq!(format!("{compact:?}"), format!("{expected:?}"));
+
+    let mut snapshot_metadata = base;
+    snapshot_metadata.clear_v2_only_snapshot_metadata();
+    let mut expected = fully_populated_spectator();
+    expected.connected_at = None;
+    assert_eq!(format!("{snapshot_metadata:?}"), format!("{expected:?}"));
+}
+
 #[test]
 fn protocol_info_v2_wire_omits_v3_only_fields_and_tolerates_old_payloads() {
     // A payload shaped like the frozen v2 wire (no v3-only keys) must

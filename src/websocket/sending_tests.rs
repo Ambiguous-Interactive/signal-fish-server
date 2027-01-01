@@ -110,7 +110,7 @@ fn spectator_codec_profile_is_found_and_stripped() {
     spectator.sender_index = Some(7);
     spectator.game_data_codecs = Some(crate::protocol::compact::GameDataCodecSet::all());
     spectator.game_data_format = Some(GameDataEncoding::MessagePack);
-    strip_spectator_codec_profile(&mut spectator);
+    spectator.clear_compact_profile();
     assert!(!spectator_has_codec_profile(&spectator));
 }
 
