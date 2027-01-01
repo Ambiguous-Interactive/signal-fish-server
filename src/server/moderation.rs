@@ -16,65 +16,6 @@ use super::{ClientLifecycle, EnhancedGameServer};
 /// (`GENERATED_ROOM_CODE_MAX_ATTEMPTS`).
 const REGENERATED_ROOM_CODE_MAX_ATTEMPTS: u8 = 8;
 
-#[cfg(all(test, signal_fish_repository_tests))]
-static KICK_REFUSAL_PAUSES: std::sync::LazyLock<
-    dashmap::DashMap<PlayerId, Arc<super::message_router::SocketDispatchPause>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-#[cfg(all(test, signal_fish_repository_tests))]
-static TRANSFER_COMMIT_PAUSES: std::sync::LazyLock<
-    dashmap::DashMap<PlayerId, Arc<super::message_router::SocketDispatchPause>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-#[cfg(all(test, signal_fish_repository_tests))]
-static ROOM_SETTING_WRITE_PAUSES: std::sync::LazyLock<
-    dashmap::DashMap<PlayerId, Arc<super::message_router::SocketDispatchPause>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-#[cfg(all(test, signal_fish_repository_tests))]
-pub(super) fn arm_room_setting_write_pause(
-    player_id: PlayerId,
-) -> Arc<super::message_router::SocketDispatchPause> {
-    let pause = Arc::new(super::message_router::SocketDispatchPause {
-        reached: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-    });
-    ROOM_SETTING_WRITE_PAUSES.insert(player_id, Arc::clone(&pause));
-    pause
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-async fn pause_room_setting_write_for_test(player_id: &PlayerId) {
-    if let Some((_, pause)) = ROOM_SETTING_WRITE_PAUSES.remove(player_id) {
-        pause.reached.notify_one();
-        pause.release.notified().await;
-    }
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-pub(super) fn arm_transfer_commit_pause(
-    player_id: PlayerId,
-) -> Arc<super::message_router::SocketDispatchPause> {
-    let pause = Arc::new(super::message_router::SocketDispatchPause {
-        reached: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-    });
-    TRANSFER_COMMIT_PAUSES.insert(player_id, Arc::clone(&pause));
-    pause
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-pub(super) fn arm_kick_refusal_pause(
-    player_id: PlayerId,
-) -> Arc<super::message_router::SocketDispatchPause> {
-    let pause = Arc::new(super::message_router::SocketDispatchPause {
-        reached: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-    });
-    KICK_REFUSAL_PAUSES.insert(player_id, Arc::clone(&pause));
-    pause
-}
-
 /// Validated target context for a seat-targeting moderation operation
 /// (`KickPlayer`, `BanPlayer`).
 struct ModerationTarget {
@@ -88,7 +29,7 @@ struct ModerationTarget {
     /// disconnect/leave processing cannot interleave with the removal it
     /// authorized. Released before the best-effort close request and
     /// terminal result, both of which tolerate a vanished authority.
-    _authority_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
+    authority_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 type ModerationResolution =
@@ -208,19 +149,22 @@ impl EnhancedGameServer {
             room_id,
             target_seated_in_row,
             target_lifecycle_guard,
-            _authority_lifecycle_guard,
+            authority_lifecycle_guard,
         }) = (match resolved {
             Ok(target) => target,
             Err((message, code)) => {
                 drop(moderation_lifecycle_guard);
                 #[cfg(all(test, signal_fish_repository_tests))]
                 if matches!(eviction, PlayerEviction::Kick) {
-                    if let Some((_, pause)) = KICK_REFUSAL_PAUSES.remove(authority_id) {
+                    if let Some((_, pause)) =
+                        super::moderation_tests::KICK_REFUSAL_PAUSES.remove(authority_id)
+                    {
                         pause.reached.notify_one();
                         pause.release.notified().await;
                     }
                 }
-                let Some(_authority_lifecycle_guard) = close.while_open(lifecycle.lock()).await
+                let Some(refusal_guard) =
+                    close.while_open(Arc::clone(&lifecycle).lock_owned()).await
                 else {
                     return;
                 };
@@ -232,8 +176,15 @@ impl EnhancedGameServer {
                 {
                     return;
                 }
-                self.fail_operation(authority_id, operation_id, message, code)
-                    .await;
+                self.fail_operation(
+                    authority_id,
+                    operation_id,
+                    message,
+                    code,
+                    &close,
+                    refusal_guard,
+                )
+                .await;
                 return;
             }
         })
@@ -267,8 +218,15 @@ impl EnhancedGameServer {
                 drop(room_event_guard);
                 drop(target_lifecycle_guard);
                 drop(moderation_lifecycle_guard);
-                self.send_ban_storage_failure(*authority_id, operation_id, &close)
-                    .await;
+                self.fail_operation(
+                    authority_id,
+                    operation_id,
+                    "Failed to ban the player",
+                    ErrorCode::StorageError,
+                    &close,
+                    authority_lifecycle_guard,
+                )
+                .await;
                 return;
             }
             tracing::info!(
@@ -309,13 +267,14 @@ impl EnhancedGameServer {
             }
         };
         let _ = self
-            .message_coordinator
-            .send_to_player(
+            .send_room_setting_reply(
                 authority_id,
-                Arc::new(ServerMessage::RoomOperationResult {
+                &close,
+                ServerMessage::RoomOperationResult {
                     operation_id,
                     result: Box::new(result),
-                }),
+                },
+                authority_lifecycle_guard,
             )
             .await;
     }
@@ -355,44 +314,6 @@ impl EnhancedGameServer {
             PlayerEviction::Ban,
         )
         .await;
-    }
-
-    async fn send_ban_storage_failure(
-        &self,
-        authority_id: PlayerId,
-        operation_id: RoomOperationId,
-        close: &ConnectionCloseSignal,
-    ) {
-        if close
-            .while_open(self.connection_manager.charge_error_reply(&authority_id))
-            .await
-            != Some(true)
-        {
-            return;
-        }
-        let coordinator = Arc::clone(&self.message_coordinator);
-        let socket = close.clone();
-        // Keep normal reply order while the source is open. If it closes,
-        // release the caller's lifecycle but finish any started delivery.
-        let reply = tokio::spawn(async move {
-            if let Err(error) = coordinator
-                .send_to_player_on_socket(
-                    &authority_id,
-                    &socket,
-                    Arc::new(ServerMessage::room_operation_failed(
-                        operation_id,
-                        "Failed to ban the player",
-                        Some(ErrorCode::StorageError),
-                    )),
-                )
-                .await
-            {
-                tracing::warn!(%authority_id, %error, "Ban refusal delivery failed");
-            }
-        });
-        if let Some(Err(error)) = close.while_open(reply).await {
-            tracing::error!(%authority_id, %error, "Ban refusal task failed");
-        }
     }
 
     /// Handle an authority-initiated `UnbanPlayer` room operation (v3 only,
@@ -532,7 +453,7 @@ impl EnhancedGameServer {
         // Order admission against close. An admitted storage write must finish.
         let guard = close.commit_if_open(|| guard)?;
         #[cfg(all(test, signal_fish_repository_tests))]
-        pause_room_setting_write_for_test(authority_id).await;
+        super::moderation_tests::pause_room_setting_write_for_test(authority_id).await;
         let applied = self.database.set_room_ban(&room_id, target_id, false).await;
         drop(guard);
         if let Err(error) = applied {
@@ -704,7 +625,7 @@ impl EnhancedGameServer {
         // Order admission against close. Keep the room gate until storage returns.
         let guard = close.commit_if_open(|| guard)?;
         #[cfg(all(test, signal_fish_repository_tests))]
-        pause_room_setting_write_for_test(authority_id).await;
+        super::moderation_tests::pause_room_setting_write_for_test(authority_id).await;
         let credential = password.map(RoomPasswordCredential::new);
         let applied = self.database.set_room_password(&room_id, credential).await;
         drop(guard);
@@ -732,22 +653,59 @@ impl EnhancedGameServer {
     }
 
     /// Keep source order while open and finish delivery accounting after close.
-    pub(super) async fn send_room_setting_reply(
+    pub(super) async fn send_room_setting_reply<G>(
         &self,
         player_id: &PlayerId,
         close: &ConnectionCloseSignal,
         message: ServerMessage,
-        lifecycle_guard: tokio::sync::MutexGuard<'_, ()>,
+        lifecycle_guard: G,
     ) -> anyhow::Result<()> {
-        let reply =
-            self.message_coordinator
-                .send_to_player_on_socket(player_id, close, Arc::new(message));
-        tokio::pin!(reply);
+        self.send_moderation_replies(player_id, close, std::iter::once(message), lifecycle_guard)
+            .await
+    }
+
+    /// Send ordered moderation replies while the source lifecycle stays held.
+    async fn send_moderation_replies<G, I>(
+        &self,
+        player_id: &PlayerId,
+        close: &ConnectionCloseSignal,
+        messages: I,
+        lifecycle_guard: G,
+    ) -> anyhow::Result<()>
+    where
+        I: IntoIterator<Item = ServerMessage> + Send + 'static,
+        I::IntoIter: Send + 'static,
+    {
+        if close.requested_reason().is_some() {
+            drop(lifecycle_guard);
+            return Ok(());
+        }
+        let coordinator = Arc::clone(&self.message_coordinator);
+        let socket_close = close.clone();
+        let recipient = *player_id;
+        let mut reply = Box::pin(async move {
+            for message in messages {
+                if socket_close.requested_reason().is_some() {
+                    return Ok(());
+                }
+                coordinator
+                    .send_to_player_on_socket(&recipient, &socket_close, Arc::new(message))
+                    .await?;
+            }
+            Ok(())
+        });
         match close.while_open(&mut reply).await {
             Some(result) => result,
             None => {
                 drop(lifecycle_guard);
-                reply.await
+                // Keep any started delivery's accounting running after close,
+                // without holding the source lifecycle or dispatch.
+                tokio::spawn(async move {
+                    if let Err(error) = reply.await {
+                        tracing::error!(%recipient, %error, "Moderation reply delivery failed during close");
+                    }
+                });
+                Ok(())
             }
         }
     }
@@ -842,6 +800,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "Not currently in a room",
                 ErrorCode::NotInRoom,
+                &close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -852,6 +812,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "The authority cannot transfer to itself",
                 ErrorCode::InvalidInput,
+                &close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -884,6 +846,8 @@ impl EnhancedGameServer {
                     operation_id,
                     "Failed to check room membership",
                     ErrorCode::InternalError,
+                    &close,
+                    authority_lifecycle_guard,
                 )
                 .await;
                 return;
@@ -905,6 +869,8 @@ impl EnhancedGameServer {
                     operation_id,
                     "Room no longer exists",
                     ErrorCode::RoomNotFound,
+                    &close,
+                    authority_lifecycle_guard,
                 )
                 .await;
                 return;
@@ -918,6 +884,8 @@ impl EnhancedGameServer {
                     operation_id,
                     "Failed to load room",
                     ErrorCode::StorageError,
+                    &close,
+                    authority_lifecycle_guard,
                 )
                 .await;
                 return;
@@ -931,6 +899,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "Only the room's authority player may transfer the authority role",
                 ErrorCode::NotRoomAuthority,
+                &close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -944,6 +914,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "Transfer target is not a member of this room",
                 ErrorCode::TransferTargetNotFound,
+                &close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -963,8 +935,15 @@ impl EnhancedGameServer {
             if let Some((message, code)) = rejection {
                 drop(routes);
                 drop(transfer_event_guard);
-                self.fail_operation(authority_id, operation_id, message, code)
-                    .await;
+                self.fail_operation(
+                    authority_id,
+                    operation_id,
+                    message,
+                    code,
+                    &close,
+                    authority_lifecycle_guard,
+                )
+                .await;
                 return;
             }
         }
@@ -990,6 +969,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "Transfer target is not a member of this room",
                 ErrorCode::TransferTargetNotFound,
+                &close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -1021,7 +1002,7 @@ impl EnhancedGameServer {
         operation_id: RoomOperationId,
         target_id: PlayerId,
         room_id: RoomId,
-        _authority_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
+        authority_lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
         transfer_event_guard: crate::coordination::RoomEventMutationGuard,
         routes: crate::coordination::RoomRoutesLease,
         source_close: &ConnectionCloseSignal,
@@ -1029,7 +1010,8 @@ impl EnhancedGameServer {
     ) {
         let authority_id = &authority_id;
         #[cfg(all(test, signal_fish_repository_tests))]
-        if let Some((_, pause)) = TRANSFER_COMMIT_PAUSES.remove(&target_id) {
+        if let Some((_, pause)) = super::moderation_tests::TRANSFER_COMMIT_PAUSES.remove(&target_id)
+        {
             pause.reached.notify_one();
             pause.release.notified().await;
         }
@@ -1048,6 +1030,8 @@ impl EnhancedGameServer {
                     operation_id,
                     "Failed to transfer the authority role",
                     ErrorCode::StorageError,
+                    source_close,
+                    authority_lifecycle_guard,
                 )
                 .await;
                 return;
@@ -1069,6 +1053,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "Failed to transfer the authority role",
                 ErrorCode::StorageError,
+                source_close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -1093,24 +1079,43 @@ impl EnhancedGameServer {
             you_are_authority: false,
         });
         let replay_notification = Arc::clone(&notification);
+        let source_change = ServerMessage::AuthorityChanged {
+            authority_player: Some(target_id),
+            you_are_authority: false,
+        };
         let reconnection_manager = self.reconnection_manager.clone();
+        let job_server = Arc::clone(self);
         let job_coordinator = Arc::clone(&self.message_coordinator);
         let job_room_id = room_id;
         let job_authority_id = *authority_id;
-        let operation_result = Arc::new(ServerMessage::RoomOperationResult {
+        let job_source_close = source_close.clone();
+        let operation_result = ServerMessage::RoomOperationResult {
             operation_id,
             result: Box::new(RoomOperationResult::AuthorityTransferred {
                 player_id: target_id,
             }),
-        });
+        };
         let completion = self.message_coordinator.enqueue_room_event(
             transfer_event_guard,
             Box::new(move || {
                 Box::pin(async move {
+                    let _ = job_server
+                        .send_moderation_replies(
+                            &job_authority_id,
+                            &job_source_close,
+                            [source_change, operation_result],
+                            authority_lifecycle_guard,
+                        )
+                        .await;
+                    let (_drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+                    let should_send = || true;
                     let announced = job_coordinator
-                        .broadcast_to_room_with_hook(
+                        .broadcast_to_room_except_if_with_hook(
                             &job_room_id,
+                            &job_authority_id,
                             notification,
+                            &should_send,
+                            drain_rx,
                             Box::new(move || {
                                 Box::pin(async move {
                                     if let Some(reconnection_manager) = reconnection_manager {
@@ -1151,13 +1156,6 @@ impl EnhancedGameServer {
                             );
                         }
                     }
-                    // The per-recipient projection personalizes
-                    // `you_are_authority`, so the new authority learns its
-                    // role from this event and the former authority learns
-                    // it lost.
-                    let _ = job_coordinator
-                        .send_to_player(&job_authority_id, operation_result)
-                        .await;
                     announced
                 })
             }),
@@ -1239,7 +1237,9 @@ impl EnhancedGameServer {
         else {
             return;
         };
-        let Some(_authority_lifecycle_guard) = close.while_open(lifecycle.lock()).await else {
+        let Some(authority_lifecycle_guard) =
+            close.while_open(Arc::clone(&lifecycle).lock_owned()).await
+        else {
             return;
         };
         if lifecycle.player_id() != *authority_id
@@ -1256,6 +1256,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "Not currently in a room",
                 ErrorCode::NotInRoom,
+                &close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -1274,6 +1276,8 @@ impl EnhancedGameServer {
                     operation_id,
                     "Room no longer exists",
                     ErrorCode::RoomNotFound,
+                    &close,
+                    authority_lifecycle_guard,
                 )
                 .await;
                 return;
@@ -1285,6 +1289,8 @@ impl EnhancedGameServer {
                     operation_id,
                     "Failed to load room",
                     ErrorCode::StorageError,
+                    &close,
+                    authority_lifecycle_guard,
                 )
                 .await;
                 return;
@@ -1296,6 +1302,8 @@ impl EnhancedGameServer {
                 operation_id,
                 "Only the room's authority player may regenerate the room code",
                 ErrorCode::NotRoomAuthority,
+                &close,
+                authority_lifecycle_guard,
             )
             .await;
             return;
@@ -1324,6 +1332,8 @@ impl EnhancedGameServer {
                     operation_id,
                     "Failed to regenerate the room code",
                     ErrorCode::StorageError,
+                    &close,
+                    authority_lifecycle_guard,
                 )
                 .await;
                 return;
@@ -1363,6 +1373,8 @@ impl EnhancedGameServer {
                         operation_id,
                         "Failed to regenerate the room code",
                         ErrorCode::StorageError,
+                        &close,
+                        authority_lifecycle_guard,
                     )
                     .await;
                     return;
@@ -1411,16 +1423,16 @@ impl EnhancedGameServer {
                         "Authority regenerated the room code"
                     );
                     let _ = self
-                        .message_coordinator
-                        .send_to_player_on_socket(
+                        .send_room_setting_reply(
                             authority_id,
                             &close,
-                            Arc::new(ServerMessage::RoomOperationResult {
+                            ServerMessage::RoomOperationResult {
                                 operation_id,
                                 result: Box::new(RoomOperationResult::RoomCodeRegenerated {
                                     room_code: room.code,
                                 }),
-                            }),
+                            },
+                            authority_lifecycle_guard,
                         )
                         .await;
                     return;
@@ -1439,6 +1451,8 @@ impl EnhancedGameServer {
                         operation_id,
                         "Failed to regenerate the room code",
                         ErrorCode::StorageError,
+                        &close,
+                        authority_lifecycle_guard,
                     )
                     .await;
                     return;
@@ -1461,6 +1475,8 @@ impl EnhancedGameServer {
             operation_id,
             "Could not generate an unused room code",
             ErrorCode::InternalError,
+            &close,
+            authority_lifecycle_guard,
         )
         .await;
     }
@@ -1609,7 +1625,7 @@ impl EnhancedGameServer {
             room_id,
             target_seated_in_row,
             target_lifecycle_guard,
-            _authority_lifecycle_guard: authority_lifecycle_guard,
+            authority_lifecycle_guard,
         }))
     }
 
@@ -1853,20 +1869,19 @@ impl EnhancedGameServer {
         operation_id: RoomOperationId,
         reason: impl Into<String>,
         error_code: ErrorCode,
+        close: &ConnectionCloseSignal,
+        lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
     ) {
-        if !self.connection_manager.charge_error_reply(player_id).await {
+        if close
+            .while_open(self.connection_manager.charge_error_reply(player_id))
+            .await
+            != Some(true)
+        {
             return;
         }
+        let message = ServerMessage::room_operation_failed(operation_id, reason, Some(error_code));
         let _ = self
-            .message_coordinator
-            .send_to_player(
-                player_id,
-                Arc::new(ServerMessage::room_operation_failed(
-                    operation_id,
-                    reason,
-                    Some(error_code),
-                )),
-            )
+            .send_room_setting_reply(player_id, close, message, lifecycle_guard)
             .await;
     }
 }

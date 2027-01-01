@@ -11,6 +11,58 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
+pub(super) static KICK_REFUSAL_PAUSES: std::sync::LazyLock<
+    dashmap::DashMap<PlayerId, Arc<super::message_router::SocketDispatchPause>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+pub(super) static TRANSFER_COMMIT_PAUSES: std::sync::LazyLock<
+    dashmap::DashMap<PlayerId, Arc<super::message_router::SocketDispatchPause>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+pub(super) static ROOM_SETTING_WRITE_PAUSES: std::sync::LazyLock<
+    dashmap::DashMap<PlayerId, Arc<super::message_router::SocketDispatchPause>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+pub(super) fn arm_room_setting_write_pause(
+    player_id: PlayerId,
+) -> Arc<super::message_router::SocketDispatchPause> {
+    let pause = Arc::new(super::message_router::SocketDispatchPause {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    ROOM_SETTING_WRITE_PAUSES.insert(player_id, Arc::clone(&pause));
+    pause
+}
+
+pub(super) async fn pause_room_setting_write_for_test(player_id: &PlayerId) {
+    if let Some((_, pause)) = ROOM_SETTING_WRITE_PAUSES.remove(player_id) {
+        pause.reached.notify_one();
+        pause.release.notified().await;
+    }
+}
+
+pub(super) fn arm_transfer_commit_pause(
+    player_id: PlayerId,
+) -> Arc<super::message_router::SocketDispatchPause> {
+    let pause = Arc::new(super::message_router::SocketDispatchPause {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    TRANSFER_COMMIT_PAUSES.insert(player_id, Arc::clone(&pause));
+    pause
+}
+
+pub(super) fn arm_kick_refusal_pause(
+    player_id: PlayerId,
+) -> Arc<super::message_router::SocketDispatchPause> {
+    let pause = Arc::new(super::message_router::SocketDispatchPause {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    KICK_REFUSAL_PAUSES.insert(player_id, Arc::clone(&pause));
+    pause
+}
+
 /// #826: admitted roomless replies must survive canceled observers.
 #[tokio::test(start_paused = true)]
 async fn canceled_ping_retains_response_and_source_order() {
@@ -4281,8 +4333,7 @@ async fn assert_disconnect_snapshot_waits_for_transfer(before_commit: bool) {
         .as_any()
         .downcast_ref::<crate::database::InMemoryDatabase>()
         .unwrap();
-    let before_commit_pause =
-        before_commit.then(|| super::moderation::arm_transfer_commit_pause(target));
+    let before_commit_pause = before_commit.then(|| arm_transfer_commit_pause(target));
     if !before_commit {
         database.pause_authority_request_after_commit_for_test();
     }
@@ -7011,7 +7062,7 @@ async fn closing_socket_preserves_an_admitted_unban_write() {
     let server = create_test_server_with(ServerConfig::default()).await;
     let (authority, mut receiver, close, room_id, target) = register_unban_source(&server).await;
     let lifecycle = server.client_lifecycle(&authority).unwrap();
-    let pause = super::moderation::arm_room_setting_write_pause(authority);
+    let pause = arm_room_setting_write_pause(authority);
     let mut dispatch = Box::pin(server.handle_client_message_from_lifecycle(
         &authority,
         ClientMessage::RoomOperation {
@@ -7271,7 +7322,7 @@ async fn closing_socket_preserves_an_admitted_set_room_access_write() {
     let (authority, receiver, close, room_id) =
         register_room_setting_source(&server, "ACCESS").await;
     let lifecycle = server.client_lifecycle(&authority).unwrap();
-    let pause = super::moderation::arm_room_setting_write_pause(authority);
+    let pause = arm_room_setting_write_pause(authority);
     let mut dispatch = Box::pin(server.handle_client_message_from_lifecycle(
         &authority,
         ClientMessage::RoomOperation {
@@ -7324,4 +7375,344 @@ async fn closing_socket_preserves_an_admitted_set_room_access_write() {
         .password
         .is_some_and(|credential| credential.matches("new room password")));
     assert!(receiver.is_empty());
+}
+
+/// #826: a moderation refusal must release its source when close wins the reply wait.
+#[tokio::test(start_paused = true)]
+async fn closing_socket_releases_a_refused_moderation_reply_wait() {
+    use crate::protocol::{ClientMessage, RoomOperationRequest};
+
+    for command in ["kick", "ban", "regenerate", "transfer"] {
+        let server = create_test_server_with(ServerConfig::default()).await;
+        let (authority, mut authority_rx) =
+            register_client(&server, "127.0.0.1:49701".parse().unwrap()).await;
+        let (actor, mut actor_rx, close) =
+            register_client_with_close_listener(&server, "127.0.0.1:49702".parse().unwrap()).await;
+        for player in [authority, actor] {
+            server.set_client_protocol(
+                &player,
+                crate::server::NegotiatedProtocol {
+                    version: 3,
+                    transports: vec![crate::protocol::Transport::Relay],
+                    topologies: vec![crate::protocol::Topology::Relay],
+                },
+            );
+            server.set_client_room_operation_ids(&player, true);
+        }
+        join_seated_player(&server, &authority, &mut authority_rx, "MODR01", "host").await;
+        join_seated_player(&server, &actor, &mut actor_rx, "MODR01", "member").await;
+        drain_receiver(&mut authority_rx);
+        drain_receiver(&mut actor_rx);
+
+        for _ in 0..8 {
+            server
+                .message_coordinator
+                .send_to_player(&actor, Arc::new(ServerMessage::Pong))
+                .await
+                .unwrap();
+        }
+        let backpressure_before = server
+            .metrics
+            .websocket_backpressure_events
+            .load(Ordering::Acquire);
+        let operation_id = RoomOperationId::new_v4();
+        let operation = match command {
+            "kick" => RoomOperationRequest::KickPlayer {
+                player_id: authority,
+            },
+            "ban" => RoomOperationRequest::BanPlayer {
+                player_id: authority,
+            },
+            "regenerate" => RoomOperationRequest::RegenerateRoomCode,
+            "transfer" => RoomOperationRequest::TransferAuthority {
+                player_id: authority,
+            },
+            _ => unreachable!(),
+        };
+        let lifecycle = server.client_lifecycle(&actor).unwrap();
+        let mut dispatch = Box::pin(server.handle_client_message(
+            &actor,
+            ClientMessage::RoomOperation {
+                operation_id,
+                operation: Box::new(operation),
+            },
+        ));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        timeout(Duration::from_secs(1), async {
+            while server
+                .metrics
+                .websocket_backpressure_events
+                .load(Ordering::Acquire)
+                == backpressure_before
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{command}: refusal reaches the full queue"));
+
+        assert!(server
+            .connection_manager
+            .request_close_for(&actor, CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), &mut dispatch)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{command}: close releases dispatch while the queue is full")
+            });
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{command}: close releases lifecycle while the queue is full")
+            });
+        assert_eq!(close.requested_reason(), Some(CloseReason::ActivityTimeout));
+        let closed = &server.metrics.websocket_deliveries_channel_closed;
+        let closed_before = closed.load(Ordering::Acquire);
+        actor_rx.close();
+        timeout(Duration::from_secs(1), async {
+            while closed.load(Ordering::Acquire) == closed_before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{command}: owned reply finishes accounting"));
+        let queued = drain_receiver(&mut actor_rx);
+        assert_eq!(
+            queued.len(),
+            8,
+            "{command}: closed source receives no stale refusal"
+        );
+        assert!(queued
+            .iter()
+            .all(|message| matches!(message.as_ref(), ServerMessage::Pong)));
+    }
+}
+
+/// #826: an admitted eviction result must not hold teardown or follow a closed source.
+#[tokio::test(start_paused = true)]
+async fn closing_socket_releases_an_admitted_eviction_reply_wait() {
+    use crate::protocol::{ClientMessage, RoomOperationRequest};
+
+    for ban in [false, true] {
+        let server = create_test_server_with(ServerConfig::default()).await;
+        let (authority, mut authority_rx, close) =
+            register_client_with_close_listener(&server, "127.0.0.1:49711".parse().unwrap()).await;
+        let (target, mut target_rx) =
+            register_client(&server, "127.0.0.1:49712".parse().unwrap()).await;
+        for player in [authority, target] {
+            server.set_client_protocol(
+                &player,
+                crate::server::NegotiatedProtocol {
+                    version: 3,
+                    transports: vec![crate::protocol::Transport::Relay],
+                    topologies: vec![crate::protocol::Topology::Relay],
+                },
+            );
+        }
+        server.set_client_room_operation_ids(&authority, true);
+        join_seated_player(&server, &authority, &mut authority_rx, "EVCL01", "host").await;
+        join_seated_player(&server, &target, &mut target_rx, "EVCL01", "peer").await;
+        let room_id = server.get_client_room(&authority).await.unwrap();
+        server.unregister_client(&target).await;
+        let reconnect = server.reconnection_manager().unwrap();
+        assert_eq!(
+            reconnect.pending_reconnection_room(&target).await,
+            Some(room_id)
+        );
+        drain_receiver(&mut authority_rx);
+        drain_receiver(&mut target_rx);
+
+        for _ in 0..8 {
+            server
+                .message_coordinator
+                .send_to_player(&authority, Arc::new(ServerMessage::Pong))
+                .await
+                .unwrap();
+        }
+        let backpressure_before = server
+            .metrics
+            .websocket_backpressure_events
+            .load(Ordering::Acquire);
+        let operation_id = RoomOperationId::new_v4();
+        let operation = if ban {
+            RoomOperationRequest::BanPlayer { player_id: target }
+        } else {
+            RoomOperationRequest::KickPlayer { player_id: target }
+        };
+        let lifecycle = server.client_lifecycle(&authority).unwrap();
+        let mut dispatch = Box::pin(server.handle_client_message(
+            &authority,
+            ClientMessage::RoomOperation {
+                operation_id,
+                operation: Box::new(operation),
+            },
+        ));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        timeout(Duration::from_secs(1), async {
+            while server
+                .metrics
+                .websocket_backpressure_events
+                .load(Ordering::Acquire)
+                == backpressure_before
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ban={ban}: result reaches the full queue"));
+
+        let stored = server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.is_banned(&target), ban);
+        assert_eq!(
+            reconnect.is_reconnection_kicked(&target).await,
+            !ban,
+            "ban={ban}: admitted eviction committed before the reply wait"
+        );
+
+        assert!(server
+            .connection_manager
+            .request_close_for(&authority, CloseReason::ActivityTimeout));
+        assert_eq!(close.requested_reason(), Some(CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), &mut dispatch)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("ban={ban}: close releases dispatch while the result waits")
+            });
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("ban={ban}: close releases lifecycle while the result waits")
+            });
+        let closed = &server.metrics.websocket_deliveries_channel_closed;
+        let closed_before = closed.load(Ordering::Acquire);
+        authority_rx.close();
+        timeout(Duration::from_secs(1), async {
+            while closed.load(Ordering::Acquire) == closed_before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ban={ban}: owned result finishes accounting"));
+        let queued = drain_receiver(&mut authority_rx);
+        assert_eq!(
+            queued.len(),
+            8,
+            "ban={ban}: closed source receives no stale result"
+        );
+        assert!(queued
+            .iter()
+            .all(|message| matches!(message.as_ref(), ServerMessage::Pong)));
+    }
+}
+
+/// #826: a committed transfer must release its source and still announce to peers.
+#[tokio::test(start_paused = true)]
+async fn closing_socket_releases_a_committed_transfer_reply_wait() {
+    use crate::protocol::{ClientMessage, RoomOperationRequest};
+
+    let server = create_test_server_with(ServerConfig::default()).await;
+    let (authority, mut authority_rx) =
+        register_client(&server, "127.0.0.1:49721".parse().unwrap()).await;
+    let (target, mut target_rx) =
+        register_client(&server, "127.0.0.1:49722".parse().unwrap()).await;
+    for player in [authority, target] {
+        server.set_client_protocol(
+            &player,
+            crate::server::NegotiatedProtocol {
+                version: 3,
+                transports: vec![crate::protocol::Transport::Relay],
+                topologies: vec![crate::protocol::Topology::Relay],
+            },
+        );
+    }
+    server.set_client_room_operation_ids(&authority, true);
+    join_seated_player(&server, &authority, &mut authority_rx, "TRCL01", "host").await;
+    join_seated_player(&server, &target, &mut target_rx, "TRCL01", "peer").await;
+    drain_receiver(&mut authority_rx);
+    drain_receiver(&mut target_rx);
+
+    for _ in 0..8 {
+        server
+            .message_coordinator
+            .send_to_player(&authority, Arc::new(ServerMessage::Pong))
+            .await
+            .unwrap();
+    }
+    let backpressure_before = server
+        .metrics
+        .websocket_backpressure_events
+        .load(Ordering::Acquire);
+    let operation_id = RoomOperationId::new_v4();
+    let lifecycle = server.client_lifecycle(&authority).unwrap();
+    let mut dispatch = Box::pin(server.handle_client_message(
+        &authority,
+        ClientMessage::RoomOperation {
+            operation_id,
+            operation: Box::new(RoomOperationRequest::TransferAuthority { player_id: target }),
+        },
+    ));
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    timeout(Duration::from_secs(1), async {
+        while server
+            .metrics
+            .websocket_backpressure_events
+            .load(Ordering::Acquire)
+            == backpressure_before
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("transfer publication reaches the full authority queue");
+
+    assert!(server
+        .connection_manager
+        .request_close_for(&authority, CloseReason::ActivityTimeout));
+    timeout(Duration::from_millis(10), &mut dispatch)
+        .await
+        .expect("close releases committed transfer dispatch");
+    let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+        .await
+        .expect("close releases committed transfer lifecycle");
+    let room_id = server.get_client_room(&target).await.unwrap();
+    let announced = timeout(Duration::from_secs(1), target_rx.recv())
+        .await
+        .expect("peer receives the committed authority change")
+        .expect("peer channel remains open");
+    assert!(matches!(
+        announced.as_ref(),
+        ServerMessage::AuthorityChanged {
+            authority_player: Some(id),
+            you_are_authority: true,
+        } if *id == target
+    ));
+    assert_eq!(
+        server
+            .database
+            .get_room_by_id(&room_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .authority_player,
+        Some(target)
+    );
+    let closed = &server.metrics.websocket_deliveries_channel_closed;
+    let closed_before = closed.load(Ordering::Acquire);
+    authority_rx.close();
+    timeout(Duration::from_secs(1), async {
+        while closed.load(Ordering::Acquire) == closed_before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("owned transfer reply finishes accounting");
+    let queued = drain_receiver(&mut authority_rx);
+    assert_eq!(queued.len(), 8);
+    assert!(queued
+        .iter()
+        .all(|message| matches!(message.as_ref(), ServerMessage::Pong)));
 }
