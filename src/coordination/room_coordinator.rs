@@ -265,6 +265,22 @@ pub(crate) fn effective_room_members(
     stored
 }
 
+async fn send_authority_response(
+    coordinator: &dyn MessageCoordinator,
+    player_id: &PlayerId,
+    response: crate::protocol::ServerMessage,
+    source_close: Option<&ConnectionCloseSignal>,
+) -> Result<()> {
+    let response = Arc::new(response);
+    match source_close {
+        Some(close) => close
+            .while_open(coordinator.send_to_player_on_socket(player_id, close, response))
+            .await
+            .unwrap_or(Ok(())),
+        None => coordinator.send_to_player(player_id, response).await,
+    }
+}
+
 impl InMemoryRoomOperationCoordinator {
     /// Create a new in-memory room operation coordinator
     pub fn new(
@@ -330,6 +346,7 @@ impl InMemoryRoomOperationCoordinator {
         response: crate::protocol::ServerMessage,
         authority_player: Option<PlayerId>,
         mutation_guard: RoomEventMutationGuard,
+        source_close: Option<ConnectionCloseSignal>,
     ) -> RoomEventCompletion {
         let coordinator = Arc::clone(&self.coordinator);
         let reconnection_manager = self.reconnection_manager.clone();
@@ -338,9 +355,13 @@ impl InMemoryRoomOperationCoordinator {
             mutation_guard,
             Box::new(move || {
                 Box::pin(async move {
-                    let response_result = coordinator
-                        .send_to_player(&player_id, Arc::new(response))
-                        .await;
+                    let response_result = send_authority_response(
+                        coordinator.as_ref(),
+                        &player_id,
+                        response,
+                        source_close.as_ref(),
+                    )
+                    .await;
 
                     let message = Arc::new(crate::protocol::ServerMessage::AuthorityChanged {
                         authority_player,
@@ -666,7 +687,7 @@ impl RoomOperationCoordinatorTrait for InMemoryRoomOperationCoordinator {
         become_authority: bool,
     ) -> Result<AuthorityOutcome> {
         let admission = self.prepare_authority_request(room_id, player_id).await?;
-        self.complete_authority_request(room_id, player_id, become_authority, admission)
+        self.complete_authority_request(room_id, player_id, become_authority, admission, None)
             .await
     }
 
@@ -832,9 +853,15 @@ impl InMemoryRoomOperationCoordinator {
         let Some(admission) = close.commit_if_open(|| admission) else {
             return Ok(None);
         };
-        self.complete_authority_request(room_id, player_id, become_authority, admission?)
-            .await
-            .map(Some)
+        self.complete_authority_request(
+            room_id,
+            player_id,
+            become_authority,
+            admission?,
+            Some(close.clone()),
+        )
+        .await
+        .map(Some)
     }
 
     async fn complete_authority_request(
@@ -843,6 +870,7 @@ impl InMemoryRoomOperationCoordinator {
         player_id: &PlayerId,
         become_authority: bool,
         (mutation_guard, route_lease): (RoomEventMutationGuard, RoomMemberRouteLease),
+        source_close: Option<ConnectionCloseSignal>,
     ) -> Result<AuthorityOutcome> {
         // From the first durable mutation onward this owned task retains the
         // room mutation guard. Dropping the caller only detaches its join
@@ -911,15 +939,19 @@ impl InMemoryRoomOperationCoordinator {
                         response,
                         authority_player,
                         mutation_guard,
+                        source_close,
                     )
                     .await
                     .map(|_| ())
             } else {
                 drop(mutation_guard);
-                coordinator
-                    .coordinator
-                    .send_to_player(&player_id, Arc::new(response))
-                    .await
+                send_authority_response(
+                    coordinator.coordinator.as_ref(),
+                    &player_id,
+                    response,
+                    source_close.as_ref(),
+                )
+                .await
             };
             if let Err(error) = delivery {
                 tracing::error!(%room_id, %player_id, %error, "Failed to emit authority result");

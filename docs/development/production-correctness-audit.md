@@ -47,12 +47,12 @@ audit conclusion. Findings below describe only the exact paths investigated.
 | A01 | `protocol/`, AsyncAPI, wire samples | Schema, errors, optional fields, v2/v3 projections, exhaustive operation mapping | Initial; exact inbound/outbound reachability and sample-shape controls; join null mismatch repaired in F379; reconnect samples repaired in F380; relay null metadata repaired in F381; remaining legacy nullable annotations repaired in F425 |
 | A02 | `websocket/handler.rs`, `routes.rs`, `mod.rs` | Upgrade, routes, frame limits, TLS/plain entrypoint parity | Initial; HTTP/2 route rejection recorded in F13; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415 |
 | A03 | `auth/`, `security/`, handshake in `websocket/connection.rs` | Authenticate, app isolation, token binding, origin, admission, expiry, replay | Initial; concurrent handshake retry-budget loss recorded in F15; signed-credential response-loss history in session 412; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415 |
-| A04 | `server/connection_manager.rs`, `websocket/connection.rs` | Identity fencing, socket ownership, reader/writer shutdown, cancellation | Initial; caller cancellation and failure cleanup repaired in F07/F10; router refusal waits released on close in F415 |
+| A04 | `server/connection_manager.rs`, `websocket/connection.rs` | Identity fencing, socket ownership, reader/writer shutdown, cancellation | Initial; caller cancellation and failure cleanup repaired in F07/F10; router refusal waits released on close in F415; authority refusal waits released on close in F429 |
 | A05 | `reconnection.rs`, `server/reconnection_service.rs` | Claim, restore, rollback, token rotation, reconnect races and expiry | Initial; signed-credential response-loss history in session 412; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415; embedded receiver-loss rollback in F18; size-refusal rollback in F21; known socket-close rollback in F22; stale expiry cleanup in F32 |
 | A06 | Control replay and `Reconnected` snapshots | Snapshot precedence, replay completeness, lost responses, resynchronization | Initial; signed-credential response-loss history in session 412; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415; known receiver closure before response submission in F18; aggregate replay bounds in F21; socket close before queue commit in F22 |
 | A07 | `server/room_service.rs`, `database/` | Join, leave, capacity, passwords, room codes, tenant ownership, partial admission | Initial; stale expiry cleanup in F32; concurrent join/start histories in session 471; concurrent departure/start histories in session 474; spectator admission versus ready-off/start in session 589; spectator departure versus ready-off/start in session 592; queued access changes repaired in F413 |
 | A08 | `server/ready_state.rs`, `coordination/room_coordinator.rs` | PlayerReady, StartGame, membership at commit, readiness snapshots, publication | Initial; two ordered concurrent unready/start histories and recovery checked in session 456; concurrent join/start histories in session 471; concurrent departure/start histories in session 474; spectator admission versus ready-off/start in session 589; spectator departure versus ready-off/start in session 592; refusal reply waits released on close in F414 |
-| A09 | `server/authority.rs`, `moderation.rs` | AuthorityRequest, kick, ban, unban, transfer, code rotation, access changes | Initial; concurrent transfer/start and host election checked in session 483; queued transfer and kick on close repaired in F406 and F407; queued room-code rotation repaired in F410; queued unban repaired in F412; queued access changes repaired in F413 |
+| A09 | `server/authority.rs`, `moderation.rs` | AuthorityRequest, kick, ban, unban, transfer, code rotation, access changes | Initial; concurrent transfer/start and host election checked in session 483; queued transfer and kick on close repaired in F406 and F407; queued room-code rotation repaired in F410; queued unban repaired in F412; queued access changes repaired in F413; authority refusal replies released on close in F429 |
 | A10 | `server/spectator_service.rs`, `spectator_handlers.rs` | Join/leave spectator, role exclusion, rosters, stale detach, moderation | Initial; lost terminal events during detach panic recovery recorded in F31; spectator baseline versus ready-off/start in session 589; spectator departure versus ready-off/start in session 592 |
 | A11 | `server/session_policy.rs`, `signaling.rs` | ProvideConnectionInfo, Signal, plan selection, host eligibility, generations, fallback | Initial; explicit hostless relay reset in F38; concurrent join/start mesh publications in session 471; backpressured signal/departure ordering in session 502; signals from evicted senders in F383 |
 | A12 | `server/message_router.rs`, `relay_policy.rs` | Dispatch, TransportStatus, negotiated capabilities, stale source identity | Initial; concurrent library transport-status publication in F100; reports from evicted connections in F382; post-handshake router Authenticate refusal repaired in F428 |
@@ -20536,3 +20536,43 @@ passes on the repaired source.
 This closes the router branch of the terminal-reply slice. The full
 request-path table, legacy/correlated mapping centralization, formal backend,
 and source fault controls remain open in #2242 and P20/Q01.
+
+### F429 — Authority refusals held WebSocket teardown while the reply waited
+
+Issue: #2298 (A04/A09 audit probe). Base:
+`e7272f1182d7da8ae230d49a6b21266e0beacad2`; Linux ARM64, Rust 1.94.0.
+The hypothesis was that an `AuthorityRequest` response could hold the source
+`ClientLifecycle` until a reply wait ended.
+
+The roomless and internal-error refusal branches in `src/server/authority.rs`
+awaited `MessageCoordinator::send_to_player` while the spawned authority task
+held its lifecycle guard. The policy denial in
+`src/coordination/room_coordinator.rs` also awaited that raw send, and the
+granted response used the same raw send inside `enqueue_authority_result`.
+When routing was held or the reply queue was full, a close request could not
+release the lifecycle for teardown.
+
+Red on base: Nextest `ae4fc641-ca66-4345-9311-7b57caa7252b` failed
+`authority_refusal_releases_closing_socket_while_reply_queue_is_full` at
+`close must release authority dispatch before the reply can proceed`. The
+same test covers roomless refusal and joined policy denial. The route-held
+control failed on base in Nextest `5a33a221-7f49-4797-89d6-bd44a1d4f1a5` at
+`close must release authority dispatch while routing is held`.
+
+The fix adds one close-aware authority response helper. The roomless and
+failure refusals charge the reply budget only while open, send through
+`send_to_player_on_socket`, and release the lifecycle on close before dropping
+a parked reply. Socket-dispatched coordinator responses bind the source close
+signal to denial delivery and the granted-result reply, so close cancels a
+route or queue wait and no stale response reaches the closed socket. The open
+socket still receives one ordered `AuthorityResponse`, and committed authority
+changes still publish their replayable `AuthorityChanged` event.
+
+Green on the final head: the new full-queue control covers roomless refusal
+and joined denial; the held-route control covers a roomless refusal. All
+authority, room-coordinator, and message-router tests pass in Nextest
+`9aa50472-55b0-4dc2-9471-712709e3422e` (89 tested). The packaged crate archive
+is 748,966 bytes, under the 749,000-byte ceiling. Local formatting and strict
+all-target all-feature Clippy pass. These are paused-clock and in-memory
+checks, not live-socket or external-client qualification. The wider A01–A22
+ledger and historical failures remain open. #826 stays open.

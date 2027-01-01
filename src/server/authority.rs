@@ -1,3 +1,4 @@
+use crate::coordination::{ConnectionCloseSignal, MessageCoordinator};
 use crate::protocol::{ErrorCode, PlayerId, ServerMessage};
 use std::sync::Arc;
 
@@ -50,32 +51,22 @@ impl EnhancedGameServer {
         let activity = self.activity_refresh();
         let player_id = *player_id;
         let completion = tokio::spawn(async move {
-            let _lifecycle_guard = lifecycle_guard;
             let player_id = &player_id;
             let Some(room_id) = room_id else {
                 if close.requested_reason().is_some() {
                     return;
                 }
                 tracing::warn!(%player_id, "Player not in room for authority request");
-                // The refusal is a polite per-frame reply: it charges the
-                // per-connection error-reply budget (issue #518), so a
-                // roomless RequestAuthority flood cannot buy unbounded denials.
-                if !connection_manager.charge_error_reply(player_id).await {
-                    return;
-                }
-                if let Err(e) = message_coordinator
-                    .send_to_player(
-                        player_id,
-                        Arc::new(ServerMessage::AuthorityResponse {
-                            granted: false,
-                            reason: Some("Not in a room".to_string()),
-                            error_code: Some(ErrorCode::NotInRoom),
-                        }),
-                    )
-                    .await
-                {
-                    tracing::error!(%player_id, "Failed to send via coordinator: {}", e);
-                }
+                send_authority_refusal(
+                    &connection_manager,
+                    message_coordinator.as_ref(),
+                    *player_id,
+                    &close,
+                    lifecycle_guard,
+                    "Not in a room",
+                    ErrorCode::NotInRoom,
+                )
+                .await;
                 return;
             };
             match room_coordinator
@@ -106,27 +97,16 @@ impl EnhancedGameServer {
                 Err(e) => {
                     tracing::error!("Authority request failed: {}", e);
 
-                    // Charged like the direct refusal above (issue #518).
-                    if !connection_manager.charge_error_reply(player_id).await {
-                        return;
-                    }
-                    if let Err(e) = message_coordinator
-                        .send_to_player(
-                            player_id,
-                            Arc::new(ServerMessage::AuthorityResponse {
-                                granted: false,
-                                reason: Some("Internal error".to_string()),
-                                error_code: Some(ErrorCode::InternalError),
-                            }),
-                        )
-                        .await
-                    {
-                        tracing::error!(
-                            %player_id,
-                            "Failed to send error response via coordinator: {}",
-                            e
-                        );
-                    }
+                    send_authority_refusal(
+                        &connection_manager,
+                        message_coordinator.as_ref(),
+                        *player_id,
+                        &close,
+                        lifecycle_guard,
+                        "Internal error",
+                        ErrorCode::InternalError,
+                    )
+                    .await;
                 }
             }
         });
@@ -134,4 +114,31 @@ impl EnhancedGameServer {
             tracing::error!(%player_id, %error, "Authority request transaction failed");
         }
     }
+}
+
+async fn send_authority_refusal(
+    connection_manager: &super::connection_manager::ConnectionManager,
+    message_coordinator: &dyn MessageCoordinator,
+    player_id: PlayerId,
+    close: &ConnectionCloseSignal,
+    lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
+    reason: &str,
+    error_code: ErrorCode,
+) {
+    let charge = connection_manager.charge_error_reply(&player_id);
+    if close.while_open(charge).await != Some(true) {
+        drop(lifecycle_guard);
+        return;
+    }
+    let response = Arc::new(ServerMessage::AuthorityResponse {
+        granted: false,
+        reason: Some(reason.to_string()),
+        error_code: Some(error_code),
+    });
+    let delivery = message_coordinator.send_to_player_on_socket(&player_id, close, response);
+    tokio::pin!(delivery);
+    if let Some(Err(error)) = close.while_open(&mut delivery).await {
+        tracing::error!(%player_id, %error, "Failed to send authority refusal");
+    }
+    drop(lifecycle_guard);
 }
