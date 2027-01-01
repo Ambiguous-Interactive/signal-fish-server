@@ -2476,6 +2476,16 @@ impl EnhancedGameServer {
     }
 }
 
+#[cfg(all(test, signal_fish_repository_tests))]
+struct SocketReplyCompletion<'a>(&'a tokio::sync::Notify);
+
+#[cfg(all(test, signal_fish_repository_tests))]
+impl Drop for SocketReplyCompletion<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 /// In-memory message coordinator: the production (single-instance) delivery
 /// layer that routes server messages onto per-connection outbound queues.
 ///
@@ -5250,6 +5260,8 @@ impl MessageCoordinator for InMemoryMessageCoordinator {
         close: &ConnectionCloseSignal,
         message: Arc<ServerMessage>,
     ) -> anyhow::Result<()> {
+        #[cfg(all(test, signal_fish_repository_tests))]
+        let _reply_completion = SocketReplyCompletion(&self.socket_reply_route_wait);
         let started = {
             let read_routes = self.local_clients.read();
             #[cfg(all(test, signal_fish_repository_tests))]

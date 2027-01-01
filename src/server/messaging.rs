@@ -126,6 +126,7 @@ impl EnhancedGameServer {
                 message,
                 error_code,
             },
+            true,
         )
         .await
     }
@@ -138,6 +139,7 @@ impl EnhancedGameServer {
         close: ConnectionCloseSignal,
         guard: tokio::sync::OwnedMutexGuard<()>,
         message: ServerMessage,
+        await_pending_after_close: bool,
     ) -> anyhow::Result<()> {
         let connections = Arc::clone(&self.connection_manager);
         let coordinator = Arc::clone(&self.message_coordinator);
@@ -159,8 +161,10 @@ impl EnhancedGameServer {
                     // The coordinator cancels pending route lookup on close.
                     // A delivery past that boundary still owns its outcome.
                     drop(guard);
-                    if let Err(error) = delivery.await {
-                        tracing::error!(%player_id, %error, "Source refusal delivery failed during close");
+                    if await_pending_after_close {
+                        if let Err(error) = delivery.await {
+                            tracing::error!(%player_id, %error, "Source refusal delivery failed during close");
+                        }
                     }
                     Ok(())
                 }
@@ -171,6 +175,30 @@ impl EnhancedGameServer {
             result = completion => result.map_err(|error| anyhow::anyhow!("Source refusal transaction failed: {error}"))?,
             _ = close_listener.closed() => Ok(()),
         }
+    }
+
+    /// Send one charged refusal in source order, releasing on close.
+    pub(super) async fn send_refusal_to_source(
+        &self,
+        player_id: &PlayerId,
+        source_close: Option<&ConnectionCloseSignal>,
+        lifecycle_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        message: ServerMessage,
+    ) -> anyhow::Result<()> {
+        if let Some(close) = source_close {
+            let Some(guard) = lifecycle_guard.take() else {
+                return Ok(());
+            };
+            return self
+                .send_ordered_socket_refusal(*player_id, close.clone(), guard, message, false)
+                .await;
+        }
+        if !self.connection_manager.charge_error_reply(player_id).await {
+            return Ok(());
+        }
+        self.message_coordinator
+            .send_to_player(player_id, Arc::new(message))
+            .await
     }
 
     /// Charge one polite per-frame reply against the player's per-connection
@@ -214,18 +242,12 @@ impl EnhancedGameServer {
         reason: String,
         error_code: Option<ErrorCode>,
         operation_id: Option<crate::protocol::RoomOperationId>,
+        source_close: Option<&ConnectionCloseSignal>,
+        lifecycle_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> anyhow::Result<()> {
-        if !self.connection_manager.charge_error_reply(player_id).await {
-            return Ok(());
-        }
-        self.message_coordinator
-            .send_to_player(
-                player_id,
-                Arc::new(
-                    (ServerMessage::RoomJoinFailed { reason, error_code })
-                        .correlate_room_operation(operation_id),
-                ),
-            )
+        let message = (ServerMessage::RoomJoinFailed { reason, error_code })
+            .correlate_room_operation(operation_id);
+        self.send_refusal_to_source(player_id, source_close, lifecycle_guard, message)
             .await
     }
 
