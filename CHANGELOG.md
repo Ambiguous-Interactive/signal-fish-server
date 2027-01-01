@@ -338,7 +338,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Avoid false or stalled browser P2P fallback when channel-open events wait behind output (#1526).
 - Keep established native gameplay available during pending SDP and avoid rebuilding links with queued readiness (#1521, #1522).
 - Send browser P2P offers and answers before ICE, and keep held ICE from blocking unrelated input (#1520).
-- Keep live native P2P gameplay, relay input, and keepalive responsive during pair setup and old-link retirement with ordered, queued gameplay (#1510, #1512, #1515, #1516, #1517).
+- Keep native P2P gameplay, input, and keepalive responsive during setup and old-link retirement, preserving signal order and queued gameplay (#1510, #1512, #1515, #1516, #1517).
 - Resume accepted native P2P messages and receive-credit replies when callback polling restarts (#1508).
 - Cancel native P2P candidate queries when their link retires so retries release old connections (#1507).
 - Preserve accepted P2P transport reports and WebRTC signals after caller cancellation (#1428, #1429).
