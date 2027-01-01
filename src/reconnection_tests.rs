@@ -8,8 +8,8 @@ use tokio::sync::{Barrier, Notify};
 #[test]
 fn pre_issued_credential_stays_compact() {
     assert!(
-        std::mem::size_of::<PreIssuedCredential>() <= 72,
-        "pre-issued reconnection credential grew past 72 bytes"
+        std::mem::size_of::<PreIssuedCredential>() <= 64,
+        "pre-issued reconnection credential grew past 64 bytes"
     );
 }
 

@@ -657,8 +657,8 @@ enum InboundRead<T> {
 /// per idle window, and the deadline is never late.
 struct InboundDeadlineTimer {
     sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
-    /// The instant the timer is armed for, or `None` before the first arm.
-    armed_for: Option<Instant>,
+    /// Whether `sleep` has been armed for a deadline yet.
+    armed: bool,
     /// Test-only count of re-arms.
     #[cfg(all(test, signal_fish_repository_tests))]
     arms: u64,
@@ -668,15 +668,19 @@ impl InboundDeadlineTimer {
     fn new() -> Self {
         Self {
             sleep: Box::pin(tokio::time::sleep_until(Instant::now())),
-            armed_for: None,
+            armed: false,
             #[cfg(all(test, signal_fish_repository_tests))]
             arms: 0,
         }
     }
 
+    fn deadline(&self) -> Instant {
+        self.sleep.as_ref().get_ref().deadline()
+    }
+
     fn arm(&mut self, deadline: Instant) {
         self.sleep.as_mut().reset(deadline);
-        self.armed_for = Some(deadline);
+        self.armed = true;
         #[cfg(all(test, signal_fish_repository_tests))]
         {
             self.arms += 1;
@@ -708,7 +712,7 @@ where
             output = &mut read => InboundRead::Completed(output),
         };
     };
-    if timer.armed_for.is_none_or(|armed_for| deadline < armed_for) {
+    if !timer.armed || deadline < timer.deadline() {
         timer.arm(deadline);
     }
     loop {
@@ -838,6 +842,16 @@ impl InboundDeadline {
         );
         close_signal.request_close(self.kind.close_reason());
     }
+}
+
+fn configured_slow_consumer_timeout(server: &EnhancedGameServer) -> Duration {
+    Duration::from_millis(
+        server
+            .config()
+            .websocket_config
+            .slow_consumer_timeout_ms
+            .max(1),
+    )
 }
 
 fn ping_write_timeout_policy(
@@ -1709,7 +1723,7 @@ async fn handle_socket(
     addr: SocketAddr,
     token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
-    request_id: String,
+    request_id: impl Into<SocketRequestId>,
 ) {
     let task = spawn_socket_supervisor(
         socket,
@@ -1717,7 +1731,7 @@ async fn handle_socket(
         addr,
         token_binding,
         default_protocol_version,
-        request_id,
+        request_id.into(),
     );
     if let Err(error) = task.await {
         log_failed_socket_supervisor(error.is_panic(), error.is_cancelled());
@@ -1737,10 +1751,10 @@ pub(super) fn spawn_socket_supervisor(
     addr: SocketAddr,
     token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
-    request_id: String,
+    request_id: SocketRequestId,
 ) -> tokio::task::JoinHandle<()> {
     #[cfg(all(test, signal_fish_repository_tests))]
-    let sizes_key = request_id.clone();
+    let sizes_key = request_id.test_key();
     // The socket supervisor owns registration and both socket halves. Keep
     // its lifetime intact if the caller stops waiting, as room transactions
     // can still be committing when that caller is canceled.
@@ -1805,6 +1819,48 @@ where
     }
 }
 
+/// Correlation identity of one socket. Production requests carry the UUID
+/// itself, so an idle connection keeps no formatted string (#636).
+#[derive(Clone, Debug)]
+pub(super) enum SocketRequestId {
+    Uuid(uuid::Uuid),
+    #[cfg(all(test, signal_fish_repository_tests))]
+    Label(String),
+}
+
+impl std::fmt::Display for SocketRequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uuid(id) => std::fmt::Display::fmt(id, f),
+            #[cfg(all(test, signal_fish_repository_tests))]
+            Self::Label(label) => f.write_str(label),
+        }
+    }
+}
+
+impl From<uuid::Uuid> for SocketRequestId {
+    fn from(value: uuid::Uuid) -> Self {
+        Self::Uuid(value)
+    }
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+impl From<String> for SocketRequestId {
+    fn from(value: String) -> Self {
+        Self::Label(value)
+    }
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+impl SocketRequestId {
+    fn test_key(&self) -> String {
+        match self {
+            Self::Uuid(id) => id.to_string(),
+            Self::Label(label) => label.clone(),
+        }
+    }
+}
+
 /// The arguments of one socket's supervisor.
 ///
 /// An `async fn` keeps room for its arguments for as long as its future
@@ -1816,7 +1872,7 @@ struct SocketArgs {
     addr: SocketAddr,
     token_binding: Option<Box<TokenBindingHandshake>>,
     default_protocol_version: u16,
-    request_id: String,
+    request_id: SocketRequestId,
 }
 
 impl SocketArgs {
@@ -1907,13 +1963,6 @@ async fn handle_socket_supervised(
         .websocket_config
         .control_queue_capacity
         .max(2);
-    let slow_consumer_timeout = Duration::from_millis(
-        server
-            .config()
-            .websocket_config
-            .slow_consumer_timeout_ms
-            .max(1),
-    );
     let (tx, mut rx) = outbound_queue::channel_with_metrics(
         queue_capacity,
         control_queue_capacity,
@@ -2064,7 +2113,7 @@ async fn handle_socket_supervised(
     supervision.lifecycle = Some(Arc::clone(&connection_lifecycle));
     let children = ChildSpawner::new(&server, &connection_lifecycle);
     #[cfg(all(test, signal_fish_repository_tests))]
-    let socket_failure_injection = tests::SOCKET_FAILURE_INJECTIONS.remove(&request_id);
+    let socket_failure_injection = tests::SOCKET_FAILURE_INJECTIONS.remove(&request_id.test_key());
     #[cfg(all(test, signal_fish_repository_tests))]
     if let Some((_, injection)) = &socket_failure_injection {
         *injection
@@ -2182,7 +2231,6 @@ async fn handle_socket_supervised(
 
     // Track connection time for authentication timeout
     let connection_start = Instant::now();
-    let auth_timeout = Duration::from_secs(server.config().websocket_config.auth_timeout_secs);
 
     // Periodic per-connection RelayStats emission (protocol v3, opt-in via
     // `websocket.delivery_stats_interval_secs`; default 0 = disabled, so no
@@ -2586,7 +2634,7 @@ async fn handle_socket_supervised(
     };
     #[cfg(all(test, signal_fish_repository_tests))]
     tests::record_long_lived_task_future(
-        request_id.clone(),
+        request_id.test_key(),
         tests::LongLivedTask::Send,
         &send_future,
     );
@@ -2600,8 +2648,10 @@ async fn handle_socket_supervised(
     let lifecycle_for_receive = Arc::clone(&connection_lifecycle);
     let auth_timeout_secs = server.config().websocket_config.auth_timeout_secs;
     let close_signal_for_receive = close_signal.clone();
+    let client_ip = addr.ip();
+    let mut active_player_id = player_id;
     #[cfg(all(test, signal_fish_repository_tests))]
-    let receive_sizes_key = request_id.clone();
+    let receive_sizes_key = request_id.test_key();
     let request_id_for_receive = request_id;
     // This task lives as long as the connection. Its message handlers, queued
     // replies and error replies are boxed where they are awaited, so an idle
@@ -2611,8 +2661,8 @@ async fn handle_socket_supervised(
     // `close_signal_for_receive` where they are captured: a moved copy would
     // store each value twice in the task's state.
     let receive_future = async move {
-        let mut active_player_id = player_id;
-        let auth_deadline = checked_deadline(connection_start, auth_timeout);
+        let auth_deadline =
+            checked_deadline(connection_start, Duration::from_secs(auth_timeout_secs));
         // Every inbound WebSocket frame — Text, Binary, Ping, Pong, Close —
         // counts as received activity (it also resets the idle window).
         let mut received_frames: u64 = 0;
@@ -2877,7 +2927,7 @@ async fn handle_socket_supervised(
                                     // apply).
                                     match server_clone
                                         .app_id_allowlist
-                                        .resolve_app_id_compact(&app_id, addr.ip())
+                                        .resolve_app_id_compact(&app_id, client_ip)
                                         .await
                                     {
                                         Ok(resolved) => {
@@ -2919,7 +2969,7 @@ async fn handle_socket_supervised(
                                                         &tx_clone,
                                                         &close_signal_for_receive,
                                                         &server_clone,
-                                                        slow_consumer_timeout,
+                                                        configured_slow_consumer_timeout(&server_clone),
                                                         &active_player_id,
                                                         ServerMessage::AuthenticationError {
                                                             error: error_message,
@@ -2944,7 +2994,7 @@ async fn handle_socket_supervised(
                                                     &tx_clone,
                                                     &close_signal_for_receive,
                                                     &server_clone,
-                                                    slow_consumer_timeout,
+                                                    configured_slow_consumer_timeout(&server_clone),
                                                     &active_player_id,
                                                     ServerMessage::AuthenticationError {
                                                         error: ErrorCode::ConnectTokenRequired
@@ -2990,7 +3040,7 @@ async fn handle_socket_supervised(
                                                         &tx_clone,
                                                         &close_signal_for_receive,
                                                         &server_clone,
-                                                        slow_consumer_timeout,
+                                                        configured_slow_consumer_timeout(&server_clone),
                                                         &active_player_id,
                                                         ServerMessage::AuthenticationError {
                                                             error: error_message,
@@ -3038,7 +3088,7 @@ async fn handle_socket_supervised(
                                                         &tx_clone,
                                                         &close_signal_for_receive,
                                                         &server_clone,
-                                                        slow_consumer_timeout,
+                                                        configured_slow_consumer_timeout(&server_clone),
                                                         &active_player_id,
                                                         ServerMessage::AuthenticationError {
                                                             error: error_message,
@@ -3105,7 +3155,7 @@ async fn handle_socket_supervised(
                                                             &tx_clone,
                                                             &close_signal_for_receive,
                                                             &server_clone,
-                                                            slow_consumer_timeout,
+                                                            configured_slow_consumer_timeout(&server_clone),
                                                             &active_player_id,
                                                             ServerMessage::Error {
                                                                 message: error_message,
@@ -3308,7 +3358,7 @@ async fn handle_socket_supervised(
                                                     &tx_clone,
                                                     &close_signal_for_receive,
                                                     &server_clone,
-                                                    slow_consumer_timeout,
+                                                    configured_slow_consumer_timeout(&server_clone),
                                                     &active_player_id,
                                                     auth_response,
                                                     "authentication success response",
@@ -3319,7 +3369,7 @@ async fn handle_socket_supervised(
                                                     &tx_clone,
                                                     &close_signal_for_receive,
                                                     &server_clone,
-                                                    slow_consumer_timeout,
+                                                    configured_slow_consumer_timeout(&server_clone),
                                                     &active_player_id,
                                                     protocol_info,
                                                     "protocol info response",

@@ -323,7 +323,9 @@ impl Drop for HeartbeatUpdateReservation<'_> {
 /// its restored id after it acquires the gate.
 #[derive(Debug)]
 pub(crate) struct ClientLifecycle {
-    transport_reports: tokio::sync::Mutex<()>,
+    /// Allocated on the first transport-status report; an idle socket needs no
+    /// report lock (#636).
+    transport_reports: std::sync::OnceLock<Box<tokio::sync::Mutex<()>>>,
     unregister_running: std::sync::atomic::AtomicBool,
     unregister_pending: std::sync::atomic::AtomicBool,
     unregister_finished: tokio::sync::Notify,
@@ -368,7 +370,7 @@ impl Drop for UnregisterAttempt {
 impl ClientLifecycle {
     fn new(player_id: PlayerId) -> Self {
         Self {
-            transport_reports: tokio::sync::Mutex::new(()),
+            transport_reports: std::sync::OnceLock::new(),
             unregister_running: std::sync::atomic::AtomicBool::new(false),
             unregister_pending: std::sync::atomic::AtomicBool::new(false),
             unregister_finished: tokio::sync::Notify::new(),
@@ -452,7 +454,10 @@ impl ClientLifecycle {
     /// lifecycle gate during backpressure. Leave and reconnect remain free to
     /// invalidate the old report while its recipients wait for capacity.
     pub(crate) async fn lock_transport_reports(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.transport_reports.lock().await
+        self.transport_reports
+            .get_or_init(|| Box::new(tokio::sync::Mutex::new(())))
+            .lock()
+            .await
     }
 
     pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
