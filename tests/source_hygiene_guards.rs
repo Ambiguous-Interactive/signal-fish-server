@@ -429,6 +429,343 @@ fn protocol_profile_fields_clear_only_through_types_helpers() {
 }
 
 // ---------------------------------------------------------------------------
+// Guard — liveness refresh only at pinned post-validation handler sites
+// ---------------------------------------------------------------------------
+
+/// Methods that refresh client or room liveness. Handlers must call these only
+/// after the frame's validation and budget admission pass (#2177, #2243).
+const LIVENESS_REFRESH_CALLS: &[&str] = &[
+    "maybe_update_last_seen",
+    "maybe_update_last_seen_with",
+    "record_client_activity",
+    "record_ping",
+    "refresh_client_activity",
+    "refresh_client_activity_while_open",
+    "refresh_socket_activity",
+    "refresh_while_open",
+];
+
+/// Every production call site of a liveness refresh method, pinned by file,
+/// enclosing function, statement/branch path, in-statement expression or
+/// macro-token position, method, and count. A new or moved call site is a
+/// review event: confirm it still runs only after validation and budget
+/// admission, then update this table.
+#[rustfmt::skip]
+const PINNED_LIVENESS_REFRESH_SITES: &[(&str, &str, &str, &str, usize)] = &[
+    ("src/server.rs", "record_client_activity", "s0/e1", "record_ping", 1),
+    ("src/server/authority.rs", "handle_authority_request_from_lifecycle", "s12/s3/arm1/s1/if-else/if-then/s0/e2", "refresh_while_open", 1),
+    ("src/server/game_data.rs", "handle_game_data_binary_with_lifecycle", "s8/if-else/s0/e8", "refresh_client_activity", 1),
+    ("src/server/game_data.rs", "handle_game_data_binary_with_lifecycle", "s8/if-then/s4/e8", "refresh_client_activity", 1),
+    ("src/server/game_data.rs", "handle_game_data_from_lifecycle", "s11/if-else/s0/e8", "refresh_client_activity", 1),
+    ("src/server/game_data.rs", "handle_game_data_from_lifecycle", "s11/if-then/s2/e8", "refresh_client_activity", 1),
+    ("src/server/game_data.rs", "provide_connection_info_owned", "s11/arm0/s0/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/game_data.rs", "provide_connection_info_owned", "s6/s5/if-then/s3/if-then/s0/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/heartbeat.rs", "handle_ping_from_lifecycle", "s5/e6", "refresh_client_activity_while_open", 1),
+    ("src/server/heartbeat.rs", "handle_ping_from_lifecycle", "s9/s2/e1", "record_ping", 1),
+    ("src/server/heartbeat.rs", "maybe_update_last_seen", "s0/e2", "maybe_update_last_seen_with", 1),
+    ("src/server/heartbeat.rs", "record_transport_activity_from_lifecycle", "s1/e2", "refresh_socket_activity", 1),
+    ("src/server/heartbeat.rs", "refresh_client_activity", "s0/e1", "record_client_activity", 1),
+    ("src/server/heartbeat.rs", "refresh_client_activity", "s1/e2", "maybe_update_last_seen", 1),
+    ("src/server/heartbeat.rs", "refresh_client_activity_while_open", "s0/arm0/e7", "refresh_client_activity", 1),
+    ("src/server/heartbeat.rs", "refresh_client_activity_while_open", "s0/arm1/s0/e2", "refresh_client_activity", 1),
+    ("src/server/heartbeat.rs", "refresh_socket_activity", "s0/s2/e2", "refresh_client_activity", 1),
+    ("src/server/heartbeat.rs", "refresh_while_open", "s0/s0/e1", "record_ping", 1),
+    ("src/server/heartbeat.rs", "refresh_while_open", "s0/s1/e2", "maybe_update_last_seen_with", 1),
+    ("src/server/message_router.rs", "handle_game_data_codec_resync", "s13/e6", "refresh_client_activity_while_open", 1),
+    ("src/server/message_router.rs", "handle_transport_status_under_lifecycle", "s2/e4", "refresh_client_activity_while_open", 1),
+    ("src/server/moderation.rs", "evict_player_owned", "s10/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/moderation.rs", "regenerate_room_code_owned", "s10/s11/arm0/s2/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/moderation.rs", "set_room_access_owned", "s3/arm0/s0/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/moderation.rs", "transfer_authority_owned", "s6/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/moderation.rs", "unban_player_owned", "s3/arm0/s0/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/ready_state.rs", "handle_player_ready_from_lifecycle", "s9/s4/if-else/if-then/s0/e2", "refresh_while_open", 1),
+    ("src/server/ready_state.rs", "handle_start_game_from_lifecycle", "s10/s5/arm0/s0/if-then/s0/e2", "refresh_while_open", 1),
+    ("src/server/room_service.rs", "handle_join_room_owned", "s20/arm0/s20/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/room_service.rs", "leave_room_locked_operation", "s56/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/session_policy.rs", "promote_to_mesh_owned", "s4/arm0/s0/if-then/s0/e2", "refresh_client_activity_while_open", 1),
+    ("src/server/signaling.rs", "handle_signal_in_generation_from_lifecycle", "s25/e6", "refresh_client_activity_while_open", 1),
+    ("src/server/spectator_handlers.rs", "handle_join_as_spectator_operation_from_lifecycle", "s5/if-else/if-then/s0/if-then/s0/e2", "refresh_socket_activity", 1),
+    ("src/server/spectator_handlers.rs", "handle_leave_spectator_operation_from_lifecycle", "s3/s0/if-then/s0/if-then/s0/e2", "refresh_socket_activity", 1),
+];
+
+struct LivenessRefreshVisitor<'a> {
+    file: &'a str,
+    function_stack: Vec<String>,
+    statement_path: Vec<String>,
+    expression_ordinal: usize,
+    sites: BTreeMap<(String, String, String, String), Vec<usize>>,
+}
+
+impl LivenessRefreshVisitor<'_> {
+    fn record(&mut self, method: &str, span: proc_macro2::Span) {
+        let function = self
+            .function_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "<module>".to_string());
+        let mut path = self.statement_path.join("/");
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(&format!("e{}", self.expression_ordinal));
+        self.sites
+            .entry((self.file.to_string(), function, path, method.to_string()))
+            .or_default()
+            .push(line_for_span(span));
+    }
+
+    fn record_if_refresh(&mut self, name: &str, span: proc_macro2::Span) {
+        if LIVENESS_REFRESH_CALLS.contains(&name) {
+            self.record(name, span);
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, tokens: proc_macro2::TokenStream, ident_ordinal: &mut usize) {
+        for tree in tokens {
+            match tree {
+                proc_macro2::TokenTree::Group(group) => {
+                    self.scan_macro_tokens(group.stream(), ident_ordinal);
+                }
+                proc_macro2::TokenTree::Ident(ident) => {
+                    *ident_ordinal += 1;
+                    if LIVENESS_REFRESH_CALLS.contains(&ident.to_string().as_str()) {
+                        self.statement_path.push(format!("tok{}", *ident_ordinal));
+                        self.record_if_refresh(&ident.to_string(), ident.span());
+                        self.statement_path.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for LivenessRefreshVisitor<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if attrs_are_test_only(item_attrs(item)) {
+            return;
+        }
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if attrs_are_test_only(&node.attrs) {
+            return;
+        }
+        let previous_path = std::mem::take(&mut self.statement_path);
+        self.function_stack.push(node.sig.ident.to_string());
+        syn::visit::visit_item_fn(self, node);
+        self.function_stack.pop();
+        self.statement_path = previous_path;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if attrs_are_test_only(&node.attrs) {
+            return;
+        }
+        let previous_path = std::mem::take(&mut self.statement_path);
+        self.function_stack.push(node.sig.ident.to_string());
+        syn::visit::visit_impl_item_fn(self, node);
+        self.function_stack.pop();
+        self.statement_path = previous_path;
+    }
+
+    fn visit_expr(&mut self, node: &'ast Expr) {
+        if attrs_are_test_only(expr_attrs(node)) {
+            return;
+        }
+        self.expression_ordinal += 1;
+        syn::visit::visit_expr(self, node);
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        for (index, statement) in node.stmts.iter().enumerate() {
+            let previous_ordinal = self.expression_ordinal;
+            self.expression_ordinal = 0;
+            self.statement_path.push(format!("s{index}"));
+            self.visit_stmt(statement);
+            self.statement_path.pop();
+            self.expression_ordinal = previous_ordinal;
+        }
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        self.visit_expr(&node.cond);
+        self.statement_path.push("if-then".to_string());
+        self.visit_block(&node.then_branch);
+        self.statement_path.pop();
+        if let Some((_, else_branch)) = &node.else_branch {
+            self.statement_path.push("if-else".to_string());
+            self.visit_expr(else_branch);
+            self.statement_path.pop();
+        }
+    }
+
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        self.visit_expr(&node.expr);
+        for (index, arm) in node.arms.iter().enumerate() {
+            if attrs_are_test_only(&arm.attrs) {
+                continue;
+            }
+            self.statement_path.push(format!("arm{index}"));
+            self.visit_arm(arm);
+            self.statement_path.pop();
+        }
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        self.statement_path.push("closure".to_string());
+        syn::visit::visit_expr_closure(self, node);
+        self.statement_path.pop();
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let macro_name = node
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::");
+        self.statement_path.push(format!("macro:{macro_name}"));
+        let mut ident_ordinal = 0;
+        self.scan_macro_tokens(node.tokens.clone(), &mut ident_ordinal);
+        self.statement_path.pop();
+        syn::visit::visit_macro(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if attrs_are_test_only(&node.attrs) {
+            return;
+        }
+        self.record_if_refresh(&node.method.to_string(), node.method.span());
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if attrs_are_test_only(&node.attrs) {
+            return;
+        }
+        if let Expr::Path(path) = node.func.as_ref() {
+            if let Some(last) = path.path.segments.last() {
+                self.record_if_refresh(&last.ident.to_string(), last.ident.span());
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+}
+
+fn collect_liveness_refresh_sites(
+    file: &str,
+    source: &str,
+) -> BTreeMap<(String, String, String, String), Vec<usize>> {
+    let parsed = syn::parse_file(source)
+        .unwrap_or_else(|error| panic!("failed to parse Rust source {file}: {error}"));
+    let mut visitor = LivenessRefreshVisitor {
+        file,
+        function_stack: Vec::new(),
+        statement_path: Vec::new(),
+        expression_ordinal: 0,
+        sites: BTreeMap::new(),
+    };
+    visitor.visit_file(&parsed);
+    visitor.sites
+}
+
+fn liveness_refresh_site_differences(
+    actual: &BTreeMap<(String, String, String, String), Vec<usize>>,
+    pinned: &[(&str, &str, &str, &str, usize)],
+) -> Vec<String> {
+    let mut expected = BTreeMap::new();
+    for (file, function, path, method, count) in pinned {
+        expected.insert(
+            (
+                (*file).to_string(),
+                (*function).to_string(),
+                (*path).to_string(),
+                (*method).to_string(),
+            ),
+            *count,
+        );
+    }
+
+    let mut differences = Vec::new();
+    for (key, lines) in actual {
+        let location = format!("{}::{} [{}] `{}`", key.0, key.1, key.2, key.3);
+        match expected.get(key) {
+            Some(count) if *count == lines.len() => {}
+            Some(count) => differences.push(format!(
+                "  {location} runs {} time(s); pinned count is {} (lines {:?})",
+                lines.len(),
+                count,
+                lines
+            )),
+            None => differences.push(format!("  {location} is not pinned (lines {:?})", lines)),
+        }
+    }
+    for (key, count) in expected {
+        if !actual.contains_key(&key) {
+            differences.push(format!(
+                "  {}::{} [{}] `{}` is no longer pinned at that position (pinned {count})",
+                key.0, key.1, key.2, key.3
+            ));
+        }
+    }
+    differences.sort();
+    differences
+}
+
+#[test]
+fn liveness_refresh_calls_stay_in_pinned_post_validation_sites() {
+    let root = repo_root();
+    let src = root.join("src");
+    let mut files = Vec::new();
+    collect_files(&src, "rs", &mut files);
+
+    let mut actual: BTreeMap<(String, String, String, String), Vec<usize>> = BTreeMap::new();
+    for file in &files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_repository_test_module(&relative) {
+            continue;
+        }
+        let source = read_file(file);
+        let mut sites = collect_liveness_refresh_sites(&relative, &source);
+        for (key, lines) in sites.iter_mut() {
+            actual.entry(key.clone()).or_default().append(lines);
+        }
+    }
+
+    let differences = liveness_refresh_site_differences(&actual, PINNED_LIVENESS_REFRESH_SITES);
+    let actual_entries = actual
+        .iter()
+        .map(|(key, lines)| {
+            format!(
+                "    ({:?}, {:?}, {:?}, {:?}, {}),",
+                key.0,
+                key.1,
+                key.2,
+                key.3,
+                lines.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        differences.is_empty(),
+        "Liveness refresh must stay at the pinned post-validation handler sites (#2243). \
+         A new, moved, or repeated refresh call must run only after the frame's validation \
+         and budget admission pass; update PINNED_LIVENESS_REFRESH_SITES after review:\n{}\n\n\
+         Actual pinned set:\n{}",
+        differences.join("\n"),
+        actual_entries
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Guard 2 — in-process Axum servers must use the scoped fixture
 // ---------------------------------------------------------------------------
 
@@ -1425,5 +1762,219 @@ impl Other {
         assert_eq!(visitor.violations.len(), 2, "{:?}", visitor.violations);
         assert!(visitor.violations[0].contains(".seq = None"));
         assert!(visitor.violations[1].contains(".sender_index = None"));
+    }
+
+    #[test]
+    fn liveness_refresh_visitor_flags_new_pre_validation_and_test_only_calls() {
+        let fixture = r#"
+// self.refresh_client_activity_while_open(&player, None).await; in a comment
+async fn handle_client_message_with_lifecycle(&self, player: &PlayerId) {
+    self.refresh_client_activity_while_open(player, None).await;
+    let _ = player;
+}
+
+#[cfg(test)]
+mod tests {
+    async fn test_only(&self, player: &PlayerId) {
+        self.refresh_client_activity(player).await;
+    }
+}
+
+#[cfg(all(test, signal_fish_repository_tests))]
+mod repository_tests {
+    async fn test_only(&self, player: &PlayerId) {
+        self.record_ping(player);
+    }
+}
+
+async fn expression_cfg(&self, player: &PlayerId) {
+    #[cfg(test)]
+    {
+        self.refresh_client_activity(player).await;
+    }
+    #[cfg(all(test, signal_fish_repository_tests))]
+    self.record_client_activity(player);
+    self.maybe_update_last_seen(player).await;
+}
+"#;
+        let sites = collect_liveness_refresh_sites("src/server/example.rs", fixture);
+        assert_eq!(sites.len(), 2, "{sites:?}");
+        let differences = liveness_refresh_site_differences(&sites, &[]);
+        assert_eq!(differences.len(), 2, "{differences:?}");
+        assert!(
+            differences.iter().any(|difference| {
+                difference.contains("handle_client_message_with_lifecycle")
+                    && difference.contains("refresh_client_activity_while_open")
+                    && difference.contains("[s0/e2]")
+            }),
+            "{differences:?}"
+        );
+        assert!(
+            differences.iter().any(|difference| {
+                difference.contains("expression_cfg")
+                    && difference.contains("maybe_update_last_seen")
+                    && difference.contains("[s2/e2]")
+            }),
+            "{differences:?}"
+        );
+    }
+
+    #[test]
+    fn liveness_refresh_visitor_detects_calls_inside_macros() {
+        let fixture = r#"
+async fn direct(&self, player: &PlayerId) {
+    self.refresh_client_activity(player).await;
+}
+
+async fn macro_calls(&self, player: &PlayerId) {
+    tokio::join!(
+        self.refresh_client_activity(player),
+        self.record_ping(player),
+        self.refresh_client_activity(player),
+    );
+}
+"#;
+        let sites = collect_liveness_refresh_sites("src/server/example.rs", fixture);
+        assert_eq!(sites.len(), 4, "{sites:?}");
+        assert!(sites
+            .keys()
+            .any(|key| key.1 == "direct" && key.2 == "s0/e2"));
+        let macro_refreshes = sites
+            .keys()
+            .filter(|key| {
+                key.1 == "macro_calls"
+                    && key.2.starts_with("s0/macro:tokio::join/tok")
+                    && key.3 == "refresh_client_activity"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(macro_refreshes.len(), 2, "{sites:?}");
+        assert!(sites.keys().any(|key| {
+            key.1 == "macro_calls"
+                && key.2.starts_with("s0/macro:tokio::join/tok")
+                && key.3 == "record_ping"
+        }));
+    }
+
+    #[test]
+    fn liveness_refresh_visitor_flags_moved_reordered_and_repeated_calls() {
+        let fixture = r#"
+async fn moved(&self, player: &PlayerId) {
+    validate(player);
+    self.refresh_client_activity(player).await;
+}
+
+async fn branches(&self, player: &PlayerId, cond: bool) {
+    if cond {
+        self.refresh_client_activity(player).await;
+    } else {
+        self.refresh_client_activity(player).await;
+    }
+}
+
+async fn ordered(&self, player: &PlayerId) {
+    let _ = (validate(player), self.refresh_client_activity(player));
+}
+
+async fn repeated(&self, player: &PlayerId) {
+    let _ = (
+        self.refresh_client_activity(player),
+        self.refresh_client_activity(player),
+    );
+}
+"#;
+        let sites = collect_liveness_refresh_sites("src/server/example.rs", fixture);
+        let moved_key = sites
+            .keys()
+            .find(|key| key.1 == "moved")
+            .expect("moved function site is collected");
+        assert_eq!(moved_key.2, "s1/e2", "{sites:?}");
+        let branch_keys = sites
+            .keys()
+            .filter(|key| key.1 == "branches")
+            .map(|key| key.2.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            branch_keys,
+            vec!["s0/if-else/s0/e2", "s0/if-then/s0/e2"],
+            "{sites:?}"
+        );
+        let ordered_key = sites
+            .keys()
+            .find(|key| key.1 == "ordered")
+            .expect("ordered function site is collected");
+        assert_eq!(ordered_key.2, "s0/e5", "{sites:?}");
+        let repeated_keys = sites
+            .keys()
+            .filter(|key| key.1 == "repeated")
+            .map(|key| key.2.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(repeated_keys, vec!["s0/e2", "s0/e5"], "{sites:?}");
+
+        let moved_differences = liveness_refresh_site_differences(
+            &sites,
+            &[(
+                "src/server/example.rs",
+                "moved",
+                "s0/e2",
+                "refresh_client_activity",
+                1,
+            )],
+        );
+        assert!(moved_differences.iter().any(|difference| {
+            difference.contains("[s1/e2]") && difference.contains("not pinned")
+        }));
+        assert!(moved_differences.iter().any(|difference| {
+            difference.contains("[s0/e2]") && difference.contains("no longer pinned")
+        }));
+
+        let reordered_differences = liveness_refresh_site_differences(
+            &sites,
+            &[(
+                "src/server/example.rs",
+                "ordered",
+                "s0/e2",
+                "refresh_client_activity",
+                1,
+            )],
+        );
+        assert!(reordered_differences.iter().any(|difference| {
+            difference.contains("ordered")
+                && difference.contains("[s0/e5]")
+                && difference.contains("not pinned")
+        }));
+        assert!(reordered_differences.iter().any(|difference| {
+            difference.contains("ordered")
+                && difference.contains("[s0/e2]")
+                && difference.contains("no longer pinned")
+        }));
+
+        let repeated_differences = liveness_refresh_site_differences(
+            &sites,
+            &[(
+                "src/server/example.rs",
+                "repeated",
+                "s0/e2",
+                "refresh_client_activity",
+                1,
+            )],
+        );
+        assert!(repeated_differences.iter().any(|difference| {
+            difference.contains("repeated")
+                && difference.contains("[s0/e5]")
+                && difference.contains("not pinned")
+        }));
+
+        let pinned_but_removed = liveness_refresh_site_differences(
+            &BTreeMap::new(),
+            &[(
+                "src/server/example.rs",
+                "moved",
+                "s1/e2",
+                "refresh_client_activity",
+                1,
+            )],
+        );
+        assert_eq!(pinned_but_removed.len(), 1, "{pinned_but_removed:?}");
+        assert!(pinned_but_removed[0].contains("no longer pinned at that position"));
     }
 }
