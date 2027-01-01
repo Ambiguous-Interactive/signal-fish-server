@@ -418,7 +418,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Breaking:** Rust library callers using `EncryptionError::Base64Decode` must use base64 0.23.
 - **Breaking:** Opaque reference-client sends now include an application sender header; upgrade both probe clients (#678).
 - **Breaking:** Native MessagePack runs now encode valid payloads and emit decoded receipt values instead of base64 wrappers (#678).
-- **Breaking:** Library callers must use `handle_provide_connection_info` through `Arc<EnhancedGameServer>` and Direct session plans refresh on host change or endpoint loss (#947).
+- Refresh running Direct session plans immediately when the host changes or loses its endpoint (#947).
+- **Breaking:** Rust library callers must use `handle_provide_connection_info` through `Arc<EnhancedGameServer>`.
 
 ### Fixed
 
