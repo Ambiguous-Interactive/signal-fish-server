@@ -179,7 +179,7 @@ pub struct SessionRecords {
 impl Default for SessionRecords {
     fn default() -> Self {
         Self {
-            active: DashMap::default(),
+            active: DashMap::with_shard_amount(crate::CONNECTION_MAP_SHARD_AMOUNT),
             completed: Mutex::default(),
             completed_dropped_total: AtomicU64::default(),
             unpublished_dropped_total: AtomicU64::default(),

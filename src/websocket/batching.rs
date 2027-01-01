@@ -9,10 +9,9 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
 use tokio::time::Instant;
 
-use crate::server::EnhancedGameServer;
+use crate::server::{ClientLifecycle, EnhancedGameServer};
 
 use super::connection::{record_outbound_probe_activity, PingProbeState};
 use super::sending::{
@@ -269,14 +268,14 @@ pub(super) async fn write_live_selection(
     batcher: &mut MessageBatcher,
     receiver: &mut OutboundReceiver,
     selected: QueuedOutbound,
-    effective_player_id: &RwLock<PlayerId>,
+    lifecycle: &ClientLifecycle,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
     ping_probe_state: &lite_watch::Sender<PingProbeState>,
     max_sojourn: Duration,
 ) -> Result<(), QueueWriteError> {
     if selected.is_control() {
-        let player_id = *effective_player_id.read().await;
+        let player_id = lifecycle.player_id();
         return send_queued(
             sender,
             selected,
@@ -310,7 +309,7 @@ pub(super) async fn write_live_selection(
     if !server.config().websocket_config.enable_batching && batcher.yields_before_drain() {
         tokio::task::yield_now().await;
     }
-    let player_id = *effective_player_id.read().await;
+    let player_id = lifecycle.player_id();
     send_batch(
         sender,
         batcher,

@@ -1553,6 +1553,36 @@ clean published archive is 748,593 bytes under the 749,000-byte ceiling. No
 wire, API, or observable behavior changed. This is a local heap result, not a
 new t4g.micro capacity sweep.
 
+The fifth finite #636 obligation compacted resolved application contexts,
+connection identity reads, and map shard tables. Open-policy connections keep
+only their deterministic application UUID and materialize the fixed context
+when a caller needs it; allowlist connections share the configured snapshot's
+allocation; `ClientConnection` fell from 472 to 384 bytes (392 with all
+features). Socket tasks now read the connection's existing lifecycle player
+identity instead of a second `Arc<RwLock<PlayerId>>`, and the RelayStats
+handshake flag allocates only when that opt-in ticker is enabled. The
+connection- and room-scoped bookkeeping maps now use 16 shards instead of the
+CPU-count default, which had allocated one minimum table per populated shard;
+the test footprint no longer varies with host CPU count. The tracked
+plain-TCP test ran five fresh runs per arm on Linux aarch64, Rust 1.94.0,
+with the system allocator:
+
+| Arm | Runs (bytes per connection) | Median |
+| --- | --- | ---: |
+| Base `756aa04f` | 9,274; 9,255; 9,273; 9,271; 9,263 | 9,271 |
+| Candidate | 8,941; 8,951; 8,954; 8,945; 8,947 | 8,947 |
+
+The median fell by 324 bytes per connection (3.50%), and every candidate run
+is below every base run. All four `--all-features` footprint tests passed:
+plain 9,271, core runtime 8,940, close guard 8,819, and TLS
+12,841; 12,860; 12,854 bytes per connection. The plain-TCP ceiling fell from
+10 KiB to 9,728 bytes on Linux and Windows and from 11 KiB to 10,752 bytes on
+macOS. The `ClientConnection` size guard fell from 480 to 392 bytes plus the
+platform mutex delta. Test-only connection injectors and task-size hooks moved
+to the repository-only test module, so the clean published archive is 748,782
+bytes under the 749,000-byte ceiling. No wire, API, or observable behavior
+changed. This is a local heap result, not a new t4g.micro capacity sweep.
+
 The same test also guards idle TLS connections when the `tls` feature is
 enabled. The TLS trial opens 16 warmup connections (8 two-player rooms) and 64
 measured connections (32 two-player rooms) through the production TLS

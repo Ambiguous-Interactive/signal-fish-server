@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::auth::AppContext;
+use crate::auth::{AppContext, ResolvedAppContext};
 use crate::coordination::{
     ClientDeliveryHandle, CloseReason, ConnectionCloseSignal, DeliverySender, MessageCoordinator,
 };
@@ -56,7 +56,7 @@ pub(crate) struct ClientConnection {
     pub assignment_gate: Arc<tokio::sync::Mutex<()>>,
     pub client_addr: SocketAddr,
     pub game_data_format: GameDataEncoding,
-    pub app_context: Option<AppContext>,
+    pub app_context: Option<ResolvedAppContext>,
     /// Authenticated identity that newly issued reconnect credentials must
     /// retain. Present only for certificate-bound token-binding sessions.
     pub reconnection_identity: Option<Box<Arc<str>>>,
@@ -917,7 +917,7 @@ impl ConnectionManager {
         error_reply_budget: (u32, tokio::time::Duration),
     ) -> Self {
         Self {
-            clients: DashMap::new(),
+            clients: DashMap::with_shard_amount(crate::CONNECTION_MAP_SHARD_AMOUNT),
             connections_per_ip: DashMap::new(),
             metrics,
             message_coordinator,
@@ -933,7 +933,7 @@ impl ConnectionManager {
                 error_reply_budget.0,
                 error_reply_budget.1,
             )),
-            sender_indexes: DashMap::new(),
+            sender_indexes: DashMap::with_shard_amount(crate::CONNECTION_MAP_SHARD_AMOUNT),
         }
     }
 
@@ -2040,15 +2040,25 @@ impl ConnectionManager {
     }
 
     pub fn set_app_context(&self, player_id: &PlayerId, app_context: AppContext) {
+        self.set_resolved_app_context(player_id, ResolvedAppContext::Shared(Arc::new(app_context)));
+    }
+
+    pub(crate) fn set_resolved_app_context(
+        &self,
+        player_id: &PlayerId,
+        app_context: ResolvedAppContext,
+    ) {
         if let Some(mut connection) = self.clients.get_mut(player_id) {
             connection.app_context = Some(app_context);
         }
     }
 
     pub fn app_context(&self, player_id: &PlayerId) -> Option<AppContext> {
-        self.clients
-            .get(player_id)
-            .and_then(|conn| conn.app_context.clone())
+        self.clients.get(player_id).and_then(|conn| {
+            conn.app_context
+                .as_ref()
+                .map(ResolvedAppContext::to_app_context)
+        })
     }
 
     /// Read the sender's relay-relevant allowlist policy without cloning the
@@ -2062,8 +2072,8 @@ impl ConnectionManager {
             conn.app_context
                 .as_ref()
                 .map(|ctx| crate::rate_limit::AppRelayPolicy {
-                    app_id: ctx.id,
-                    max_relay_bytes: ctx.max_relay_bytes,
+                    app_id: ctx.id(),
+                    max_relay_bytes: ctx.max_relay_bytes(),
                 })
         })
     }
@@ -2087,7 +2097,7 @@ impl ConnectionManager {
     pub fn app_id(&self, player_id: &PlayerId) -> Option<Uuid> {
         self.clients
             .get(player_id)
-            .and_then(|connection| connection.app_context.as_ref().map(|context| context.id))
+            .and_then(|connection| connection.app_context.as_ref().map(ResolvedAppContext::id))
     }
 
     /// Capture the terminal relay watermark and clear membership under one

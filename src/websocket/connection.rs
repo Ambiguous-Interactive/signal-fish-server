@@ -32,7 +32,6 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
 use tokio::time::Instant;
 
 use super::batching::{
@@ -53,131 +52,11 @@ use super::{
 
 const SERVER_PING_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[cfg(all(test, signal_fish_repository_tests))]
-#[derive(Clone, Copy, Debug)]
-enum SocketFailureKind {
-    SupervisorPanic,
-    SupervisorReconnected,
-    SupervisorBeforeTasks,
-    ReaderAbort,
-    WriterAbort,
-    StatsAbort,
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-struct SocketFailureInjection {
-    kind: SocketFailureKind,
-    player_id: std::sync::Mutex<Option<PlayerId>>,
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-static SOCKET_FAILURE_INJECTIONS: std::sync::LazyLock<
-    dashmap::DashMap<String, Arc<SocketFailureInjection>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-#[cfg(all(test, signal_fish_repository_tests))]
-static RECEIVE_OWNERSHIP_PAUSES: std::sync::LazyLock<
-    dashmap::DashMap<PlayerId, Arc<ReceiveOwnershipPause>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-#[cfg(all(test, signal_fish_repository_tests))]
-struct ReceiveOwnershipPause {
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    finished: tokio::sync::Notify,
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-struct ReceiveFrameCompletion(Arc<ReceiveOwnershipPause>);
-
-#[cfg(all(test, signal_fish_repository_tests))]
-impl Drop for ReceiveFrameCompletion {
-    fn drop(&mut self) {
-        self.0.finished.notify_one();
-    }
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-fn arm_receive_ownership_pause(player_id: PlayerId) -> Arc<ReceiveOwnershipPause> {
-    let pause = Arc::new(ReceiveOwnershipPause {
-        reached: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        finished: tokio::sync::Notify::new(),
-    });
-    RECEIVE_OWNERSHIP_PAUSES.insert(player_id, Arc::clone(&pause));
-    pause
-}
-
 /// What the receive loop does after one of its boxed steps.
 enum ReceiveLoop {
     Break,
     Continue,
     Proceed,
-}
-
-/// A connection's tasks that live as long as the connection (#2019).
-#[cfg(all(test, signal_fish_repository_tests))]
-#[derive(Clone, Copy, Debug)]
-enum LongLivedTask {
-    Supervisor,
-    Send,
-    Receive,
-}
-
-/// The size of each long-lived task's future, recorded where it is spawned,
-/// for each connection by its request id. One test process can run several
-/// connections at once, and two of them can have the same peer address, so a
-/// test reads only the sizes of its own connection's request id.
-#[cfg(all(test, signal_fish_repository_tests))]
-static LONG_LIVED_TASK_FUTURE_BYTES: std::sync::LazyLock<dashmap::DashMap<String, [usize; 3]>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
-
-/// Takes the request id by value: a borrowed copy in the supervisor would
-/// stay in its future's state, and the test would measure a larger future.
-#[cfg(all(test, signal_fish_repository_tests))]
-fn record_long_lived_task_future<F>(request_id: String, task: LongLivedTask, future: &F) {
-    let mut sizes = LONG_LIVED_TASK_FUTURE_BYTES.entry(request_id).or_default();
-    let size = &mut sizes[task as usize];
-    *size = (*size).max(std::mem::size_of_val(future));
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-static WRITER_SELECTION_PAUSES: std::sync::LazyLock<
-    dashmap::DashMap<PlayerId, Arc<WriterSelectionPause>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
-#[cfg(all(test, signal_fish_repository_tests))]
-struct WriterSelectionPause {
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    queue: std::sync::Mutex<Option<outbound_queue::OutboundSender>>,
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-struct WriterSelectionPauseRegistration {
-    player_id: PlayerId,
-    pause: Arc<WriterSelectionPause>,
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-impl Drop for WriterSelectionPauseRegistration {
-    fn drop(&mut self) {
-        WRITER_SELECTION_PAUSES.remove(&self.player_id);
-        self.pause.release.notify_one();
-    }
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-fn arm_writer_selection_pause(player_id: PlayerId) -> WriterSelectionPauseRegistration {
-    let pause = Arc::new(WriterSelectionPause {
-        reached: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        queue: std::sync::Mutex::new(None),
-    });
-    WRITER_SELECTION_PAUSES.insert(player_id, Arc::clone(&pause));
-    WriterSelectionPauseRegistration { player_id, pause }
 }
 
 async fn send_outbound_too_large_close(
@@ -473,7 +352,7 @@ fn resolve_active_ping_probe(
 async fn apply_ping_resolution(
     resolution: PingProbeResolution,
     ping: &mut PingLoop,
-    player_id: &Arc<RwLock<PlayerId>>,
+    player_id: &ClientLifecycle,
     server: &EnhancedGameServer,
     close_signal: &ConnectionCloseSignal,
 ) -> bool {
@@ -496,7 +375,7 @@ async fn apply_ping_resolution(
         }
         PingProbeResolution::TimedOut => {
             if close_signal.request_close(CloseReason::ActivityTimeout) {
-                let current_player_id = *player_id.read().await;
+                let current_player_id = player_id.player_id();
                 let timeout_secs = server.config().websocket_config.pong_timeout_secs;
                 tracing::info!(
                     %current_player_id,
@@ -520,7 +399,7 @@ async fn write_with_pong_watch<F>(
     write: std::pin::Pin<Box<F>>,
     ping: &mut PingLoop,
     probe_state: &lite_watch::Sender<PingProbeState>,
-    player_id: &Arc<RwLock<PlayerId>>,
+    player_id: &ClientLifecycle,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
 ) -> Option<F::Output>
@@ -580,7 +459,7 @@ async fn write_live_with_pong(
     batcher: &mut MessageBatcher,
     rx: &mut OutboundReceiver,
     message: outbound_queue::QueuedOutbound,
-    effective_player_id: &Arc<RwLock<PlayerId>>,
+    lifecycle: &ClientLifecycle,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
     probe_state: &lite_watch::Sender<PingProbeState>,
@@ -597,7 +476,7 @@ async fn write_live_with_pong(
                 batcher,
                 rx,
                 message,
-                effective_player_id,
+                lifecycle,
                 server,
                 close_signal,
                 probe_state,
@@ -605,7 +484,7 @@ async fn write_live_with_pong(
             )),
             active_ping,
             probe_state,
-            effective_player_id,
+            lifecycle,
             server,
             close_signal,
         )
@@ -617,7 +496,7 @@ async fn write_live_with_pong(
                 batcher,
                 rx,
                 message,
-                effective_player_id,
+                lifecycle,
                 server,
                 close_signal,
                 probe_state,
@@ -633,7 +512,7 @@ async fn write_idle_report_with_pong(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     rx: &OutboundReceiver,
     player_id: &PlayerId,
-    effective_player_id: &Arc<RwLock<PlayerId>>,
+    lifecycle: &ClientLifecycle,
     server: &Arc<EnhancedGameServer>,
     close_signal: &ConnectionCloseSignal,
     probe_state: &lite_watch::Sender<PingProbeState>,
@@ -655,7 +534,7 @@ async fn write_idle_report_with_pong(
             )),
             active_ping,
             probe_state,
-            effective_player_id,
+            lifecycle,
             server,
             close_signal,
         )
@@ -1885,7 +1764,7 @@ pub(super) fn spawn_socket_supervisor(
             }
         });
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(sizes_key, LongLivedTask::Supervisor, &supervisor);
+    tests::record_long_lived_task_future(sizes_key, tests::LongLivedTask::Supervisor, &supervisor);
     tokio::spawn(supervisor)
 }
 
@@ -2185,14 +2064,17 @@ async fn handle_socket_supervised(
     supervision.lifecycle = Some(Arc::clone(&connection_lifecycle));
     let children = ChildSpawner::new(&server, &connection_lifecycle);
     #[cfg(all(test, signal_fish_repository_tests))]
-    let socket_failure_injection = SOCKET_FAILURE_INJECTIONS.remove(&request_id);
+    let socket_failure_injection = tests::SOCKET_FAILURE_INJECTIONS.remove(&request_id);
     #[cfg(all(test, signal_fish_repository_tests))]
     if let Some((_, injection)) = &socket_failure_injection {
         *injection
             .player_id
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(player_id);
-        if matches!(injection.kind, SocketFailureKind::SupervisorBeforeTasks) {
+        if matches!(
+            injection.kind,
+            tests::SocketFailureKind::SupervisorBeforeTasks
+        ) {
             injection.reached.notify_one();
             injection.release.notified().await;
             panic!("Injected WebSocket supervisor failure before socket tasks");
@@ -2269,8 +2151,14 @@ async fn handle_socket_supervised(
     // Capability publication can precede the two handshake responses in the
     // open app-ID-policy endpoint-default path. Delivery advisories must wait until
     // both responses are queued; clients cannot interpret v3 accountability
-    // before ProtocolInfo establishes the negotiated mode.
-    let protocol_handshake_complete = Arc::new(AtomicBool::new(false));
+    // before ProtocolInfo establishes the negotiated mode. Only RelayStats
+    // reads this flag, so the default disabled path allocates nothing.
+    let delivery_stats_interval_secs = server
+        .config()
+        .websocket_config
+        .delivery_stats_interval_secs;
+    let protocol_handshake_complete =
+        (delivery_stats_interval_secs > 0).then(|| Arc::new(AtomicBool::new(false)));
 
     // With an open app-ID policy, legacy clients may skip Authenticate entirely
     // (when tenant-credential enforcement is NOT armed — see above). In that
@@ -2296,23 +2184,17 @@ async fn handle_socket_supervised(
     let connection_start = Instant::now();
     let auth_timeout = Duration::from_secs(server.config().websocket_config.auth_timeout_secs);
 
-    let effective_player_id = Arc::new(RwLock::new(player_id));
-
     // Periodic per-connection RelayStats emission (protocol v3, opt-in via
     // `websocket.delivery_stats_interval_secs`; default 0 = disabled, so no
     // task is spawned at all). The v3 gate is enforced at EMISSION on every
     // tick — a pre-v3 connection on a stats-enabled deployment never observes
     // the frame — and re-reads the effective player id so the ticker follows
     // a reconnection reassignment.
-    let delivery_stats_interval_secs = server
-        .config()
-        .websocket_config
-        .delivery_stats_interval_secs;
     if delivery_stats_interval_secs > 0 {
         let server_for_stats = server.clone();
         let stats_tx = tx_clone.clone();
-        let effective_player_id_for_stats = Arc::clone(&effective_player_id);
-        let protocol_handshake_complete_for_stats = Arc::clone(&protocol_handshake_complete);
+        let lifecycle_for_stats = Arc::clone(&connection_lifecycle);
+        let protocol_handshake_complete_for_stats = protocol_handshake_complete.clone();
         let mut stats_task_close = stats_task_close;
         supervision.stats_task = Some(children.spawn(Child::Stats, async move {
             let mut ticker =
@@ -2328,10 +2210,13 @@ async fn handle_socket_supervised(
                         break;
                     }
                     _ = ticker.tick() => {
-                        if !protocol_handshake_complete_for_stats.load(Ordering::Acquire) {
+                        if !protocol_handshake_complete_for_stats
+                            .as_ref()
+                            .is_some_and(|complete| complete.load(Ordering::Acquire))
+                        {
                             continue;
                         }
-                        let current_player_id = *effective_player_id_for_stats.read().await;
+                        let current_player_id = lifecycle_for_stats.player_id();
                         if !server_for_stats.client_supports_v3(&current_player_id) {
                             continue;
                         }
@@ -2391,7 +2276,6 @@ async fn handle_socket_supervised(
 
     // Spawn task to handle outgoing messages
     let server_clone = server.clone();
-    let effective_player_id_for_send = Arc::clone(&effective_player_id);
     let lifecycle_for_send = Arc::clone(&connection_lifecycle);
     let send_task_close_signal = close_signal.clone();
     #[cfg(feature = "trace-validation")]
@@ -2430,7 +2314,7 @@ async fn handle_socket_supervised(
                 std::pin::pin!(async {
                     loop {
                         #[cfg(all(test, signal_fish_repository_tests))]
-                        if let Some(pause) = WRITER_SELECTION_PAUSES
+                        if let Some(pause) = tests::WRITER_SELECTION_PAUSES
                             .get(&player_id)
                             .map(|entry| Arc::clone(entry.value()))
                         {
@@ -2456,7 +2340,7 @@ async fn handle_socket_supervised(
                                     if !Box::pin(apply_ping_resolution(
                                         resolution,
                                         active_ping,
-                                        &effective_player_id_for_send,
+                                        &lifecycle_for_send,
                                         &server_clone,
                                         &send_task_close_signal,
                                     ))
@@ -2554,7 +2438,7 @@ async fn handle_socket_supervised(
                                         if !Box::pin(apply_ping_resolution(
                                             resolution,
                                             active_ping,
-                                            &effective_player_id_for_send,
+                                            &lifecycle_for_send,
                                             &server_clone,
                                             &send_task_close_signal,
                                         ))
@@ -2568,14 +2452,14 @@ async fn handle_socket_supervised(
                             }
                             WriteLoopEvent::PendingReportDeadline => {
                                 let current_player_id =
-                                    *effective_player_id_for_send.read().await;
+                                    lifecycle_for_send.player_id();
                                 // Boxed: an idle connection's task must not
                                 // reserve this write's state (#2019).
                                 match Box::pin(write_idle_report_with_pong(
                                     &mut sender,
                                     &rx,
                                     &current_player_id,
-                                    &effective_player_id_for_send,
+                                    &lifecycle_for_send,
                                     &server_clone,
                                     &send_task_close_signal,
                                     &ping_probe_state_for_send,
@@ -2605,7 +2489,7 @@ async fn handle_socket_supervised(
                                         &mut batcher,
                                         &mut rx,
                                         message,
-                                        &effective_player_id_for_send,
+                                        &lifecycle_for_send,
                                         &server_clone,
                                         &send_task_close_signal,
                                         &ping_probe_state_for_send,
@@ -2661,7 +2545,7 @@ async fn handle_socket_supervised(
             send_task_close_signal.request_close(CloseReason::Unregistered);
         }
         let reason = resolve_final_close_reason(close_request.flatten(), &send_task_close);
-        let current_player_id = *effective_player_id_for_send.read().await;
+        let current_player_id = lifecycle_for_send.player_id();
         // Boxed: the close sequence runs once per connection, and its state
         // would otherwise be reserved for the connection's whole life (#2019).
         Box::pin(finalize_closed_connection(
@@ -2701,7 +2585,11 @@ async fn handle_socket_supervised(
         }
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(request_id.clone(), LongLivedTask::Send, &send_future);
+    tests::record_long_lived_task_future(
+        request_id.clone(),
+        tests::LongLivedTask::Send,
+        &send_future,
+    );
     let send_task = children.spawn(Child::Send, send_future);
 
     supervision.socket_tasks[0] = Some(send_task);
@@ -2709,7 +2597,6 @@ async fn handle_socket_supervised(
     // Handle incoming messages
     let token_binding_for_receive = token_binding;
     let server_clone = server.clone();
-    let effective_player_id_for_receive = Arc::clone(&effective_player_id);
     let lifecycle_for_receive = Arc::clone(&connection_lifecycle);
     let auth_timeout_secs = server.config().websocket_config.auth_timeout_secs;
     let close_signal_for_receive = close_signal.clone();
@@ -2828,14 +2715,15 @@ async fn handle_socket_supervised(
                 break;
             }
             #[cfg(all(test, signal_fish_repository_tests))]
-            let _receive_frame_completion =
-                if let Some((_, pause)) = RECEIVE_OWNERSHIP_PAUSES.remove(&active_player_id) {
-                    pause.reached.notify_one();
-                    pause.release.notified().await;
-                    Some(ReceiveFrameCompletion(pause))
-                } else {
-                    None
-                };
+            let _receive_frame_completion = if let Some((_, pause)) =
+                tests::RECEIVE_OWNERSHIP_PAUSES.remove(&active_player_id)
+            {
+                pause.reached.notify_one();
+                pause.release.notified().await;
+                Some(tests::ReceiveFrameCompletion(pause))
+            } else {
+                None
+            };
             let received_at = Instant::now();
             let _inbound_activity_guard = if !matches!(&msg, Message::Pong(_)) {
                 // Publish transport liveness before parsing or any awaited
@@ -2989,10 +2877,10 @@ async fn handle_socket_supervised(
                                     // apply).
                                     match server_clone
                                         .app_id_allowlist
-                                        .resolve_app_id(&app_id, addr.ip())
+                                        .resolve_app_id_compact(&app_id, addr.ip())
                                         .await
                                     {
-                                        Ok(info) => {
+                                        Ok(resolved) => {
                                             // Optional tenant credential (issue
                                             // #517): verified after the allowlist
                                             // resolves the app and before any
@@ -3007,8 +2895,8 @@ async fn handle_socket_supervised(
                                             // and mutates no admission state
                                             // (`app_handshake_complete` is only
                                             // committed on full success).
-                                            let token_required = info
-                                                .require_connect_token
+                                            let token_required = resolved
+                                                .require_connect_token()
                                                 .unwrap_or_else(|| server_clone.connect_token_required());
                                             if let Some(token) = connect_token.as_deref() {
                                                 if let Err(error) =
@@ -3172,8 +3060,11 @@ async fn handle_socket_supervised(
 
                                             app_handshake_complete = true;
                                             authenticate_processed = true;
-                                            server_clone
-                                                .set_client_app_context(&active_player_id, info.clone());
+                                            let info = resolved.to_app_context();
+                                            server_clone.set_client_resolved_app_context(
+                                                &active_player_id,
+                                                resolved,
+                                            );
                                             server_clone.apply_app_bandwidth_policy(&info);
                                             let supported_formats = server_clone
                                                 .protocol_config()
@@ -3435,7 +3326,9 @@ async fn handle_socket_supervised(
                                                 )
                                                 .await;
                                             if auth_response_queued && protocol_info_queued {
-                                                protocol_handshake_complete.store(true, Ordering::Release);
+                                                if let Some(complete) = &protocol_handshake_complete {
+                                                complete.store(true, Ordering::Release);
+                                            }
                                             }
                                         }
                                         Err(e) => {
@@ -3530,7 +3423,7 @@ async fn handle_socket_supervised(
                                                 &reconnect_player_id,
                                                 &room_id,
                                                 &auth_token,
-                                                Arc::clone(&effective_player_id_for_receive),
+                                                None,
                                                 None,
                                                 Arc::clone(&lifecycle_for_receive),
                                             )
@@ -3556,7 +3449,7 @@ async fn handle_socket_supervised(
                                                     &reconnect_player_id,
                                                     &room_id,
                                                     &auth_token,
-                                                    Arc::clone(&effective_player_id_for_receive),
+                                                    None,
                                                     Some(operation_id),
                                                     Arc::clone(&lifecycle_for_receive),
                                                 )
@@ -3591,7 +3484,9 @@ async fn handle_socket_supervised(
                                 if !server_clone.config().app_id_allowlist_enabled
                                     && !authenticate_processed
                                 {
-                                    protocol_handshake_complete.store(true, Ordering::Release);
+                                    if let Some(complete) = &protocol_handshake_complete {
+                                                complete.store(true, Ordering::Release);
+                                            }
                                 }
                             }
                         }
@@ -3660,7 +3555,9 @@ async fn handle_socket_supervised(
                             if !server_clone.config().app_id_allowlist_enabled
                                 && !authenticate_processed
                             {
-                                protocol_handshake_complete.store(true, Ordering::Release);
+                                if let Some(complete) = &protocol_handshake_complete {
+                                                complete.store(true, Ordering::Release);
+                                            }
                             }
                             return ReceiveLoop::Continue;
                         }
@@ -3680,7 +3577,9 @@ async fn handle_socket_supervised(
                             if !server_clone.config().app_id_allowlist_enabled
                                 && !authenticate_processed
                             {
-                                protocol_handshake_complete.store(true, Ordering::Release);
+                                if let Some(complete) = &protocol_handshake_complete {
+                                                complete.store(true, Ordering::Release);
+                                            }
                             }
                             return ReceiveLoop::Continue;
                         }
@@ -3722,7 +3621,9 @@ async fn handle_socket_supervised(
                             }
                         }
                         if !server_clone.config().app_id_allowlist_enabled && !authenticate_processed {
-                            protocol_handshake_complete.store(true, Ordering::Release);
+                            if let Some(complete) = &protocol_handshake_complete {
+                                                complete.store(true, Ordering::Release);
+                                            }
                         }
                     }
                     Message::Close(_) => {
@@ -3785,7 +3686,11 @@ async fn handle_socket_supervised(
         .await;
     };
     #[cfg(all(test, signal_fish_repository_tests))]
-    record_long_lived_task_future(receive_sizes_key, LongLivedTask::Receive, &receive_future);
+    tests::record_long_lived_task_future(
+        receive_sizes_key,
+        tests::LongLivedTask::Receive,
+        &receive_future,
+    );
     let receive_task = children.spawn(Child::Receive, receive_future);
 
     supervision.socket_tasks[1] = Some(receive_task);
@@ -3794,13 +3699,16 @@ async fn handle_socket_supervised(
         injection.reached.notify_one();
         injection.release.notified().await;
         let task = match injection.kind {
-            SocketFailureKind::SupervisorPanic | SocketFailureKind::SupervisorReconnected => {
+            tests::SocketFailureKind::SupervisorPanic
+            | tests::SocketFailureKind::SupervisorReconnected => {
                 panic!("Injected WebSocket supervisor failure");
             }
-            SocketFailureKind::SupervisorBeforeTasks => unreachable!("early injection already ran"),
-            SocketFailureKind::ReaderAbort => &supervision.socket_tasks[1],
-            SocketFailureKind::WriterAbort => &supervision.socket_tasks[0],
-            SocketFailureKind::StatsAbort => &supervision.stats_task,
+            tests::SocketFailureKind::SupervisorBeforeTasks => {
+                unreachable!("early injection already ran")
+            }
+            tests::SocketFailureKind::ReaderAbort => &supervision.socket_tasks[1],
+            tests::SocketFailureKind::WriterAbort => &supervision.socket_tasks[0],
+            tests::SocketFailureKind::StatsAbort => &supervision.stats_task,
         };
         task.as_ref().expect("injected child is enabled").abort();
     }
@@ -3834,7 +3742,7 @@ async fn handle_socket_supervised(
     if task_result.is_err() || matches!(completed_socket_task, CompletedSocketTask::Background) {
         close_signal.request_close(CloseReason::Unregistered);
     }
-    let current_player_id = *effective_player_id.read().await;
+    let current_player_id = connection_lifecycle.player_id();
     match task_result {
         Ok(()) => tracing::info!(%current_player_id, "Socket task completed"),
         Err(error) => {

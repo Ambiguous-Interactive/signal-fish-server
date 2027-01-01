@@ -882,7 +882,9 @@ impl ServerMetrics {
             connection_delivery_stats: dashmap::DashMap::new(),
             connection_delivery_stats_registered: std::sync::atomic::AtomicBool::new(false),
             app_relay_bytes: dashmap::DashMap::new(),
-            slow_consumer_eviction_attributions: dashmap::DashMap::new(),
+            slow_consumer_eviction_attributions: dashmap::DashMap::with_shard_amount(
+                crate::CONNECTION_MAP_SHARD_AMOUNT,
+            ),
             delivery_class_counters: std::array::from_fn(|_| DeliveryClassAtomicCounters::new()),
             total_connections: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),

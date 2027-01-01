@@ -1,4 +1,4 @@
-use crate::auth::AppContext;
+use crate::auth::{AppContext, ResolvedAppContext};
 use crate::config::AppRegistrationEntry;
 use crate::coordination::{
     ClientDeliveryHandle, CloseReason, ConnectionCloseSignal, DeliveryOutcome, DeliveryPermit,
@@ -1231,7 +1231,9 @@ impl EnhancedGameServer {
             Arc::new(crate::auth::AppIdAllowlist::disabled())
         };
 
-        let room_applications = Arc::new(DashMap::new());
+        let room_applications = Arc::new(DashMap::with_shard_amount(
+            crate::CONNECTION_MAP_SHARD_AMOUNT,
+        ));
         let shutdown_drain_timing = Arc::new(OnceLock::new());
         let (shutdown_drain_tx, _) = watch::channel(false);
         let shutdown_drain_commit_gate = Arc::new(StdMutex::new(()));
@@ -1619,6 +1621,15 @@ impl EnhancedGameServer {
     pub fn set_client_app_context(&self, player_id: &PlayerId, app_context: AppContext) {
         self.connection_manager
             .set_app_context(player_id, app_context);
+    }
+
+    pub(crate) fn set_client_resolved_app_context(
+        &self,
+        player_id: &PlayerId,
+        app_context: ResolvedAppContext,
+    ) {
+        self.connection_manager
+            .set_resolved_app_context(player_id, app_context);
     }
 
     /// Fetch the public app-ID context for a connected client, if known.

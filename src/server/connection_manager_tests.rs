@@ -3,6 +3,11 @@ use crate::protocol::Topology;
 
 impl ClientLifecycle {
     #[cfg(all(test, signal_fish_repository_tests))]
+    pub(crate) fn for_test(player_id: PlayerId) -> Self {
+        Self::new(player_id)
+    }
+
+    #[cfg(all(test, signal_fish_repository_tests))]
     pub(crate) fn lock_attempt_count_for_test(&self) -> usize {
         self.lock_attempts.load(Ordering::Acquire)
     }
@@ -3515,14 +3520,16 @@ fn connection_state_uses_compact_codec_storage() {
         std::mem::size_of::<super::ConnectionCodecs>() <= 32,
         "connection codec state grew past 32 bytes"
     );
-    // Linux measures 472 bytes by default and 480 with all features; Windows
-    // stays under the same 480-byte ceiling. The embedded
+    // Linux measures 384 bytes by default and 392 with all features; Windows
+    // stays under the same 392-byte ceiling. The embedded
     // `std::sync::Mutex<ErrorReplyGate>` is 8 bytes larger on macOS, so its
-    // all-feature record measures 488 bytes.
+    // all-feature record measures 400 bytes.
+    let size = std::mem::size_of::<super::ClientConnection>();
+    println!("CLIENT_CONNECTION_BYTES={size}");
     let mutex_overhead = std::mem::size_of::<std::sync::Mutex<()>>().saturating_sub(8);
-    let ceiling = 480 + mutex_overhead;
+    let ceiling = 392 + mutex_overhead;
     assert!(
-        std::mem::size_of::<super::ClientConnection>() <= ceiling,
+        size <= ceiling,
         "connection record grew past {ceiling} bytes"
     );
 }
