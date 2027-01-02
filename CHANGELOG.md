@@ -30,7 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- A closing WebSocket now releases refused spectator join and leave replies before teardown and reconnect (#2307).
+- A closing WebSocket now releases refused spectator join and leave replies before teardown and reconnect while started refusal deliveries finish (#2307).
 - A closing WebSocket now releases refused room membership replies before teardown and reconnect (#2304).
 - A closing WebSocket now releases moderation refusal, eviction, and authority-transfer replies before teardown and reconnect (#2300).
 - A closing WebSocket no longer waits for an authority refusal or granted role-change delivery before teardown and reconnect (#2298).

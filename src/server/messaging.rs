@@ -190,7 +190,7 @@ impl EnhancedGameServer {
                 return Ok(());
             };
             return self
-                .send_ordered_socket_refusal(*player_id, close.clone(), guard, message, false)
+                .send_source_refusal(*player_id, close.clone(), guard, message)
                 .await;
         }
         if !self.connection_manager.charge_error_reply(player_id).await {
@@ -199,6 +199,43 @@ impl EnhancedGameServer {
         self.message_coordinator
             .send_to_player(player_id, Arc::new(message))
             .await
+    }
+
+    /// Retain source order while close releases the lifecycle and cancels a
+    /// pending queued refusal. A started coordinator delivery still finishes.
+    async fn send_source_refusal(
+        &self,
+        player_id: PlayerId,
+        close: ConnectionCloseSignal,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        message: ServerMessage,
+    ) -> anyhow::Result<()> {
+        let connections = Arc::clone(&self.connection_manager);
+        let coordinator = Arc::clone(&self.message_coordinator);
+        let completion = tokio::spawn(async move {
+            if close
+                .while_open(connections.charge_error_reply(&player_id))
+                .await
+                != Some(true)
+            {
+                return Ok(());
+            }
+            let delivery =
+                coordinator.send_refusal_on_socket(&player_id, &close, Arc::new(message));
+            tokio::pin!(delivery);
+            let mut close_listener = close.subscribe();
+            tokio::select! {
+                biased;
+                _ = close_listener.closed() => {
+                    drop(guard);
+                    delivery.await
+                }
+                result = &mut delivery => result,
+            }
+        });
+        completion
+            .await
+            .map_err(|error| anyhow::anyhow!("Source refusal transaction failed: {error}"))?
     }
 
     /// Charge one polite per-frame reply against the player's per-connection

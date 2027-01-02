@@ -4957,6 +4957,54 @@ impl InMemoryMessageCoordinator {
         Ok(outcome)
     }
 
+    async fn start_player_socket_reply(
+        &self,
+        player_id: &PlayerId,
+        close: &ConnectionCloseSignal,
+        message: Arc<ServerMessage>,
+    ) -> Option<StartedDeliveries> {
+        let read_routes = self.local_clients.read();
+        #[cfg(all(test, signal_fish_repository_tests))]
+        let read_routes = async {
+            tokio::pin!(read_routes);
+            if let std::task::Poll::Ready(clients) = futures_util::poll!(&mut read_routes) {
+                return clients;
+            }
+            self.socket_reply_route_wait.notify_one();
+            read_routes.await
+        };
+        let clients = close.while_open(read_routes).await?;
+        Some(self.start_targeted_delivery(&clients, player_id, &message, Some(close)))
+    }
+
+    async fn finish_refusal_deliveries_on_socket(
+        &self,
+        started: StartedDeliveries,
+        close: &ConnectionCloseSignal,
+    ) {
+        let StartedDeliveries {
+            pending,
+            mut slow_consumers,
+        } = started;
+        if !pending.is_empty() {
+            let waits = futures_util::future::join_all(pending.into_iter().map(|delivery| {
+                crate::coordination::finish_backpressured_delivery_in_room(&self.metrics, delivery)
+            }));
+            if let Some(outcomes) = close.while_open(waits).await {
+                slow_consumers.extend(
+                    outcomes
+                        .into_iter()
+                        .filter(|(_, _, outcome)| *outcome == DeliveryOutcome::SlowConsumer)
+                        .map(|(player_id, sender, _)| (player_id, sender)),
+                );
+            }
+        }
+        for (player_id, attempted_sender) in &slow_consumers {
+            self.remove_client_if_same_sender(*player_id, attempted_sender)
+                .await;
+        }
+    }
+
     /// Start a targeted reply while its route is borrowed.
     fn start_targeted_delivery(
         &self,
@@ -5262,25 +5310,34 @@ impl MessageCoordinator for InMemoryMessageCoordinator {
     ) -> anyhow::Result<()> {
         #[cfg(all(test, signal_fish_repository_tests))]
         let _reply_completion = SocketReplyCompletion(&self.socket_reply_route_wait);
-        let started = {
-            let read_routes = self.local_clients.read();
-            #[cfg(all(test, signal_fish_repository_tests))]
-            let read_routes = async {
-                tokio::pin!(read_routes);
-                if let std::task::Poll::Ready(clients) = futures_util::poll!(&mut read_routes) {
-                    return clients;
-                }
-                self.socket_reply_route_wait.notify_one();
-                read_routes.await
-            };
-            let Some(clients) = close.while_open(read_routes).await else {
-                return Ok(());
-            };
-            self.start_targeted_delivery(&clients, player_id, &message, Some(close))
+        let Some(started) = self
+            .start_player_socket_reply(player_id, close, message)
+            .await
+        else {
+            return Ok(());
         };
         // Once started, keep the existing delivery accounting and complete
         // route cleanup if this delivery closes a slow consumer.
         self.finish_deliveries(started).await;
+        Ok(())
+    }
+
+    async fn send_refusal_on_socket(
+        &self,
+        player_id: &PlayerId,
+        close: &ConnectionCloseSignal,
+        message: Arc<ServerMessage>,
+    ) -> anyhow::Result<()> {
+        #[cfg(all(test, signal_fish_repository_tests))]
+        let _reply_completion = SocketReplyCompletion(&self.socket_reply_route_wait);
+        let Some(started) = self
+            .start_player_socket_reply(player_id, close, message)
+            .await
+        else {
+            return Ok(());
+        };
+        self.finish_refusal_deliveries_on_socket(started, close)
+            .await;
         Ok(())
     }
 

@@ -20683,20 +20683,23 @@ refusals. `closing_socket_releases_a_refused_spectator_leave_reply_wait`
 failed for legacy and correlated leave refusals, all with
 `close releases dispatch while the queue is full`.
 
-The fix routes spectator join and leave refusal replies through the existing
+The fix routes spectator join and leave refusal replies through the
 close-aware source refusal path in `src/server/messaging.rs`. A
 socket-dispatched caller passes its source close signal and lifecycle guard.
 While open, the refusal keeps source reply order through that guard. On
-close, the helper releases the guard and dispatch and cancels a pending
-refusal; a pending queued send resolves as an accounted drop. Join refusals,
-draining join refusals, and leave refusals now use this path. A direct API
-caller without a socket keeps the existing send path.
+close, the helper releases the guard, cancels a pending queued refusal as an
+accounted drop through the coordinator's `send_refusal_on_socket` method, and
+still lets a started coordinator delivery finish. The in-memory coordinator
+cancels only its pending capacity wait; a custom coordinator keeps its
+started delivery completion. Join refusals, draining join refusals, and leave
+refusals now use this path. A direct API caller without a socket keeps the
+existing send path.
 
-Green on the final head: both focused controls pass in Nextest
-`39a2de6f-439c-43c7-8062-dc567f90cd11`. The `spectator_service` tests and
-related close controls pass 36/36 in Nextest
-`311bbe85-2620-4d6e-a914-658b2e266ae8`. The packaged crate archive is
-748,773 bytes, under the 749,000-byte ceiling. These are paused-clock
+Green on the final head: the focused close controls pass 8/8 in Nextest
+`13c88155-672f-4232-95be-f9c9af7428fd`. The related refusal, reply,
+backpressure, spectator, and close tests pass 85/85 in Nextest
+`ed918f37-3ed9-444e-92b9-e10a0d8b513c`. The packaged crate archive is
+748,875 bytes, under the 749,000-byte ceiling. These are paused-clock
 in-memory controls. Held-route refusal delivery, reconnect and signaling
 refusal paths, and live-socket or external-client qualification remain outside
 this bounded probe. The wider A01–A22 ledger and historical failures remain
