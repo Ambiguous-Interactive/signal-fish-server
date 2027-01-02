@@ -802,36 +802,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- The v2 wire samples (`.llm/code-samples/protocol/v2-client-messages.jsonl`, `v2-server-messages.jsonl`) are now concrete, complete frames. Every line deserializes into the real
-  `ClientMessage`/`ServerMessage` enums and round-trips exactly, per the frozen v2 shapes in `tests/v2_wire_golden.rs`. The sample round-trip guard (`tests/protocol_samples.rs`)
-  now covers the v2 files, so sample drift fails here instead of surfacing in client SDK codec corpora (issue #611).
+- Make the v2 wire samples (`.llm/code-samples/protocol/v2-client-messages.jsonl`, `v2-server-messages.jsonl`) concrete, complete frames (#611).
+- Make every v2 sample line deserialize into the real `ClientMessage`/`ServerMessage` enums and round-trip exactly per the frozen v2 shapes in `tests/v2_wire_golden.rs` (#611).
+- Extend the sample round-trip guard in `tests/protocol_samples.rs` to the v2 files so drift fails here instead of surfacing in client SDK codec corpora (#611).
 
 ### Fixed
 
-- Reconnect no longer restores peer metadata from the old socket. A Direct host must send its current endpoint again before peers can use it (#647).
+- Reconnect no longer restores peer metadata from the old socket, so a Direct host sends its current endpoint again before peers can use it (#647).
 - Peer connection metadata from an old room seat can no longer overwrite the same player's new seat after a leave and rejoin (#647).
-- Room creation now fails if the server cannot store its configured spectator limit. It removes the unpublished room so a retry can use the same code (#647).
+- Fail room creation when the server cannot store its configured spectator limit and remove the unpublished room so a retry can reuse the code (#647).
 - Room creation now fails and rolls back if the creator's requested name cannot be stored, instead of joining with the `Creator` placeholder (#647).
 - Room creation now stops before `RoomJoined` if shutdown drain starts while the creator response is being built (#647).
-- Reconnect rejects a saved player name already used by a seated player. The token remains valid for a retry while its window is open (#647).
+- Reconnect rejects a saved player name already used by a seated player while keeping the token valid for a retry within its open window (#647).
 - Reconnect now releases its token and rolls back a restored seat if shutdown drain starts before the response is queued (#647).
 - Spectator joins now stop if shutdown drain starts while admission waits or while the join response is blocked (#647).
-- Room-code rotation waits for an in-flight spectator admission before it drops the old code. It also skips its own code or a busy candidate instead of waiting on another code lock
-  while holding the old one (#647).
-- Spectator joins wait until room creation sets the configured spectator cap. A spectator can no longer enter a new room while its temporary unlimited value is visible (#647).
-- Fortress WASM interop: the negative control's non-vacuity floor now scales with the callback budget the run actually drove (>= 90%) instead of an absolute 600 that sat exactly at
-  the one-admission-per-callback cap's theoretical maximum — a fully working control completing 598/600 sends on a loaded runner read as vacuous (#639). The harness self-test pins
-  the run-744 shapes and both acceptance boundaries.
-- Devcontainer: every agent harness now launches the GitHub MCP server through the dotenv-aware `.devcontainer/github-mcp.sh` instead of the bare binary (`.vscode/mcp.json`,
-  `.mcp.json`, `opencode.json`, and the Codex block). The launcher prefers the `GITHUB_MCP_PAT` / `GITHUB_PERSONAL_ACCESS_TOKEN` key in `.env.local` over the inherited environment
-  and falls back to it, so a harness whose env var is empty no longer device-flows on every MCP call while a working key sits in `.env.local` (#496 family). Marker-owned Codex
-  blocks migrate to the launcher idempotently; user-authored tables are untouched.
-- The bus loopback fan-out now honors `SequencedMessage::excluded_players` (issue #581). A room-broadcast relay re-broadcast skipped the listed players, so a future cross-instance
-  bus no longer echoes a relayed frame back to its original sender. Targeted bus messages keep explicit-target semantics; the empty list keeps today's plain broadcast. Only the
-  in-memory coordinator dispatches bus messages, and nothing external constructs them yet, so no observable single-instance behavior changes.
-- Protocol v2 server wire samples now cover every v2-visible `{type, data}` envelope server message: `AuthenticationError`, `RoomJoinFailed`, `RoomLeft`, `GameStarting`,
-  `AuthorityChanged`, `Reconnected`, `ReconnectionFailed`, `PlayerReconnected`, the spectator join/leave family, and an `Error` frame with a start-game code (issue #611). Client
-  SDK codec test corpora vendor these samples; the new lines follow the frozen v2 shapes in `docs/protocol.md` and `tests/v2_wire_golden.rs`.
+- Wait for an in-flight spectator admission before room-code rotation drops the old code (#647).
+- Skip room-code rotation's own code or a busy candidate instead of waiting on another code lock while holding the old one (#647).
+- Wait for room creation to set the configured spectator cap before spectator joins so nobody enters while the temporary unlimited value is visible (#647).
+- Fortress WASM interop: scale the negative control's non-vacuity floor with the callback budget the run drove (`>= 90%`) instead of an absolute 600 (#639).
+- Fortress WASM interop: avoid a floor at the one-admission-per-callback cap's theoretical maximum where a valid 598/600 run on a loaded runner reads as vacuous (#639).
+- Fortress WASM interop: pin the run-744 shapes and both acceptance boundaries in the harness self-test (#639).
+- Devcontainer: launch the GitHub MCP server through dotenv-aware `.devcontainer/github-mcp.sh` instead of the bare binary.
+- Devcontainer: update `.vscode/mcp.json`, `.mcp.json`, `opencode.json`, and the Codex block to use that launcher.
+- Devcontainer: prefer the `GITHUB_MCP_PAT` / `GITHUB_PERSONAL_ACCESS_TOKEN` key in `.env.local` over the inherited environment and fall back to it (#496 family).
+- Devcontainer: avoid MCP device-flow calls when an inherited env var is empty but a working key sits in `.env.local` (#496 family).
+- Devcontainer: migrate marker-owned Codex blocks to the launcher idempotently without touching user-authored tables.
+- Honor `SequencedMessage::excluded_players` in the bus loopback fan-out so a room-broadcast relay re-broadcast skips the listed players (#581).
+- Stop a future cross-instance bus from echoing a relayed frame back to its original sender (#581).
+- Keep explicit-target semantics for targeted bus messages and today's plain broadcast for the empty list (#581).
+- Keep single-instance behavior unchanged because only the in-memory coordinator dispatches bus messages and nothing external constructs them yet (#581).
+- Cover every v2-visible `{type, data}` envelope server message with protocol v2 server wire samples (#611).
+- Include `AuthenticationError`, `RoomJoinFailed`, `RoomLeft`, `GameStarting`, `AuthorityChanged`, and `Reconnected` in the v2 samples (#611).
+- Include `ReconnectionFailed`, `PlayerReconnected`, the spectator join/leave family, and an `Error` frame with a start-game code in the v2 samples (#611).
+- Vendor the new lines in client SDK codec test corpora and keep them aligned with the frozen v2 shapes in `docs/protocol.md` and `tests/v2_wire_golden.rs` (#611).
 
 ## [0.9.1] - 2026-09-17
 
