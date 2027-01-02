@@ -210,32 +210,15 @@ impl EnhancedGameServer {
         guard: tokio::sync::OwnedMutexGuard<()>,
         message: ServerMessage,
     ) -> anyhow::Result<()> {
-        let connections = Arc::clone(&self.connection_manager);
-        let coordinator = Arc::clone(&self.message_coordinator);
-        let completion = tokio::spawn(async move {
-            if close
-                .while_open(connections.charge_error_reply(&player_id))
-                .await
-                != Some(true)
-            {
-                return Ok(());
-            }
-            let delivery =
-                coordinator.send_refusal_on_socket(&player_id, &close, Arc::new(message));
-            tokio::pin!(delivery);
-            let mut close_listener = close.subscribe();
-            tokio::select! {
-                biased;
-                _ = close_listener.closed() => {
-                    drop(guard);
-                    delivery.await
-                }
-                result = &mut delivery => result,
-            }
-        });
-        completion
-            .await
-            .map_err(|error| anyhow::anyhow!("Source refusal transaction failed: {error}"))?
+        send_source_refusal_on_socket(
+            Arc::clone(&self.connection_manager),
+            Arc::clone(&self.message_coordinator),
+            player_id,
+            close,
+            guard,
+            message,
+        )
+        .await
     }
 
     /// Charge one polite per-frame reply against the player's per-connection
@@ -408,4 +391,39 @@ impl EnhancedGameServer {
             .await
             .unwrap_or(false)
     }
+}
+
+/// Retain source order while close releases the lifecycle and cancels a
+/// pending queued refusal. A started coordinator delivery still finishes.
+pub(super) async fn send_source_refusal_on_socket(
+    connections: Arc<super::connection_manager::ConnectionManager>,
+    coordinator: Arc<dyn crate::coordination::MessageCoordinator>,
+    player_id: PlayerId,
+    close: ConnectionCloseSignal,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    message: ServerMessage,
+) -> anyhow::Result<()> {
+    let completion = tokio::spawn(async move {
+        if close
+            .while_open(connections.charge_error_reply(&player_id))
+            .await
+            != Some(true)
+        {
+            return Ok(());
+        }
+        let delivery = coordinator.send_refusal_on_socket(&player_id, &close, Arc::new(message));
+        tokio::pin!(delivery);
+        let mut close_listener = close.subscribe();
+        tokio::select! {
+            biased;
+            _ = close_listener.closed() => {
+                drop(guard);
+                delivery.await
+            }
+            result = &mut delivery => result,
+        }
+    });
+    completion
+        .await
+        .map_err(|error| anyhow::anyhow!("Source refusal transaction failed: {error}"))?
 }
