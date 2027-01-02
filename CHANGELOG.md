@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- A closing WebSocket now releases refused reconnect and connection-info replies before teardown and reconnect while open sources keep their replies (#2313).
 - A closing WebSocket now releases refused WebRTC signal replies before teardown and reconnect while open sources keep their replies (#2310).
 - A closing WebSocket now releases refused spectator join and leave replies before teardown and reconnect while started refusal deliveries finish (#2307).
 - A closing WebSocket now releases refused room membership replies before teardown and reconnect (#2304).

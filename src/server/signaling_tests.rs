@@ -3438,6 +3438,168 @@ async fn closing_socket_releases_a_failed_signal_delivery_reply_wait() {
     );
 }
 
+/// #2313: a refused reconnect reply must release its source when close wins the reply wait.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_releases_a_refused_reconnect_reply_wait() {
+    let server = create_test_server().await;
+    let (source, mut replies) = register_client_with_queue_capacity(&server, 8).await;
+    let lifecycle = server.client_lifecycle(&source).unwrap();
+    drop(lifecycle.lock().await);
+    let capacity = replies.max_capacity();
+    for _ in 0..capacity {
+        server
+            .message_coordinator
+            .send_to_player(&source, Arc::new(ServerMessage::Pong))
+            .await
+            .expect("fill reply queue");
+    }
+    let drain = server.begin_shutdown_drain();
+    assert!(drain.started_by_this_call);
+    let backpressure = &server.metrics.websocket_backpressure_events;
+    let before = backpressure.load(Ordering::Acquire);
+    let dropped = &server.metrics.websocket_messages_dropped;
+    let dropped_before = dropped.load(Ordering::Acquire);
+    let reconnect_player = PlayerId::new_v4();
+    let room_id = crate::protocol::RoomId::new_v4();
+    let mut dispatch = Box::pin(
+        server.handle_reconnect_with_identity_operation_from_lifecycle(
+            &source,
+            &reconnect_player,
+            &room_id,
+            "unused",
+            None,
+            None,
+            Arc::clone(&lifecycle),
+        ),
+    );
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    timeout(Duration::from_secs(1), async {
+        while backpressure.load(Ordering::Acquire) == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("reconnect refusal must reach the full reply queue");
+    assert!(server
+        .connection_manager
+        .request_close_for(&source, crate::coordination::CloseReason::ActivityTimeout));
+    assert!(!timeout(Duration::from_millis(10), &mut dispatch)
+        .await
+        .expect("close releases dispatch while the queue is full"));
+    let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+        .await
+        .expect("close releases lifecycle while the queue is full");
+    let mut queued = Vec::new();
+    loop {
+        match replies.try_recv() {
+            Ok(message) => queued.push(message),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("source queue closed while draining earlier frames")
+            }
+        }
+    }
+    assert_eq!(
+        queued.len(),
+        capacity,
+        "source keeps only its earlier queued frames"
+    );
+    assert!(
+        queued
+            .iter()
+            .all(|message| matches!(message.as_ref(), ServerMessage::Pong)),
+        "a closed source must receive no stale reconnect refusal"
+    );
+    timeout(Duration::from_secs(1), async {
+        while dropped.load(Ordering::Acquire) == dropped_before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("refused reconnect delivery finishes after close");
+    let late = replies.try_recv();
+    assert!(
+        matches!(late, Err(mpsc::error::TryRecvError::Empty)),
+        "no reconnect refusal arrives after capacity frees: {late:?}"
+    );
+}
+
+/// #2313: an open source still receives its reconnect refusal after capacity frees.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn open_socket_receives_a_refused_reconnect_reply_after_capacity_frees() {
+    let server = create_test_server().await;
+    let (source, mut replies) = register_client_with_queue_capacity(&server, 8).await;
+    let lifecycle = server.client_lifecycle(&source).unwrap();
+    drop(lifecycle.lock().await);
+    let capacity = replies.max_capacity();
+    for _ in 0..capacity {
+        server
+            .message_coordinator
+            .send_to_player(&source, Arc::new(ServerMessage::Pong))
+            .await
+            .expect("fill reply queue");
+    }
+    let drain = server.begin_shutdown_drain();
+    assert!(drain.started_by_this_call);
+    let backpressure = &server.metrics.websocket_backpressure_events;
+    let before = backpressure.load(Ordering::Acquire);
+    let reconnect_player = PlayerId::new_v4();
+    let room_id = crate::protocol::RoomId::new_v4();
+    let mut dispatch = Box::pin(
+        server.handle_reconnect_with_identity_operation_from_lifecycle(
+            &source,
+            &reconnect_player,
+            &room_id,
+            "unused",
+            None,
+            None,
+            Arc::clone(&lifecycle),
+        ),
+    );
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    timeout(Duration::from_secs(1), async {
+        while backpressure.load(Ordering::Acquire) == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("reconnect refusal must reach the full reply queue");
+    let first = replies.try_recv().expect("queued frame");
+    assert!(matches!(first.as_ref(), ServerMessage::Pong));
+    assert!(!timeout(Duration::from_secs(1), &mut dispatch)
+        .await
+        .expect("open source refusal completes after capacity frees"));
+    let mut queued = Vec::new();
+    loop {
+        match replies.try_recv() {
+            Ok(message) => queued.push(message),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("source queue closed while draining queued frames")
+            }
+        }
+    }
+    assert_eq!(
+        queued.len(),
+        capacity,
+        "open source receives its queued frames and one refusal"
+    );
+    assert!(queued[..capacity - 1]
+        .iter()
+        .all(|message| matches!(message.as_ref(), ServerMessage::Pong)));
+    match queued.last().map(|message| message.as_ref()) {
+        Some(ServerMessage::ReconnectionFailed { error_code, .. }) => {
+            assert_eq!(*error_code, ErrorCode::ServerDraining);
+        }
+        other => panic!("expected one reconnect refusal, got {other:?}"),
+    }
+    let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+        .await
+        .expect("open source lifecycle released after dispatch");
+}
+
 /// #826: the advisory may be skipped, but the close must proceed.
 #[tokio::test(start_paused = true)]
 async fn signal_error_reply_exhaustion_closes_without_waiting_for_advisory_route() {
