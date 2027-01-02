@@ -133,7 +133,7 @@ def extract_rust_blocks(content: str) -> Iterator[Tuple[int, str, str]]:
         yield (block_start, attributes, block_content)
 
 
-def main():
+def main() -> None:
     """Main entry point."""
     if len(sys.argv) != 2:
         print("Usage: extract-rust-blocks.py <markdown-file>", file=sys.stderr)

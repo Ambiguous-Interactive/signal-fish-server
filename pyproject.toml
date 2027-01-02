@@ -38,7 +38,14 @@ indent-style = "space"
 line-ending = "lf"
 
 [tool.mypy]
-files = ["scripts"]
+files = [
+    "scripts",
+    ".devcontainer",
+    ".github/test-fixtures",
+    ".llm/code-samples/capacity",
+    ".llm/skills/manage-skills/scripts",
+    "benches/encoding",
+]
 python_version = "3.11"
 check_untyped_defs = true
 no_implicit_optional = true
@@ -51,6 +58,7 @@ warn_unused_ignores = true
 # here and keep the full strict option set on every entry.
 [[tool.mypy.overrides]]
 module = [
+    "capture-host-evidence",
     "check-callgrind-ceilings",
     "check-python",
     "check_advisories",
@@ -68,12 +76,24 @@ module = [
     "check_release_preflight",
     "check_workflow_hygiene",
     "check_workflow_toolchain",
+    "configure-zai-mcp",
+    "extract-rust-blocks",
+    "generate-delivery-contract-trace",
+    "generate-sequenced-relay-trace",
+    "generate_skills_index",
     "markdown_code_spans",
     "npm_audit_gate",
     "perf_cpu_buckets",
+    "profile-hook-baselines",
     "read_toml_string",
+    "test_check_advisories",
+    "test_check_callgrind_ceilings",
+    "test_check_crates_io_release",
+    "test_check_dependabot_config",
+    "test_check_github_release",
     "test_check_python",
     "validate_lychee_config",
+    "validate_skills",
 ]
 disallow_any_generics = true
 disallow_subclassing_any = true
@@ -84,3 +104,45 @@ disallow_incomplete_defs = true
 extra_checks = true
 no_implicit_reexport = true
 warn_return_any = true
+
+# Every tracked Python file must be either strictly typed by the mypy override
+# above or listed in `strict_exemptions` with a rationale. Directories outside
+# `[tool.mypy].files` must be recorded in `scope_exclusions` with a rationale.
+[tool.python-tooling.scope_exclusions]
+"clients/native/tests/fixtures" = "Native interop fixture harnesses run external Godot and WebRTC drivers outside the pinned Python tool environment; strict typing migration is tracked in #1801."
+formal = "Formal-verification harnesses run under external Kani, Lean, and Z3 toolchains and include duplicate module basenames; strict typing migration is tracked in #1801."
+
+[tool.python-tooling.strict_exemptions]
+"benches/encoding/cross_language.py" = "Cross-language encoding study harness; pending strict typing migration in #1801."
+"benches/encoding/test_cross_language.py" = "Cross-language encoding study controls; pending strict typing migration in #1801."
+"benches/encoding/verify_order_cohorts.py" = "Cross-language encoding study verifier; pending strict typing migration in #1801."
+"clients/native/tests/fixtures/probe_output_control.py" = "Native interop fixture harness; runs outside the pinned Python tool environment; pending strict typing migration in #1801."
+"clients/native/tests/fixtures/test_verify_godot_profile.py" = "Native interop fixture controls; runs outside the pinned Python tool environment; pending strict typing migration in #1801."
+"clients/native/tests/fixtures/test_webrtc_loss_control.py" = "Native interop fixture controls; runs outside the pinned Python tool environment; pending strict typing migration in #1801."
+"clients/native/tests/fixtures/verify_godot_profile.py" = "Native interop fixture verifier; runs outside the pinned Python tool environment; pending strict typing migration in #1801."
+"clients/native/tests/fixtures/webrtc_loss_control.py" = "Native interop fixture loss harness; runs outside the pinned Python tool environment; pending strict typing migration in #1801."
+"formal/source-linked/kani/test_verify.py" = "Kani verification controls; run under the external Kani toolchain; pending strict typing migration in #1801."
+"formal/source-linked/kani/verify.py" = "Kani verification harness; runs under the external Kani toolchain; pending strict typing migration in #1801."
+"formal/source-linked/lean/test_verify.py" = "Lean verification controls; run under the external Lean toolchain; pending strict typing migration in #1801."
+"formal/source-linked/lean/verify.py" = "Lean verification harness; runs under the external Lean toolchain; pending strict typing migration in #1801."
+"formal/z3/protocol_invariants.py" = "Z3 protocol proof harness; depends on the external z3 package; pending strict typing migration in #1801."
+"scripts/check-zai-mcp.py" = "Z.AI MCP credential checker; pending strict typing migration in #1801."
+"scripts/ci-cohort.py" = "CI cohort selector; pending strict typing migration in #1801."
+"scripts/dev-storage.py" = "Development storage CLI; pending strict typing migration in #1801."
+"scripts/measure-relay-compression.py" = "Relay compression measurement probe; pending strict typing migration in #1801."
+"scripts/profile-capacity-spool.py" = "Capacity spool profiling probe; pending strict typing migration in #1801."
+"scripts/report_scheduled_runs.py" = "Scheduled-run report writer; pending strict typing migration in #1801."
+"scripts/run-bounded-command.py" = "Bounded command supervisor; pending strict typing migration in #1801."
+"scripts/run-miri-lane.py" = "Miri lane runner; pending strict typing migration in #1801."
+"scripts/run-narrow-mutants.py" = "Narrow mutation runner; pending strict typing migration in #1801."
+"scripts/test_check_dockerfile_portability.py" = "Dockerfile portability checker controls; pending strict typing migration in #1801."
+"scripts/test_ci_cohort.py" = "CI cohort selector controls; pending strict typing migration in #1801."
+"scripts/test_dev_storage.py" = "Development storage controls; pending strict typing migration in #1801."
+"scripts/test_iteration_entrypoints.py" = "Iteration entrypoint checks; pending strict typing migration in #1801."
+"scripts/test_perf_cpu_buckets.py" = "CPU profile bucket controls; pending strict typing migration in #1801."
+"scripts/test_report_scheduled_runs.py" = "Scheduled-run report controls; pending strict typing migration in #1801."
+"scripts/test_run_bounded_command.py" = "Bounded command supervisor controls; pending strict typing migration in #1801."
+"scripts/test_run_miri_lane.py" = "Miri lane runner controls; pending strict typing migration in #1801."
+"scripts/test_weekly_release.py" = "Weekly release controls; pending strict typing migration in #1801."
+"scripts/test_zai_mcp.py" = "Z.AI MCP checker controls; pending strict typing migration in #1801."
+"scripts/weekly_release.py" = "Weekly release automation; pending strict typing migration in #1801."

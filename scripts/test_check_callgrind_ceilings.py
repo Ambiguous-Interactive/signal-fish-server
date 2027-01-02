@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
@@ -31,7 +32,7 @@ def baseline_entry(
     baseline_ir: int = 1000,
     ceiling_ir: int = 1200,
     environment: dict[str, str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     return {
         "environment": environment or dict(ENVIRONMENT),
         "toolchain": toolchain,
@@ -40,7 +41,7 @@ def baseline_entry(
     }
 
 
-def minimal_ceilings() -> dict:
+def minimal_ceilings() -> dict[str, Any]:
     return {
         "schema": 1,
         "toolchain": "1.94.0",
@@ -356,7 +357,7 @@ class MeasureTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    def write_ceilings(self, directory: str, data: dict) -> Path:
+    def write_ceilings(self, directory: str, data: dict[str, Any]) -> Path:
         path = Path(directory) / "ceilings.json"
         path.write_text(json.dumps(data), encoding="utf-8")
         return path

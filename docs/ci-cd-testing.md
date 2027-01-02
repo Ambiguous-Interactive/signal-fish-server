@@ -547,8 +547,8 @@ cargo fmt --check
 ### Python Tooling
 
 `pyproject.toml` and `uv.lock` define one pinned Python environment for scripts,
-Ruff, and mypy. Ruff owns formatting and lint. mypy checks every script body and
-uses strict checks for the migrated checkers.
+Ruff, and mypy. Ruff owns formatting and lint. mypy checks every in-scope Python
+source and uses strict checks for classified strict modules.
 
 ```bash
 uv sync --frozen
@@ -557,8 +557,12 @@ uv run --frozen python scripts/check-python.py
 uv run --frozen python scripts/check-python.py --fix
 ```
 
-Add each newly migrated module to the strict `[[tool.mypy.overrides]]` list in
-`pyproject.toml`.
+Every tracked `.py` file must have a strict `[[tool.mypy.overrides]]` entry or
+an explicit rationale in `[tool.python-tooling.strict_exemptions]`. Every
+directory outside `[tool.mypy].files` must have an explicit rationale in
+`[tool.python-tooling.scope_exclusions]`. Add a strict override when a module
+becomes strictly typed, and remove its exemption. The policy test in
+`tests/ci_config_tests.rs` rejects any unclassified tracked Python file.
 
 ### Full CI Validation Locally
 
