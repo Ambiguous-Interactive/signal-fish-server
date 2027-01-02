@@ -2,10 +2,48 @@ use super::game_data::one_shot_message_builder;
 use crate::protocol::{DeliveryClass, ErrorCode, GameDataEncoding, PlayerId, ServerMessage};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+/// Pause a relay at a budget wait (#686), before the close/stamp fence (#826),
+/// or after a successful addressed target resolution (#2049).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum RelayAdmissionStage {
+    BeforeSenderBudget,
+    BeforeRoomBudget,
+    StampBoundary,
+    AddressedTargetResolved,
+}
+
+pub(super) struct RelayAdmissionPause {
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+}
+
+pub(super) fn arm_relay_admission_pause(
+    player_id: PlayerId,
+    stage: RelayAdmissionStage,
+) -> Arc<RelayAdmissionPause> {
+    let pause = Arc::new(RelayAdmissionPause {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    RELAY_ADMISSION_PAUSES.insert((player_id, stage), Arc::clone(&pause));
+    pause
+}
+
+pub(super) async fn pause_relay_admission(player_id: &PlayerId, stage: RelayAdmissionStage) {
+    if let Some((_, pause)) = RELAY_ADMISSION_PAUSES.remove(&(*player_id, stage)) {
+        pause.reached.notify_one();
+        pause.release.notified().await;
+    }
+}
+
+static RELAY_ADMISSION_PAUSES: LazyLock<
+    dashmap::DashMap<(PlayerId, RelayAdmissionStage), Arc<RelayAdmissionPause>>,
+> = LazyLock::new(dashmap::DashMap::new);
 
 struct DropProbe(Arc<AtomicUsize>);
 
@@ -620,7 +658,7 @@ mod handler_honesty {
     /// and never receives the frame.
     #[tokio::test(start_paused = true)]
     async fn sender_index_target_never_follows_a_rejoin() {
-        use crate::server::game_data::{arm_relay_admission_pause, RelayAdmissionStage};
+        use crate::server::game_data_tests::{arm_relay_admission_pause, RelayAdmissionStage};
 
         let coordinator = Arc::new(InMemoryMessageCoordinator::new());
         let server =
@@ -839,7 +877,7 @@ mod handler_honesty {
     #[tokio::test(start_paused = true)]
     async fn source_close_before_relay_stamp_prevents_fast_path_delivery() {
         use crate::coordination::outbound_queue::TryReceiveError;
-        use crate::server::game_data::{arm_relay_admission_pause, RelayAdmissionStage};
+        use crate::server::game_data_tests::{arm_relay_admission_pause, RelayAdmissionStage};
 
         for binary in [false, true] {
             let RelayOrderFixture {
@@ -901,10 +939,10 @@ mod handler_honesty {
 
     async fn assert_closing_relay_releases_early_wait(
         binary: bool,
-        budget: Option<crate::server::game_data::RelayAdmissionStage>,
+        budget: Option<crate::server::game_data_tests::RelayAdmissionStage>,
     ) {
         use crate::coordination::outbound_queue::TryReceiveError;
-        use crate::server::game_data::arm_relay_admission_pause;
+        use crate::server::game_data_tests::arm_relay_admission_pause;
 
         let RelayOrderFixture {
             server,
@@ -979,7 +1017,7 @@ mod handler_honesty {
 
     #[tokio::test(start_paused = true)]
     async fn closing_relay_releases_pending_byte_budgets() {
-        use crate::server::game_data::RelayAdmissionStage;
+        use crate::server::game_data_tests::RelayAdmissionStage;
         for binary in [false, true] {
             for budget in [
                 RelayAdmissionStage::BeforeSenderBudget,
@@ -2221,6 +2259,148 @@ mod admission_and_budget {
             Ok(Some(message)) => panic!("expected silence, got {message:?}"),
             Ok(None) => panic!("channel closed while checking for silence"),
         }
+    }
+
+    /// #2313: a refused connection-info reply must release its source when
+    /// close wins the reply wait.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn closing_socket_releases_a_refused_connection_info_reply_wait() {
+        let server = server_with_config(|_| {}).await;
+        let (source, mut replies) = register_client(&server).await;
+        let lifecycle = server.client_lifecycle(&source).unwrap();
+        drop(lifecycle.lock().await);
+        let capacity = replies.max_capacity();
+        for _ in 0..capacity {
+            server
+                .message_coordinator
+                .send_to_player(&source, Arc::new(ServerMessage::Pong))
+                .await
+                .expect("fill reply queue");
+        }
+        let backpressure = &server.metrics.websocket_backpressure_events;
+        let before = backpressure.load(Ordering::Acquire);
+        let dropped = &server.metrics.websocket_messages_dropped;
+        let dropped_before = dropped.load(Ordering::Acquire);
+        let info = ConnectionInfo::Direct {
+            host: "127.0.0.1".to_string(),
+            port: 7777,
+        };
+        let mut dispatch = Box::pin(server.handle_provide_connection_info(&source, info));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        timeout(Duration::from_secs(1), async {
+            while backpressure.load(Ordering::Acquire) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("connection-info refusal must reach the full reply queue");
+        assert!(server
+            .connection_manager
+            .request_close_for(&source, crate::coordination::CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), &mut dispatch)
+            .await
+            .expect("close releases dispatch while the queue is full");
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .expect("close releases lifecycle while the queue is full");
+        let mut queued = Vec::new();
+        loop {
+            match replies.try_recv() {
+                Ok(message) => queued.push(message),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("source queue closed while draining earlier frames")
+                }
+            }
+        }
+        assert_eq!(
+            queued.len(),
+            capacity,
+            "source keeps only its earlier queued frames"
+        );
+        assert!(
+            queued
+                .iter()
+                .all(|message| matches!(message.as_ref(), ServerMessage::Pong)),
+            "a closed source must receive no stale connection-info refusal"
+        );
+        timeout(Duration::from_secs(1), async {
+            while dropped.load(Ordering::Acquire) == dropped_before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("refused connection-info delivery finishes after close");
+        let late = replies.try_recv();
+        assert!(
+            matches!(late, Err(mpsc::error::TryRecvError::Empty)),
+            "no connection-info refusal arrives after capacity frees: {late:?}"
+        );
+    }
+
+    /// #2313: an open source still receives its connection-info refusal after
+    /// capacity frees.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn open_socket_receives_a_refused_connection_info_reply_after_capacity_frees() {
+        let server = server_with_config(|_| {}).await;
+        let (source, mut replies) = register_client(&server).await;
+        let lifecycle = server.client_lifecycle(&source).unwrap();
+        drop(lifecycle.lock().await);
+        let capacity = replies.max_capacity();
+        for _ in 0..capacity {
+            server
+                .message_coordinator
+                .send_to_player(&source, Arc::new(ServerMessage::Pong))
+                .await
+                .expect("fill reply queue");
+        }
+        let backpressure = &server.metrics.websocket_backpressure_events;
+        let before = backpressure.load(Ordering::Acquire);
+        let info = ConnectionInfo::Direct {
+            host: "127.0.0.1".to_string(),
+            port: 7777,
+        };
+        let mut dispatch = Box::pin(server.handle_provide_connection_info(&source, info));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        timeout(Duration::from_secs(1), async {
+            while backpressure.load(Ordering::Acquire) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("connection-info refusal must reach the full reply queue");
+        let first = replies.try_recv().expect("queued frame");
+        assert!(matches!(first.as_ref(), ServerMessage::Pong));
+        timeout(Duration::from_secs(1), &mut dispatch)
+            .await
+            .expect("open source refusal completes after capacity frees");
+        let mut queued = Vec::new();
+        loop {
+            match replies.try_recv() {
+                Ok(message) => queued.push(message),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("source queue closed while draining queued frames")
+                }
+            }
+        }
+        assert_eq!(
+            queued.len(),
+            capacity,
+            "open source receives its queued frames and one refusal"
+        );
+        assert!(queued[..capacity - 1]
+            .iter()
+            .all(|message| matches!(message.as_ref(), ServerMessage::Pong)));
+        expect_error(
+            Arc::clone(queued.last().expect("refusal frame")),
+            ErrorCode::NotInRoom,
+        );
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .expect("open source lifecycle released after dispatch");
     }
 
     /// The relay byte budget (#519) rejects an over-budget binary frame with

@@ -4545,7 +4545,7 @@ async fn restore_joined_pair_authority(
 #[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)]
 async fn old_relay_budget_admission_serializes_restored_player_reconnect() {
-    use super::game_data::{arm_relay_admission_pause, RelayAdmissionStage};
+    use super::game_data_tests::{arm_relay_admission_pause, RelayAdmissionStage};
     use crate::protocol::ClientMessage;
 
     for lane in [

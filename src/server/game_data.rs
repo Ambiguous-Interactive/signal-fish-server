@@ -1,3 +1,8 @@
+#[cfg(all(test, signal_fish_repository_tests))]
+use super::game_data_tests::{pause_relay_admission, RelayAdmissionStage};
+use super::roster_retry::RosterRetry;
+use super::signaling::canonical_json_len;
+use super::{ClientLifecycle, EnhancedGameServer};
 use crate::coordination::ConnectionCloseSignal;
 use crate::protocol::compact::{
     compact_header_has_codec, decode_compact_client_frame, CompactClientFrame, CompactCodecSection,
@@ -10,55 +15,6 @@ use crate::protocol::{
 use bytes::Bytes;
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(all(test, signal_fish_repository_tests))]
-use std::sync::LazyLock;
-
-use super::roster_retry::RosterRetry;
-use super::signaling::canonical_json_len;
-use super::{ClientLifecycle, EnhancedGameServer};
-/// Pause a relay at a budget wait (#686), before the close/stamp fence (#826),
-/// or after a successful addressed target resolution (#2049).
-#[cfg(all(test, signal_fish_repository_tests))]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) enum RelayAdmissionStage {
-    BeforeSenderBudget,
-    BeforeRoomBudget,
-    StampBoundary,
-    AddressedTargetResolved,
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-pub(super) struct RelayAdmissionPause {
-    pub(super) reached: tokio::sync::Notify,
-    pub(super) release: tokio::sync::Notify,
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-pub(super) fn arm_relay_admission_pause(
-    player_id: PlayerId,
-    stage: RelayAdmissionStage,
-) -> Arc<RelayAdmissionPause> {
-    let pause = Arc::new(RelayAdmissionPause {
-        reached: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-    });
-    RELAY_ADMISSION_PAUSES.insert((player_id, stage), Arc::clone(&pause));
-    pause
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-async fn pause_relay_admission(player_id: &PlayerId, stage: RelayAdmissionStage) {
-    if let Some((_, pause)) = RELAY_ADMISSION_PAUSES.remove(&(*player_id, stage)) {
-        pause.reached.notify_one();
-        pause.release.notified().await;
-    }
-}
-
-#[cfg(all(test, signal_fish_repository_tests))]
-static RELAY_ADMISSION_PAUSES: LazyLock<
-    dashmap::DashMap<(PlayerId, RelayAdmissionStage), Arc<RelayAdmissionPause>>,
-> = LazyLock::new(dashmap::DashMap::new);
-
 impl EnhancedGameServer {
     fn relay_source_is_current(
         &self,
@@ -127,9 +83,13 @@ impl EnhancedGameServer {
         source_close: ConnectionCloseSignal,
         refresh_activity_on_accept: bool,
     ) {
-        let Some(_lifecycle_guard) = source_close.while_open(lifecycle.lock()).await else {
+        let Some(lifecycle_guard) = source_close
+            .while_open(Arc::clone(&lifecycle).lock_owned())
+            .await
+        else {
             return;
         };
+        let mut lifecycle_guard = Some(lifecycle_guard);
         if lifecycle.player_id() != *player_id
             || !self
                 .connection_manager
@@ -149,9 +109,10 @@ impl EnhancedGameServer {
         // broadcast, mirroring the `Signal` payload cap.
         let info_bytes = canonical_json_len(&connection_info);
         if info_bytes > self.config.max_connection_info_bytes {
-            self.send_error_to_player_on_socket(
+            self.send_error_refusal_to_source(
                 player_id,
                 &source_close,
+                &mut lifecycle_guard,
                 format!(
                     "Connection info is {} bytes; the maximum allowed is {} bytes",
                     info_bytes, self.config.max_connection_info_bytes
@@ -163,9 +124,10 @@ impl EnhancedGameServer {
         }
 
         let Some(room_id) = self.get_client_room(player_id).await else {
-            self.send_error_to_player_on_socket(
+            self.send_error_refusal_to_source(
                 player_id,
                 &source_close,
+                &mut lifecycle_guard,
                 "Not in a room".to_string(),
                 ErrorCode::NotInRoom,
             )
@@ -201,9 +163,10 @@ impl EnhancedGameServer {
                 Err(error) => {
                     drop(room_event_guard);
                     tracing::warn!(%player_id, %room_id, %error, "Failed to check peer metadata route");
-                    self.send_error_to_player_on_socket(
+                    self.send_error_refusal_to_source(
                         player_id,
                         &source_close,
+                        &mut lifecycle_guard,
                         "Failed to check room membership".into(),
                         ErrorCode::InternalError,
                     )
@@ -214,9 +177,10 @@ impl EnhancedGameServer {
             if route.is_routed == Some(false) {
                 drop(route);
                 drop(room_event_guard);
-                self.send_error_to_player_on_socket(
+                self.send_error_refusal_to_source(
                     player_id,
                     &source_close,
+                    &mut lifecycle_guard,
                     "Not currently routed in the room".into(),
                     ErrorCode::NotInRoom,
                 )
@@ -255,9 +219,10 @@ impl EnhancedGameServer {
                             .await;
                     }
                 } else {
-                    self.send_error_to_player_on_socket(
+                    self.send_error_refusal_to_source(
                         player_id,
                         &source_close,
+                        &mut lifecycle_guard,
                         "Failed to update Direct host endpoint; retry the connection info"
                             .to_string(),
                         ErrorCode::InternalError,
@@ -305,9 +270,10 @@ impl EnhancedGameServer {
             ),
         }
 
-        self.send_error_to_player_on_socket(
+        self.send_error_refusal_to_source(
             player_id,
             &source_close,
+            &mut lifecycle_guard,
             "Failed to store legacy peer metadata".to_string(),
             ErrorCode::InternalError,
         )

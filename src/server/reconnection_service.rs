@@ -699,6 +699,8 @@ impl EnhancedGameServer {
         reason: &str,
         error_code: ErrorCode,
         operation_id: Option<crate::protocol::RoomOperationId>,
+        source_close: Option<&ConnectionCloseSignal>,
+        guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> bool {
         self.rollback_claimed_reconnect(claim_guard, restore, reason)
             .await;
@@ -709,6 +711,8 @@ impl EnhancedGameServer {
                 reason.to_string(),
                 error_code,
                 operation_id,
+                source_close,
+                guard,
             )
             .await;
         false
@@ -807,6 +811,8 @@ impl EnhancedGameServer {
         reason: &'static str,
         error_code: ErrorCode,
         operation_id: Option<crate::protocol::RoomOperationId>,
+        source_close: Option<&ConnectionCloseSignal>,
+        guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> bool {
         self.discard_pre_issued_reconnection_token(reconnect_player_id)
             .await;
@@ -833,6 +839,8 @@ impl EnhancedGameServer {
             reason,
             error_code,
             operation_id,
+            source_close,
+            guard,
         )
         .await
     }
@@ -966,7 +974,7 @@ impl EnhancedGameServer {
                 return false;
             };
             let lock_lifecycle = Arc::clone(&lifecycle).lock_owned();
-            let (source_close, _lifecycle_guard) = if socket_dispatched {
+            let (source_close, guard) = if socket_dispatched {
                 let Some(close) = server
                     .connection_manager
                     .close_signal_for_lifecycle(&current_player_id, &lifecycle)
@@ -983,6 +991,7 @@ impl EnhancedGameServer {
             } else {
                 (None, lock_lifecycle.await)
             };
+            let mut guard = Some(guard);
             if lifecycle.player_id() != current_player_id
                 || !server
                     .connection_manager
@@ -998,6 +1007,7 @@ impl EnhancedGameServer {
                 effective_player_id,
                 operation_id,
                 source_close.as_ref(),
+                &mut guard,
                 terminal_response_committed_in_task,
                 lifecycle_finalized_in_task,
                 publication_progress_in_task,
@@ -1152,6 +1162,7 @@ impl EnhancedGameServer {
         effective_player_id: Option<Arc<tokio::sync::RwLock<PlayerId>>>,
         operation_id: Option<crate::protocol::RoomOperationId>,
         source_close: Option<&ConnectionCloseSignal>,
+        guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
         terminal_response_committed: Arc<std::sync::atomic::AtomicBool>,
         lifecycle_finalized: Arc<std::sync::atomic::AtomicBool>,
         publication_progress: Arc<ReconnectPublicationProgress>,
@@ -1178,6 +1189,8 @@ impl EnhancedGameServer {
                     "Server is draining for shutdown".to_string(),
                     ErrorCode::ServerDraining,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
             return false;
@@ -1191,6 +1204,8 @@ impl EnhancedGameServer {
                     "Reconnection is not enabled".to_string(),
                     ErrorCode::ReconnectionFailed,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
             return false;
@@ -1204,6 +1219,8 @@ impl EnhancedGameServer {
                     "Player is already connected".to_string(),
                     ErrorCode::PlayerAlreadyConnected,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
             return false;
@@ -1218,6 +1235,8 @@ impl EnhancedGameServer {
                     "Reconnect must be attempted from a fresh connection".to_string(),
                     ErrorCode::ReconnectionFailed,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
             return false;
@@ -1265,6 +1284,8 @@ impl EnhancedGameServer {
                         reason,
                         error_code,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
                 return false;
@@ -1299,6 +1320,8 @@ impl EnhancedGameServer {
                     "Player is already connected",
                     ErrorCode::PlayerAlreadyConnected,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
         }
@@ -1339,6 +1362,8 @@ impl EnhancedGameServer {
                     "Server is draining for shutdown",
                     ErrorCode::ServerDraining,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
         }
@@ -1355,6 +1380,8 @@ impl EnhancedGameServer {
                         "Room no longer exists",
                         ErrorCode::RoomNotFound,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1368,6 +1395,8 @@ impl EnhancedGameServer {
                         "Storage error",
                         ErrorCode::StorageError,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1391,6 +1420,8 @@ impl EnhancedGameServer {
                     "Seat removed by the room authority",
                     ErrorCode::Kicked,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
         }
@@ -1409,6 +1440,8 @@ impl EnhancedGameServer {
                     "Player is banned from this room",
                     ErrorCode::Banned,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
         }
@@ -1435,6 +1468,8 @@ impl EnhancedGameServer {
                     "Room no longer exists",
                     ErrorCode::RoomNotFound,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
         }
@@ -1459,6 +1494,8 @@ impl EnhancedGameServer {
                         "Room is full",
                         ErrorCode::RoomFull,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1472,6 +1509,8 @@ impl EnhancedGameServer {
                         "Player room membership could not be restored",
                         ErrorCode::ReconnectionFailed,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             };
@@ -1488,6 +1527,8 @@ impl EnhancedGameServer {
                         &reason,
                         ErrorCode::ReconnectionFailed,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1519,6 +1560,8 @@ impl EnhancedGameServer {
                             "Room is full",
                             ErrorCode::RoomFull,
                             operation_id,
+                            source_close,
+                            guard,
                         )
                         .await;
                 }
@@ -1551,6 +1594,8 @@ impl EnhancedGameServer {
                             reason,
                             error_code,
                             operation_id,
+                            source_close,
+                            guard,
                         )
                         .await;
                 }
@@ -1578,6 +1623,8 @@ impl EnhancedGameServer {
                             "Failed to clear old peer endpoint",
                             ErrorCode::StorageError,
                             operation_id,
+                            source_close,
+                            guard,
                         )
                         .await;
                 }
@@ -1595,6 +1642,8 @@ impl EnhancedGameServer {
                     "Server is draining for shutdown",
                     ErrorCode::ServerDraining,
                     operation_id,
+                    source_close,
+                    guard,
                 )
                 .await;
         }
@@ -1684,6 +1733,8 @@ impl EnhancedGameServer {
                         "Room no longer exists",
                         ErrorCode::RoomNotFound,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1697,6 +1748,8 @@ impl EnhancedGameServer {
                         "Storage error",
                         ErrorCode::StorageError,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1742,6 +1795,8 @@ impl EnhancedGameServer {
                         "Current connection no longer exists",
                         ErrorCode::ReconnectionFailed,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1769,6 +1824,8 @@ impl EnhancedGameServer {
                         "Connection scheduled to close; reconnect from a fresh connection",
                         ErrorCode::ReconnectionFailed,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1792,6 +1849,8 @@ impl EnhancedGameServer {
                         "Identity is already connected; reconnect from a fresh connection",
                         ErrorCode::ReconnectionFailed,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -1807,6 +1866,8 @@ impl EnhancedGameServer {
                         "Room cannot admit a new incarnation: it used every sender index",
                         ErrorCode::ReconnectionFailed,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -2161,6 +2222,8 @@ impl EnhancedGameServer {
                             ErrorCode::ReconnectionFailed
                         },
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -2184,6 +2247,8 @@ impl EnhancedGameServer {
                         "Reconnected baseline could not be delivered",
                         ErrorCode::ReconnectionFailed,
                         operation_id,
+                        source_close,
+                        guard,
                     )
                     .await;
             }
@@ -2331,7 +2396,7 @@ impl EnhancedGameServer {
         let reconnect_was_authority = authority_player == Some(*reconnect_player_id);
         let finalized = publication_room.lobby_state == crate::protocol::LobbyState::Finalized;
         let server_for_publication = Arc::clone(&self);
-        let Some(lifecycle_guard) = room_event_guard.take() else {
+        let Some(guard) = room_event_guard.take() else {
             tracing::error!(%reconnect_player_id, %room_id, "Reconnect publication lost its room event guard");
             let fallback_guard = panic_recovery
                 .lock()
@@ -2374,7 +2439,7 @@ impl EnhancedGameServer {
         };
         let progress_for_publication = Arc::clone(&publication_progress);
         let completion = self.message_coordinator.enqueue_room_event(
-            lifecycle_guard,
+            guard,
             Box::new(move || {
                 Box::pin(async move {
                     let ServerMessage::PlayerReconnected { player, .. } = notification.as_ref() else {

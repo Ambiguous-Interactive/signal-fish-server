@@ -47,14 +47,14 @@ audit conclusion. Findings below describe only the exact paths investigated.
 | A01 | `protocol/`, AsyncAPI, wire samples | Schema, errors, optional fields, v2/v3 projections, exhaustive operation mapping | Initial; exact inbound/outbound reachability and sample-shape controls; join null mismatch repaired in F379; reconnect samples repaired in F380; relay null metadata repaired in F381; remaining legacy nullable annotations repaired in F425 |
 | A02 | `websocket/handler.rs`, `routes.rs`, `mod.rs` | Upgrade, routes, frame limits, TLS/plain entrypoint parity | Initial; HTTP/2 route rejection recorded in F13; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415 |
 | A03 | `auth/`, `security/`, handshake in `websocket/connection.rs` | Authenticate, app isolation, token binding, origin, admission, expiry, replay | Initial; concurrent handshake retry-budget loss recorded in F15; signed-credential response-loss history in session 412; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415 |
-| A04 | `server/connection_manager.rs`, `websocket/connection.rs` | Identity fencing, socket ownership, reader/writer shutdown, cancellation | Initial; caller cancellation and failure cleanup repaired in F07/F10; router refusal waits released on close in F415; authority refusal waits released on close in F429; moderation reply waits released on close in F430; membership refusal waits released on close in F431; spectator refusal waits released on close in F432; signal refusal waits released on close in F433 |
-| A05 | `reconnection.rs`, `server/reconnection_service.rs` | Claim, restore, rollback, token rotation, reconnect races and expiry | Initial; signed-credential response-loss history in session 412; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415; embedded receiver-loss rollback in F18; size-refusal rollback in F21; known socket-close rollback in F22; stale expiry cleanup in F32 |
+| A04 | `server/connection_manager.rs`, `websocket/connection.rs` | Identity fencing, socket ownership, reader/writer shutdown, cancellation | Initial; caller cancellation and failure cleanup repaired in F07/F10; router refusal waits released on close in F415; authority refusal waits released on close in F429; moderation reply waits released on close in F430; membership refusal waits released on close in F431; spectator refusal waits released on close in F432; signal refusal waits released on close in F433; reconnect and connection-info refusal waits released on close in F434 |
+| A05 | `reconnection.rs`, `server/reconnection_service.rs` | Claim, restore, rollback, token rotation, reconnect races and expiry | Initial; signed-credential response-loss history in session 412; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415; embedded receiver-loss rollback in F18; size-refusal rollback in F21; known socket-close rollback in F22; stale expiry cleanup in F32; reconnect refusal reply waits released on close in F434 |
 | A06 | Control replay and `Reconnected` snapshots | Snapshot precedence, replay completeness, lost responses, resynchronization | Initial; signed-credential response-loss history in session 412; certificate-bound partial-write history in session 413; combined tenant/certificate history in session 414; encrypted-record loss in session 415; known receiver closure before response submission in F18; aggregate replay bounds in F21; socket close before queue commit in F22 |
 | A07 | `server/room_service.rs`, `database/` | Join, leave, capacity, passwords, room codes, tenant ownership, partial admission | Initial; stale expiry cleanup in F32; concurrent join/start histories in session 471; concurrent departure/start histories in session 474; spectator admission versus ready-off/start in session 589; spectator departure versus ready-off/start in session 592; queued access changes repaired in F413; join and leave refusal replies released on close in F431 |
 | A08 | `server/ready_state.rs`, `coordination/room_coordinator.rs` | PlayerReady, StartGame, membership at commit, readiness snapshots, publication | Initial; two ordered concurrent unready/start histories and recovery checked in session 456; concurrent join/start histories in session 471; concurrent departure/start histories in session 474; spectator admission versus ready-off/start in session 589; spectator departure versus ready-off/start in session 592; refusal reply waits released on close in F414 |
 | A09 | `server/authority.rs`, `moderation.rs` | AuthorityRequest, kick, ban, unban, transfer, code rotation, access changes | Initial; concurrent transfer/start and host election checked in session 483; queued transfer and kick on close repaired in F406 and F407; queued room-code rotation repaired in F410; queued unban repaired in F412; queued access changes repaired in F413; authority refusal replies released on close in F429; moderation refusals, eviction results, and transfer replies released on close in F430 |
 | A10 | `server/spectator_service.rs`, `spectator_handlers.rs` | Join/leave spectator, role exclusion, rosters, stale detach, moderation | Initial; lost terminal events during detach panic recovery recorded in F31; spectator baseline versus ready-off/start in session 589; spectator departure versus ready-off/start in session 592; spectator join and leave refusal replies released on close in F432 |
-| A11 | `server/session_policy.rs`, `signaling.rs` | ProvideConnectionInfo, Signal, plan selection, host eligibility, generations, fallback | Initial; explicit hostless relay reset in F38; concurrent join/start mesh publications in session 471; backpressured signal/departure ordering in session 502; signals from evicted senders in F383; signal refusal replies released on close in F433 |
+| A11 | `server/session_policy.rs`, `signaling.rs` | ProvideConnectionInfo, Signal, plan selection, host eligibility, generations, fallback | Initial; explicit hostless relay reset in F38; concurrent join/start mesh publications in session 471; backpressured signal/departure ordering in session 502; signals from evicted senders in F383; signal refusal replies released on close in F433; connection-info refusal replies released on close in F434 |
 | A12 | `server/message_router.rs`, `relay_policy.rs` | Dispatch, TransportStatus, negotiated capabilities, stale source identity | Initial; concurrent library transport-status publication in F100; reports from evicted connections in F382; post-handshake router Authenticate refusal repaired in F428 |
 | A13 | `server/game_data.rs`, `coordination/mod.rs` | JSON/binary GameData, acceptance stamps, exact recipient set, fan-out | Initial; embedded gameplay crossing reconnect repaired in F123; exact JSON sizing in F228 |
 | A14 | `coordination/outbound_queue.rs`, `protocol/delivery.rs` | Reliable/latest/volatile, sequence ranges, generations, sojourn, bounded memory | Initial |
@@ -20746,3 +20746,43 @@ paused-clock in-memory controls. Reconnect and connection-info refusal paths,
 live-socket or external-client qualification, and the full async
 correspondence proof remain outside this bounded probe. The wider A01–A22
 ledger and historical failures remain open. #826 stays open.
+
+### F434 — Reconnect and connection-info refusals held teardown while delivery waited
+
+Issue: #2313 (A04/A05/A11 audit probe). Base:
+`c9fb08f95ccfbb6bc42828d513c4159cab262e9f`; Linux ARM64, Rust 1.94.0.
+The hypothesis was that refused reconnect replies and refused connection-info
+replies held the source `ClientLifecycle` while their replies waited for queue
+capacity. `src/server/reconnection_service.rs` kept its lifecycle guard across
+`send_reconnection_failure_to_player`, which awaited a raw coordinator send.
+`src/server/game_data.rs` kept its guard across
+`send_error_to_player_on_socket`, whose socket reply wait did not observe
+source close during reply capacity backpressure.
+
+Red on base: Nextest `d281c7e9-0445-4b40-bc4a-e926b38f6cbd` failed both new
+paused-clock close controls. `closing_socket_releases_a_refused_reconnect_reply_wait`
+and `closing_socket_releases_a_refused_connection_info_reply_wait` failed with
+`close releases dispatch while the queue is full`. Both controls filled the
+source reply queue, requested close, and exceeded the 10 ms virtual deadline.
+The matching open-source controls passed on base.
+
+The fix passes the source close signal and lifecycle guard into the reconnect
+refusal helper and routes connection-info `Error` refusals through one shared
+close-aware helper in `src/server/messaging.rs`. While open, each refusal keeps
+source reply order through the lifecycle guard. On close, the shared helper
+releases the guard and cancels a pending queued refusal as an accounted drop
+through the coordinator's `send_refusal_on_socket` method. A started
+coordinator delivery still finishes. The test-only relay admission pause
+helpers moved from shipped `src/server/game_data.rs` to the repository-only
+`src/server/game_data_tests.rs` module to stay under the package ceiling.
+
+Green on the final source: the four focused close and open controls pass in
+Nextest `c107ae4a-5bc9-4f62-bc28-daa5c6425333` (13 tests including existing
+close-release controls). All 212 reconnect-filtered library tests pass in
+Nextest `d6f2afa5-4f79-40fe-8c4a-1be8646d632c`; all 8 connection-info tests
+pass in Nextest `ec4ee4ad-aae4-4634-83e2-43690c6dab73`. The packaged crate
+archive is 748,701 bytes, under the 749,000-byte ceiling. These are
+paused-clock in-memory controls. Admitted join and leave publication waits,
+panic-recovery refusal paths, live-socket or external-client qualification,
+and the full async correspondence proof remain outside this bounded probe. The
+wider A01–A22 ledger and historical failures remain open. #826 stays open.
