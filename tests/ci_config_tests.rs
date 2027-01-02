@@ -37211,8 +37211,32 @@ fn tracked_python_files(root: &Path) -> BTreeSet<String> {
     files
 }
 
-fn python_module_stem(path: &str) -> Option<&str> {
-    Path::new(path).file_stem().and_then(|stem| stem.to_str())
+fn python_module_name(path: &str, tracked: &BTreeSet<String>) -> Option<String> {
+    let mut directories: Vec<&str> = path.split('/').collect();
+    let file_name = directories.pop()?;
+    let stem = file_name.strip_suffix(".py")?;
+    let mut package_components: Vec<String> = Vec::new();
+    let mut directory = directories.join("/");
+    while !directory.is_empty() {
+        if !tracked.contains(&format!("{directory}/__init__.py")) {
+            break;
+        }
+        package_components.push(directory.rsplit('/').next()?.to_owned());
+        match directory.rsplit_once('/') {
+            Some((parent, _)) => directory = parent.to_owned(),
+            None => directory.clear(),
+        }
+    }
+    package_components.reverse();
+    if stem == "__init__" {
+        if package_components.is_empty() {
+            return Some(stem.to_owned());
+        }
+        Some(package_components.join("."))
+    } else {
+        package_components.push(stem.to_owned());
+        Some(package_components.join("."))
+    }
 }
 
 fn path_within(path: &str, prefix: &str) -> bool {
@@ -37260,7 +37284,7 @@ fn validate_python_policy(
     for module in strict_modules {
         let matches: Vec<&String> = tracked
             .iter()
-            .filter(|path| python_module_stem(path) == Some(module.as_str()))
+            .filter(|path| python_module_name(path, tracked).as_deref() == Some(module.as_str()))
             .collect();
         match matches.as_slice() {
             [] => errors.push(format!(
@@ -37471,6 +37495,39 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
             &strict_modules,
             &exclusions,
             &outside_exemptions,
+        ),
+        Ok(())
+    );
+
+    let mut packaged = tracked.clone();
+    packaged.insert("scripts/pkg/__init__.py".to_owned());
+    packaged.insert("scripts/pkg/new_tool.py".to_owned());
+    let mut stem_override = strict_modules.clone();
+    stem_override.insert("new_tool".to_owned());
+    let errors = validate_python_policy(
+        &packaged,
+        &mypy_files,
+        &stem_override,
+        &no_exclusions,
+        &no_exemptions,
+    )
+    .expect_err("a stem-only override must not classify a packaged module");
+    assert!(
+        errors.iter().any(|error| error
+            == "strict mypy override `new_tool` does not match any tracked Python file"),
+        "unexpected errors: {errors:?}"
+    );
+
+    let mut packaged_strict = strict_modules.clone();
+    packaged_strict.insert("pkg".to_owned());
+    packaged_strict.insert("pkg.new_tool".to_owned());
+    assert_eq!(
+        validate_python_policy(
+            &packaged,
+            &mypy_files,
+            &packaged_strict,
+            &no_exclusions,
+            &no_exemptions,
         ),
         Ok(())
     );
