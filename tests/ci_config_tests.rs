@@ -37211,31 +37211,59 @@ fn tracked_python_files(root: &Path) -> BTreeSet<String> {
     files
 }
 
-fn python_module_name(path: &str, tracked: &BTreeSet<String>) -> Option<String> {
+/// Repository-relative paths of every git-tracked `__init__.py` or
+/// `__init__.pyi` package marker.
+fn tracked_python_package_inits(root: &Path) -> BTreeSet<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--", "*.py", "*.pyi"])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("`git ls-files` failed ({error}); this guard requires a git checkout")
+        });
+    assert!(
+        output.status.success(),
+        "`git ls-files` exited with {}; this guard requires a git checkout",
+        output.status
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.replace('\\', "/"))
+        .filter(|entry| {
+            matches!(
+                entry.rsplit('/').next(),
+                Some("__init__.py" | "__init__.pyi")
+            )
+        })
+        .collect()
+}
+
+/// Derive the module name that mypy assigns to a tracked Python file. Mypy
+/// walks up from the file directory through package directories marked by
+/// `__init__.py` or `__init__.pyi`, and treats directories under such a
+/// package as namespace subpackages.
+fn python_module_name(path: &str, package_inits: &BTreeSet<String>) -> Option<String> {
     let mut directories: Vec<&str> = path.split('/').collect();
     let file_name = directories.pop()?;
     let stem = file_name.strip_suffix(".py")?;
-    let mut package_components: Vec<String> = Vec::new();
-    let mut directory = directories.join("/");
-    while !directory.is_empty() {
-        if !tracked.contains(&format!("{directory}/__init__.py")) {
-            break;
-        }
-        package_components.push(directory.rsplit('/').next()?.to_owned());
-        match directory.rsplit_once('/') {
-            Some((parent, _)) => directory = parent.to_owned(),
-            None => directory.clear(),
-        }
+    let package_root = (0..directories.len()).find(|&index| {
+        let directory = directories[..=index].join("/");
+        package_inits.contains(&format!("{directory}/__init__.py"))
+            || package_inits.contains(&format!("{directory}/__init__.pyi"))
+    });
+    let Some(root_index) = package_root else {
+        return Some(stem.to_owned());
+    };
+    let mut module_components: Vec<&str> = directories[root_index..].to_vec();
+    if stem != "__init__" {
+        module_components.push(stem);
     }
-    package_components.reverse();
-    if stem == "__init__" {
-        if package_components.is_empty() {
-            return Some(stem.to_owned());
-        }
-        Some(package_components.join("."))
+    if module_components.is_empty() {
+        Some(stem.to_owned())
     } else {
-        package_components.push(stem.to_owned());
-        Some(package_components.join("."))
+        Some(module_components.join("."))
     }
 }
 
@@ -37267,6 +37295,7 @@ fn rationale_table(value: &toml::Value, label: &str) -> BTreeMap<String, String>
 /// the mypy scope must also have a recorded rationale exclusion.
 fn validate_python_policy(
     tracked: &BTreeSet<String>,
+    package_inits: &BTreeSet<String>,
     mypy_files: &[String],
     strict_modules: &BTreeSet<String>,
     scope_exclusions: &BTreeMap<String, String>,
@@ -37284,7 +37313,9 @@ fn validate_python_policy(
     for module in strict_modules {
         let matches: Vec<&String> = tracked
             .iter()
-            .filter(|path| python_module_name(path, tracked).as_deref() == Some(module.as_str()))
+            .filter(|path| {
+                python_module_name(path, package_inits).as_deref() == Some(module.as_str())
+            })
             .collect();
         match matches.as_slice() {
             [] => errors.push(format!(
@@ -37382,6 +37413,7 @@ fn validate_python_policy(
 #[test]
 fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     let tracked = BTreeSet::from(["scripts/tool.py".to_owned()]);
+    let no_inits: BTreeSet<String> = BTreeSet::new();
     let mypy_files = vec!["scripts".to_owned()];
     let strict_modules = BTreeSet::from(["tool".to_owned()]);
     let no_exclusions: BTreeMap<String, String> = BTreeMap::new();
@@ -37389,6 +37421,7 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     assert_eq!(
         validate_python_policy(
             &tracked,
+            &no_inits,
             &mypy_files,
             &strict_modules,
             &no_exclusions,
@@ -37401,6 +37434,7 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     unclassified.insert("scripts/new_tool.py".to_owned());
     let errors = validate_python_policy(
         &unclassified,
+        &no_inits,
         &mypy_files,
         &strict_modules,
         &no_exclusions,
@@ -37423,6 +37457,7 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     assert_eq!(
         validate_python_policy(
             &unclassified,
+            &no_inits,
             &mypy_files,
             &strict_modules,
             &no_exclusions,
@@ -37436,6 +37471,7 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     assert_eq!(
         validate_python_policy(
             &unclassified,
+            &no_inits,
             &mypy_files,
             &strict_with_new,
             &no_exclusions,
@@ -37448,6 +37484,7 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     blank_rationale.insert("scripts/new_tool.py".to_owned(), "   ".to_owned());
     let errors = validate_python_policy(
         &unclassified,
+        &no_inits,
         &mypy_files,
         &strict_modules,
         &no_exclusions,
@@ -37470,6 +37507,7 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     );
     let errors = validate_python_policy(
         &outside,
+        &no_inits,
         &mypy_files,
         &strict_modules,
         &no_exclusions,
@@ -37491,6 +37529,7 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
     assert_eq!(
         validate_python_policy(
             &outside,
+            &no_inits,
             &mypy_files,
             &strict_modules,
             &exclusions,
@@ -37499,13 +37538,17 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
         Ok(())
     );
 
+    // An `__init__.pyi` stub marks a package even when only `.py` files are
+    // tracked for classification.
     let mut packaged = tracked.clone();
-    packaged.insert("scripts/pkg/__init__.py".to_owned());
     packaged.insert("scripts/pkg/new_tool.py".to_owned());
+    let mut pyi_inits = BTreeSet::new();
+    pyi_inits.insert("scripts/pkg/__init__.pyi".to_owned());
     let mut stem_override = strict_modules.clone();
     stem_override.insert("new_tool".to_owned());
     let errors = validate_python_policy(
         &packaged,
+        &pyi_inits,
         &mypy_files,
         &stem_override,
         &no_exclusions,
@@ -37517,19 +37560,56 @@ fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
             == "strict mypy override `new_tool` does not match any tracked Python file"),
         "unexpected errors: {errors:?}"
     );
-
     let mut packaged_strict = strict_modules.clone();
-    packaged_strict.insert("pkg".to_owned());
     packaged_strict.insert("pkg.new_tool".to_owned());
     assert_eq!(
         validate_python_policy(
             &packaged,
+            &pyi_inits,
             &mypy_files,
             &packaged_strict,
             &no_exclusions,
             &no_exemptions,
         ),
         Ok(())
+    );
+
+    // Directories under an explicit package are namespace subpackages.
+    let mut namespace = tracked.clone();
+    namespace.insert("scripts/pkg/__init__.py".to_owned());
+    namespace.insert("scripts/pkg/sub/tool.py".to_owned());
+    let mut namespace_inits = BTreeSet::new();
+    namespace_inits.insert("scripts/pkg/__init__.py".to_owned());
+    let mut namespace_strict = strict_modules.clone();
+    namespace_strict.insert("pkg".to_owned());
+    namespace_strict.insert("pkg.sub.tool".to_owned());
+    assert_eq!(
+        validate_python_policy(
+            &namespace,
+            &namespace_inits,
+            &mypy_files,
+            &namespace_strict,
+            &no_exclusions,
+            &no_exemptions,
+        ),
+        Ok(())
+    );
+    let mut namespace_stem_override = strict_modules.clone();
+    namespace_stem_override.insert("pkg".to_owned());
+    namespace_stem_override.insert("sub.tool".to_owned());
+    let errors = validate_python_policy(
+        &namespace,
+        &namespace_inits,
+        &mypy_files,
+        &namespace_stem_override,
+        &no_exclusions,
+        &no_exemptions,
+    )
+    .expect_err("a nested namespace module needs its package-qualified name");
+    assert!(
+        errors.iter().any(|error| error
+            == "strict mypy override `sub.tool` does not match any tracked Python file"),
+        "unexpected errors: {errors:?}"
     );
 }
 
@@ -37708,8 +37788,10 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
         "[tool.python-tooling.strict_exemptions]",
     );
     let tracked_python = tracked_python_files(&root);
+    let package_inits = tracked_python_package_inits(&root);
     if let Err(errors) = validate_python_policy(
         &tracked_python,
+        &package_inits,
         &mypy_files,
         &strict_modules,
         &scope_exclusions,
