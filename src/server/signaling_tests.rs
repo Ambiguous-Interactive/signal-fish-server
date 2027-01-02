@@ -3269,6 +3269,163 @@ async fn signal_refusal_waiting_for_reply_routing_stops_on_sender_close() {
     assert!(matches!(bob_tail, Err(mpsc::error::TryRecvError::Empty)));
 }
 
+/// #826: a refused signal reply must release its source when close wins the reply wait.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_releases_a_refused_signal_reply_wait() {
+    let server = create_test_server_with_signals(60).await;
+    let (alice, mut alice_rx, _bob, _bob_rx) = webrtc_pair_in_room(&server).await;
+    let lifecycle = server.client_lifecycle(&alice).unwrap();
+    drop(lifecycle.lock().await);
+    let capacity = alice_rx.max_capacity();
+    for _ in 0..capacity {
+        server
+            .message_coordinator
+            .send_to_player(&alice, Arc::new(ServerMessage::Pong))
+            .await
+            .expect("fill reply queue");
+    }
+    let backpressure = &server.metrics.websocket_backpressure_events;
+    let before = backpressure.load(Ordering::Acquire);
+    let dropped = &server.metrics.websocket_messages_dropped;
+    let dropped_before = dropped.load(Ordering::Acquire);
+    let refusal = ClientMessage::Signal {
+        to: alice,
+        generation: uuid::Uuid::new_v4(),
+        signal: json!({"Offer": "self signal"}),
+    };
+    let mut dispatch = Box::pin(server.handle_client_message(&alice, refusal));
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    timeout(Duration::from_secs(1), async {
+        while backpressure.load(Ordering::Acquire) == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("signal refusal must reach the full reply queue");
+    assert!(server
+        .connection_manager
+        .request_close_for(&alice, crate::coordination::CloseReason::ActivityTimeout));
+    timeout(Duration::from_millis(10), &mut dispatch)
+        .await
+        .expect("close releases dispatch while the queue is full");
+    let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+        .await
+        .expect("close releases lifecycle while the queue is full");
+    let mut queued = Vec::new();
+    while let Ok(message) = alice_rx.try_recv() {
+        queued.push(message);
+    }
+    assert_eq!(
+        queued.len(),
+        capacity,
+        "source keeps only its earlier queued frames"
+    );
+    assert!(
+        queued
+            .iter()
+            .all(|message| matches!(message.as_ref(), ServerMessage::Pong)),
+        "a closed source must receive no stale signal refusal"
+    );
+    timeout(Duration::from_secs(1), async {
+        while dropped.load(Ordering::Acquire) == dropped_before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("refused signal delivery finishes after close");
+    let late = alice_rx.try_recv();
+    assert!(
+        matches!(late, Err(mpsc::error::TryRecvError::Empty)),
+        "no signal refusal arrives after capacity frees: {late:?}"
+    );
+}
+
+/// #826: a failed signal delivery reply must release its source on close.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_releases_a_failed_signal_delivery_reply_wait() {
+    let server = create_test_server_with_signals(60).await;
+    let (alice, mut alice_rx, bob, bob_rx) = webrtc_pair_in_room(&server).await;
+    let lifecycle = server.client_lifecycle(&alice).unwrap();
+    drop(lifecycle.lock().await);
+    let room = server.get_client_room(&alice).await.unwrap();
+    let coordinator = server.message_coordinator.as_ref();
+    let alice_capacity = alice_rx.max_capacity();
+    for (player, capacity) in [(alice, alice_capacity), (bob, bob_rx.max_capacity())] {
+        for _ in 0..capacity {
+            coordinator
+                .send_to_player_in_room(&player, &room, Arc::new(ServerMessage::Pong))
+                .await
+                .unwrap();
+        }
+    }
+    let backpressure = &server.metrics.websocket_backpressure_events;
+    let before = backpressure.load(Ordering::Acquire);
+    let dropped = &server.metrics.websocket_messages_dropped;
+    let dropped_before = dropped.load(Ordering::Acquire);
+    let mut dispatch = Box::pin(server.handle_client_message(
+        &alice,
+        ClientMessage::Signal {
+            to: bob,
+            generation: uuid::Uuid::new_v4(),
+            signal: json!({"Offer": "target timeout"}),
+        },
+    ));
+    assert!(futures_util::poll!(&mut dispatch).is_pending());
+    timeout(Duration::from_secs(1), async {
+        while backpressure.load(Ordering::Acquire) == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("signal must wait for target capacity");
+    tokio::time::advance(Duration::from_secs(6)).await;
+    timeout(Duration::from_secs(1), async {
+        while backpressure.load(Ordering::Acquire) < before + 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("failed signal delivery must wait for source reply capacity");
+    assert!(server
+        .connection_manager
+        .request_close_for(&alice, crate::coordination::CloseReason::ActivityTimeout));
+    timeout(Duration::from_millis(10), &mut dispatch)
+        .await
+        .expect("close releases dispatch while the failed delivery reply waits");
+    let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+        .await
+        .expect("close releases lifecycle while the failed delivery reply waits");
+    let mut queued = Vec::new();
+    while let Ok(message) = alice_rx.try_recv() {
+        queued.push(message);
+    }
+    assert_eq!(
+        queued.len(),
+        alice_capacity,
+        "source keeps only its earlier queued frames"
+    );
+    assert!(
+        queued
+            .iter()
+            .all(|message| matches!(message.as_ref(), ServerMessage::Pong)),
+        "a closed source must receive no stale failed-delivery refusal"
+    );
+    timeout(Duration::from_secs(1), async {
+        while dropped.load(Ordering::Acquire) == dropped_before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("failed delivery refusal finishes after close");
+    let late = alice_rx.try_recv();
+    assert!(
+        matches!(late, Err(mpsc::error::TryRecvError::Empty)),
+        "no failed-delivery refusal arrives after capacity frees: {late:?}"
+    );
+}
+
 /// #826: the advisory may be skipped, but the close must proceed.
 #[tokio::test(start_paused = true)]
 async fn signal_error_reply_exhaustion_closes_without_waiting_for_advisory_route() {

@@ -29,7 +29,7 @@ use crate::protocol::{
     SessionGeneration, Transport,
 };
 
-use super::messaging::send_error_to_player_on_socket;
+use super::messaging::send_source_refusal_on_socket;
 use super::session_policy::membership_session_decision;
 use super::{ClientLifecycle, EnhancedGameServer};
 
@@ -415,7 +415,6 @@ impl EnhancedGameServer {
         let connection_manager = Arc::clone(&self.connection_manager);
         let from = *from;
         let completion = tokio::spawn(async move {
-            let _lifecycle_guard = lifecycle_guard;
             let source_is_open = || source_close.requested_reason().is_none();
             let result = coordinator
                 .send_to_player_in_room_from_socket_if(
@@ -449,13 +448,16 @@ impl EnhancedGameServer {
                     )
                 }
             };
-            send_error_to_player_on_socket(
-                connection_manager.as_ref(),
-                coordinator.as_ref(),
-                &from,
-                &source_close,
-                message.to_string(),
-                code,
+            send_source_refusal_on_socket(
+                connection_manager,
+                coordinator,
+                from,
+                source_close,
+                lifecycle_guard,
+                ServerMessage::Error {
+                    message: message.to_string(),
+                    error_code: Some(code),
+                },
             )
             .await
         });
@@ -1003,23 +1005,19 @@ impl EnhancedGameServer {
         let Some(source_close) = self.connection_manager.close_signal_for(player_id) else {
             return;
         };
-        let connection_manager = Arc::clone(&self.connection_manager);
-        let message_coordinator = Arc::clone(&self.message_coordinator);
-        let player_id = *player_id;
-        let message = message.into();
-        let completion = tokio::spawn(async move {
-            let _lifecycle_guard = lifecycle_guard;
-            send_error_to_player_on_socket(
-                connection_manager.as_ref(),
-                message_coordinator.as_ref(),
-                &player_id,
-                &source_close,
-                message,
-                error_code,
+        let mut lifecycle_guard = Some(lifecycle_guard);
+        if let Err(error) = self
+            .send_refusal_to_source(
+                player_id,
+                Some(&source_close),
+                &mut lifecycle_guard,
+                ServerMessage::Error {
+                    message: message.into(),
+                    error_code: Some(error_code),
+                },
             )
             .await
-        });
-        if let Err(error) = completion.await {
+        {
             tracing::error!(%player_id, %error, "Signal refusal transaction failed");
         }
     }
