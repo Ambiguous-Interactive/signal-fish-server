@@ -2350,6 +2350,22 @@ pub trait MessageCoordinator: Send + Sync {
         self.send_to_player(player_id, message).await
     }
 
+    /// Send a source refusal on a socket whose close cancels pending capacity.
+    ///
+    /// The in-memory coordinator cancels a backpressured reply wait when the
+    /// source closes and accounts the pending delivery as dropped. A started
+    /// coordinator delivery still owns its completion.
+    #[doc(hidden)]
+    async fn send_refusal_on_socket(
+        &self,
+        player_id: &PlayerId,
+        close: &ConnectionCloseSignal,
+        message: Arc<ServerMessage>,
+    ) -> anyhow::Result<()> {
+        self.send_to_player_on_socket(player_id, close, message)
+            .await
+    }
+
     /// Deliver only while `player_id` is currently routed in `room_id`.
     /// Production also generation-scopes the enqueue, so a leave/reconnect
     /// after recipient lookup cancels the stale delivery at queue commit.
