@@ -642,127 +642,144 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Native reference client: `--game-data-format message_pack` (#741). The standard v3 binary encoding joins `json`, `rkyv`, and `protobuf` in the reference client's negotiation
-  surface. The CLI token matches the wire token, the payload relays as untouched bytes in the strict v3 binary envelope, and a deployment whose `ProtocolInfo` omits `message_pack`
-  is refused before any room is touched, with the refusal naming `protocol.enable_message_pack_game_data` (the encoding ships enabled by default; the knob is opt-out).
-- Metrics: WebSocket egress bytes and outbound-queue posture gauges on the Prometheus endpoint (#648, #636 C2). `signal_fish_websocket_egress_bytes_total` counts the application
-  payload bytes actually written to client sockets — the recipient-side fan-out twin of the sender-side `signal_fish_relay_bytes_total`. `signal_fish_websocket_queue_depth` (items
-  resident across all classified outbound queues) and `signal_fish_websocket_queue_oldest_age_milliseconds` (age of the oldest resident item) are sampled at scrape time and never
-  maintained on the write path. The capacity runner records all three plus the ingress counter in every interval resource sample, so run artifacts carry the fan-out amplification
-  pair and the queue backlog evidence next to the delivery counters. Queue-posture reads accumulate with saturating arithmetic and the egress counter covers the immediate-send path
-  (admission refusals, the teardown final report flush, slow-consumer farewells, and min-protocol refusals) as well as the queued write leaf.
-- Capacity runner: a standalone, delivery-aware runner for the ARM capacity campaign (#648, #636 C2). It spawns the server binary as a separate process (or connects to an external
-  endpoint), drives deterministic scheduled relay traffic over real WebSocket clients on one monotonic clock, and writes versioned run artifacts — manifest with binary/config
-  hashes and host identity, per-send/receipt event log, interval server resource samples, an HdrHistogram latency artifact, and an outcome summary that a replay of the raw events
-  reproduces exactly. Missing, duplicate, misrouted, and out-of-order deliveries each invalidate with an explicit reason naming the first offending key; a send delay inside the
-  generator bound stays a valid measurement and appears in the scheduled-send lag, while generator saturation, a slow reader (accounted by the server's slow-consumer counter), and
-  server termination each invalidate with an explicit reason. Configure through `CAPACITY_RUNNER_*` variables; see `tests/capacity_runner/` and
-  `docs/development/arm-capacity-audit.md`. The runner also measures the `latest` and `volatile` delivery classes: policy loss must arrive as exact server-stamped gap reports with
-  a reason the class can produce, per-recipient latency tails ride the summary, and the pressure cells cross-check the server's per-class outcome counters against the validated gap
-  coverage.
-- Metrics: `websocket_shutdown_disconnects` counts every registered connection torn down with the server-initiated shutdown close (code 4000) (#727). The drain close fan-out and
-  any close a drain superseded become observable on the Prometheus endpoint and the bounded `/metrics` snapshot without log scraping. A late WebSocket registration refused during a
-  drain never registered, so it stays under `websocket_upgrades_rejected_draining`.
-- Security configuration: optional per-encoding game-data payload ceilings, `security.max_game_data_bytes` (#634). Each encoding (`json`, `message_pack`, `rkyv`, `protobuf`) can
-  carry its own payload cap, checked at admission before any budget charge or fan-out — exactly at the cap is relayed, over it is refused with `MESSAGE_TOO_LARGE`. Encodings
-  without a configured cap keep the `max_message_size` frame cap, and an absent block keeps the default behavior byte-identical. Configured caps that the connection can negotiate
-  are disclosed to v3 clients in `ProtocolInfo.game_data_limits` (canonical encoding order; absent on negotiated v2 connections and when nothing is configured). Validation rejects
-  dead config: a zero cap, a cap above `max_message_size`, or a block with no caps.
-- Reference clients: native and browser `--game-data-format
-  <json|rkyv|protobuf>` (#627). The flag negotiates the encoding in
-  `Authenticate`, validates it against the server's advertised
-  `ProtocolInfo.game_data_formats` (an unadvertised encoding fails before
-  any room is touched, naming the enabling server knob), sends
-  `--relay-payload` bytes as raw binary frames under an opaque negotiation,
-  and receives them through the strict v3 envelope — the delivery ledger and
-  relay-receipt success criteria advance exactly as they do for JSON. Opaque
-  modes are v3-only (v2 passthrough carries no sender attribution); the
-  default `json` path is byte-identical. The browser client also accepts the
-  `protobuf` token in its binary-envelope validator and emits opaque
-  receipts (encoding token + base64 payload) with native parity.
-- Protocol: opaque game-data encodings `rkyv` and `protobuf` are negotiable on v2 and v3 behind the new opt-in knobs `protocol.enable_rkyv_game_data` and
-  `protocol.enable_protobuf_game_data` (#627). Default off: the default `ProtocolInfo.game_data_formats` advertisement stays byte-identical (`["json", "message_pack"]`). Enabled
-  deployments advertise them after `message_pack` in canonical order; payloads relay as opaque bytes, the server never decodes them, and cross-format delivery reports
-  `unsupported_format` instead of a JSON conversion. Existing per-sender and per-room byte budgets and the outbound size cap apply unchanged.
-- Protocol: `ProtocolInfo.implementation_version` on negotiated v3 — the exact server release (for example `0.9.2`) disclosed behind authentication, so a client can pin the
-  deployment it tested against. Absent on negotiated v2, whose wire shape stays byte-identical (#631). The startup log now also carries the version.
-- Protocol: `JoinRoom.join_only` (optional, additive on v2 and the v3 correlated envelope). With `true`, a join naming an explicit `room_code` that does not resolve is refused
-  `ROOM_NOT_FOUND` and never creates a room — collision-safe admission for directory-driven joins (#625). Absent or `false` keeps the legacy create-on-join contract; `true` without
-  a `room_code` is refused `INVALID_INPUT`.
-- Observability: WebSocket deadline cuts (`4001 auth_timeout`, `4004 idle_timeout`) now log the upgrade `request_id`, `received_frames`, and `elapsed_ms`, tying the cut to the
-  accepted-upgrade correlation chain. A cut whose session never received a frame bumps the new `signal_fish_websocket_zero_frame_timeout_disconnects_total` Prometheus counter
-  (#624): an accepted upgrade whose client data never arrived is provable from server output alone.
+- Add native reference-client `--game-data-format message_pack` with a CLI token that matches the wire token (#741).
+- Relay MessagePack payloads as untouched bytes in the strict v3 binary envelope alongside `json`, `rkyv`, and `protobuf`.
+- Refuse a deployment whose `ProtocolInfo` omits `message_pack` before any room is touched, naming `protocol.enable_message_pack_game_data` (enabled by default, opt-out knob).
+- Metrics: add WebSocket egress bytes and outbound-queue posture gauges to the Prometheus endpoint (#648, #636 C2).
+- Count application payload bytes written to client sockets in `signal_fish_websocket_egress_bytes_total`, the recipient-side fan-out twin of `signal_fish_relay_bytes_total`.
+- Sample `signal_fish_websocket_queue_depth` (items resident across all classified outbound queues) at scrape time.
+- Sample `signal_fish_websocket_queue_oldest_age_milliseconds` for the age of the oldest resident item at scrape time.
+- Never maintain those queue gauges on the write path.
+- Record both queue gauges, the ingress counter, and the egress counter in every capacity-run interval resource sample for fan-out amplification and queue backlog evidence.
+- Accumulate queue-posture reads with saturating arithmetic and cover the immediate-send path in the egress counter alongside the queued write leaf.
+- Cover admission refusals, the teardown final report flush, slow-consumer farewells, and min-protocol refusals in that immediate-send path.
+- Capacity runner: add a standalone, delivery-aware runner for the ARM capacity campaign (#648, #636 C2).
+- Spawn the server binary as a separate process or connect to an external endpoint.
+- Drive deterministic scheduled relay traffic over real WebSocket clients on one monotonic clock.
+- Write a versioned manifest with binary and config hashes plus host identity.
+- Write the per-send and receipt event log, interval server resource samples, an HdrHistogram latency artifact, and an outcome summary.
+- Reproduce the outcome summary exactly by replaying the raw events.
+- Invalidate missing, duplicate, misrouted, and out-of-order deliveries with an explicit reason naming the first offending key.
+- Keep a send delay inside the generator bound as a valid measurement that appears in scheduled-send lag.
+- Invalidate generator saturation, a slow reader accounted by the server slow-consumer counter, and server termination with explicit reasons.
+- Configure through `CAPACITY_RUNNER_*` variables; see `tests/capacity_runner/` and `docs/development/arm-capacity-audit.md`.
+- Measure the `latest` and `volatile` delivery classes, with policy loss arriving as exact server-stamped gap reports that name a reason the class can produce.
+- Include per-recipient latency tails in the summary and cross-check server per-class outcome counters against validated gap coverage in the pressure cells.
+- Metrics: `websocket_shutdown_disconnects` counts every registered connection torn down with the server-initiated shutdown close (code 4000) (#727).
+- Expose drain close fan-out and superseded drain closes on the Prometheus endpoint and bounded `/metrics` snapshot without log scraping.
+- Keep late WebSocket registrations refused during a drain under `websocket_upgrades_rejected_draining` because they never registered.
+- Security configuration: add optional per-encoding game-data payload ceilings under `security.max_game_data_bytes` (#634).
+- Give each encoding (`json`, `message_pack`, `rkyv`, `protobuf`) its own payload cap checked at admission before any budget charge or fan-out.
+- Relay payloads exactly at the cap and refuse over-cap payloads with `MESSAGE_TOO_LARGE`.
+- Keep the `max_message_size` frame cap for encodings without a configured cap and keep absent blocks byte-identical to default behavior.
+- Disclose configured negotiable caps to v3 clients in `ProtocolInfo.game_data_limits` in canonical encoding order.
+- Omit `ProtocolInfo.game_data_limits` on negotiated v2 connections and when nothing is configured.
+- Validation rejects dead config: a zero cap, a cap above `max_message_size`, or a block with no caps.
+- Reference clients: add native and browser `--game-data-format <json|rkyv|protobuf>` (#627).
+- Negotiate the encoding in `Authenticate` and validate it against advertised `ProtocolInfo.game_data_formats`.
+- Refuse an unadvertised encoding before any room is touched while naming the enabling server knob.
+- Send `--relay-payload` bytes as raw binary frames under an opaque negotiation and receive them through the strict v3 envelope.
+- Advance the delivery ledger and relay-receipt success criteria exactly as for JSON.
+- Keep opaque modes v3-only because v2 passthrough carries no sender attribution, and keep the default `json` path byte-identical.
+- Accept the `protobuf` token in the browser binary-envelope validator and emit opaque receipts (encoding token plus base64 payload) with native parity.
+- Protocol: make opaque `rkyv` and `protobuf` game-data encodings negotiable on v2 and v3.
+- Gate them behind opt-in `protocol.enable_rkyv_game_data` and `protocol.enable_protobuf_game_data` (#627).
+- Keep both encodings off by default so the `ProtocolInfo.game_data_formats` advertisement stays byte-identical (`["json", "message_pack"]`).
+- Advertise enabled encodings after `message_pack` in canonical order and relay their payloads as opaque bytes the server never decodes.
+- Report `unsupported_format` instead of JSON conversion for cross-format delivery, keeping existing per-sender and per-room byte budgets and the outbound size cap unchanged.
+- Protocol: add `ProtocolInfo.implementation_version` on negotiated v3 with the exact server release (for example `0.9.2`) behind authentication.
+- Let clients pin the tested deployment through `ProtocolInfo.implementation_version`.
+- Keep negotiated v2 byte-identical by omitting `implementation_version` (#631).
+- Include the version in the startup log.
+- Protocol: add optional `JoinRoom.join_only` on v2 and the v3 correlated envelope.
+- When `true`, refuse an explicit unresolved `room_code` with `ROOM_NOT_FOUND` without creating a room, giving collision-safe admission for directory-driven joins (#625).
+- Keep legacy create-on-join when `join_only` is absent or `false`, and refuse `INVALID_INPUT` when `true` without a `room_code`.
+- Observability: log the upgrade `request_id`, `received_frames`, and `elapsed_ms` for WebSocket deadline cuts (`4001 auth_timeout`, `4004 idle_timeout`).
+- Tie each deadline cut to the accepted-upgrade correlation chain with those fields.
+- Count accepted upgrades whose session never received a frame in the new `signal_fish_websocket_zero_frame_timeout_disconnects_total` Prometheus counter (#624).
+- Prove a zero-frame timeout from server output alone through that counter.
 
 ### Changed
 
-- Native reference client: documents that a text `GameData` frame from a JSON-speaking room-mate is applied as-is under a negotiated opaque `--game-data-format` (#741). The
-  server's text relay lane is format-blind by design; the behavior is unchanged.
-- Security defaults: `security.max_connections_per_ip` now defaults to `64` instead of `24` (C1 config default coherence). Every seat of a fully occupied room registers from its
-  source IP — players plus the auto-derived spectator capacity of 2× the player ceiling — so the old default equaled exactly one default roster (8 players + 16 spectators) with
-  zero slack: the first reconnect or extra tab from behind one NAT was refused `IP_LIMIT_EXCEEDED`. 64 covers the documented 16-player NAT/LAN use case (16 players + 32 spectators
-  = 48) with reconnect headroom; deployments that pin the knob explicitly are unchanged. The library-facing `ServerConfig::default()` derives from the same function instead of a
-  divergent hardcoded value.
-- Security: MessagePack game data nested deeper than 128 container levels now refuses on the JSON conversion path and on the token-bound binary envelope (#647, C1 parser
-  boundaries). The conversion budget is an explicit wire contract enforced before any recursive decode, no longer rmp-serde's internal 1024-level guard: payloads nested 129-1023
-  levels that previously converted now refuse as undeliverable with the existing exact report and advisory accounting. JSON already sat under serde_json's own 128-level limit, so
-  both wire encodings are now symmetric; direct same-format relay is unchanged.
-- Session defaults: `session.default_topology` now defaults to `mesh` instead of `relay` (#729). v3 rooms attempt the richest peer-to-peer rung their members negotiated (mesh
-  WebRTC first, then host), and any member that cannot run peer-to-peer (v2 or relay-only) floors the room to relay. The relay floor itself never closes, so fallback data flow is
-  unchanged. Pin `session.default_topology: "relay"` to keep the previous relay-first behavior.
-- Observability: pending room creation now counts the room and creator at the atomic insert. Rollback, direct deletion, and abandoned-room repair count the creator leaving once,
-  even when setup panics after insertion (#658).
-- Relay: mixed-protocol rooms (v2 + v3 recipients) serialize relayed game data once per message instead of once per cohort (#636). The second cohort's JSON frame reuses the first
-  cohort's exact `head + data` bytes and appends only its stamp suffix. Wire bytes are identical in every cohort; the relay allocation profile is unchanged or smaller, and the
-  serialization hot loop spends one `data`-tree encode per relay instead of two.
-- Reference clients: `--join-code` now sends `JoinRoom.join_only` on both the native and browser clients. A code that does not resolve is refused `ROOM_NOT_FOUND` as a visible
-  protocol error instead of silently creating a room; `--create-room` keeps the legacy create-by-omission wire form (#630).
-- Native reference client: webrtc-rs/rtc bumped to 0.21. The engine migrates to the `SettingEngineBuilder` API, and unknown future data-channel events log at debug instead of
-  failing the build (#621).
+- Native reference client: document that a text `GameData` frame from a JSON-speaking room-mate is applied as-is under a negotiated opaque `--game-data-format` (#741).
+- Keep the format-blind server text relay lane behavior unchanged.
+- Security defaults: change `security.max_connections_per_ip` from `24` to `64` for C1 config default coherence.
+- Every seat of a fully occupied room registers from its source IP, including players and the auto-derived spectator capacity of 2× the player ceiling.
+- The old default of 24 matched exactly one default roster (8 players plus 16 spectators) with zero slack.
+- That left no NAT reconnect headroom, so the first reconnect or extra tab from behind one NAT was refused `IP_LIMIT_EXCEEDED`.
+- Cover the documented 16-player NAT/LAN use case (16 players plus 32 spectators equals 48) with reconnect headroom under the new default while explicit pins stay unchanged.
+- Derive the library-facing `ServerConfig::default()` from the same function instead of a divergent hardcoded value.
+- Security: refuse MessagePack game data nested deeper than 128 container levels on the JSON conversion path and token-bound binary envelope (#647, C1 parser boundaries).
+- Enforce the conversion budget as an explicit wire contract before any recursive decode instead of rmp-serde's internal 1024-level guard.
+- Refuse payloads nested 129-1023 levels that previously converted as undeliverable with existing exact report and advisory accounting.
+- Make both wire encodings symmetric because JSON already sat under serde_json's 128-level limit while direct same-format relay stays unchanged.
+- Session defaults: change `session.default_topology` from `relay` to `mesh` (#729).
+- Have v3 rooms attempt the richest peer-to-peer rung their members negotiated (mesh WebRTC first, then host), with any v2 or relay-only member flooring the room to relay.
+- Keep fallback data flow unchanged because the relay floor never closes.
+- Pin `session.default_topology: "relay"` to keep the previous relay-first behavior.
+- Observability: count the room and creator of a pending room at the atomic insert (#658).
+- Count the creator leaving once through rollback, direct deletion, and abandoned-room repair, even when setup panics after insertion.
+- Relay: serialize relayed game data once per message in mixed-protocol rooms (v2 and v3 recipients) instead of once per cohort (#636).
+- Reuse the first cohort's exact `head + data` bytes in the second cohort's JSON frame and append only its stamp suffix.
+- Keep wire bytes identical and the relay allocation profile unchanged or smaller while encoding one `data` tree per relay instead of two.
+- Reference clients: send `JoinRoom.join_only` from `--join-code` on both native and browser clients.
+- Refuse an unresolvable code as a visible `ROOM_NOT_FOUND` protocol error instead of creating a room, while `--create-room` keeps the legacy create-by-omission wire form (#630).
+- Native reference client: bump webrtc-rs/rtc to 0.21 and migrate the engine to the `SettingEngineBuilder` API (#621).
+- Log unknown future data-channel events at debug instead of failing the build.
 
 ### Fixed
 
-- Configuration: a config source that is present but invalid now always fails startup instead of silently degrading in one of three ways (C1 config validation breadth,
-  ARM-C038/ARM-C039/ARM-C040). A JSON source whose root is not an object — a truncated write leaving `null`, or a hand edit leaving an array or scalar — previously replaced the
-  whole merged document in a mid-precedence file, silently reverting every lower-priority setting to compiled defaults while the process appeared healthy; it is now a hard error
-  naming the source, at any precedence position. An unrecognized or non-string `logging.level` previously reverted silently to the default level; it now fails like every other
-  invalid value (`warning`/`err` aliases and case tolerance unchanged). A configured config file that cannot be read — a dangling symlink or a symlink loop, both previously
-  misreported as absent and silently skipped — now names the path and fails; only a genuinely missing file stays an optional, tolerated source.
-- Configuration: a `SIGNAL_FISH__` environment override nested deeper than 16 `__`-separated levels now fails with a named error instead of overflowing the stack and aborting the
-  process (ARM-C041); the deepest legitimate config path is 4 levels. Two case-variant overrides of the same knob (for example `SIGNAL_FISH__PORT` and `SIGNAL_FISH__port`) now fail
-  naming both variables instead of resolving by unspecified environment iteration order behind a misleading warning (ARM-C042); canonical-vs-legacy alias pairs keep their
-  documented canonical-wins resolution.
-- Reconnection: a panic in the owned reconnect transaction's unwind supervisor no longer strands the reserved reconnect claim. The supervisor body previously ran outside the
-  transaction's panic guard, so a panic in recovery itself escaped as a task failure while the claim snapshot still held the reservation — and claimed records are exempt from every
-  expiry surface, so the player's reconnect would answer `AlreadyInProgress` until restart. The supervisor is now panic-guarded and its fallback resolves the record by the
-  transaction's commit state: a delivered terminal response consumes the record (the one-time token stays spent), an uncommitted one is released for an immediate retry. Successful
-  and ordinary panic recovery are unchanged (#738, ARM-C037).
-- Reference clients: the native and browser reference clients now apply the server's JSON downgrade notice instead of aborting the handshake. The server refuses an unsupported
-  requested `game_data_format` with an error frame before `Authenticated` and downgrades the session to JSON; both clients treated that frame as fatal, so an opaque request against
-  a default deployment could not join at all. After the notice the clients run the JSON wire shape for every send and receive decision, emit a non-fatal notice event, and keep
-  refusing repeat notices, other error codes, and authentication refusals. Both clients also refuse an opaque request when the server negotiates v2, matching their v3-only opaque
-  wire shape (#627). Reference-client documentation now matches the shipped pins and the opaque runtime mode (ARM-C033, ARM-C034).
-- Logging: the rejected-app-ID authentication warning no longer echoes the raw client-supplied ID. The ID is Debug-escaped, so control characters in a rejected app ID cannot forge
-  operator-facing log lines. The rejection itself is unchanged: the connection still receives `INVALID_APP_ID` and closes.
-- Logging: the server warning for game data that cannot be converted for a recipient now follows the existing one-notice-per-sender-per-second advisory cadence and includes the
-  suppressed count. Previously every undelivered frame warned for every recipient, so one sender with an unsupported encoding could flood operator logs. The fail-closed
-  missing-metadata error log gained the same encoding and reason fields the moved warning carried. Delivery reports, advisories, and drop counters are unchanged.
-- Metrics: a shutdown-drain flip that cancels a parked reconnect-baseline reservation is now counted in `websocket_deliveries_canceled` instead of `websocket_messages_dropped`,
-  matching the conditional-delivery park, and the two remaining silent releases of a reserved reconnect/join baseline — a failed baseline build and a drain-gated commit refusal —
-  now resolve their counted delivery attempt as canceled too (#647). Queue capacity was always released; only the diagnostic attempt/outcome ledger was loose. Delivery behavior is
-  unchanged.
-- Metrics: reserved room-transaction and conditional-broadcast frames released by a panic between reservation and commit are now counted in `websocket_deliveries_canceled` (#725).
-  A commit-hook, phase-callback, or broadcast replay-hook panic previously released every held reservation silently, while the same exits reached by an error or rejection each
-  counted once. Delivery behavior is unchanged: no frame past the panic, recipient capacity released, and the room-event lane stays usable.
-- Rate limits: a socket whose error-reply budget is exhausted now always receives its semantic `4006 inbound_rate_limited` close, even when a reconnect identity swap rekeys the
-  connection during the exhaustion farewell (#697). The close pins the per-socket close signal instead of the map key. The authority kick's `4007 kicked` close follows the socket
-  the same way, so a reconnect claim racing the eviction cannot lose the kicked close frame.
-- Relay: an old socket's in-flight game-data frame can no longer charge a restored player's relay byte budgets before its stamp rejects delivery. Relay admission now holds the
-  sender's source lifecycle gate through both budget waits and stamp/enqueue, and releases it before backpressured fan-out (#686).
+- Configuration: make a present but invalid config source always fail startup instead of silently degrading in one of three ways (C1 validation, ARM-C038/ARM-C039/ARM-C040).
+- Reject a JSON source root that is not an object, including truncated `null`, an array, or a scalar, with a hard error naming the source at any precedence position.
+- Those roots previously replaced the merged document in a mid-precedence file and silently reverted lower-priority settings to compiled defaults while the process looked healthy.
+- Fail an unrecognized or non-string `logging.level` like every other invalid value while keeping `warning`/`err` aliases and case tolerance unchanged.
+- Fail with the path named when a configured config file cannot be read, including a dangling symlink or symlink loop previously misreported as absent and skipped.
+- Keep only a genuinely missing file as an optional tolerated source.
+- Configuration: fail with a named error when a `SIGNAL_FISH__` override is nested deeper than 16 `__`-separated levels (ARM-C041).
+- Prevent stack overflow and process abort for that deep override.
+- Keep the deepest legitimate config path at 4 levels.
+- Fail naming both variables for two case-variant overrides of the same knob (ARM-C042).
+- Name `SIGNAL_FISH__PORT` and `SIGNAL_FISH__port` as examples that previously resolved by unspecified environment iteration order behind a misleading warning.
+- Keep documented canonical-wins resolution for canonical-vs-legacy alias pairs.
+- Reconnection: guard the unwind supervisor of the owned reconnect transaction against panics during recovery (#738, ARM-C037).
+- Prevent a recovery panic from escaping as a task failure while the claim snapshot still holds the reservation.
+- Prevent a stranded claimed record exempt from expiry from answering `AlreadyInProgress` until restart.
+- Resolve the record in the supervisor fallback by the transaction's commit state.
+- Consume the record on a delivered terminal response, leaving the one-time token spent, and release an uncommitted record for immediate retry.
+- Keep successful and ordinary panic recovery unchanged.
+- Reference clients: apply the server's JSON downgrade notice in native and browser clients instead of aborting the handshake (#627).
+- Accept the error frame that refuses an unsupported requested `game_data_format` before `Authenticated` and downgrades the session to JSON.
+- Previously both clients treated that frame as fatal so opaque requests against default deployments could not join.
+- Run the JSON wire shape for every send and receive decision after the notice and emit a non-fatal notice event.
+- Keep refusing repeat notices, other error codes, and authentication refusals.
+- Refuse an opaque request when the server negotiates v2 to match the v3-only opaque wire shape.
+- Align reference-client documentation with shipped pins and the opaque runtime mode (ARM-C033, ARM-C034).
+- Logging: Debug-escape the rejected-app-ID authentication warning so the raw client ID and control characters cannot forge operator-facing log lines.
+- Keep the rejection `INVALID_APP_ID` and close unchanged.
+- Logging: apply the existing one-notice-per-sender-per-second advisory cadence to the game-data conversion warning and include the suppressed count.
+- Stop warning per undelivered frame for every recipient so one sender with an unsupported encoding cannot flood operator logs.
+- Add the same encoding and reason fields the moved warning carried to the fail-closed missing-metadata error log.
+- Keep delivery reports, advisories, and drop counters unchanged.
+- Metrics: count a shutdown-drain flip that cancels a parked reconnect-baseline reservation in `websocket_deliveries_canceled` (#647).
+- Use `websocket_deliveries_canceled` instead of `websocket_messages_dropped` for that cancellation, matching the conditional-delivery park.
+- Count the two remaining silent releases of a reserved reconnect/join baseline (failed baseline build and drain-gated commit refusal) as canceled too.
+- Keep queue capacity release and delivery behavior unchanged, with only the diagnostic attempt/outcome ledger fixed.
+- Metrics: count reserved room-transaction and conditional-broadcast frames released by a panic between reservation and commit in `websocket_deliveries_canceled` (#725).
+- Match the error and rejection exits already counted once, covering commit-hook, phase-callback, and broadcast replay-hook panics that previously released reservations silently.
+- Keep delivery behavior unchanged with no frame after the panic, released recipient capacity, and a usable room-event lane.
+- Rate limits: always deliver the semantic `4006 inbound_rate_limited` close to a socket with an exhausted error-reply budget (#697).
+- Deliver that close even when a reconnect identity swap rekeys the connection during the exhaustion farewell.
+- Pin the close to the per-socket close signal instead of the map key.
+- Follow the socket the same way for the authority kick's `4007 kicked` close so a racing reconnect claim cannot lose the kick frame.
+- Relay: hold the sender's source lifecycle gate through both budget waits and stamp/enqueue during relay admission (#686).
+- Release that gate before backpressured fan-out so an old socket's in-flight frame cannot charge a restored player's relay byte budgets before its stamp rejects delivery.
 - Prevent stale WebSocket Ping/Pong frames from keeping a restored player alive, and keep old error replies off the restored socket (#686).
 - Admission: an old socket cannot join a room, join as a spectator, or retry reconnect under a restored player's identity (#686).
 - Spectator leave: an old socket cannot send a leave failure to a restored player or detach a spectator role owned by another socket (#686).
-- WebSocket dispatch: an old socket cannot release restored authority, change lobby readiness, start a game, store peer metadata, relay a WebRTC signal, publish transport status,
-  or charge the restored socket's Ping reply budget after reconnect (#686).
+- WebSocket dispatch: prevent an old socket from releasing restored authority, changing lobby readiness, starting a game, or storing peer metadata after reconnect (#686).
+- Prevent an old socket from relaying a WebRTC signal after reconnect (#686).
+- Prevent an old socket from publishing transport status after reconnect (#686).
+- Prevent an old socket from charging the restored socket's Ping reply budget after reconnect (#686).
 - Moderation: an old socket cannot unban a player, transfer authority, change room access, or rotate the room code after the authority reconnects (#686).
 - Moderation: an old socket's kick or ban cannot target peers after the authority reconnects on a new socket (#647).
 - Relay: an old socket cannot send text or binary game data under a restored socket's player ID (#647).
@@ -771,12 +788,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reconnect: a failed restore no longer leaves an unrouted player as room authority when membership cleanup also fails (#647).
 - Moderation: concurrent kick and ban requests no longer deadlock when storage contains cross-room stale rows (#680).
 - Moderation: a kick now follows a disconnected seat through a racing reconnect, so a second disconnect cannot leave a fresh token that restores the kicked player (#647).
-- Database adapters now refuse protected room creation unless they can seal the room atomically. Server creation also refuses adapters without a pending room lifecycle, so
-  unfinished rooms cannot become visible by default (#658).
-- Refused room creations remain closed to players and spectators when setup and rollback storage writes both fail. The server retries deletion and releases the room code after
-  storage recovers. A storage panic during creator setup also returns a failure and keeps the room repairable (#658).
-- Interrupted room creation no longer holds a hidden room and its code until shutdown. Repair reclaims it after the creator stops, while active creators and unpublished rooms
-  remain safe from room-expiry cleanup (#658).
+- Database adapters now refuse protected room creation unless they can seal the room atomically (#658).
+- Server creation also refuses adapters without a pending room lifecycle so unfinished rooms cannot become visible by default (#658).
+- Keep refused room creations closed to players and spectators when setup and rollback storage writes both fail.
+- Retry deletion and release the room code after storage recovers.
+- Return a failure on a storage panic during creator setup and keep the room repairable (#658).
+- Reclaim interrupted room creation through repair after the creator stops so a hidden room and its code are not held until shutdown.
+- Keep active creators and unpublished rooms safe from room-expiry cleanup (#658).
 - Peers no longer receive an old transport status after its sender leaves and rejoins a room (#647).
 
 ## [0.9.2] - 2026-09-21
