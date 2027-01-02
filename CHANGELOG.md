@@ -582,19 +582,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Report browser reference-client channel state when P2P establishment times out (#853).
 - Add `--print-config-evidence` to fingerprint loaded settings without exposing secrets and attach host config and binary evidence to external capacity runs (#776).
 - Add opt-in native reference-client reconnect controls that restore room and transport state, preserve player identity, and rotate the reconnect token (#741).
-- Metrics: new Prometheus gauges expose live rooms, seated occupants, pending publications and reconnections, retained replay state, and the maintenance-sweep count and last
-  duration (#648).
-- Metrics: `GET /metrics/sessions` (and `/v1/metrics/sessions`) exposes one bounded, bearer-gated record per room — identity, lifecycle counts, close reason — for live and
-  completed sessions (#708, #763).
-- Metrics: `/metrics/sessions` records now also report transport outcome, negotiated protocol versions, per-session traffic, and authority transfers, and the endpoint accepts
-  `?since=<seq>` and `?applicationId=<uuid>` filters (#766).
+- Metrics: new Prometheus gauges expose live rooms, seated occupants, pending publications and reconnections, retained replay, and maintenance-sweep count and last duration (#648).
+- Metrics: `/metrics/sessions` and `/v1/metrics/sessions` return one bounded, bearer-gated room record: identity, lifecycle counts, close reason, live/completed state (#708, #763).
+- Metrics: `/metrics/sessions` records add transport outcome, protocol versions, session traffic, authority transfers, and `?since=<seq>`/`?applicationId=<uuid>` filters (#766).
 
 ### Fixed
 
 - Preserve native channel reopening and ordered delivery through repeated resets or lost acknowledgments (#872).
 - Preserve negotiated delivery modes when native reference clients send replies on peer-opened data channels (#911).
-- **Breaking:** Reject incorrect required-channel delivery modes in the native and browser reference clients; custom peers must use ordered unlimited-retry `reliable` and unordered
-  zero-retry `unreliable` channels without lifetime limits (#911).
+- **Breaking:** Peers must use ordered unlimited-retry `reliable` and unordered zero-retry `unreliable` channels, no lifetime limit; reference clients reject other modes (#911).
 - Clear stale peer plans and Direct endpoints when no remaining player can host the session (#907).
 - Switch the native reference client to relay fallback when a remote peer closes or its channel driver stops (#905).
 - Keep cleanup and connection timers alive when large configured periods exceed the platform clock range (#897).
@@ -604,16 +600,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Report the native reference client's actual nominated ICE path, including peer-reflexive addresses (#892).
 - Preserve fresh room memberships when expired reconnect cleanup resumes (#890).
 - Keep spectator rosters and reconnect replay correct after detach panic recovery (#887).
-- Keep the native reference-client watchdog and failure exits active when stderr blocks or closes (#883). Preserve bounded panic diagnostics and backtraces on exit code 101, with
-  symbol resolution outside the exit deadline.
+- Keep the native reference-client watchdog and failure exits active when stderr blocks or closes (#883).
+- Preserve bounded panic diagnostics and backtraces on exit code 101 with symbol resolution outside the exit deadline.
 - **Breaking:** Stop the native reference client on stdout failure and keep its watchdog active when stdout blocks; drain stdout continuously and handle exit code 3 (#882).
 - **Breaking:** Report failure and clean up the browser reference client when input or output backlogs fill; drain stdout and stderr continuously and handle exit code 3 (#879).
 - **Breaking:** Bound reference-client incoming messages and fail overloaded P2P links; split payloads larger than 64 KiB and handle native receive-limit failures (#878).
 - Bound native reference-client channel announcements when a peer repeats required labels (#876).
 - Release native reference-client channel tasks when peers leave or the engine stops (#874).
 - **Breaking:** Reference clients now close unsupported remote data channels; use only `reliable` and `unreliable` with these clients (#870).
-- Keep working reference-client data channels when a peer announces a duplicate channel label (#869). **Breaking:** Native client library callers must now await
-  `Engine::store_remote_channel`.
+- Keep working reference-client data channels when a peer announces a duplicate channel label (#869).
+- **Breaking:** Native client library callers must now await `Engine::store_remote_channel`.
 - Preserve reconnect retry tokens when the socket is marked for closure before the response commits (#867).
 - Keep reconnect snapshots within the outbound frame limit by retaining the fitting replay suffix (#864).
 - Keep reference-client P2P negotiation running after a buffered ICE candidate is rejected (#863).
@@ -624,8 +620,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Accept HTTP/2 WebSocket connections on the supported signaling routes, including token-bound clients (#845, #846).
 - Preserve active HTTP responses during graceful shutdown (#843).
 - Use the official GHCR coturn image for the TURN profile to avoid Docker Hub pull limits (#841).
-- Clean up canceled client admission, log admission failures, and keep WebSocket connections tracked through cleanup after supervisor failures (#839). **Breaking:** Rust embedders
-  must handle the new `RegisterClientError::AdmissionFailed` variant in exhaustive matches.
+- Clean up canceled client admission, log admission failures, and keep WebSocket connections tracked through cleanup after supervisor failures (#839).
+- **Breaking:** Rust embedders must handle the new `RegisterClientError::AdmissionFailed` variant in exhaustive matches.
 - Keep live WebSocket connections tracked through teardown when their caller is canceled (#835).
 - Enforce reliable delivery deadlines while priority control traffic keeps the socket writer busy (#832).
 - Prevent duplicate delivery reports after a canceled socket write when the recipient resumes reading during teardown (#833).
