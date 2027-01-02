@@ -21918,6 +21918,226 @@ async fn closing_socket_releases_a_refused_membership_route_wait() {
     }
 }
 
+fn refused_spectator_join_message(
+    correlated: bool,
+    operation_id: crate::protocol::RoomOperationId,
+) -> crate::protocol::ClientMessage {
+    use crate::protocol::{ClientMessage, RoomOperationRequest};
+
+    let game_name = "spectator-close-missing".to_string();
+    let room_code = "CLOSE2".to_string();
+    let spectator_name = "Source".to_string();
+    if correlated {
+        ClientMessage::RoomOperation {
+            operation_id,
+            operation: Box::new(RoomOperationRequest::JoinAsSpectator {
+                game_name,
+                room_code,
+                spectator_name,
+                password: None,
+            }),
+        }
+    } else {
+        ClientMessage::JoinAsSpectator {
+            game_name,
+            room_code,
+            spectator_name,
+            password: None,
+        }
+    }
+}
+
+fn refused_spectator_leave_message(
+    correlated: bool,
+    operation_id: crate::protocol::RoomOperationId,
+) -> crate::protocol::ClientMessage {
+    use crate::protocol::{ClientMessage, RoomOperationRequest};
+
+    if correlated {
+        ClientMessage::RoomOperation {
+            operation_id,
+            operation: Box::new(RoomOperationRequest::LeaveSpectator),
+        }
+    } else {
+        ClientMessage::LeaveSpectator
+    }
+}
+
+fn enable_spectator_refusal_protocol(
+    server: &EnhancedGameServer,
+    source: &PlayerId,
+    correlated: bool,
+) {
+    if correlated {
+        server.set_client_protocol(
+            source,
+            NegotiatedProtocol {
+                version: 3,
+                transports: vec![crate::protocol::Transport::Relay],
+                topologies: vec![crate::protocol::Topology::Relay],
+            },
+        );
+        server.set_client_room_operation_ids(source, true);
+    }
+}
+
+/// #826: a refused spectator join must release its source when close wins the
+/// reply wait.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_releases_a_refused_spectator_join_reply_wait() {
+    use crate::protocol::RoomOperationId;
+
+    for (correlated, draining) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("correlated={correlated} draining={draining}");
+        let server = create_test_server().await;
+        let (source, mut replies) =
+            register_client(&server, "127.0.0.1:48903".parse().unwrap()).await;
+        enable_spectator_refusal_protocol(&server, &source, correlated);
+        let lifecycle = server.client_lifecycle(&source).unwrap();
+        drop(lifecycle.lock().await);
+        let capacity = replies.max_capacity();
+        for _ in 0..capacity {
+            server
+                .message_coordinator
+                .send_to_player(&source, Arc::new(ServerMessage::Pong))
+                .await
+                .expect("fill reply queue");
+        }
+        let backpressure = &server.metrics.websocket_backpressure_events;
+        let before = backpressure.load(Ordering::Acquire);
+        let dropped = &server.metrics.websocket_messages_dropped;
+        let dropped_before = dropped.load(Ordering::Acquire);
+        if draining {
+            server.begin_shutdown_drain();
+        }
+        let message = refused_spectator_join_message(correlated, RoomOperationId::new_v4());
+        let dispatch_server = Arc::clone(&server);
+        let dispatch = tokio::spawn(async move {
+            dispatch_server
+                .handle_client_message(&source, message)
+                .await;
+        });
+        timeout(Duration::from_secs(1), async {
+            while backpressure.load(Ordering::Acquire) == before {
+                if dispatch.is_finished() {
+                    panic!("{case}: join returned before reaching the full reply queue");
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: refusal must reach the full reply queue"));
+        assert!(server
+            .connection_manager
+            .request_close_for(&source, CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), dispatch)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases dispatch while the queue is full"))
+            .expect("join dispatch task must not panic");
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases lifecycle while the queue is full"));
+        let queued = drain_queued_messages(&mut replies);
+        timeout(Duration::from_secs(1), async {
+            while dropped.load(Ordering::Acquire) == dropped_before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: refused delivery finishes after close"));
+        let late = drain_queued_messages(&mut replies);
+        assert_eq!(
+            queued.len(),
+            capacity,
+            "{case}: source keeps only its earlier queued frames"
+        );
+        assert!(
+            queued
+                .iter()
+                .all(|message| matches!(message.as_ref(), ServerMessage::Pong)),
+            "{case}: a closed source must receive no stale refusal"
+        );
+        assert!(
+            late.is_empty(),
+            "{case}: no refusal arrives after capacity frees: {late:?}"
+        );
+    }
+}
+
+/// #826: a refused spectator leave must release its source when close wins the
+/// reply wait.
+#[tokio::test(start_paused = true)]
+#[cfg_attr(miri, ignore)]
+async fn closing_socket_releases_a_refused_spectator_leave_reply_wait() {
+    use crate::protocol::RoomOperationId;
+
+    for correlated in [false, true] {
+        let case = format!("correlated={correlated}");
+        let server = create_test_server().await;
+        let (source, mut replies) =
+            register_client(&server, "127.0.0.1:48904".parse().unwrap()).await;
+        enable_spectator_refusal_protocol(&server, &source, correlated);
+        let lifecycle = server.client_lifecycle(&source).unwrap();
+        drop(lifecycle.lock().await);
+        let capacity = replies.max_capacity();
+        for _ in 0..capacity {
+            server
+                .message_coordinator
+                .send_to_player(&source, Arc::new(ServerMessage::Pong))
+                .await
+                .expect("fill reply queue");
+        }
+        let backpressure = &server.metrics.websocket_backpressure_events;
+        let before = backpressure.load(Ordering::Acquire);
+        let dropped = &server.metrics.websocket_messages_dropped;
+        let dropped_before = dropped.load(Ordering::Acquire);
+        let message = refused_spectator_leave_message(correlated, RoomOperationId::new_v4());
+        let mut dispatch = Box::pin(server.handle_client_message(&source, message));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        timeout(Duration::from_secs(1), async {
+            while backpressure.load(Ordering::Acquire) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: refusal must reach the full reply queue"));
+        assert!(server
+            .connection_manager
+            .request_close_for(&source, CloseReason::ActivityTimeout));
+        timeout(Duration::from_millis(10), &mut dispatch)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases dispatch while the queue is full"));
+        let _guard = timeout(Duration::from_millis(10), lifecycle.lock())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: close releases lifecycle while the queue is full"));
+        let queued = drain_queued_messages(&mut replies);
+        timeout(Duration::from_secs(1), async {
+            while dropped.load(Ordering::Acquire) == dropped_before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: refused delivery finishes after close"));
+        let late = drain_queued_messages(&mut replies);
+        assert_eq!(
+            queued.len(),
+            capacity,
+            "{case}: source keeps only its earlier queued frames"
+        );
+        assert!(
+            queued
+                .iter()
+                .all(|message| matches!(message.as_ref(), ServerMessage::Pong)),
+            "{case}: a closed source must receive no stale refusal"
+        );
+        assert!(
+            late.is_empty(),
+            "{case}: no refusal arrives after capacity frees: {late:?}"
+        );
+    }
+}
+
 /// #2167: a join whose publication fails keeps its opening event as the
 /// reconnect record. That event names the codecs of the dead connection. The
 /// next reconnect stores the record, and no client without

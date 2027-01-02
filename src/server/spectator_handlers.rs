@@ -86,6 +86,24 @@ impl EnhancedGameServer {
         // teardown detaches at unregister, and the socket closes 4000 at the
         // deadline anyway — refuse before any admission side effect.
         if self.is_draining() {
+            drop(initial_guard);
+            let mut reply_guard = if let (Some(lifecycle), Some(close)) =
+                (&lifecycle, &source_close)
+            {
+                let Some(guard) = close.while_open(Arc::clone(lifecycle).lock_owned()).await else {
+                    return;
+                };
+                if lifecycle.player_id() != *player_id
+                    || !self
+                        .connection_manager
+                        .lifecycle_matches(player_id, lifecycle)
+                {
+                    return;
+                }
+                Some(guard)
+            } else {
+                None
+            };
             let _ = self
                 .send_spectator_join_failure_to_player(
                     player_id,
@@ -93,6 +111,7 @@ impl EnhancedGameServer {
                     Some(crate::protocol::ErrorCode::ServerDraining),
                     operation_id,
                     source_close.as_ref(),
+                    &mut reply_guard,
                 )
                 .await;
             return;
@@ -111,8 +130,10 @@ impl EnhancedGameServer {
             )
             .await
         {
-            let _reply_guard = if let (Some(lifecycle), Some(close)) = (&lifecycle, &source_close) {
-                let Some(guard) = close.while_open(lifecycle.lock()).await else {
+            let mut reply_guard = if let (Some(lifecycle), Some(close)) =
+                (&lifecycle, &source_close)
+            {
+                let Some(guard) = close.while_open(Arc::clone(lifecycle).lock_owned()).await else {
                     return;
                 };
                 if lifecycle.player_id() != *player_id
@@ -139,6 +160,7 @@ impl EnhancedGameServer {
                     err.code,
                     operation_id,
                     source_close.as_ref(),
+                    &mut reply_guard,
                 )
                 .await;
         } else if routed {
@@ -207,8 +229,8 @@ impl EnhancedGameServer {
             tracing::info!(%player_id, "Spectator left room");
             return;
         };
-        let _guard = if let (Some(lifecycle), Some(close)) = (&lifecycle, &source_close) {
-            let Some(guard) = close.while_open(lifecycle.lock()).await else {
+        let mut reply_guard = if let (Some(lifecycle), Some(close)) = (&lifecycle, &source_close) {
+            let Some(guard) = close.while_open(Arc::clone(lifecycle).lock_owned()).await else {
                 return;
             };
             if lifecycle.player_id() != *player_id
@@ -223,26 +245,15 @@ impl EnhancedGameServer {
         } else {
             None
         };
-        if !self.charge_error_reply(player_id).await {
-            return;
-        }
-        let reply = Arc::new(match operation_id {
+        let reply = match operation_id {
             Some(id) => ServerMessage::room_operation_failed(id, err.message, err.code),
             None => ServerMessage::Error {
                 message: err.message,
                 error_code: err.code,
             },
-        });
-        if let Some(close) = &source_close {
-            let _ = self
-                .message_coordinator
-                .send_to_player_on_socket(player_id, close, reply)
-                .await;
-        } else {
-            let _ = self
-                .message_coordinator
-                .send_to_player(player_id, reply)
-                .await;
-        }
+        };
+        let _ = self
+            .send_refusal_to_source(player_id, source_close.as_ref(), &mut reply_guard, reply)
+            .await;
     }
 }

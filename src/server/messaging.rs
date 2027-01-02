@@ -253,7 +253,8 @@ impl EnhancedGameServer {
 
     /// Send the `SpectatorJoinFailed` refusal for one spectator-join frame.
     ///
-    /// Charged like every polite per-frame reply (issue #518).
+    /// Charged like every polite per-frame reply (issue #518). A socket-dispatched
+    /// caller passes its source close signal and lifecycle guard.
     pub(crate) async fn send_spectator_join_failure_to_player(
         &self,
         player_id: &PlayerId,
@@ -261,26 +262,15 @@ impl EnhancedGameServer {
         error_code: Option<ErrorCode>,
         operation_id: Option<crate::protocol::RoomOperationId>,
         source_close: Option<&ConnectionCloseSignal>,
+        lifecycle_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> anyhow::Result<()> {
         if source_close.is_some_and(|close| close.requested_reason().is_some()) {
             return Ok(());
         }
-        if !self.connection_manager.charge_error_reply(player_id).await {
-            return Ok(());
-        }
-        let reply = Arc::new(
-            (ServerMessage::SpectatorJoinFailed { reason, error_code })
-                .correlate_room_operation(operation_id),
-        );
-        if let Some(close) = source_close {
-            self.message_coordinator
-                .send_to_player_on_socket(player_id, close, reply)
-                .await
-        } else {
-            self.message_coordinator
-                .send_to_player(player_id, reply)
-                .await
-        }
+        let reply = (ServerMessage::SpectatorJoinFailed { reason, error_code })
+            .correlate_room_operation(operation_id);
+        self.send_refusal_to_source(player_id, source_close, lifecycle_guard, reply)
+            .await
     }
 
     /// Send the `ReconnectionFailed` refusal for one reconnect frame.
