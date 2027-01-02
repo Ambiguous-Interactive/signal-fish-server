@@ -583,7 +583,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Add `--print-config-evidence` to fingerprint loaded settings without exposing secrets and attach host config and binary evidence to external capacity runs (#776).
 - Add opt-in native reference-client reconnect controls that restore room and transport state, preserve player identity, and rotate the reconnect token (#741).
 - Metrics: new Prometheus gauges expose live rooms, seated occupants, pending publications and reconnections, retained replay, and maintenance-sweep count and last duration (#648).
-- Metrics: `/metrics/sessions` and `/v1/metrics/sessions` return one bounded, bearer-gated room record: identity, lifecycle counts, close reason, live/completed state (#708, #763).
+- Metrics: `/metrics/sessions` and `/v1/metrics/sessions` list a bounded, bearer-gated record per room: identity, lifecycle counts, close reason, live/completed state (#708, #763).
 - Metrics: `/metrics/sessions` records add transport outcome, protocol versions, session traffic, authority transfers, and `?since=<seq>`/`?applicationId=<uuid>` filters (#766).
 
 ### Fixed
