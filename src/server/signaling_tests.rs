@@ -3313,8 +3313,14 @@ async fn closing_socket_releases_a_refused_signal_reply_wait() {
         .await
         .expect("close releases lifecycle while the queue is full");
     let mut queued = Vec::new();
-    while let Ok(message) = alice_rx.try_recv() {
-        queued.push(message);
+    loop {
+        match alice_rx.try_recv() {
+            Ok(message) => queued.push(message),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("source queue closed while draining earlier frames")
+            }
+        }
     }
     assert_eq!(
         queued.len(),
@@ -3398,8 +3404,14 @@ async fn closing_socket_releases_a_failed_signal_delivery_reply_wait() {
         .await
         .expect("close releases lifecycle while the failed delivery reply waits");
     let mut queued = Vec::new();
-    while let Ok(message) = alice_rx.try_recv() {
-        queued.push(message);
+    loop {
+        match alice_rx.try_recv() {
+            Ok(message) => queued.push(message),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("source queue closed while draining earlier frames")
+            }
+        }
     }
     assert_eq!(
         queued.len(),

@@ -20736,10 +20736,10 @@ directly to the shared helper, so a failed target delivery cannot hold
 teardown while its error reply waits.
 
 Green on the final source: the two focused controls pass in Nextest
-`fec37d7e-bfc6-445e-a802-ad60293d52c8`. Both new controls and the existing
+`0f90145c-8e06-47d0-9418-2ae8f9b67cba`. Both new controls and the existing
 membership, spectator, and moderation close-release controls pass 8/8 in
-Nextest `627ad676-88b4-4732-91d4-cda392ab6aa0`. All 149 signaling tests pass
-in Nextest `078c3f28-f697-43f3-972f-7e7bc709e518`. The 25 source hygiene
+Nextest `01f11981-1431-48ea-a3f3-c7fb6c8abc94`. All 149 signaling tests pass
+in Nextest `7f88c0e5-e76a-4d6c-919c-affcf44676d6`. The 25 source hygiene
 guards pass in Nextest `ad9678c1-2625-471f-85ec-7ade9041504a`. The packaged
 crate archive is 748,974 bytes, under the 749,000-byte ceiling. These are
 paused-clock in-memory controls. Reconnect and connection-info refusal paths,
