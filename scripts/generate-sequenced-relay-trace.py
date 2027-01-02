@@ -10,7 +10,7 @@ import shutil
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SCHEMA = "signal-fish.sequenced-relay/v1"
 MAX_INPUT_BYTES = 8 * 1024 * 1024
@@ -543,7 +543,7 @@ def generate_input(traces: list[Trace]) -> str:
         f"MaxSequence == {max(1, max_sequence)}",
         "",
     ]
-    for name, render in [
+    renderers: list[tuple[str, Callable[[Trace], str]]] = [
         (
             "TracePairs",
             lambda trace: tla_set(
@@ -557,7 +557,8 @@ def generate_input(traces: list[Trace]) -> str:
             "TraceReceivers",
             lambda trace: tla_set([tla_string(value) for value in trace.receivers]),
         ),
-    ]:
+    ]
+    for name, render in renderers:
         lines.append(f"{name} == [id \\in TraceIds |-> CASE")
         for index, trace in enumerate(traces):
             prefix = "    " if index == 0 else " [] "

@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 
 
-def configure(path):
+def configure(path: Path) -> None:
     original = path.read_text()
     # The label class is deliberately bounded: with `.*` and DOTALL this
     # pattern spanned from the first Z.AI start marker to the last

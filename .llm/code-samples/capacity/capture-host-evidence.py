@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 
-def binary_identity(path):
+def binary_identity(path: Path) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as binary:
@@ -19,7 +19,7 @@ def binary_identity(path):
     return digest.hexdigest(), size
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--endpoint", required=True)

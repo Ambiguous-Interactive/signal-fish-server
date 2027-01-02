@@ -37184,6 +37184,435 @@ fn test_dependabot_config_checker_uses_typed_python_module() {
     );
 }
 
+/// Repository-relative paths of every git-tracked Python file.
+fn tracked_python_files(root: &Path) -> BTreeSet<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--", "*.py"])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("`git ls-files` failed ({error}); this guard requires a git checkout")
+        });
+    assert!(
+        output.status.success(),
+        "`git ls-files` exited with {}; this guard requires a git checkout",
+        output.status
+    );
+    let files: BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.replace('\\', "/"))
+        .collect();
+    assert!(
+        !files.is_empty(),
+        "`git ls-files` returned no Python files; this guard requires a git checkout"
+    );
+    files
+}
+
+/// Repository-relative paths of every git-tracked `__init__.py` or
+/// `__init__.pyi` package marker.
+fn tracked_python_package_inits(root: &Path) -> BTreeSet<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--", "*.py", "*.pyi"])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("`git ls-files` failed ({error}); this guard requires a git checkout")
+        });
+    assert!(
+        output.status.success(),
+        "`git ls-files` exited with {}; this guard requires a git checkout",
+        output.status
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.replace('\\', "/"))
+        .filter(|entry| {
+            matches!(
+                entry.rsplit('/').next(),
+                Some("__init__.py" | "__init__.pyi")
+            )
+        })
+        .collect()
+}
+
+/// Derive the module name that mypy assigns to a tracked Python file. Mypy
+/// walks up from the file directory through package directories marked by
+/// `__init__.py` or `__init__.pyi`, and treats directories under such a
+/// package as namespace subpackages.
+fn python_module_name(path: &str, package_inits: &BTreeSet<String>) -> Option<String> {
+    let mut directories: Vec<&str> = path.split('/').collect();
+    let file_name = directories.pop()?;
+    let stem = file_name.strip_suffix(".py")?;
+    let package_root = (0..directories.len()).find(|&index| {
+        let directory = directories[..=index].join("/");
+        package_inits.contains(&format!("{directory}/__init__.py"))
+            || package_inits.contains(&format!("{directory}/__init__.pyi"))
+    });
+    let Some(root_index) = package_root else {
+        return Some(stem.to_owned());
+    };
+    let mut module_components: Vec<&str> = directories[root_index..].to_vec();
+    if stem != "__init__" {
+        module_components.push(stem);
+    }
+    if module_components.is_empty() {
+        Some(stem.to_owned())
+    } else {
+        Some(module_components.join("."))
+    }
+}
+
+fn path_within(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+fn directories_overlap(left: &str, right: &str) -> bool {
+    path_within(left, right) || path_within(right, left)
+}
+
+fn rationale_table(value: &toml::Value, label: &str) -> BTreeMap<String, String> {
+    value
+        .as_table()
+        .unwrap_or_else(|| panic!("{label} must be a table"))
+        .iter()
+        .map(|(path, rationale)| {
+            let rationale = rationale
+                .as_str()
+                .unwrap_or_else(|| panic!("{label} entry `{path}` must be a string"));
+            (path.clone(), rationale.to_owned())
+        })
+        .collect()
+}
+
+/// Every tracked Python file must be strictly type-checked in the mypy scope
+/// or recorded as an explicit rationale exemption. Every directory outside
+/// the mypy scope must also have a recorded rationale exclusion.
+fn validate_python_policy(
+    tracked: &BTreeSet<String>,
+    package_inits: &BTreeSet<String>,
+    mypy_files: &[String],
+    strict_modules: &BTreeSet<String>,
+    scope_exclusions: &BTreeMap<String, String>,
+    strict_exemptions: &BTreeMap<String, String>,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if tracked.is_empty() {
+        errors.push("no tracked Python files were found".to_owned());
+    }
+    if mypy_files.is_empty() {
+        errors.push("[tool.mypy].files must not be empty".to_owned());
+    }
+
+    let mut strict_paths = BTreeSet::new();
+    for module in strict_modules {
+        let matches: Vec<&String> = tracked
+            .iter()
+            .filter(|path| {
+                python_module_name(path, package_inits).as_deref() == Some(module.as_str())
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => errors.push(format!(
+                "strict mypy override `{module}` does not match any tracked Python file"
+            )),
+            [path] => {
+                if !mypy_files.iter().any(|entry| path_within(path, entry)) {
+                    errors.push(format!(
+                        "strict mypy module `{module}` maps to `{path}`, which is outside [tool.mypy].files"
+                    ));
+                }
+                strict_paths.insert((*path).clone());
+            }
+            multiple => errors.push(format!(
+                "strict mypy override `{module}` is ambiguous; it matches {multiple:?}"
+            )),
+        }
+    }
+
+    for (path, rationale) in strict_exemptions {
+        if rationale.trim().is_empty() {
+            errors.push(format!(
+                "strict exemption for `{path}` must record a rationale"
+            ));
+        }
+        if !tracked.contains(path) {
+            errors.push(format!(
+                "strict exemption `{path}` does not match a tracked Python file"
+            ));
+        }
+        if strict_paths.contains(path) {
+            errors.push(format!(
+                "tracked Python file `{path}` is both strictly typed and exempt"
+            ));
+        }
+    }
+
+    for (directory, rationale) in scope_exclusions {
+        if rationale.trim().is_empty() {
+            errors.push(format!(
+                "scope exclusion for `{directory}` must record a rationale"
+            ));
+        }
+        if !tracked.iter().any(|path| path_within(path, directory)) {
+            errors.push(format!(
+                "scope exclusion `{directory}` matches no tracked Python file"
+            ));
+        }
+        for entry in mypy_files {
+            if directories_overlap(directory, entry) {
+                errors.push(format!(
+                    "scope exclusion `{directory}` overlaps [tool.mypy].files entry `{entry}`"
+                ));
+            }
+        }
+    }
+
+    for path in tracked {
+        if !strict_paths.contains(path) && !strict_exemptions.contains_key(path) {
+            errors.push(format!(
+                "tracked Python file `{path}` must have a strict mypy override or a recorded exemption with rationale"
+            ));
+        }
+        let in_scope = mypy_files.iter().any(|entry| path_within(path, entry));
+        let matching_exclusions: Vec<&str> = scope_exclusions
+            .keys()
+            .filter(|directory| path_within(path, directory))
+            .map(String::as_str)
+            .collect();
+        if !in_scope && matching_exclusions.is_empty() {
+            errors.push(format!(
+                "tracked Python file `{path}` is outside [tool.mypy].files and has no recorded scope exclusion"
+            ));
+        }
+        if in_scope && !matching_exclusions.is_empty() {
+            errors.push(format!(
+                "tracked Python file `{path}` is inside [tool.mypy].files and also under scope exclusion `{}`",
+                matching_exclusions.join(", ")
+            ));
+        }
+        if matching_exclusions.len() > 1 {
+            errors.push(format!(
+                "tracked Python file `{path}` matches multiple scope exclusions: {matching_exclusions:?}"
+            ));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+#[test]
+fn test_python_tooling_policy_rejects_unclassified_tracked_python_file() {
+    let tracked = BTreeSet::from(["scripts/tool.py".to_owned()]);
+    let no_inits: BTreeSet<String> = BTreeSet::new();
+    let mypy_files = vec!["scripts".to_owned()];
+    let strict_modules = BTreeSet::from(["tool".to_owned()]);
+    let no_exclusions: BTreeMap<String, String> = BTreeMap::new();
+    let no_exemptions: BTreeMap<String, String> = BTreeMap::new();
+    assert_eq!(
+        validate_python_policy(
+            &tracked,
+            &no_inits,
+            &mypy_files,
+            &strict_modules,
+            &no_exclusions,
+            &no_exemptions,
+        ),
+        Ok(())
+    );
+
+    let mut unclassified = tracked.clone();
+    unclassified.insert("scripts/new_tool.py".to_owned());
+    let errors = validate_python_policy(
+        &unclassified,
+        &no_inits,
+        &mypy_files,
+        &strict_modules,
+        &no_exclusions,
+        &no_exemptions,
+    )
+    .expect_err("an unclassified tracked Python file must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("scripts/new_tool.py")
+                && error.contains("strict mypy override or a recorded exemption")),
+        "unexpected errors: {errors:?}"
+    );
+
+    let mut exemptions = BTreeMap::new();
+    exemptions.insert(
+        "scripts/new_tool.py".to_owned(),
+        "Pending strict typing migration in #1801.".to_owned(),
+    );
+    assert_eq!(
+        validate_python_policy(
+            &unclassified,
+            &no_inits,
+            &mypy_files,
+            &strict_modules,
+            &no_exclusions,
+            &exemptions,
+        ),
+        Ok(())
+    );
+
+    let mut strict_with_new = strict_modules.clone();
+    strict_with_new.insert("new_tool".to_owned());
+    assert_eq!(
+        validate_python_policy(
+            &unclassified,
+            &no_inits,
+            &mypy_files,
+            &strict_with_new,
+            &no_exclusions,
+            &no_exemptions,
+        ),
+        Ok(())
+    );
+
+    let mut blank_rationale = exemptions.clone();
+    blank_rationale.insert("scripts/new_tool.py".to_owned(), "   ".to_owned());
+    let errors = validate_python_policy(
+        &unclassified,
+        &no_inits,
+        &mypy_files,
+        &strict_modules,
+        &no_exclusions,
+        &blank_rationale,
+    )
+    .expect_err("a blank exemption rationale must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("must record a rationale")),
+        "unexpected errors: {errors:?}"
+    );
+
+    let mut outside = tracked.clone();
+    outside.insert("fixtures/helper.py".to_owned());
+    let mut outside_exemptions = BTreeMap::new();
+    outside_exemptions.insert(
+        "fixtures/helper.py".to_owned(),
+        "External fixture script; pending strict typing migration in #1801.".to_owned(),
+    );
+    let errors = validate_python_policy(
+        &outside,
+        &no_inits,
+        &mypy_files,
+        &strict_modules,
+        &no_exclusions,
+        &outside_exemptions,
+    )
+    .expect_err("an outside-scope file needs a documented scope exclusion");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("no recorded scope exclusion")),
+        "unexpected errors: {errors:?}"
+    );
+
+    let mut exclusions = BTreeMap::new();
+    exclusions.insert(
+        "fixtures".to_owned(),
+        "External fixture harness; pending strict typing migration in #1801.".to_owned(),
+    );
+    assert_eq!(
+        validate_python_policy(
+            &outside,
+            &no_inits,
+            &mypy_files,
+            &strict_modules,
+            &exclusions,
+            &outside_exemptions,
+        ),
+        Ok(())
+    );
+
+    // An `__init__.pyi` stub marks a package even when only `.py` files are
+    // tracked for classification.
+    let mut packaged = tracked.clone();
+    packaged.insert("scripts/pkg/new_tool.py".to_owned());
+    let mut pyi_inits = BTreeSet::new();
+    pyi_inits.insert("scripts/pkg/__init__.pyi".to_owned());
+    let mut stem_override = strict_modules.clone();
+    stem_override.insert("new_tool".to_owned());
+    let errors = validate_python_policy(
+        &packaged,
+        &pyi_inits,
+        &mypy_files,
+        &stem_override,
+        &no_exclusions,
+        &no_exemptions,
+    )
+    .expect_err("a stem-only override must not classify a packaged module");
+    assert!(
+        errors.iter().any(|error| error
+            == "strict mypy override `new_tool` does not match any tracked Python file"),
+        "unexpected errors: {errors:?}"
+    );
+    let mut packaged_strict = strict_modules.clone();
+    packaged_strict.insert("pkg.new_tool".to_owned());
+    assert_eq!(
+        validate_python_policy(
+            &packaged,
+            &pyi_inits,
+            &mypy_files,
+            &packaged_strict,
+            &no_exclusions,
+            &no_exemptions,
+        ),
+        Ok(())
+    );
+
+    // Directories under an explicit package are namespace subpackages.
+    let mut namespace = tracked.clone();
+    namespace.insert("scripts/pkg/__init__.py".to_owned());
+    namespace.insert("scripts/pkg/sub/tool.py".to_owned());
+    let mut namespace_inits = BTreeSet::new();
+    namespace_inits.insert("scripts/pkg/__init__.py".to_owned());
+    let mut namespace_strict = strict_modules.clone();
+    namespace_strict.insert("pkg".to_owned());
+    namespace_strict.insert("pkg.sub.tool".to_owned());
+    assert_eq!(
+        validate_python_policy(
+            &namespace,
+            &namespace_inits,
+            &mypy_files,
+            &namespace_strict,
+            &no_exclusions,
+            &no_exemptions,
+        ),
+        Ok(())
+    );
+    let mut namespace_stem_override = strict_modules.clone();
+    namespace_stem_override.insert("pkg".to_owned());
+    namespace_stem_override.insert("sub.tool".to_owned());
+    let errors = validate_python_policy(
+        &namespace,
+        &namespace_inits,
+        &mypy_files,
+        &namespace_stem_override,
+        &no_exclusions,
+        &no_exemptions,
+    )
+    .expect_err("a nested namespace module needs its package-qualified name");
+    assert!(
+        errors.iter().any(|error| error
+            == "strict mypy override `sub.tool` does not match any tracked Python file"),
+        "unexpected errors: {errors:?}"
+    );
+}
+
 #[test]
 fn test_python_tooling_foundation_is_pinned_and_gated() {
     let root = repo_root();
@@ -37226,14 +37655,30 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
         .get("mypy")
         .and_then(toml::Value::as_table)
         .expect("pyproject.toml must define [tool.mypy]");
-    let mypy_files: Vec<&str> = mypy
+    let mypy_files: Vec<String> = mypy
         .get("files")
         .and_then(toml::Value::as_array)
         .expect("[tool.mypy].files must be an array")
         .iter()
-        .filter_map(toml::Value::as_str)
+        .map(|value| {
+            value
+                .as_str()
+                .expect("[tool.mypy].files entries must be strings")
+                .to_owned()
+        })
         .collect();
-    assert_eq!(mypy_files, vec!["scripts"]);
+    assert_eq!(
+        mypy_files.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec![
+            "scripts",
+            ".devcontainer",
+            ".github/test-fixtures",
+            ".llm/code-samples/capacity",
+            ".llm/skills/manage-skills/scripts",
+            "benches/encoding",
+        ],
+        "[tool.mypy].files must cover every documented tooling Python directory"
+    );
     assert_eq!(
         mypy.get("check_untyped_defs")
             .and_then(toml::Value::as_bool),
@@ -37274,6 +37719,7 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
         }
     }
     for required in [
+        "capture-host-evidence",
         "check-callgrind-ceilings",
         "check-python",
         "check_advisories",
@@ -37291,25 +37737,67 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
         "check_release_preflight",
         "check_workflow_hygiene",
         "check_workflow_toolchain",
+        "configure-zai-mcp",
+        "extract-rust-blocks",
+        "generate-delivery-contract-trace",
+        "generate-sequenced-relay-trace",
+        "generate_skills_index",
         "markdown_code_spans",
         "npm_audit_gate",
         "perf_cpu_buckets",
+        "profile-hook-baselines",
         "read_toml_string",
+        "test_check_advisories",
+        "test_check_callgrind_ceilings",
+        "test_check_crates_io_release",
+        "test_check_dependabot_config",
+        "test_check_github_release",
         "test_check_python",
         "validate_lychee_config",
+        "validate_skills",
     ] {
         assert!(
             strict_modules.contains(required),
             "migrated module {required} must stay in the strict mypy override list"
         );
     }
-    for module in &strict_modules {
-        let path = root.join("scripts").join(format!("{module}.py"));
-        assert!(
-            path.is_file(),
-            "strict mypy module {module} must resolve to {}",
-            path.display()
-        );
+
+    let python_tooling = tool
+        .get("python-tooling")
+        .and_then(toml::Value::as_table)
+        .expect("pyproject.toml must define [tool.python-tooling]");
+    let allowed_policy_keys: BTreeSet<&str> = ["scope_exclusions", "strict_exemptions"].into();
+    let unexpected_keys: Vec<&String> = python_tooling
+        .keys()
+        .filter(|key| !allowed_policy_keys.contains(key.as_str()))
+        .collect();
+    assert!(
+        unexpected_keys.is_empty(),
+        "unknown [tool.python-tooling] keys: {unexpected_keys:?}"
+    );
+    let scope_exclusions = rationale_table(
+        python_tooling
+            .get("scope_exclusions")
+            .expect("[tool.python-tooling.scope_exclusions] must be a table"),
+        "[tool.python-tooling.scope_exclusions]",
+    );
+    let strict_exemptions = rationale_table(
+        python_tooling
+            .get("strict_exemptions")
+            .expect("[tool.python-tooling.strict_exemptions] must be a table"),
+        "[tool.python-tooling.strict_exemptions]",
+    );
+    let tracked_python = tracked_python_files(&root);
+    let package_inits = tracked_python_package_inits(&root);
+    if let Err(errors) = validate_python_policy(
+        &tracked_python,
+        &package_inits,
+        &mypy_files,
+        &strict_modules,
+        &scope_exclusions,
+        &strict_exemptions,
+    ) {
+        panic!("Python tooling policy failed:\n{}", errors.join("\n"));
     }
 
     let workflow = read_live_file(&root.join(".github/workflows/ci.yml"));
@@ -37356,6 +37844,10 @@ fn test_python_tooling_foundation_is_pinned_and_gated() {
     assert!(
         docs.contains("uv run --frozen python scripts/check-python.py"),
         "docs/ci-cd-testing.md must document the Python tooling entrypoint"
+    );
+    assert!(
+        docs.contains("[tool.python-tooling.strict_exemptions]"),
+        "docs/ci-cd-testing.md must document the Python classification policy"
     );
 }
 
